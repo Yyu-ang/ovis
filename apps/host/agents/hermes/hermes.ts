@@ -209,7 +209,7 @@ export function hermesTitleSessionTitle(title: string | null | undefined): strin
   return stripped.length > 0 ? stripped : null;
 }
 
-function hermesWindowsSession(
+export function hermesWindowsSession(
   pane: HerdrPane, cwd: string, dbPath: string, argv: readonly string[] | null | undefined,
 ): string | null {
   let db: Database | undefined;

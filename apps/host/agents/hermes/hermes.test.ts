@@ -12,10 +12,13 @@ import {
   hermesConversationPage,
   hermesDbPath,
   hermesHomeInPsLine,
+  hermesResumeArgvId,
   hermesTerminalId,
+  hermesTitleSessionTitle,
   hermesToolOutput,
   hermesToolSummary,
   hermesTranscriptForPane,
+  hermesWindowsSession,
   isHermesProcess,
   parseHermesRows,
   processHermesHome,
@@ -26,7 +29,6 @@ import type { ConversationPart, ConversationTurn } from "../../../../packages/pr
 import { toolSummary } from "../common/transcript-records.ts";
 import { hermesLauncherArgv } from "../../fixtures/hermes-installed-launcher.ts";
 import { conversationFinishPresented } from "../../../web/src/lib/panePresentation.ts";
-import { hermesResumeArgvId, hermesTitleSessionTitle } from "./hermes.ts";
 
 describe("hermes paths", () => {
   it("computes default hermes home and db path", () => {
@@ -41,6 +43,23 @@ describe("hermes paths", () => {
     expect(hermesTitleSessionTitle("✓ 核实项目仓库与进展 · agent-high · …")).toBe("核实项目仓库与进展");
     expect(hermesTitleSessionTitle("✓ Fix the parser · agent · …")).toBe("Fix the parser");
     expect(hermesTitleSessionTitle(null)).toBeNull();
+  });
+
+  it("finds a Hermes session in the Windows store from a resume id or a unique title", () => {
+    const root = mkdtempSync(join(tmpdir(), "hermes-win-session-"));
+    try {
+      const dbPath = join(root, "state.db");
+      const db = new Database(dbPath);
+      db.run("CREATE TABLE sessions (id TEXT, cwd TEXT, title TEXT)");
+      db.run("INSERT INTO sessions VALUES ('resumed-id', ?, 'Fix the parser')", [root]);
+      db.run("INSERT INTO sessions VALUES ('title-id', ?, 'Release notes')", [root]);
+      db.close();
+      const pane = (title: string) => ({ pane_id: "test", cwd: root, terminal_title: title }) as unknown as Parameters<typeof hermesWindowsSession>[0];
+      expect(hermesWindowsSession(pane(""), root, dbPath, ["hermes", "--resume", "resumed-id"])).toBe("resumed-id");
+      expect(hermesWindowsSession(pane("✓ Release notes · agent · …"), root, dbPath, ["hermes"])).toBe("title-id");
+      expect(hermesWindowsSession(pane("✓ Missing · agent · …"), root, dbPath, ["hermes"])).toBeNull();
+      expect(hermesWindowsSession(pane("✓ Fix the parser · agent · …"), join(root, "other"), dbPath, ["hermes"])).toBeNull();
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it("finds Windows Hermes where the pinned 0.21.5 keeps it, and an earlier build's root only while it alone holds a store", () => {
