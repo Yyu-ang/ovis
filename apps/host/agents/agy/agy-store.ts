@@ -269,7 +269,7 @@ export async function resolveAgyStore(pane: Pick<HerdrPane, "agent" | "pane_id">
 
 /** The store the pane's Agy holds locked now, read without counting as a visit (agyVisit): for a reader outside Chat. */
 export async function readAgyStore(pane: Pick<HerdrPane, "agent" | "pane_id">, socket?: string): Promise<AgyStore | null> {
-  if (pane.agent !== "agy" || (process.platform !== "linux" && process.platform !== "darwin")) return null;
+  if (pane.agent !== "agy") return null;
   try {
     const readOwner = () => agyPaneProcess(pane.pane_id, undefined, undefined, socket);
     const owner = await readOwner();
@@ -282,7 +282,7 @@ export async function readAgyStore(pane: Pick<HerdrPane, "agent" | "pane_id">, s
     // gathered, and that answer and they both lie between two reads of one birth identity.
     const current = await readOwner();
     if (current?.pid !== pid) return null;
-    const paths = await heldPaths(pid);
+    const paths = process.platform === "win32" ? await windowsHeldPaths(pid) : await heldPaths(pid);
     const store = paths ? agyStoreFromLocks(paths) : null;
     if (!store) return null;
     const after = processIdentity(pid);

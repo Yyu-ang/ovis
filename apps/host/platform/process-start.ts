@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { darwinStartTime } from "./darwin-process.ts";
+import { windowsProcessStarted } from "./windows-processes.ts";
 
 /**
  * The kernel's own start on macOS, to the millisecond, read fresh on every call (a live PID may belong
@@ -21,6 +22,7 @@ function darwinStart(pid: number): number | null {
  */
 export function processStartedAt(pid: number): number | null {
   if (process.platform === "darwin") return darwinStart(pid);
+  if (process.platform === "win32") return windowsProcessStarted(pid) ?? null;
   return linuxBirth(pid);
 }
 
@@ -42,6 +44,7 @@ function linuxBirth(pid: number): number | null {
  */
 export function processStartIdentity(pid: number): number | null {
   if (process.platform === "darwin") return darwinStart(pid);
+  if (process.platform === "win32") return windowsProcessStarted(pid) ?? null;
   if (process.platform !== "linux") return null;
   try {
     const ticks = Number(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").pop()!.split(" ")[19]);
@@ -116,6 +119,7 @@ function linuxReadStart(pid: number): number | null {
  */
 export function processStartLowerBound(pid: number): number | null {
   if (process.platform === "darwin") return darwinStart(pid);
+  if (process.platform === "win32") return windowsProcessStarted(pid) ?? null;
   if (process.platform !== "linux") return null;
   // the earlier of both readings, less one tick: no later than the real start (the uptime's), nor
   // than the start processStartedAt tells (btime's), so a thread made as the process starts is in

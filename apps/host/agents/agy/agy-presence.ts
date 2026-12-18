@@ -1,6 +1,7 @@
 import { closeSync, constants, opendirSync, openSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { darwinStartTime } from "../../platform/darwin-process.ts";
+import { windowsProcessStarted } from "../../platform/windows-processes.ts";
 
 export const LOCK = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.lock$/i;
 
@@ -15,6 +16,10 @@ export function processIdentity(pid: number): { started: string } | null {
   if (process.platform === "darwin") {
     const micros = darwinStartTime(pid);
     return micros === null ? null : { started: `darwin:${micros}` };
+  }
+  if (process.platform === "win32") {
+    const started = windowsProcessStarted(pid);
+    return started === undefined ? null : { started: `win32:${started}` };
   }
   return null;
 }

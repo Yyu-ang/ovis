@@ -1144,6 +1144,36 @@ async function withoutStartedThreads(paneId: string, processes: string, screen: 
 export type CodexTranscript = { path: string; how: "served" | "held" | "inferred" };
 
 /**
+ * Windows keeps the thread Codex's SessionStart hook reported for this pane. The shared app-server
+ * daemon opens the rollout, so Restart Manager has no holder to prove; the reported id and the
+ * store row's cwd are the evidence instead. A resumed or older thread is still the pane's own when
+ * no other pane reports the same id.
+ */
+async function windowsReportedThread(
+  paneId: string, cwd: string, home: string, reported: string, panes?: HerdrPane[],
+): Promise<boolean> {
+  if (process.platform !== "win32") return false;
+  const all = panes ?? (await sessionSnapshot()).panes;
+  const pane = all.find((candidate) => candidate.pane_id === paneId);
+  const session = pane?.agent_session;
+  if (session?.kind !== "id" || !session.value) return false;
+  if (all.some((other) => other.pane_id !== paneId && other.agent_session?.kind === "id"
+    && other.agent_session.value === session.value)) return false;
+  let db: Database | undefined;
+  try {
+    const opened = openCodexStore(home);
+    db = opened.db;
+    const { where, params } = storedCwdCondition(cwd);
+    const row = db.query<{ rollout_path: string }, string[]>(
+      `SELECT rollout_path FROM threads WHERE id = ? AND ${where} AND archived = 0 AND agent_role IS NULL${interactive(db)} LIMIT 1`,
+    ).get(session.value, ...params);
+    opened.settled();
+    return row != null && codexRolloutPath(row.rollout_path, home) === reported;
+  } catch { return false; }
+  finally { db?.close(); }
+}
+
+/**
  * The rollout a pane's Codex writes, or null when nothing tells. `panes`: the session's
  * panes, when the caller has them (saves a snapshot, and closed panes' bindings go).
  *
@@ -1470,8 +1500,10 @@ async function transcriptPathAs(tipless: boolean, read: { tipped: boolean }, pan
     boundRollouts.set(paneId, boundHere);
     return inferred(boundHere.path);
   }
-  if (resumed === null && reported !== null && !agent.nestedTerminal && !agent.unlabelled
-    && await freshReportedThread(paneId, cwd, home, reported, codexProcesses, panes)) return inferred(reported);
+  if (resumed === null && reported !== null && !agent.nestedTerminal && !agent.unlabelled) {
+    if (await windowsReportedThread(paneId, cwd, home, reported, panes)) return { path: reported, how: "inferred" };
+    if (await freshReportedThread(paneId, cwd, home, reported, codexProcesses, panes)) return inferred(reported);
+  }
   if (resumed !== null) {
     if (resumedPath === null || resumedNewer.length > 0) return null;
     // A verified launch ID is still useful before any answer is visible (including terminals

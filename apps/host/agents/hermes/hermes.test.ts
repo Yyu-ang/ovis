@@ -26,11 +26,21 @@ import type { ConversationPart, ConversationTurn } from "../../../../packages/pr
 import { toolSummary } from "../common/transcript-records.ts";
 import { hermesLauncherArgv } from "../../fixtures/hermes-installed-launcher.ts";
 import { conversationFinishPresented } from "../../../web/src/lib/panePresentation.ts";
+import { hermesResumeArgvId, hermesTitleSessionTitle } from "./hermes.ts";
 
 describe("hermes paths", () => {
   it("computes default hermes home and db path", () => {
-    expect(defaultHermesHome("/test/home")).toBe("/test/home/.hermes");
-    expect(hermesDbPath("/test/home/.hermes")).toBe("/test/home/.hermes/state.db");
+    expect(defaultHermesHome("/test/home", {}, "linux")).toBe(join("/test/home", ".hermes"));
+    expect(hermesDbPath(join("/test/home", ".hermes"))).toBe(join("/test/home", ".hermes", "state.db"));
+  });
+
+  it("names a Windows Hermes session from its resume argument or terminal title", () => {
+    expect(hermesResumeArgvId(["hermes", "--resume", "20261218_120000_abcd"])).toBe("20261218_120000_abcd");
+    expect(hermesResumeArgvId(["hermes", "--resume=20261218_120000_abcd"])).toBe("20261218_120000_abcd");
+    expect(hermesResumeArgvId(["hermes", "--resume"])).toBeNull();
+    expect(hermesTitleSessionTitle("✓ 核实项目仓库与进展 · agent-high · …")).toBe("核实项目仓库与进展");
+    expect(hermesTitleSessionTitle("✓ Fix the parser · agent · …")).toBe("Fix the parser");
+    expect(hermesTitleSessionTitle(null)).toBeNull();
   });
 
   it("finds Windows Hermes where the pinned 0.21.5 keeps it, and an earlier build's root only while it alone holds a store", () => {

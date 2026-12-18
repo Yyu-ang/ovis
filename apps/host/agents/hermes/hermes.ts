@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { stat } from "node:fs/promises";
+import { storedCwds, sameDirectory } from "../../platform/directory-key.ts";
 
 import type { ConversationMetadata, ConversationPart, ConversationTurn, HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { agentGet, paneProcessInfo } from "../../herdr/client.ts";
@@ -181,6 +182,56 @@ export function hermesBreadcrumbSession(home: string, terminalId: string, cwd: s
   }
 }
 
+/**
+ * Windows has neither `/proc` nor `lsof`, so the terminal breadcrumb route cannot name a Hermes
+ * session there. A `--resume <id>` argument, or the session title Hermes paints in the terminal
+ * title, names it when the store's own row agrees on the pane's directory.
+ */
+export function hermesResumeArgvId(argv: readonly string[] | null | undefined): string | null {
+  for (let at = 1; at < (argv?.length ?? 0); at++) {
+    const arg = argv![at]!;
+    if (arg === "--resume") {
+      const value = argv![at + 1];
+      return value && !value.startsWith("-") && value.length <= 200 ? value : null;
+    }
+    if (arg.startsWith("--resume=")) {
+      const value = arg.slice("--resume=".length);
+      return value.length > 0 && value.length <= 200 ? value : null;
+    }
+  }
+  return null;
+}
+
+export function hermesTitleSessionTitle(title: string | null | undefined): string | null {
+  const first = title?.split(" · ")[0]?.trim();
+  if (!first) return null;
+  const stripped = first.replace(/^[^\p{L}\p{N}]+/u, "").replace(/…$/u, "").trim();
+  return stripped.length > 0 ? stripped : null;
+}
+
+function hermesWindowsSession(
+  pane: HerdrPane, cwd: string, dbPath: string, argv: readonly string[] | null | undefined,
+): string | null {
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    const resumed = hermesResumeArgvId(argv);
+    if (resumed !== null) {
+      const row = db.query<{ cwd: string }, [string]>("SELECT cwd FROM sessions WHERE id = ?").get(resumed);
+      if (row && sameDirectory(row.cwd, cwd)) return resumed;
+    }
+    const title = hermesTitleSessionTitle(pane.terminal_title_stripped ?? pane.terminal_title);
+    if (title === null) return null;
+    const spellings = [...new Set(storedCwds(cwd))];
+    const rows = db.query<{ id: string; cwd: string; title: string | null }, string[]>(
+      `SELECT id, cwd, title FROM sessions WHERE cwd IN (${spellings.map(() => "?").join(", ")})`,
+    ).all(...spellings);
+    const matches = rows.filter((row) => row.title === title && sameDirectory(row.cwd, cwd));
+    return matches.length === 1 ? matches[0]!.id : null;
+  } catch { return null; }
+  finally { db?.close(); }
+}
+
 export async function hermesTranscriptForPane(
   pane: HerdrPane,
   cwd: string,
@@ -216,8 +267,11 @@ export async function hermesTranscriptForPane(
     }
   }
 
-  if (sessionId === null) throw new ConversationUnavailable("no_session_path");
   const dbPath = hermesDbPath(hermesHome);
+  if (sessionId === null && process.platform === "win32" && hermesProcess !== undefined) {
+    sessionId = hermesWindowsSession(pane, cwd, dbPath, hermesProcess.argv);
+  }
+  if (sessionId === null) throw new ConversationUnavailable("no_session_path");
   if (!existsSync(dbPath)) throw new ConversationUnavailable("transcript_missing");
   return { sessionId, dbPath };
 }
