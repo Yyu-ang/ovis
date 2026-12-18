@@ -1211,6 +1211,7 @@ async function transcriptPathAs(tipless: boolean, read: { tipped: boolean }, pan
   const askedAt = Date.now();
   const agent = await codexAgentInfo(paneId);
   const session = agent.agent_session;
+  const reported = reportedRollout(session, home);
   if (agent.processRead === undefined && !agent.nestedTerminal) return null;
 
   // read now, never the caller's earlier answer (agent.get's own read, when herdr gave one): a screen match below
@@ -1220,6 +1221,8 @@ async function transcriptPathAs(tipless: boolean, read: { tipped: boolean }, pan
   const { codexProcesses, processes, open, held } = found;
   if (codexProcesses.length === 0) return null;
   const attached = processes.startsWith("tmux:");
+  if (process.platform === "win32" && !attached && reported !== null && !agent.nestedTerminal && !agent.unlabelled
+    && await windowsReportedThread(paneId, cwd, home, reported, panes)) return { path: reported, how: "inferred" };
   // Windows lists no process's open files: the Restart Manager proves the one rollout of the store the pane's Codex
   // holds open, as /proc does on Linux. Without it only a long answer on screen tied the pane to its conversation
   if (process.platform === "win32" && !attached) {
@@ -1298,7 +1301,6 @@ async function transcriptPathAs(tipless: boolean, read: { tipped: boolean }, pan
   let boundHere = bound !== undefined && bound.processes === processes && processes !== "" ? bound : undefined;
   let boundNewer: string[] = [];
   let checkedBound = false;
-  const reported = reportedRollout(session, home);
   let listed = false;
   let crowded = false;
   let titledElsewhere: string | null = null;
