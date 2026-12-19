@@ -1,0 +1,84 @@
+import { describe, expect, it } from "bun:test";
+import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
+
+import { hermesComposerBusy } from "./hermes-input.ts";
+import { createHermesStatus } from "./hermes-status.ts";
+
+const RULE = "─".repeat(72);
+const BUSY_RULE = `── ⠼ 💻 for i in 1 2 3 4 5 6 + 7 条命令 · 15m ${"─".repeat(20)}`;
+
+/** Screens as the TUI paints them, one row a line. */
+const idleScreen = `● ❯ 帮我看下这个仓库\n\n${RULE}\n❯ \n${RULE}\n ☤ deepseek · 12% · 3m\n`;
+const busyScreen = `● ❯ 帮我看下这个仓库\n\n${BUSY_RULE}\n☤ ❯ 输入以引导本轮 · Tab 排到之后\n ☤ deepseek · 12% · 3m\n`;
+
+const pane = (pane_id: string, agent: string | null): HerdrPane => ({ pane_id, agent, agent_status: "idle" } as HerdrPane);
+
+describe("what a Hermes composer says of its turn", () => {
+  it("reads the ☤ the TUI paints while it works", () => {
+    expect(hermesComposerBusy(busyScreen)).toBe(true);
+    expect(hermesComposerBusy(idleScreen)).toBe(false);
+  });
+
+  it("reads the spinner rule over a composer, and says nothing where no composer shows", () => {
+    expect(hermesComposerBusy(`● ❯ 帮我看下这个仓库\n\n${BUSY_RULE}\n❯ \n\n`)).toBe(true);
+    expect(hermesComposerBusy(`● ❯ 帮我看下这个仓库\n\n${BUSY_RULE}\n\n\n`)).toBeNull();
+    expect(hermesComposerBusy("● ❯ 帮我看下这个仓库\n\n\n\n")).toBeNull();
+  });
+});
+
+describe("a Hermes pane's own status", () => {
+  const screens = new Map<string, string>();
+  const changes: [string, string][] = [];
+  const build = (now: () => number) => createHermesStatus({
+    panes: () => [pane("w1J:p18", "hermes"), pane("w1Q:p1", "codebuddy")],
+    read: (paneId) => { const screen = screens.get(paneId); if (screen === undefined) throw new Error("no screen"); return Promise.resolve(screen); },
+    onChange: (paneId, status) => { changes.push([paneId, status]); },
+    now,
+  });
+
+  it("says working while the composer paints a turn, then idle after the held reading runs out", async () => {
+    let at = 1_000_000;
+    const status = build(() => at);
+    screens.set("w1J:p18", busyScreen);
+    await status.tick();
+    expect(status.statusOf("w1J:p18")).toBe("working");
+    expect(status.statusOf("w1Q:p1")).toBeUndefined();
+    // a frame caught mid-paint shows no composer: the reading stands for a moment
+    screens.set("w1J:p18", "● ❯ 帮我看下这个仓库\n\n");
+    await status.tick();
+    at += 2000;
+    expect(status.statusOf("w1J:p18")).toBe("working");
+    screens.set("w1J:p18", idleScreen);
+    await status.tick();
+    at += 6000;
+    await status.tick();
+    expect(status.statusOf("w1J:p18")).toBe("idle");
+    expect(changes).toEqual([["w1J:p18", "working"], ["w1J:p18", "idle"]]);
+  });
+
+  it("takes itself back when the pane leaves or the screen cannot be read", async () => {
+    let at = 1_000_000;
+    const status = build(() => at);
+    screens.set("w1J:p18", busyScreen);
+    await status.tick();
+    expect(status.statusOf("w1J:p18")).toBe("working");
+    screens.delete("w1J:p18");
+    await status.tick();
+    expect(status.statusOf("w1J:p18")).toBe("working");
+    status.ended("w1J:p18");
+    expect(status.statusOf("w1J:p18")).toBeUndefined();
+  });
+
+  it("stands over herdr's idle report, and leaves herdr's question alone", async () => {
+    const status = build(() => 1_000_000);
+    screens.set("w1J:p18", busyScreen);
+    await status.tick();
+    const shown = status.apply({ panes: [pane("w1J:p18", "hermes"), { pane_id: "w1J:pC", agent: "hermes", agent_status: "blocked" } as HerdrPane] });
+    expect(shown.panes.map((entry) => entry.agent_status)).toEqual(["working", "blocked"]);
+    // the pane leaves with our work still standing: it is taken back before the reading is dropped
+    status.ended("w1J:p18");
+    expect(changes.at(-1)).toEqual(["w1J:p18", "idle"]);
+    expect(status.statusOf("w1J:p18")).toBeUndefined();
+    expect(status.apply({ panes: [{ pane_id: "w1Q:p1", agent: "codebuddy", agent_status: "idle" } as HerdrPane] }).panes[0]!.agent_status).toBe("idle");
+  });
+});

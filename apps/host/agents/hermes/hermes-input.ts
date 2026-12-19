@@ -48,6 +48,23 @@ function frame(screen: string) {
 
 type InputFrame = NonNullable<ReturnType<typeof frame>>;
 
+/**
+ * Whether the pane's own composer says a turn is running, for the status the hub shows: Hermes paints a
+ * `☤` where its `❯` stands, and a spinner rule over it, while it works. null where no composer shows.
+ */
+export function hermesComposerBusy(screen: string): boolean | null {
+  const lines = screen.split(/\r?\n/).map((row) => plainRow(row).trimEnd());
+  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  const at = hermesInputLine(lines);
+  if (at < 0 || at >= lines.length) return null;
+  const prompt = lines[at] ?? "";
+  if (prompt.startsWith("☤ ")) return true;
+  // no composer on the screen says nothing: the reading before it stands. An empty composer is trimmed to
+  // its `❯` alone, which frame() never reads as one.
+  if (!/^ *(?:[a-z0-9][a-z0-9_-]{0,63} )?❯(?: |$)/u.test(prompt)) return null;
+  return HERMES_SPINNER_RULE_RE.test(lines[at - 1] ?? "");
+}
+
 // The plain read and the paint can carry a different amount of history above the composer: one may
 // return more rows of it than the other. What has to agree is the text right above the frame.
 const TAIL_ROWS = 3;

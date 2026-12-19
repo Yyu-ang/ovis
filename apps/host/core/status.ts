@@ -50,6 +50,7 @@ import { launchedAgents } from "../panes/launched-agents.ts";
 import { AgentNews, MachineManager } from "../services/machines/machines.ts";
 import { omoPanes } from "../agents/omo/omo.ts";
 import { createOmoStatus, OMO_ALIASES, type OmoRest, type OmoStatus } from "../agents/omo/omo-status.ts";
+import { createHermesStatus, type HermesStatus } from "../agents/hermes/hermes-status.ts";
 import { ownStatuses } from "../panes/own-status.ts";
 import type { OrderSequence } from "../platform/order-sequence.ts";
 import type { PendingInputs } from "../panes/pending-input.ts";
@@ -210,7 +211,15 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     },
     onFound: (paneId) => { if (current()) completions.adopt(paneId, "letta", []); },
   }, gjcTurnAfter), next => { letta = next; if (!remoteHc) next.start(); }, old => old.stop());
-  let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }]), next => { ownStatus = next; });
+  // herdr reports no work of a Hermes pane on Windows: the composer the TUI paints is read here, and the pane
+  // shows it as any agent's work. It wraps no other agent's program and hands no turn to the hub, so a card is
+  // still read over its pane.
+  let hermes: HermesStatus = lifetime.store((current) => createHermesStatus({
+    panes: () => [...lastPanes.values()],
+    read: (paneId) => paneRead({ paneId, source: "visible", format: "text", timeoutMs: 2000 }).then((read) => read.text),
+    onChange: (paneId, status) => { if (current()) broadcastAll(paneStatus(paneId, status)); },
+  }), next => { hermes = next; if (!remoteHc) next.start(); }, old => old.stop());
+  let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }, { agent: "hermes", status: hermes, wraps: false }]), next => { ownStatus = next; });
   let waits: BackgroundWait = lifetime.store(() => new BackgroundWait(options.statusNow ?? Date.now, options.backgroundWait), next => { waits = next; });
   /**
    * GJC's waits on the jobs its turns left running (gjcChanged), kept apart from `waits`, which the other agents'
