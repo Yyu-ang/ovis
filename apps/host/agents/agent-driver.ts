@@ -167,6 +167,7 @@ const drivers = {
   kimi: { stream: streamReaders.kimi },
   gemini: { launch: { shell: true, windows: true, process: isGeminiProcess }, stream: streamReaders.gemini },
   muse: { stream: streamReaders.muse },
+  codebuddy: { stream: streamReaders.codebuddy },
 } satisfies Registry;
 
 const registrations: Readonly<Record<string, Registration>> = drivers;

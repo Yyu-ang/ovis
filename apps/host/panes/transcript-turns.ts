@@ -87,6 +87,7 @@ const TURN_MARK: Record<StreamSource, Buffer> = {
   "grok-transcript": Buffer.from('"user_message_chunk"'),
   "agy-transcript": Buffer.from('"USER_INPUT"'),
   "kimi-transcript": Buffer.from('"context.append_message"'),
+  "codebuddy-transcript": Buffer.from('"type":"message"'),
   "muse-transcript": Buffer.from('"payload_type":"runtime.user_intent.accepted"'),
   "letta-transcript": Buffer.from('"kind":"user"'),
   "codex-transcript": Buffer.from('"task_started"'),

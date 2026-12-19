@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, readSync, realpathSync, statSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import nodePath, { basename, dirname, relative, sep, type PlatformPath } from "node:path";
+import { defaultCodebuddyHome, codebuddySessionForPane } from "../agents/codebuddy/codebuddy-store.ts";
 import { isDshProcess, jobDsh, resolveDshTranscript, type DshTranscript } from "../agents/dsh/dsh.ts";
 import { isKiroChatProcess, resolveKiroTranscript, type KiroTranscript } from "../agents/kiro/kiro.ts";
 import { authorizedTranscript } from "../agents/common/transcript-store.ts";
@@ -703,6 +704,13 @@ export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?
     if (agent === "hermes") {
       const resolved = await hermesTranscriptForPane(pane, cwd, hermesHome);
       return { source: "hermes-transcript", path: resolved.dbPath, sessionId: resolved.sessionId };
+    }
+    if (agent === "codebuddy") {
+      // herdr reports no session for CodeBuddy; a path it was told is the only thing it can say
+      const told = pane.agent_session?.kind === "path" ? pane.agent_session.value : null;
+      const found = codebuddySessionForPane(defaultCodebuddyHome(), cwd, told);
+      if (found === null) throw new ConversationUnavailable("no_session_path");
+      return { source: "codebuddy-transcript", path: found.path };
     }
     if ((agent === "kimi" || agent === "kimi-code") && pane.agent === "kimi") {
       const found = await kimiTranscriptForPane(pane, undefined, { fresh: freshKimi, freshAfter: kimiFreshAfter });

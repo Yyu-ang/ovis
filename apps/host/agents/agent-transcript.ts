@@ -7,6 +7,7 @@ import { answerVersion, ConversationUnavailable, HistoryChanged, type Conversati
 import type { OmoAskState } from "./common/omo-ask.ts";
 import type { SubagentDetail } from "./common/subagent-detail.ts";
 import { createOmpTranscriptParser, parseOmpTranscript, type TranscriptParser } from "./common/transcript-records.ts";
+import { parseCodebuddyTranscript } from "./codebuddy/codebuddy.ts";
 import { parseCopilotTranscript } from "./copilot/copilot.ts";
 import { devinConversation } from "./devin/devin.ts";
 import { dshConversation, type DshTranscript } from "./dsh/dsh.ts";
@@ -66,6 +67,7 @@ export const streamReaders = {
   },
   codex: { parse: text => parseCodexTranscript(text, Infinity), incremental: () => createCodexTranscriptParser() },
   copilot: { parse: (text, { baseOffset }) => parseCopilotTranscript(text, Infinity, baseOffset) },
+  codebuddy: { parse: (text) => parseCodebuddyTranscript(text) },
   agy: { parse: (text, { path }) => parseAgyTranscript(text, path) },
   gemini: { parse: (text, { path }) => parseGeminiTranscript(text, path) },
   kimi: { parse: text => parseKimiTranscript(text) },
