@@ -324,6 +324,23 @@ function rememberVerified(paneId: string, reported: string | null, sessionId: st
 }
 
 /** The remembered session, unless the pane has since started reporting something else. */
+/**
+ * What a pane's session is read from, strongest first — the rule the whole Hermes read follows:
+ *
+ *  1. the screen the pane is painting right now (`hermesScreenSession`): the only thing that shows
+ *     which conversation the TUI has in front of the person;
+ *  2. the session already confirmed for this pane while the pane reports the same start
+ *     (`rememberedSession`), so a screen that is momentarily unreadable does not change the answer;
+ *  3. the session the TUI was launched to resume (`--resume <id>`, `launchedSession`);
+ *  4. what herdr reports (`agent_session`) — Hermes has no herdr integration, so that field names the
+ *     session a pane *started* on and never follows a `/new`, a resume, or a switch.
+ *
+ * 4 is last on purpose: it is the one value proven to disagree with the pane.
+ */
+function sessionFallback(paneId: string, reported: string | null, launched: string | null): string | null {
+  return rememberedSession(paneId, reported) ?? launched;
+}
+
 function rememberedSession(paneId: string, reported: string | null): string | null {
   const known = verifiedSessions.get(paneId);
   if (!known) return null;
@@ -339,25 +356,28 @@ export async function hermesScreenSession(
   paneId: string, cwd: string, dbPath: string, reported: string | null,
   readScreen: (paneId: string) => Promise<string> = async (id) =>
     (await paneRead({ paneId: id, source: "recent", lines: 400, stripAnsi: true, timeoutMs: 4000 })).text,
+  launched: string | null = null,
 ): Promise<string | null> {
+  // read only where a fallback is actually taken: `rememberedSession` forgets a pane whose report
+  // moved, and asking it on every call would drop the very memory this path keeps
   let screen: string;
   try {
     screen = await readScreen(paneId);
-  } catch { return rememberedSession(paneId, reported); }
+  } catch { return sessionFallback(paneId, reported, launched); }
   let db: Database | undefined;
   try {
     db = new Database(dbPath, { readonly: true });
     let found = hermesProbeVote(hermesScreenProbes(screen).map((probe) => hermesProbeSession(db!, probe)));
     if (found === null) found = hermesTitleInStore(db, cwd, hermesScreenSessionTitle(screen));
-    if (found === null) return rememberedSession(paneId, reported);
+    if (found === null) return sessionFallback(paneId, reported, launched);
     if (found === reported) return found;
     // a pane that reports this session already owns it; two panes cannot show the same one
     const snapshot = await sessionSnapshot().catch(() => null);
     const elsewhere = (snapshot?.panes ?? []).some((peer) => peer.pane_id !== paneId && peer.agent_session?.value === found);
-    if (elsewhere) return rememberedSession(paneId, reported);
+    if (elsewhere) return sessionFallback(paneId, reported, launched);
     rememberVerified(paneId, reported, found);
     return found;
-  } catch { return rememberedSession(paneId, reported); }
+  } catch { return sessionFallback(paneId, reported, launched); }
   finally { db?.close(); }
 }
 
@@ -374,6 +394,21 @@ function hermesTitleInStore(db: Database, cwd: string, title: string | null): st
     ));
     return matches.length === 1 ? matches[0]!.id : null;
   } catch { return null; }
+}
+
+/** The session a Hermes TUI was launched to resume (`--resume <id>`), when the store knows it in this folder. */
+export function launchedSession(dbPath: string, argv: readonly string[] | null | undefined, cwd: string): string | null {
+  const resumed = hermesResumeArgvId(argv);
+  if (resumed === null) return null;
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    const rows = db.query<{ id: string; cwd: string }, [string, string]>(
+      "SELECT id, cwd FROM sessions WHERE id = ? OR id LIKE ? LIMIT 4",
+    ).all(resumed, `${resumed.replace(/[%_]/g, "")}%`);
+    const here = rows.filter((row) => sameDirectory(row.cwd, cwd));
+    return here.length === 1 ? here[0]!.id : null;
+  } catch { return null; } finally { db?.close(); }
 }
 
 export async function hermesTranscriptForPane(
@@ -394,7 +429,8 @@ export async function hermesTranscriptForPane(
   }
 
   let hermesProcess: { pid: number; name?: string | null; argv0?: string | null; argv?: string[] | null } | undefined;
-  if (configuredHome === undefined || sessionId === null) {
+  // on Windows the launch line is evidence in its own right: it names the session a TUI resumed into
+  if (configuredHome === undefined || sessionId === null || process.platform === "win32") {
     const processInfo = await paneProcessInfo(paneId).catch(() => undefined);
     hermesProcess = (processInfo?.foreground_processes ?? []).find(isHermesProcess);
   }
@@ -413,8 +449,11 @@ export async function hermesTranscriptForPane(
 
   const dbPath = hermesDbPath(hermesHome);
   if (process.platform === "win32" && existsSync(dbPath)) {
-    // herdr reports the session the TUI started on; the screen names the one it shows now.
-    const shown = await hermesScreenSession(paneId, cwd, dbPath, sessionId);
+    // herdr reports the session the TUI started on; the screen names the one it shows now, and a
+    // screen with nothing to say is answered by the one already confirmed or the one it resumed —
+    // not by herdr's field, which Hermes never updates (see sessionFallback).
+    const launched = launchedSession(dbPath, hermesProcess?.argv, cwd);
+    const shown = await hermesScreenSession(paneId, cwd, dbPath, sessionId, undefined, launched);
     if (shown !== null) sessionId = shown;
   }
   if (sessionId === null && process.platform === "win32" && hermesProcess !== undefined) {

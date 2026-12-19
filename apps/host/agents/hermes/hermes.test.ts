@@ -24,6 +24,7 @@ import {
   hermesTranscriptForPane,
   hermesWindowsSession,
   isHermesProcess,
+  launchedSession,
   parseHermesRows,
   processHermesHome,
   type HermesMessageRow,
@@ -97,6 +98,16 @@ describe("hermes paths", () => {
       // and a screen it cannot read keeps the session the screen proved a moment ago
       const unreadable = async () => { throw new Error("no screen"); };
       expect(await hermesScreenSession("test", root, dbPath, "started-id", unreadable)).toBe("showing-id");
+      // a pane nothing was ever proved for falls to what its TUI resumed, not to what herdr reports
+      expect(await hermesScreenSession("fresh", root, dbPath, "started-id", unreadable, "showing-id")).toBe("showing-id");
+      // and the remembered session stands over that launch line too, while the report holds still
+      expect(await hermesScreenSession("kept", root, dbPath, "started-id", async () => screen, "started-id")).toBe("showing-id");
+      expect(await hermesScreenSession("kept", root, dbPath, "started-id", unreadable, "started-id")).toBe("showing-id");
+      // the launch line names a session only where the store knows it in this folder
+      expect(launchedSession(dbPath, ["hermes.exe", "--resume", "showing"], root)).toBe("showing-id");
+      expect(launchedSession(dbPath, ["hermes.exe", "--resume=showing-id"], root)).toBe("showing-id");
+      expect(launchedSession(dbPath, ["hermes.exe", "--resume", "elsewhere"], join(root, "other"))).toBeNull();
+      expect(launchedSession(dbPath, ["hermes.exe"], root)).toBeNull();
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
