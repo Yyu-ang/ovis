@@ -13,7 +13,7 @@ import { PANE_SUMMARY_DEADLINE_MS, PANE_SUMMARY_KEEP_MS, PANE_SUMMARY_MAX_IDS, P
 import { searchConversationPages } from "../panes/conversation-search.ts";
 import { OPENCODE_TOOL_REF } from "../agents/opencode/opencode.ts";
 import { DevinHistoryChanged } from "../agents/devin/devin.ts";
-import { HerdrError, integrationList, layoutSetSplitRatio, paneClear, paneFind, paneFocus, paneGet, paneMoveBeside, paneRead, paneRename, paneResize, paneScroll, paneScrollInfo, paneSelectionRead, paneSplit, paneSwap, paneSwapWith, paneZoom } from "../herdr/client.ts";
+import { HerdrError, integrationList, layoutSetSplitRatio, paneClear, paneFind, paneFocus, paneGet, paneMoveBeside, paneRead, paneRename, paneResize, paneScroll, paneScrollInfo, paneSelectionRead, paneSplit, paneSwap, paneSwapWith, paneZoom, sessionSnapshot, tabRename } from "../herdr/client.ts";
 import { paneContext } from "../agents/common/pane-context.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import { ompScreenContext } from "../agents/omp/omp-status.ts";
@@ -21,6 +21,7 @@ import { PasteImageError, readImageBody, savePaneImage } from "../services/files
 import { CLAUDE_REWIND_OPEN_MESSAGE } from "../dialogs/claude.ts";
 import { expandedDirectory } from "../services/files/directories.ts";
 import { ConversationDiagnostics } from "../panes/conversation-diagnostics.ts";
+import { tabTakingPaneName } from "../panes/tab-follows-pane.ts";
 import type { ApprovalHub } from "../approvals/hub.ts";
 
 const conversationDiagnostics = new ConversationDiagnostics();
@@ -96,6 +97,25 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
 
 export type PaneStores = AgentStores & PaneInput & { approvals?: Pick<ApprovalHub, "contextOf">; broadcastAll?: (message: ServerMessage) => void };
 
+/**
+ * The tab strip shows herdr's tab label, so a renamed pane left the tab above it saying its old name
+ * while the sidebar said the new one. A tab the pane stands in alone takes the pane's name here (the
+ * rule is tabTakingPaneName's); a tab holding other panes keeps the name it was given.
+ *
+ * Best effort: the pane's own name has landed by now, and a tab herdr will not rename (a pane that
+ * closed under us, a name it already has) is no reason to fail the caller's rename.
+ */
+async function namePaneTab(paneId: string, label: string): Promise<void> {
+  if (label.trim() === "") return;
+  try {
+    const snapshot = await sessionSnapshot();
+    const taken = tabTakingPaneName(snapshot.panes, snapshot.tabs, paneId, label);
+    if (taken) await tabRename(taken.tabId, taken.label);
+  } catch {
+    // the pane's name is what was asked for; the tab keeps its own
+  }
+}
+
 /** the sides herdr's pane.swap and pane.resize take, and a move's side of its target; anything else is refused before the RPC, which would answer invalid_request */
 const isPaneDirection = (value: unknown): value is PaneDirection => value === "left" || value === "right" || value === "up" || value === "down";
 /** pane.read's own enums; a read outside them is refused here rather than sent to herdr as a guess (the generated types are open-ended) */
@@ -121,6 +141,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     if (typeof payload.label !== "string") return badRequest("missing_label", "label is required");
     try {
       await paneRename(payload.pane_id, payload.label.length === 0 ? null : payload.label);
+      await namePaneTab(payload.pane_id, payload.label);
       return jsonResponse({ ok: true });
     } catch (error) {
       return errorResponse(error);
