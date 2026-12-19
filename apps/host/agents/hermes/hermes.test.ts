@@ -12,7 +12,11 @@ import {
   hermesConversationPage,
   hermesDbPath,
   hermesHomeInPsLine,
+  hermesProbeVote,
   hermesResumeArgvId,
+  hermesScreenProbes,
+  hermesScreenSession,
+  hermesScreenSessionTitle,
   hermesTerminalId,
   hermesTitleSessionTitle,
   hermesToolOutput,
@@ -43,6 +47,72 @@ describe("hermes paths", () => {
     expect(hermesTitleSessionTitle("✓ 核实项目仓库与进展 · agent-high · …")).toBe("核实项目仓库与进展");
     expect(hermesTitleSessionTitle("✓ Fix the parser · agent · …")).toBe("Fix the parser");
     expect(hermesTitleSessionTitle(null)).toBeNull();
+  });
+
+  it("reads the session title Hermes paints on its rule line, not the composer rule", () => {
+    const screen = [
+      "  ────────────────────────────────────────",
+      "  ☤ Hermes",
+      "  子代理已在后台做只读排查，重点核对三样东西是否对上：",
+      "  ────────────────────────────────────────",
+      "  ───────────────────── 查询 flac 与 ssh 进程优先级对比 ─",
+      "  mint ❯ 设置提醒或安排一个定时任务",
+      "   ☤ agent-high · ~8% · ◎ 94% · 14h 10m · ◉ focus",
+    ].join("\n");
+    expect(hermesScreenSessionTitle(screen)).toBe("查询 flac 与 ssh 进程优先级对比");
+    // a rule with no title on it names nothing, and the composer rule sits closer to the bottom
+    expect(hermesScreenSessionTitle(["  ────────────────", "  mint ❯ type here"].join("\n"))).toBeNull();
+    expect(hermesScreenSessionTitle("")).toBeNull();
+  });
+
+  it("strips the TUI's leading icon from a screen title, as it does from herdr's", () => {
+    expect(hermesScreenSessionTitle("──── ✓ Release notes ────")).toBe("Release notes");
+    expect(hermesScreenSessionTitle("━━━ Fix the parser ━")).toBe("Fix the parser");
+  });
+
+  it("names the session the pane shows, not the one herdr says it started on", async () => {
+    const root = mkdtempSync(join(tmpdir(), "hermes-screen-session-"));
+    try {
+      const dbPath = join(root, "state.db");
+      const db = new Database(dbPath);
+      db.run("CREATE TABLE sessions (id TEXT, cwd TEXT, title TEXT)");
+      db.run("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, content TEXT)");
+      db.run("CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(content, tokenize='trigram', content='messages')");
+      db.run("INSERT INTO sessions VALUES ('started-id', ?, 'Hermes终端输入框状态检查')", [root]);
+      db.run("INSERT INTO sessions VALUES ('showing-id', ?, '查询 flac 与 ssh 进程优先级对比')", [root]);
+      db.run("INSERT INTO messages (session_id, content) VALUES ('started-id', '好，那就什么都不动。')");
+      db.run("INSERT INTO messages (session_id, content) VALUES ('showing-id', '子代理已在后台做只读排查，重点核对三样东西是否对上：')");
+      db.run("INSERT INTO messages (session_id, content) VALUES ('showing-id', '如果这两个 id 不是同一个，就能直接说明聊天窗抓的是哪个会话。')");
+      db.run("INSERT INTO messages_fts_trigram(messages_fts_trigram) VALUES('rebuild')");
+      db.close();
+
+      const screen = [
+        "│ 子代理已在后台做只读排查，重点核对三样东西是否对上：",
+        "│ 如果这两个 id 不是同一个，就能直接说明聊天窗抓的是哪个会话。",
+        "mint ❯ 随便问点什么，或输入 / 查看命令…",
+      ].join("\n");
+      expect(await hermesScreenSession("test", root, dbPath, "started-id", async () => screen)).toBe("showing-id");
+      // a pane that already reports what it shows is left alone
+      expect(await hermesScreenSession("test", root, dbPath, "showing-id", async () => screen)).toBe("showing-id");
+      // and a screen it cannot read keeps the session the screen proved a moment ago
+      const unreadable = async () => { throw new Error("no screen"); };
+      expect(await hermesScreenSession("test", root, dbPath, "started-id", unreadable)).toBe("showing-id");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("collects the phrases a pane shows, and nothing from before its last /new", () => {
+    const shown = ["  │ 子代理已在后台做只读排查，重点核对三样东西是否对上：", "  ☤ agent-high · 8%"].join("\n");
+    expect(hermesScreenProbes(shown)).toEqual(["子代理已在后台做只读排查，重点核对三样东西是否对"]);
+    expect(hermesScreenProbes(["│ 子代理已在后台做只读排查", "⚙️  /new", "(^_^)v 新会话已开始！", "mint ❯ 随便问点什么"].join("\n"))).toEqual([]);
+    expect(hermesScreenProbes("")).toEqual([]);
+  });
+
+  it("lets two agreeing phrases name a session, and refuses a tie", () => {
+    expect(hermesProbeVote(["a", "a"])).toBe("a");
+    expect(hermesProbeVote(["a", "a", "b"])).toBe("a");
+    expect(hermesProbeVote(["a", "b"])).toBeNull();
+    expect(hermesProbeVote(["a", null, null])).toBeNull();
+    expect(hermesProbeVote([])).toBeNull();
   });
 
   it("finds a Hermes session in the Windows store from a resume id or a unique title", () => {

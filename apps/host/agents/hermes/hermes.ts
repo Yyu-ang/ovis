@@ -6,7 +6,7 @@ import { stat } from "node:fs/promises";
 import { storedCwds, sameDirectory } from "../../platform/directory-key.ts";
 
 import type { ConversationMetadata, ConversationPart, ConversationTurn, HerdrPane } from "../../../../packages/protocol/protocol.ts";
-import { agentGet, paneProcessInfo } from "../../herdr/client.ts";
+import { agentGet, paneProcessInfo, paneRead, sessionSnapshot } from "../../herdr/client.ts";
 import { envEntry, psEnvironmentLine, readLinuxEnviron } from "../../platform/process-env.ts";
 import { answerVersion, ConversationNotStarted, ConversationUnavailable, type ConversationPage, HistoryChanged, type RecognizedConversation, TRANSCRIPT_WINDOW_BYTES } from "../common/conversation-shared.ts";
 import type { HermesMessage } from "../../dialogs/hermes-record.ts";
@@ -232,6 +232,150 @@ export function hermesWindowsSession(
   finally { db?.close(); }
 }
 
+/**
+ * The session title Hermes paints on its rule line, the one above the composer. herdr's
+ * `agent_session` is what the TUI reported when it started, and Hermes does not report again when
+ * its own `/new` or picker moves the pane to another session, so the screen is the only live answer
+ * on Windows, where there is no terminal breadcrumb to read.
+ */
+export function hermesScreenSessionTitle(screen: string): string | null {
+  const lines = screen.split(/\r?\n/);
+  for (let at = lines.length - 1; at >= 0; at--) {
+    const rule = /^\s*[─━]{2,}\s+(\S.*?)\s+[─━]+\s*$/u.exec(lines[at] ?? "");
+    if (!rule) continue;
+    const title = hermesTitleSessionTitle(rule[1]);
+    if (title !== null) return title;
+  }
+  return null;
+}
+
+const SCREEN_PROBES = 12;
+const SCREEN_SAMPLES = 60;
+const PROBE_CHARS = 24;
+const PROBE_FLOOR = 12;
+/** Lines the TUI draws around the conversation rather than from it. */
+const SCREEN_CHROME = /^(?:☤|mint\s*❯|💭|⚙|\(\^_\^\)|│|└|>|\$|⏵|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏])/u;
+
+/**
+ * Fragments of what the pane shows, to look up in the store. Wrapping cuts a line wherever it runs
+ * out of columns, but the characters inside one wrapped row stay contiguous in the message they
+ * came from, so an interior slice is a phrase the full-text index can find. The newest rows can be
+ * a turn still running and therefore not stored yet, so the samples are spread back through the
+ * window instead of taken only from its end.
+ */
+export function hermesScreenProbes(screen: string): string[] {
+  const lines = screen.split(/\r?\n/);
+  let from = 0;
+  lines.forEach((line, at) => {
+    // past a `/new` banner the pane is on a session this screen says nothing else about
+    if (/^\s*(?:⚙️?\s*)?\/new\b/u.test(line) || /新会话已开始/u.test(line)) from = at + 1;
+  });
+  const eligible: string[] = [];
+  for (let at = lines.length - 1; at >= from && eligible.length < SCREEN_SAMPLES; at--) {
+    const text = (lines[at] ?? "").replace(/^\s*(?:│\s*)?(?:\+?\s*│?\s*)?/u, "").trim();
+    if (text.length < PROBE_FLOOR || SCREEN_CHROME.test(text)) continue;
+    if (!/[\p{L}\p{N}]/u.test(text)) continue;
+    const clean = text.replaceAll('"', "").replace(/…$/u, "");
+    const probe = (clean.length > PROBE_CHARS + 3 ? clean.slice(3, PROBE_CHARS + 3) : clean.slice(0, PROBE_CHARS)).trim();
+    if (probe.length >= PROBE_FLOOR) eligible.push(probe);
+  }
+  if (eligible.length <= SCREEN_PROBES) return eligible;
+  const step = Math.ceil(eligible.length / SCREEN_PROBES);
+  return eligible.filter((_, index) => index % step === 0).slice(0, SCREEN_PROBES);
+}
+
+/** The one session whose store holds this phrase, or null when the store cannot single one out. */
+function hermesProbeSession(db: Database, probe: string): string | null {
+  try {
+    const rows = db.query<{ session_id: string }, [string]>(
+      `SELECT DISTINCT m.session_id AS session_id FROM messages_fts_trigram f JOIN messages m ON m.id = f.rowid
+       WHERE messages_fts_trigram MATCH ? LIMIT 4`,
+    ).all(`"${probe}"`);
+    return rows.length === 1 ? rows[0]!.session_id : null;
+  } catch { return null; }
+}
+
+/**
+ * The session the pane shows now, when the screen says so and the store agrees. Two agreeing
+ * fragments are required, so a phrase that also appears in another conversation cannot decide one.
+ */
+export function hermesProbeVote(found: readonly (string | null)[]): string | null {
+  const votes = new Map<string, number>();
+  for (const id of found) if (id !== null) votes.set(id, (votes.get(id) ?? 0) + 1);
+  const ranked = [...votes].sort((left, right) => right[1] - left[1]);
+  const [best, next] = ranked;
+  if (!best || best[1] < 2) return null;
+  if (next && next[1] >= best[1]) return null;
+  return best[0];
+}
+
+/**
+ * The session each pane was last seen showing, once the screen proved it. The proof needs the pane
+ * to display stored text, and a pane in the middle of a turn shows its own fresh output instead, so
+ * a proof is remembered for the reads that fall in that gap.
+ */
+const verifiedSessions = new Map<string, { reported: string | null; sessionId: string; at: number }>();
+const VERIFIED_TTL_MS = 12 * 60 * 60 * 1000;
+
+function rememberVerified(paneId: string, reported: string | null, sessionId: string): void {
+  verifiedSessions.delete(paneId);
+  verifiedSessions.set(paneId, { reported, sessionId, at: Date.now() });
+  if (verifiedSessions.size > 64) verifiedSessions.delete(verifiedSessions.keys().next().value!);
+}
+
+/** The remembered session, unless the pane has since started reporting something else. */
+function rememberedSession(paneId: string, reported: string | null): string | null {
+  const known = verifiedSessions.get(paneId);
+  if (!known) return null;
+  if (known.reported !== reported || Date.now() - known.at > VERIFIED_TTL_MS) {
+    verifiedSessions.delete(paneId);
+    return null;
+  }
+  return known.sessionId;
+}
+
+/** The session the screen itself names, when the store puts its words in exactly one conversation. */
+export async function hermesScreenSession(
+  paneId: string, cwd: string, dbPath: string, reported: string | null,
+  readScreen: (paneId: string) => Promise<string> = async (id) =>
+    (await paneRead({ paneId: id, source: "recent", lines: 400, stripAnsi: true, timeoutMs: 4000 })).text,
+): Promise<string | null> {
+  let screen: string;
+  try {
+    screen = await readScreen(paneId);
+  } catch { return rememberedSession(paneId, reported); }
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    let found = hermesProbeVote(hermesScreenProbes(screen).map((probe) => hermesProbeSession(db!, probe)));
+    if (found === null) found = hermesTitleInStore(db, cwd, hermesScreenSessionTitle(screen));
+    if (found === null) return rememberedSession(paneId, reported);
+    if (found === reported) return found;
+    // a pane that reports this session already owns it; two panes cannot show the same one
+    const snapshot = await sessionSnapshot().catch(() => null);
+    const elsewhere = (snapshot?.panes ?? []).some((peer) => peer.pane_id !== paneId && peer.agent_session?.value === found);
+    if (elsewhere) return rememberedSession(paneId, reported);
+    rememberVerified(paneId, reported, found);
+    return found;
+  } catch { return rememberedSession(paneId, reported); }
+  finally { db?.close(); }
+}
+
+/** The one stored session on this pane's directory carrying this title. */
+function hermesTitleInStore(db: Database, cwd: string, title: string | null): string | null {
+  if (title === null) return null;
+  try {
+    const spellings = [...new Set(storedCwds(cwd))];
+    const rows = db.query<{ id: string; cwd: string; title: string | null }, string[]>(
+      `SELECT id, cwd, title FROM sessions WHERE cwd IN (${spellings.map(() => "?").join(", ")})`,
+    ).all(...spellings);
+    const matches = rows.filter((row) => sameDirectory(row.cwd, cwd) && (
+      row.title === title || (title.endsWith("…") && (row.title ?? "").startsWith(title.slice(0, -1)))
+    ));
+    return matches.length === 1 ? matches[0]!.id : null;
+  } catch { return null; }
+}
+
 export async function hermesTranscriptForPane(
   pane: HerdrPane,
   cwd: string,
@@ -268,6 +412,11 @@ export async function hermesTranscriptForPane(
   }
 
   const dbPath = hermesDbPath(hermesHome);
+  if (process.platform === "win32" && existsSync(dbPath)) {
+    // herdr reports the session the TUI started on; the screen names the one it shows now.
+    const shown = await hermesScreenSession(paneId, cwd, dbPath, sessionId);
+    if (shown !== null) sessionId = shown;
+  }
   if (sessionId === null && process.platform === "win32" && hermesProcess !== undefined) {
     sessionId = hermesWindowsSession(pane, cwd, dbPath, hermesProcess.argv);
   }
@@ -285,6 +434,7 @@ export function forgetHermesTranscriptState(path?: string): void {
   if (path === undefined) {
     hermesCache.clear();
     processHomes.clear();
+    verifiedSessions.clear();
     return;
   }
   for (const key of [...hermesCache.keys()]) {
