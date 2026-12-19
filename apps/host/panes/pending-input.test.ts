@@ -19,6 +19,16 @@ describe("pending target identity", () => {
     expect(samePendingIdentity({ ...identity, claudeSession: "known" }, { ...identity, claudeSession: null })).toBe(true); // control: record unreadable now (a send refuses it in pendingContext, #2125)
   });
 
+  it("takes a Codex thread as changed only where both reads proved one that differs", () => {
+    const codex: PendingIdentity = { ...identity, agent: "codex", codexSelection: "ov#aaaaaaaaaaaaaaaaaaaa" };
+    // a subagent's thread took the pane for a moment: nothing was proven at that read, so nothing changed
+    expect(samePendingIdentity(codex, { ...codex, codexSelection: null })).toBe(true);
+    expect(samePendingIdentity({ ...codex, codexSelection: null }, codex)).toBe(true);
+    expect(samePendingIdentity(codex, { ...codex, codexSelection: undefined })).toBe(true);
+    // two threads, both proven: that is the pane's conversation being replaced
+    expect(samePendingIdentity(codex, { ...codex, codexSelection: "ov#bbbbbbbbbbbbbbbbbbbb" })).toBe(false);
+  });
+
   it("permits identity parts that were unknown on either read (control #540)", () => {
     const unknown: PendingIdentity = { agent: "claude", terminalId: "t1", session: null };
     const known = { ...identity, session: "native", omoSession: "omo" };

@@ -26,7 +26,9 @@ export function codexMessageSelection(pane: HerdrPane): string | null | undefine
   if (session?.agent === "codex" && !session.value) return null;
   const selected = servedSelection(pane.pane_id);
   if (!selected) return session?.agent === "codex" || servesCommands(pane.pane_id) ? null : undefined;
-  return codexDisagrees(pane, selected.threadId) ? null : selected.selection;
+  // the connection's own thread, whatever the pane's status line names while a goal or a side agent
+  // is in front: null here would read as "the target cannot be proven" at the next send and refuse it
+  return selected.selection;
 }
 
 /** The captured choice must still own the pane and be the thread Codex can address. */
@@ -39,9 +41,11 @@ export async function confirmCodexMessage(paneId: string, identity: {
   const live = await paneGet(paneId).catch(() => null);
   const connection = servedConnection(paneId);
   const current = connection?.selection();
+  // the selection still being the one captured is the proof: herdr's thread report for the pane
+  // follows Codex's focus, which a goal or a side agent takes over without the target moving
   return !!live && live.agent === "codex" && live.terminal_id === identity.terminalId
     && (identity.session === null || agentSessionKey(live.agent_session) === identity.session)
-    && !!connection && current?.selection === token && !codexDisagrees(live, current.threadId)
+    && !!connection && current?.selection === token
     && await connection.confirmsSelection(token);
 }
 

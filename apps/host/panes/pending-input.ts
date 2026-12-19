@@ -44,7 +44,11 @@ export function sameProcessBirth(before: number, after: number, platform: NodeJS
 export function samePendingIdentity(before: PendingIdentity, after: PendingIdentity, platform: NodeJS.Platform = process.platform): boolean {
   const changed = <T>(a: T | null | undefined, b: T | null | undefined) => a != null && b != null && a !== b;
   return before.agent === after.agent && before.terminalId === after.terminalId
-    && (before.codexSelection === undefined || before.codexSelection === after.codexSelection)
+    // Codex's thread for a pane moves under it while a goal, a subagent or a PI agent runs — the pane
+    // reports the thread that has the TUI's focus, which a side agent takes and gives back. Only two
+    // proven selections that disagree are a change of target; a read that could not prove one is
+    // settled where the write happens (`confirmCodexMessage`), not refused on the way here.
+    && !changed(before.codexSelection, after.codexSelection)
     && (before.agySelection === undefined || before.agySelection === after.agySelection)
     && (before.agyVisit === undefined || before.agyVisit === after.agyVisit)
     && before.claudeSelection === after.claudeSelection

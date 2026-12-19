@@ -130,7 +130,10 @@ export function createPendingTextDispatch({ messageWriter, options, lastTyped, q
         if (standaloneCodex) return token === undefined && servedSelection(paneId) === null;
         if (token === undefined) return true;
         const current = servedSelection(paneId);
-        return current !== null && current.selection === token && !codexDisagrees(context.pane, current.threadId);
+        // the thread Ovis writes into, unchanged since the message was taken up. herdr's per-pane
+        // thread report is not asked: it follows whichever thread has Codex's focus, and a goal, a
+        // subagent or a PI agent takes that place and gives it back — the message's target never moved.
+        return current !== null && current.selection === token;
       };
       const requireSelection = () => {
         if (changed || !currentCodex() || claude?.current() === false || identity.piConflict) {
