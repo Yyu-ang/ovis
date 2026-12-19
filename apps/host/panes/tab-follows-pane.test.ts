@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { tabTakingPaneName } from "./tab-follows-pane.ts";
+import { solePaneOf, tabTakingPaneName } from "./tab-follows-pane.ts";
 
 const panes = [
   { pane_id: "w1J:p18", tab_id: "w1J:t18" },
@@ -13,6 +13,14 @@ const tabs = [
   // herdr's own name for a tab: its place in the row
   { tab_id: "w1J:t1E", label: "3", workspace_id: "w1J" },
 ];
+
+describe("the pane a tab speaks for", () => {
+  it("is the only pane it holds, and none while it holds several", () => {
+    expect(solePaneOf(panes, "w1J:t1B")).toBe("w1J:p1B");
+    expect(solePaneOf(panes, "w1J:t18")).toBeNull();
+    expect(solePaneOf(panes, "w1J:tZZ")).toBeNull();
+  });
+});
 
 describe("a renamed pane's tab", () => {
   it("takes the pane's name when it holds that pane alone, over a name it was given", () => {

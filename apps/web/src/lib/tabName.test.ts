@@ -33,6 +33,20 @@ describe("tab names", () => {
     expect(tabLabel({ label: "", number: 3 }, t, 2)).toBe("Tab 2");
   });
 
+  describe("a tab that holds one pane (#the pane's name is its own)", () => {
+    const sole = [{ pane_id: "w1J:p18", terminal_id: "term_a", label: "ovis 修复" }];
+
+    it("says the name someone gave that pane, over a name it was given itself", () => {
+      expect(autoTabLabel({ label: "日常1", number: 40 }, sole, "local", {})).toBe("ovis 修复");
+      expect(autoTabLabel({ label: "2", number: 2 }, sole, "local", {})).toBe("ovis 修复");
+    });
+
+    it("says its own name again once the pane has none, and leaves a shared tab to itself", () => {
+      expect(autoTabLabel({ label: "日常1", number: 40 }, [{ ...sole[0]!, label: "" }], "local", {})).toBeNull();
+      expect(autoTabLabel({ label: "日常1", number: 40 }, [sole[0]!, { pane_id: "w1J:pC", terminal_id: "term_c", label: "另一个" }], "local", {})).toBeNull();
+    });
+  });
+
   describe("a label from the first message (#2019)", () => {
     const panes = [{ pane_id: "w1:p2", terminal_id: "term_b" }];
     const labels = { "w1:p2|term_b": "Fix the login redirect…" };

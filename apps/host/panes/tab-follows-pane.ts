@@ -17,6 +17,12 @@ type TabStanding = Pick<HerdrTab, "tab_id" | "label" | "workspace_id">;
  * strip already reads from its pane; and a cleared name (`""`) leaves the tab's alone, since herdr
  * keeps an empty label and its own tab row would show nothing.
  */
+/** The pane a renamed tab speaks for: the only pane it holds, whose name the tab then says. */
+export function solePaneOf(panes: readonly PaneStanding[], tabId: string): string | null {
+  const siblings = panes.filter((candidate) => candidate.tab_id === tabId);
+  return siblings.length === 1 ? siblings[0]!.pane_id : null;
+}
+
 export function tabTakingPaneName(
   panes: readonly PaneStanding[],
   tabs: readonly TabStanding[],

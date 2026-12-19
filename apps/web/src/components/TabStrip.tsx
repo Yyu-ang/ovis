@@ -285,7 +285,11 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
   const givenName = (tab: HerdrTab): string => sent?.tabId === tab.tab_id ? sent.label : tabLabel(tab, t, placeOf(tab));
   // a tab herdr still names by its number shows a few words of its first message (#2019); never herdr's own label
   const nameOf = (tab: HerdrTab, own: readonly HerdrPane[] = panesOf(tab)): string => {
-    if (!settings.autoTabNames || sent?.tabId === tab.tab_id) return givenName(tab);
+    if (sent?.tabId === tab.tab_id) return givenName(tab);
+    // a tab holding one pane is that pane: the name given to the pane is the strip's, settings or not
+    const sole = own.length === 1 ? own[0]?.label?.trim() : "";
+    if (sole) return sole;
+    if (!settings.autoTabNames) return givenName(tab);
     return autoTabLabel(tab, own, machineId, firstLines, placeOf(tab)) ?? givenName(tab);
   };
 

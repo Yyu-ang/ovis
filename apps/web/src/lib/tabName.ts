@@ -113,6 +113,10 @@ export function learnedAgentTitle(
  * stays its pane's title.
  */
 export function autoTabLabel(tab: Pick<HerdrTab, "label" | "number">, panes: readonly TabPane[], machineId: string, labels: Readonly<Record<string, string>>, place: number = tab.number): string | null {
+  // a tab that holds one pane is that pane, so the name someone gave the pane is the tab's too — over
+  // the tab's own, which is the older of the two names the sidebar and the strip show for one thing
+  const sole = panes.length === 1 ? panes[0]?.label?.trim() : "";
+  if (sole) return sole;
   if (customTabLabel(tab, place) !== null) return null;
   for (const pane of panes) {
     const learned = labels[tabLabelKey(machineId, pane)];

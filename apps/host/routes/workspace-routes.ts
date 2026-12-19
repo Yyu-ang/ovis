@@ -15,13 +15,33 @@ import { agentFault, type AgentPayload } from "../panes/agent-launch.ts";
 import { createDirectory, expandedDirectory, listDirectories } from "../services/files/directories.ts";
 import { scopeToPolicy, type FileSafetyScope } from "../services/files/file-view.ts";
 import { FileSafetyError } from "../services/files/fs-safety.ts";
-import { HerdrError, tabMove, tabRename, workspaceMove, workspaceRename, worktreeCreate, worktreeList, worktreeOpen, worktreeRemove } from "../herdr/client.ts";
+import { HerdrError, paneRename, sessionSnapshot, tabMove, tabRename, workspaceMove, workspaceRename, worktreeCreate, worktreeList, worktreeOpen, worktreeRemove } from "../herdr/client.ts";
+import { solePaneOf } from "../panes/tab-follows-pane.ts";
 import { badRequest, conflictResponse, isJsonObject, jsonResponse, readJsonObject, setRequestRoute } from "../platform/http.ts";
 import { errorResponse, wordedHeaders } from "../herdr/worded-errors.ts";
 import { paneContext } from "../agents/common/pane-context.ts";
 import { PullRequestError, mergeInputOf, mergePullRequest, pullRequestLog, pullRequestView } from "../services/files/pull-request.ts";
 import { repoDiffResponse } from "../services/files/repo-diff.ts";
 import { repoLogResponse } from "../services/files/repo-log.ts";
+
+/**
+ * A tab that holds one pane is that pane, so a name given to the tab is the pane's name too (the
+ * pane's own rename answers back the same way). A tab holding several panes speaks for itself only.
+ *
+ * Best effort: the tab's name has landed, and a pane that closed under us is no reason to fail.
+ */
+async function nameSolePane(tabId: string, label: string): Promise<void> {
+  try {
+    const snapshot = await sessionSnapshot();
+    const paneId = solePaneOf(snapshot.panes, tabId);
+    if (paneId === null) return;
+    const pane = snapshot.panes.find((candidate) => candidate.pane_id === paneId);
+    if (pane?.label === label) return;
+    await paneRename(paneId, label);
+  } catch {
+    // the tab's own name is what was asked for
+  }
+}
 
 async function routeFolder(paneId: string | null, directory: string): Promise<string | Response> {
   if (!paneId && directory === "") return badRequest("missing_directory", "pane_id or directory query parameter is required");
@@ -491,6 +511,9 @@ export async function handleWorkspaceRequest(request: Request, url: URL, pathnam
         if (label === "") return badRequest("missing_label", "label is required");
         if (label.length > MAX_LABEL_CHARS) return badRequest("label_too_long", `label must be at most ${MAX_LABEL_CHARS} characters`);
         await tabRename(payload.tab_id, label);
+        // a tab that holds one pane is that pane: the name given here is the pane's too, so the
+        // sidebar row and the strip keep saying one thing (a pane's own rename does the same back)
+        await nameSolePane(payload.tab_id, label);
         // no pane event follows a rename, so the clients are told here
         broadcastAll({ type: "session-changed" });
       } else {
