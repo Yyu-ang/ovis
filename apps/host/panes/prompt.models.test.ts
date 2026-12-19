@@ -1579,6 +1579,21 @@ describe("hermesInputDraft", () => {
     const screen = "Approve this command?\n  [1] Approve once\n";
     expect(hermesInputDraft(screen, screen, screen, screen)).toBe(true);
   });
+
+  test("reads an empty composer when the paint keeps rows the TUI never drew", () => {
+    const paint = `${screen(CLASSIC_HINT)}\n${"\n".repeat(12)}`;
+    const text = plain(screen(CLASSIC_HINT));
+    expect(hermesInputDraft(text, paint, paint, text)).toBe(false);
+    // the same trailing rows under a typed draft are no help to it either
+    const typed = `${screen(CLASSIC_TYPED)}\n${"\n".repeat(12)}`;
+    expect(hermesInputDraft(plain(screen(CLASSIC_TYPED)), typed, typed, plain(screen(CLASSIC_TYPED)))).toBe(true);
+  });
+
+  test("takes a plain read that reaches further back than the paint", () => {
+    const older = "● ❯ a message from further up the conversation";
+    const text = `${older}\n${older}\n${older}\n${plain(screen(CLASSIC_HINT))}`;
+    expect(hermesInputDraft(text, screen(CLASSIC_HINT), screen(CLASSIC_HINT), text)).toBe(false);
+  });
 });
 
 // Captured from OmO 5.1.30 (engine senpi 2026.10.11) running /model in an isolated herdr session:
