@@ -903,6 +903,13 @@ describe("Unified target guard: arrival capture & transport-boundary enforcement
     expect(seenCwds.every((cwd) => cwd === "/work/project")).toBe(true);
   });
 
+  // what herdr 0.9.5 runs for a terminal started with no program (a live record from a Windows pane)
+  const HERDR_SHELL = [
+    "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    "-NoExit",
+    "-Command",
+    "if ($null -eq $global:__HerdrOriginalPrompt) { $global:__HerdrOriginalPrompt = $function:prompt; function global:prompt { $out = @(& $global:__HerdrOriginalPrompt) -join ' '; $loc = $ExecutionContext.SessionState.Path.CurrentLocation; if ($loc.Provider.Name -eq 'FileSystem') { try { [Environment]::CurrentDirectory = $loc.ProviderPath } catch {}; $esc = [string][char]27; $out += $esc + ']9;9;' + $loc.ProviderPath + $esc + '\\' }; $out } }",
+  ];
   it("accepts recognized interactive shells and herdr-core default Windows PowerShell prompt hook while rejecting arbitrary commands", async () => {
     const HC_SHELL = [
       "powershell.exe", "-NoExit", "-Command",
@@ -917,6 +924,7 @@ describe("Unified target guard: arrival capture & transport-boundary enforcement
       ["/usr/bin/xonsh", "-i"],
       ["pwsh.exe", "-NoLogo"],
       HC_SHELL,
+      HERDR_SHELL,
     ]) {
       expect(isKnownShellForeground({ pane_id: "p", shell_pid: 100, foreground_processes: [{ pid: 100, name: "shell", argv }] }, 100)).toBe(true);
     }
@@ -926,6 +934,9 @@ describe("Unified target guard: arrival capture & transport-boundary enforcement
       ["pwsh.exe", "-Command", "codex"],
       ["powershell.exe", "-NoExit", "-Command", "& 'claude'"],
       ["node"],
+      // the same guard with a command after it, and a guard that names no prompt hook at all
+      [...HERDR_SHELL.slice(0, -1), `${HERDR_SHELL.at(-1)!} & 'claude'`],
+      ["pwsh.exe", "-NoExit", "-Command", "if ($null -eq $global:__HerdrOriginalPrompt) { Remove-Item C:\\work -Recurse }"],
     ]) {
       expect(isKnownShellForeground({ pane_id: "p", shell_pid: 100, foreground_processes: [{ pid: 100, name: "shell", argv }] }, 100)).toBe(false);
     }

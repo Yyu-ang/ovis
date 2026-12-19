@@ -53,6 +53,17 @@ export const namesAgent = (words: readonly string[], kind: string): boolean => {
 const POWERSHELL_SWITCHES = new Set(["-nologo", "-noexit", "-noprofile", "-login"]);
 /** How the `-Command` of hc's own PowerShell begins (a live record, hc 0.1.17): its prompt hook, which keeps the terminal's cwd current. */
 const HC_PROMPT_HOOK = "$global:__hc_prompt = $function:prompt;";
+/**
+ * herdr 0.9.5's own PowerShell (a live record) wraps the hook it took in a guard and reports the cwd itself: the
+ * whole `-Command` is that guard, from its first word to the `}; $out } }` it closes with. A pane that starts
+ * anything else, its own prompt hook included, is not a shell to type into.
+ */
+const HERDR_PROMPT_GUARD = "if ($null -eq $global:__HerdrOriginalPrompt) { $global:__HerdrOriginalPrompt = $function:prompt; function global:prompt {";
+const HERDR_PROMPT_CLOSE = "}; $out } }";
+const herdrPromptHook = (command: string): boolean => {
+  const written = command.trimEnd();
+  return written.startsWith(HERDR_PROMPT_GUARD) && written.endsWith(HERDR_PROMPT_CLOSE);
+};
 /** What Windows may start below a shell for a console, which is no program of the pane's. */
 export const CONSOLE_HOSTS = new Set(["conhost", "openconsole"]);
 
@@ -78,7 +89,9 @@ export function startShellOf(argv: readonly string[], platform: NodeJS.Platform)
   // its /v reads `!` in an argument, which nothing here quotes for
   if (name === "cmd") return args.every((arg) => !/\/[ckrv]/i.test(arg)) ? "cmd" : null;
   if (name !== "powershell" && name !== "pwsh") return null;
-  const hooked = args.length >= 2 && /^-(?:command|c)$/i.test(args.at(-2)!) && args.at(-1)!.startsWith(HC_PROMPT_HOOK);
+  const hook = args.at(-1) ?? "";
+  const hooked = args.length >= 2 && /^-(?:command|c)$/i.test(args.at(-2)!)
+    && (hook.startsWith(HC_PROMPT_HOOK) || herdrPromptHook(hook));
   return (hooked ? args.slice(0, -2) : args).every((arg) => POWERSHELL_SWITCHES.has(arg.toLowerCase())) ? name : null;
 }
 
