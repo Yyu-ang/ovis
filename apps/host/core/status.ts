@@ -122,6 +122,8 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     hookContextOf?: (paneId: string, kind: string | null | undefined) => PaneContext | null | undefined;
     /** what herdr sees in front, so a launch cannot keep reporting after the pane changes hands */
     observeHookAgent?: (paneId: string, kind: string | null) => void;
+    /** a Hermes pane's context read from its status line changed */
+    onScreenContext?: (paneId: string, context: PaneContext | null) => void;
     /** runs each tick of the card reads (CARD_READ_MS) and returns how to stop them; tests tick by hand */
     cardTimer?: (tick: () => Promise<void>) => () => void;
   };
@@ -218,6 +220,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     panes: () => [...lastPanes.values()],
     read: (paneId) => paneRead({ paneId, source: "visible", format: "text", timeoutMs: 2000 }).then((read) => read.text),
     onChange: (paneId, status) => { if (current()) broadcastAll(paneStatus(paneId, status)); },
+    onContext: (paneId, context) => { if (current()) { contextChanged(paneId, context); options.onScreenContext?.(paneId, context); } },
   }), next => { hermes = next; if (!remoteHc) next.start(); }, old => old.stop());
   let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }, { agent: "hermes", status: hermes, wraps: false }]), next => { ownStatus = next; });
   let waits: BackgroundWait = lifetime.store(() => new BackgroundWait(options.statusNow ?? Date.now, options.backgroundWait), next => { waits = next; });
@@ -636,6 +639,8 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     get stopped() { return stopped; }, get codex() { return codex; }, get opencodeAgents() { return opencodeAgents; }, get omo() { return omo; }, get gjc() { return gjc; }, get letta() { return letta; }, get ownStatus() { return ownStatus; }, get claudeEnds() { return claudeEnds; }, get claudeAgents() { return claudeAgents; }, get plans() { return plans; }, get taskAgents() { return taskAgents; },
   };
   const rawSnapshot = (current?: () => boolean): Promise<SessionSnapshot> => readRawSnapshot(snapshotHub, current);
+  const paneContextOf = (pane: { pane_id: string; agent?: string | null }): PaneContext | null =>
+    options.hookContextOf?.(pane.pane_id, pane.agent) ?? plans.contextOf(pane.pane_id) ?? (pane.agent === "hermes" ? hermes.contextOf(pane.pane_id) : null);
   const backgroundOf = (paneId: string): number => {
     const wrapper = ownStatus.wrapper(paneId);
     if (wrapper !== null) return wrapper.status.backgroundOf(paneId);
@@ -659,7 +664,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
         const background = backgroundOf(pane.pane_id);
         const waiting = waitingOn(pane.pane_id);
         const plan = plans.summaryOf(pane.pane_id);
-        const context = options.hookContextOf?.(pane.pane_id, pane.agent) ?? plans.contextOf(pane.pane_id);
+        const context = paneContextOf(pane);
         return background > 0 || waiting || plan !== null || context !== null ? { ...pane, ...(background > 0 ? { background_tasks: background } : {}), ...(waiting ? { background_wait: true as const } : {}), ...(plan !== null ? { plan } : {}), ...(context !== null ? { context } : {}) } : pane;
       }),
     }, completions),
@@ -691,7 +696,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
           const background = backgroundOf(pane.pane_id);
           const waiting = waitingOn(pane.pane_id);
           const plan = plans.summaryOf(pane.pane_id);
-          const context = options.hookContextOf?.(pane.pane_id, pane.agent) ?? plans.contextOf(pane.pane_id);
+          const context = paneContextOf(pane);
           const finish_id = finishes.current(pane.pane_id);
           return {
             ...withStatus,
@@ -1369,6 +1374,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     get opencodeAgents() { return opencodeAgents; },
     get taskAgents() { return taskAgents; },
     get plans() { return plans; },
+    get hermes() { return hermes; },
     get cards() { return cards; },
     cardTick, clientSnapshot, passiveSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, waitTimer, hookTurn, contextChanged, codexLooks: () => codex.looks(),
     agyLooks: async () => { await Promise.all([...agyReads]); } };

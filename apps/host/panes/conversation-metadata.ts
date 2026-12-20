@@ -4,6 +4,7 @@ import { cmdContextWindow } from "../agents/cmd/cmd.ts";
 import { copilotRecords } from "../agents/copilot/copilot.ts";
 import { museModel } from "../agents/muse/muse.ts";
 import { localCommandStdout } from "../agents/claude/claude-transcript.ts";
+import { hermesStatusContext } from "../agents/hermes/hermes-status.ts";
 import { CLAUDE_FAMILY, VERSION } from "../agents/common/start-screen.ts";
 import type { ConversationMetadata, ConversationResponse } from "../../../packages/protocol/protocol.ts";
 
@@ -99,6 +100,12 @@ export function parseConversationMetadata(text: string, source: ConversationResp
   if (source === "agy-transcript") return metadata;
   // Letta's transcript names no model or effort
   if (source === "letta-transcript") return metadata;
+  // Hermes's store states no current context; its TUI status line states it when one is supplied
+  if (source === "hermes-transcript") {
+    const context = hermesStatusContext(text);
+    if (context !== null) metadata.context = context;
+    return metadata;
+  }
   // Kimi's loop names the model and thinking effort on every request.
   if (source === "kimi-transcript") {
     for (const line of text.split("\n")) {

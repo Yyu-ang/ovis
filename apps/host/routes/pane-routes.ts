@@ -1,6 +1,6 @@
 /** The dispatcher in index.ts runs the access gate first. */
 import type { AgentController, AgentStores, PaneInput } from "../core/index.ts";
-import type { AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource, ServerMessage } from "../../../packages/protocol/protocol.ts";
+import type { AgentRenameRequest, PaneContext, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource, ServerMessage } from "../../../packages/protocol/protocol.ts";
 import { paneDocuments, paneFiles } from "../services/files/files.ts";
 import { FILE_POLICY } from "../services/files/file-view.ts";
 import { badRequest, conflictResponse, isCount, isJsonObject, jsonResponse, readJsonObject, requestIdContext, setRequestRoute } from "../platform/http.ts";
@@ -95,7 +95,7 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = AgentStores & PaneInput & { approvals?: Pick<ApprovalHub, "contextOf">; broadcastAll?: (message: ServerMessage) => void };
+export type PaneStores = AgentStores & PaneInput & { approvals?: Pick<ApprovalHub, "contextOf">; hermesContext?: (paneId: string) => PaneContext | null; broadcastAll?: (message: ServerMessage) => void };
 
 /**
  * The tab strip shows herdr's tab label, so a renamed pane left the tab above it saying its old name
@@ -463,8 +463,10 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
       // The live extension knows the current window and fill, which the session file does not record together.
       // Only read omp's status bar if its extension has never reported. An unknown sample leaves the file as-is.
       const kind = conversation.source === "omp-transcript" ? "omp" : conversation.source === "omo-transcript" ? "omo"
-        : conversation.source === "pi-transcript" ? "pi" : null;
-      let context = kind === null ? undefined : options.approvals?.contextOf(paneId, kind);
+        : conversation.source === "pi-transcript" ? "pi" : conversation.source === "hermes-transcript" ? "hermes" : null;
+      let context = kind === null ? undefined
+        : kind === "hermes" ? options.hermesContext?.(paneId) ?? null
+        : options.approvals?.contextOf(paneId, kind);
       if (kind === "omp" && context === undefined) {
         const screen = await ompScreenContext(paneId);
         // A report can arrive during the screen RPCs. Even a report of unknown beats the screen.

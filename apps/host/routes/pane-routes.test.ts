@@ -171,6 +171,32 @@ it.each(["omp", "omo", "pi"] as const)("uses %s's live context without rereading
   } finally { read.mockRestore(); scroll.mockRestore(); screen.mockRestore(); }
 });
 
+it("uses a Hermes pane's context read from its status line in the conversation metadata and etag", async () => {
+  const pane = crypto.randomUUID();
+  const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}`);
+  const read = spyOn(conversation, "paneConversation").mockResolvedValue({
+    source: "hermes-transcript", turns: [], metadata: { model: "agent-high", reasoning_effort: null },
+    cursor: null, history_id: "hermes", version: "hermes-stable",
+  });
+  let sample: PaneContext | null = { used: 156_000, window: 1_000_000 };
+  const ask = async (etag?: string) => {
+    const response = await handlePaneRequest(new Request(url, { headers: etag ? { "if-none-match": etag } : {} }), url, url.pathname, { hermesContext: (id) => id === pane ? sample : null }, agents);
+    if (response === null) throw new Error("conversation route not handled");
+    return response;
+  };
+  try {
+    const first = await ask();
+    const body = await first.json() as ConversationResponse;
+    expect(body.metadata?.context).toEqual({ used: 156_000, window: 1_000_000 });
+    const etag = first.headers.get("etag") ?? undefined;
+    expect((await ask(etag)).status).toBe(304);
+    sample = { used: 0, window: 1_000_000 };
+    const fresh = await ask(etag);
+    expect(fresh.status).toBe(200);
+    expect((await fresh.json() as ConversationResponse).metadata?.context).toEqual({ used: 0, window: 1_000_000 });
+  } finally { read.mockRestore(); }
+});
+
 it("prefers the first omp report when it arrives during a screen read", async () => {
   const pane = crypto.randomUUID();
   const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}`);

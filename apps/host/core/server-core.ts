@@ -100,7 +100,12 @@ export function createCore({ options, shellAgents, devices, preferences, usage, 
   // the one Ovis on its runtime: this server holds its herdr-core's lock (S3). On herdr, or a core another Ovis holds, none
   const leaseAuthority = () => heldCoreEndpoint() !== null;
   const leaseFrames = createLeaseFrames({ authority: leaseAuthority, clients, sight, mayType: (client) => mayType(client) });
-  const status = createStatusHub({ options, sessions, devices, preferences, clients, present, pending, drainPending, holdPendingPane, usage, usageLogin,
+  const status = createStatusHub({
+    options: {
+      ...options,
+      onScreenContext: (paneId, context) => notifyConversation(paneId, context === null ? "context:unknown" : `context:${context.used}:${context.window}`),
+    },
+    sessions, devices, preferences, clients, present, pending, drainPending, holdPendingPane, usage, usageLogin,
     // the messages first: the old ID's terminal closing holds what it still leases
     paneMoved: (from, to) => { movePendingPane(from, to); paneMoved(from, to); } });
   // the hub's one herdr lifetime: a pane ID the herdr before used names no pane of the next one

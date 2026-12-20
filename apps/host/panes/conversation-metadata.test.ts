@@ -176,6 +176,11 @@ describe("context use", () => {
   const assistant = (usage: Record<string, number>, model = "claude-opus-5-5", extra: Record<string, unknown> = {}) =>
     ({ type: "assistant", ...extra, message: { role: "assistant", model, usage } });
 
+  it("reads Hermes's used/window from its status line when one is supplied", () => {
+    expect(parseConversationMetadata(" ☤ agent-high · 156K/1M · [██░░░░░░░░] 15%", "hermes-transcript").context)
+      .toEqual({ used: 156_000, window: 1_000_000 });
+  });
+
   it("reads Codex's last request against the window it states", () => {
     const tokens = (total: number) => ({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { total_tokens: total }, model_context_window: 258_400 } } });
     expect(parseConversationMetadata(jsonl(tokens(10_000), tokens(67_723), { type: "event_msg", payload: { type: "token_count", info: null } }), "codex-transcript").context)
