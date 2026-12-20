@@ -102,7 +102,8 @@ export function useChatCallbacks(deps: ChatCallbacksDeps) {
       && previous.value?.provider === value?.provider
       && previous.value?.permission_mode === value?.permission_mode
       && previous.value?.context?.used === value?.context?.used
-      && previous.value?.context?.window === value?.context?.window ? previous : { pane, target: codexTarget, value, source });
+      && previous.value?.context?.window === value?.context?.window
+      && previous.value?.context?.percentLeft === value?.context?.percentLeft ? previous : { pane, target: codexTarget, value, source });
   }, [codexTarget]);
 
   return { conversationPushes, setConversationPushes, onConversationWatch, chatOutputRef, onTerminalOutput, chatDeltaRef, onConversationDelta, chatSent, setChatSent, chatUnsent, setChatUnsent, chatMetadata, redrawGreeting, onChatRead, greetingRoom, setGreetingRoom, greetingRef, chatPrompt, promptRefresh, setPromptRefresh, chatSuggestion, chatRestored, pendingAnswer, setPendingAnswer, promptDock, setPromptDock, onPromptAnswered, clearPendingAnswer, onChatPrompt, onChatMetadata, onChatSuggestion, onChatRestored };

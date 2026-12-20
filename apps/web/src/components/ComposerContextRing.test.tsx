@@ -191,3 +191,16 @@ it("a desktop keeps the ring a keyboard reaches, which a press does not open", a
 
   expect(shown.hasAttribute("aria-expanded")).toBe(false);
 });
+
+it("draws a percentage-only ring from the agent's own status line, and names no window it does not know (#context-every-agent)", async () => {
+  touch = false;
+  const shown = await ring({ metadata: { model: "deepseek-v4.1-flash", reasoning_effort: null, context: { used: 30_000, window: null, percentLeft: 55 } } });
+  expect([shown.tagName, shown.getAttribute("title")]).toEqual(["SPAN", "Context 55% left\u00a0· 30k tokens used · window not reported"]);
+});
+
+it("draws no ring when neither a window nor a percentage says what is left", async () => {
+  await page.render(<Composer paneId={pane} agent="claude" agentStatus="idle" connected autoFocus={false}
+    metadata={{ model: "claude-opus-5-5", reasoning_effort: null, context: { used: 116_000, window: null } }}
+    onSend={() => true} onAbort={() => {}} onUploadImage={async () => ""} />);
+  expect(page.container.querySelector(".composer-context")).toBeNull();
+});

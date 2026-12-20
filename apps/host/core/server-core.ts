@@ -104,6 +104,7 @@ export function createCore({ options, shellAgents, devices, preferences, usage, 
     options: {
       ...options,
       onScreenContext: (paneId, context) => notifyConversation(paneId, context === null ? "context:unknown" : `context:${context.used}:${context.window}`),
+      onScreenPercent: (paneId, percentLeft) => notifyConversation(paneId, percentLeft === null ? "percent:unknown" : `percent:${percentLeft}`),
     },
     sessions, devices, preferences, clients, present, pending, drainPending, holdPendingPane, usage, usageLogin,
     // the messages first: the old ID's terminal closing holds what it still leases

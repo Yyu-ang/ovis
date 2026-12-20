@@ -72,8 +72,8 @@ export async function askedRoutes(route: RouteRequest): Promise<RouteAnswer> {
   const pluginResponse = await handlePluginRequest(request, url, pathname, options);
   if (pluginResponse) return pluginResponse;
 
-  const { omo, gjc, claudeAgents, opencodeAgents, taskAgents, plans, hermes } = ctx.services.core.readPaneServices();
-  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals, serialize, settleAfterTyping, personTyped, hermesContext: (paneId) => hermes.contextOf(paneId) }, agents);
+  const { omo, gjc, claudeAgents, opencodeAgents, taskAgents, plans, hermes, statusline } = ctx.services.core.readPaneServices();
+  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals, serialize, settleAfterTyping, personTyped, hermesContext: (paneId) => hermes.contextOf(paneId), statuslinePercent: (paneId) => statusline.percentOf(paneId) }, agents);
   if (paneResponse) return paneResponse;
   const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, gjc });
   if (tasksResponse) return tasksResponse;

@@ -567,6 +567,7 @@ const BASE: Record<string, string> = {
   "No group": "无分组",
   "Context {percent}% left": "上下文剩余 {percent}%",
   "{used} of {window} tokens": "{used} / {window} Token",
+  "{used} tokens used · window not reported": "已用 {used} Token · 窗口未报告",
   "Permission mode": "权限模式",
   "Model": "模型",
   "Default": "默认",

@@ -309,3 +309,37 @@ describe("Claude Code's permission mode", () => {
     expect(parseConversationMetadata(`${recorded[1]}\n${sidechain}`, "claude-transcript").permission_mode).toBe("auto");
   });
 });
+
+describe("CodeBuddy's recorded usage", () => {
+  const call = (model: string, prompt: number) => ({
+    type: "function_call", callId: "c", name: "Bash", arguments: "{}",
+    providerData: {
+      model,
+      rawUsage: { prompt_tokens: prompt, completion_tokens: 7, total_tokens: prompt + 7 },
+      usage: { inputTokens: prompt, outputTokens: 7, totalTokens: prompt + 7 },
+    },
+  });
+
+  it("takes the model and the context the last call filled from providerData, with no window invented", () => {
+    const metadata = parseConversationMetadata(jsonl(
+      { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+      call("deepseek-v4.1-flash", 30_840),
+      call("deepseek-v4.1-flash", 45_101),
+    ), "codebuddy-transcript");
+    expect(metadata.model).toBe("deepseek-v4.1-flash");
+    expect(metadata.context).toEqual({ used: 45_101, window: null });
+  });
+
+  it("falls back to usage.inputTokens, and keeps the last reading when a later record carries none", () => {
+    const onlyInput = { type: "function_call", providerData: { model: "fixture-model", usage: { inputTokens: 12_000 } } };
+    expect(parseConversationMetadata(jsonl(onlyInput), "codebuddy-transcript").context).toEqual({ used: 12_000, window: null });
+    const before = parseConversationMetadata(jsonl(call("fixture-model", 1_000)), "codebuddy-transcript");
+    const tail = parseConversationMetadata(jsonl({ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }), "codebuddy-transcript", before);
+    expect(tail.context).toEqual({ used: 1_000, window: null });
+  });
+
+  it("drops the context on a context_clear", () => {
+    const before = parseConversationMetadata(jsonl(call("fixture-model", 1_000)), "codebuddy-transcript");
+    expect(parseConversationMetadata(jsonl({ type: "custom", customType: "context_clear" }), "codebuddy-transcript", before).context).toBeUndefined();
+  });
+});

@@ -76,8 +76,13 @@ export interface HerdrUiConfig {
 export type HerdrWorkspaceWorktree = WorkspaceWorktreeInfo & { git_id?: string };
 export type HerdrWorkspace = Omit<WorkspaceInfo, "worktree"> & { worktree?: HerdrWorkspaceWorktree | null };
 export type HerdrTab = TabInfo;
-/** What a request filled of the model's context, in tokens; `window` is null when nothing says it. */
-export type PaneContext = { used: number; window: number | null };
+/**
+ * What a request filled of the model's context, in tokens; `window` is null when nothing says it.
+ * `percentLeft` is the share of the window the agent's own status line says is left, reported only by an agent
+ * whose window is unknown (CodeBuddy's `Context tokens: NN%`, Claude Code's `Context left until auto-compact: NN%`);
+ * a client that does not know it draws what it drew.
+ */
+export type PaneContext = { used: number; window: number | null; percentLeft?: number };
 
 /**
  * `background_tasks`: an OmO pane's `task` children, a Claude Code or OpenCode pane's subagents and background commands, or an agy or grok pane's background tasks, still running, counted by the server; absent when none.

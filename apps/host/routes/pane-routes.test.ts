@@ -197,6 +197,58 @@ it("uses a Hermes pane's context read from its status line in the conversation m
   } finally { read.mockRestore(); }
 });
 
+it.each([
+  ["codebuddy-transcript", { used: 451_011, window: null }],
+  ["claude-transcript", { used: 50_000, window: null }],
+] as const)("adds the percentage %s paints on its status line when its transcript states no window", async (source, context) => {
+  const pane = crypto.randomUUID();
+  const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}`);
+  const read = spyOn(conversation, "paneConversation").mockResolvedValue({
+    source, turns: [], metadata: { model: "fixture-model", reasoning_effort: null, context },
+    cursor: null, history_id: "h", version: "v",
+  });
+  let percent: number | null = 55;
+  const ask = async (etag?: string) => {
+    const response = await handlePaneRequest(new Request(url, { headers: etag ? { "if-none-match": etag } : {} }), url, url.pathname, { statuslinePercent: (id) => id === pane ? percent : null }, agents);
+    if (response === null) throw new Error("conversation route not handled");
+    return response;
+  };
+  const shown = async (response: Response) => ((await response.json()) as ConversationResponse).metadata?.context;
+  try {
+    const first = await ask();
+    expect(await shown(first)).toEqual({ ...context, percentLeft: 55 });
+    const etag = first.headers.get("etag") ?? undefined;
+    expect((await ask(etag)).status).toBe(304);
+    percent = 40;
+    const fresh = await ask(etag);
+    expect(fresh.status).toBe(200);
+    expect(await shown(fresh)).toEqual({ ...context, percentLeft: 40 });
+    percent = null;
+    expect(await shown(await ask(etag))).toEqual(context);
+  } finally { read.mockRestore(); }
+});
+
+it("keeps a known window, and leaves agents without a status-line percentage alone", async () => {
+  for (const [source, context] of [
+    ["claude-transcript", { used: 250_000, window: 1_000_000 }],
+    ["pi-transcript", { used: 30_000, window: null }],
+  ] as const) {
+    const pane = crypto.randomUUID();
+    const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}`);
+    const read = spyOn(conversation, "paneConversation").mockResolvedValue({
+      source, turns: [], metadata: { model: "fixture-model", reasoning_effort: null, context },
+      cursor: null, history_id: "h", version: "v",
+    });
+    let asked = 0;
+    try {
+      const response = await handlePaneRequest(new Request(url), url, url.pathname, { statuslinePercent: (id) => { asked++; return id === pane ? 55 : null; } }, agents);
+      if (response === null) throw new Error("conversation route not handled");
+      expect(((await response.json()) as ConversationResponse).metadata?.context).toEqual(context);
+      expect(asked).toBe(0);
+    } finally { read.mockRestore(); }
+  }
+});
+
 it("prefers the first omp report when it arrives during a screen read", async () => {
   const pane = crypto.randomUUID();
   const url = new URL(`http://x/api/pane/conversation?pane_id=${pane}`);

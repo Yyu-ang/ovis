@@ -13,10 +13,14 @@ import { cn } from "./ui/cn.ts";
 export function ContextRing({ context, pressable }: { readonly context: PaneContext; readonly pressable: boolean }) {
   const t = useT();
   const label = useId();
-  const left = contextLeftPercent(context);
-  if (left === null || context.window === null) return null;
+  // a window the transcript states gives the share; otherwise the share is the agent's own status line, and no
+  // window is invented for it
+  const left = context.window === null ? context.percentLeft ?? null : contextLeftPercent(context);
+  if (left === null) return null;
   // a no-break space before the dot: where the number wraps (Composer.css), the dot ends a line and never starts one
-  const number = `${t("Context {percent}% left", { percent: left })}\u00a0· ${t("{used} of {window} tokens", { used: formatTokens(context.used), window: formatTokens(context.window) })}`;
+  const number = context.window === null
+    ? `${t("Context {percent}% left", { percent: left })}\u00a0· ${t("{used} tokens used · window not reported", { used: formatTokens(context.used) })}`
+    : `${t("Context {percent}% left", { percent: left })}\u00a0· ${t("{used} of {window} tokens", { used: formatTokens(context.used), window: formatTokens(context.window) })}`;
   const isLow = left <= 20;
   const className = cn(
     "composer-context inline-flex flex-none items-center rounded-pill focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)] [&_svg]:w-[var(--icon-size-sm)] [&_svg]:h-[var(--icon-size-sm)] [&_svg]:flex-none",

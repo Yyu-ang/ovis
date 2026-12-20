@@ -51,6 +51,7 @@ import { AgentNews, MachineManager } from "../services/machines/machines.ts";
 import { omoPanes } from "../agents/omo/omo.ts";
 import { createOmoStatus, OMO_ALIASES, type OmoRest, type OmoStatus } from "../agents/omo/omo-status.ts";
 import { createHermesStatus, type HermesStatus } from "../agents/hermes/hermes-status.ts";
+import { createStatuslineUsage, type StatuslineUsage } from "../agents/common/statusline-usage.ts";
 import { ownStatuses } from "../panes/own-status.ts";
 import type { OrderSequence } from "../platform/order-sequence.ts";
 import type { PendingInputs } from "../panes/pending-input.ts";
@@ -124,6 +125,8 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     observeHookAgent?: (paneId: string, kind: string | null) => void;
     /** a Hermes pane's context read from its status line changed */
     onScreenContext?: (paneId: string, context: PaneContext | null) => void;
+    /** a pane's context share read from its own status line changed (CodeBuddy, Claude Code) */
+    onScreenPercent?: (paneId: string, percentLeft: number | null) => void;
     /** runs each tick of the card reads (CARD_READ_MS) and returns how to stop them; tests tick by hand */
     cardTimer?: (tick: () => Promise<void>) => () => void;
   };
@@ -222,6 +225,14 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     onChange: (paneId, status) => { if (current()) broadcastAll(paneStatus(paneId, status)); },
     onContext: (paneId, context) => { if (current()) { contextChanged(paneId, context); options.onScreenContext?.(paneId, context); } },
   }), next => { hermes = next; if (!remoteHc) next.start(); }, old => old.stop());
+  // CodeBuddy's and Claude Code's transcripts record no window, so the share of it left is read from the
+  // status line the TUI itself paints (statusline-usage.ts); a reading is held per pane and its session key
+  let statusline: StatuslineUsage = lifetime.store((current) => createStatuslineUsage({
+    panes: () => [...lastPanes.values()],
+    // the bottom of the buffer, which holds the status line even while the pane is scrolled up
+    read: (paneId) => paneRead({ paneId, source: "recent", lines: 60, format: "text", timeoutMs: 2000 }).then((read) => read.text),
+    onChange: (paneId, percentLeft) => { if (current()) options.onScreenPercent?.(paneId, percentLeft); },
+  }), next => { statusline = next; if (!remoteHc) next.start(); }, old => old.stop());
   let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }, { agent: "hermes", status: hermes, wraps: false }]), next => { ownStatus = next; });
   let waits: BackgroundWait = lifetime.store(() => new BackgroundWait(options.statusNow ?? Date.now, options.backgroundWait), next => { waits = next; });
   /**
@@ -1275,6 +1286,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     codex.working(paneId, false);
     claudeWorking(paneId, false);
     ownStatus.ended(paneId);
+    statusline.ended(paneId);
     lettaRests.delete(paneId);
     options.openCodeState?.forget(paneId);
     releaseOpenCodePane(paneId);
@@ -1375,6 +1387,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     get taskAgents() { return taskAgents; },
     get plans() { return plans; },
     get hermes() { return hermes; },
+    get statusline() { return statusline; },
     get cards() { return cards; },
     cardTick, clientSnapshot, passiveSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, waitTimer, hookTurn, contextChanged, codexLooks: () => codex.looks(),
     agyLooks: async () => { await Promise.all([...agyReads]); } };

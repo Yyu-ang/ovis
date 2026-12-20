@@ -225,6 +225,15 @@ export function parseConversationMetadata(text: string, source: ConversationResp
         const usage = record(message.usage);
         metadata.context = contextOf(count(usage.input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.cache_read_input_tokens), metadata.model, null, metadata.context);
       }
+    } else if (source === "codebuddy-transcript") {
+      // CodeBuddy records its provider's usage on the call it answered with: prompt_tokens is what that
+      // request filled (the whole current context). No record states a window, and its TUI's status line
+      // states the share; so the window stays null here rather than being looked up from the model.
+      const provider = record(entry.providerData);
+      const model = label(provider.model);
+      if (model) metadata.model = model;
+      const used = count(record(provider.rawUsage).prompt_tokens) || count(record(provider.usage).inputTokens);
+      if (used > 0) metadata.context = { used, window: null };
     } else if (source === "gemini-transcript") {
       const setPayload = record(entry.$set);
       if (Array.isArray(setPayload.messages)) {

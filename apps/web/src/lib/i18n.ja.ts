@@ -562,6 +562,7 @@ const BASE: Record<string, string> = {
   "No group": "グループなし",
   "Context {percent}% left": "コンテキスト残り {percent}%",
   "{used} of {window} tokens": "{used} / {window} トークン",
+  "{used} tokens used · window not reported": "{used} トークン使用 · ウィンドウ未報告",
   "Permission mode": "権限モード",
   "Model": "モデル",
   "Default": "既定",

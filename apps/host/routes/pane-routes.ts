@@ -95,7 +95,7 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = AgentStores & PaneInput & { approvals?: Pick<ApprovalHub, "contextOf">; hermesContext?: (paneId: string) => PaneContext | null; broadcastAll?: (message: ServerMessage) => void };
+export type PaneStores = AgentStores & PaneInput & { approvals?: Pick<ApprovalHub, "contextOf">; hermesContext?: (paneId: string) => PaneContext | null; statuslinePercent?: (paneId: string) => number | null; broadcastAll?: (message: ServerMessage) => void };
 
 /**
  * The tab strip shows herdr's tab label, so a renamed pane left the tab above it saying its old name
@@ -474,10 +474,19 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
         context = reported === undefined ? screen : reported;
       }
       context ??= null;
-      const answer = context === null ? conversation
-        : { ...conversation, metadata: { ...(conversation.metadata ?? { model: null, reasoning_effort: null }), context } };
+      let metadata = context === null ? conversation.metadata
+        : { ...(conversation.metadata ?? { model: null, reasoning_effort: null }), context };
+      // An agent whose transcript states no window (CodeBuddy; Claude Code under 200k) paints the share of it it
+      // has left on its own status line: draw that percentage, never a window guessed from the model.
+      const percentSource = conversation.source === "codebuddy-transcript" || conversation.source === "claude-transcript";
+      if (percentSource && metadata?.context !== undefined && metadata.context.window === null) {
+        const percentLeft = options.statuslinePercent?.(paneId) ?? null;
+        if (percentLeft !== null) metadata = { ...metadata, context: { ...metadata.context, percentLeft } };
+      }
+      const answer = metadata === conversation.metadata ? conversation : { ...conversation, metadata };
       // no-store keeps the browser's own cache out of it, so the chat sees the 304.
-      const etag = `W/"${version}${context === null ? "" : `-ctx${context.used}:${context.window}`}"`;
+      const shown = answer.metadata?.context;
+      const etag = `W/"${version}${shown === undefined ? "" : `-ctx${shown.used}:${shown.window}${shown.percentLeft === undefined ? "" : `:${shown.percentLeft}`}`}"`;
       const serverTime = new Date().toISOString();
       const headers = { etag, "cache-control": "no-store", "x-server-time": serverTime };
       if (request.headers.get("if-none-match")?.replace(/^W\//, "") === etag.slice(2)) return new Response(null, { status: 304, headers });

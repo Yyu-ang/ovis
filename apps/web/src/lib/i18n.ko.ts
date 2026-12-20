@@ -560,6 +560,7 @@ const BASE: Record<string, string> = {
   "No group": "그룹 없음",
   "Context {percent}% left": "컨텍스트 {percent}% 남음",
   "{used} of {window} tokens": "{window} 토큰 중 {used}",
+  "{used} tokens used · window not reported": "{used} 토큰 사용 · 창 미보고",
   "Permission mode": "권한 모드",
   "Model": "모델",
   "Default": "기본값",
