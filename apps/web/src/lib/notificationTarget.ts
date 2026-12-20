@@ -1,9 +1,10 @@
+import { confirmDesktopNavigation } from "./islandNavigation.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { readLink, resolveLink, type AppLink } from "./deepLink.ts";
 import { desktopLinks, type DesktopLinks } from "./desktopLink.ts";
 
 export type NotificationPaneView = "chat" | "terminal";
-export type NotificationTarget = { machine_id: string; pane_id: string; view?: NotificationPaneView; workspace_id?: string; link?: AppLink };
+export type NotificationTarget = { machine_id: string; pane_id: string; view?: NotificationPaneView; workspace_id?: string; link?: AppLink; nonce?: string };
 type Target = NotificationTarget;
 type Select = (target: Target) => void;
 
@@ -75,14 +76,15 @@ export function linkTarget(query: string): NotificationTarget | null {
   const link = readLink(query);
   if (!link.pane) return null;
   const place: AppLink = { machine: link.machine, workspace: link.workspace, workspaceSlug: link.workspaceSlug ?? null, pane: link.pane, view: link.view, settings: null };
-  return { machine_id: link.machine, pane_id: link.pane, ...(link.view ? { view: link.view } : {}), link: place };
+  const nonce = new URLSearchParams(query).get("nonce");
+  return { machine_id: link.machine, pane_id: link.pane, ...(link.view ? { view: link.view } : {}), ...(nonce ? { nonce } : {}), link: place };
 }
 
-export function notificationTargets(source?: MessageSource, links?: DesktopLinks, page?: MessageSource): (select: Select) => () => void {
+export function notificationTargets(source?: MessageSource, links?: DesktopLinks, page?: MessageSource, selected?: (target: Target) => void): (select: Select) => () => void {
   let pending: Target | null = null;
   let consumer: Select | null = null;
   const take = (target: Target): void => {
-    if (consumer) consumer(target);
+    if (consumer) { consumer(target); if (target.nonce) selected?.(target); }
     else pending = target;
   };
   links?.onOpen((query) => {
@@ -109,7 +111,7 @@ export function notificationTargets(source?: MessageSource, links?: DesktopLinks
     consumer = select;
     const target = pending;
     pending = null;
-    if (target) select(target);
+    if (target) { select(target); if (target.nonce) selected?.(target); }
     return () => { if (consumer === select) consumer = null; };
   };
 }
@@ -120,4 +122,5 @@ export const onNotificationTarget = notificationTargets(
   typeof navigator !== "undefined" && "serviceWorker" in navigator ? navigator.serviceWorker : undefined,
   desktopLinks(),
   typeof window !== "undefined" ? window : undefined,
+  confirmDesktopNavigation,
 );

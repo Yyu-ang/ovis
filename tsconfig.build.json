@@ -41,6 +41,9 @@
       "path": "./packages/sdk/tsconfig.bun.json"
     },
     {
+      "path": "./packages/island/tsconfig.bun.json"
+    },
+    {
       "path": "./packages/ghostty-wasm/tsconfig.web.json"
     },
     {

@@ -1,0 +1,11 @@
+{
+  "name": "@ovis/island",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Loopback desktop-island adapter over Ovis's authenticated SDK",
+  "dependencies": {
+    "@ovis/sdk": "workspace:*",
+    "@ovis/protocol": "workspace:*"
+  }
+}

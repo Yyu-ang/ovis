@@ -1,4 +1,5 @@
 /** The core and its terminals keep running, as for every hc client. */
+import { startDesktopIsland, type DesktopIslandControl } from "./islandBridge.ts";
 import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, type WriteStream } from "node:fs";
 import { join } from "node:path";
@@ -124,6 +125,7 @@ let browsersFound: Promise<FoundBrowsers> | null = null;
 let text = desktopText("en");
 /** the pane an `ovis://open` link names (openLink.ts), as its query: told to the server's page once it shows */
 let pendingLink: string | null = null;
+let desktopIsland: DesktopIslandControl | null = null;
 
 const accountService = accountServiceOf(process.env);
 /** made for this launch: the server is told it (serverEnv) and this app's own windows send it (markOwnWindow) */
@@ -218,12 +220,13 @@ function openLink(query: string): void {
 }
 
 /** To the server's page alone, once it has loaded (openLink.ts tellsLink); preload.ts holds it until the page listens. */
-function tellLink(loaded = false): void {
+function tellLink(loaded = false): boolean {
   const contents = window?.webContents;
   const page = contents ? { ours: ours(contents.getURL()), loadingMainFrame: contents.isLoadingMainFrame() } : null;
-  if (!contents || !tellsLink(pendingLink, page, loaded)) return;
+  if (!contents || !tellsLink(pendingLink, page, loaded)) return false;
   contents.send("ovis:open-link", pendingLink);
   pendingLink = null;
+  return true;
 }
 
 function lifecycle(task: () => Promise<void>): Promise<void> {
@@ -1013,6 +1016,7 @@ if (!app.requestSingleInstanceLock()) {
     });
   }
   app.on("activate", showWindow);
+  app.on("before-quit", () => { void desktopIsland?.stop(); });
   app.on("window-all-closed", () => {
     if (closePolicy === "quit-on-last-close") app.quit();
   });
@@ -1037,6 +1041,7 @@ if (!app.requestSingleInstanceLock()) {
     iconTone = desktopIconTone({ platform: process.platform, systemLightTheme: null, shouldUseDarkColors: nativeTheme.shouldUseDarkColors });
     createMenu();
     createWindow();
+    void startDesktopIsland({ tellLink: (query) => { pendingLink = query; showWindow(); return tellLink(); }, serverPage }).then(control => { desktopIsland = control; if (quitting) void control?.stop(); });
     createTray();
     void refreshDesktopIcon();
     nativeTheme.on("updated", () => void refreshDesktopIcon());

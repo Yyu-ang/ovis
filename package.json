@@ -24,6 +24,7 @@
     "packages/fap-link",
     "packages/ghostty-wasm",
     "packages/hc",
+    "packages/island",
     "packages/mux",
     "packages/protocol",
     "packages/sdk"

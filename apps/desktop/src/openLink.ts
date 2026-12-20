@@ -28,6 +28,11 @@ export function openLinkQuery(value: string): string | null {
     if (named.length > VALUE_MAX || /[\u0000-\u001f\u007f]/.test(named)) return null;
     query.set(name, named);
   }
+  const nonce = url.searchParams.get("nonce");
+  if (nonce !== null) {
+    if (!nonce || nonce.length > VALUE_MAX || /[\u0000-\u001f\u007f]/.test(nonce)) return null;
+    query.set("nonce", nonce);
+  }
   if (!query.has("pane")) return null;
   return `?${query.toString()}`;
 }
