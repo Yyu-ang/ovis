@@ -3,24 +3,29 @@
 修 CodeBuddy 窗格被 herdr 误报 `blocked` 时留下的未决问题（实现见
 `apps/host/agents/codebuddy/codebuddy-status.ts` 与 `apps/host/core/status.ts`）。
 
-## 1. 真实 CodeBuddy 确认提示的措辞没有现场样本
+## 1. 真实 CodeBuddy 确认提示的措辞（已答复，已补进 ASKING）
 
 验收标准 2（「构造一个真实的 CodeBuddy 确认提示，Ovis 必须报 blocked」）没有在活体窗格上做：
 采样时 `w1S:p2` / `p3` / `p4` 三个 CodeBuddy 窗格都已是 `done`（标题变为 `✳ …`），且 `w1S:p4`
 屏幕上还留着 CodeBuddy 的 429 限流错误（`429 usage exceeds frequency limit`），往里面输入
-需要批准的 Bash 会动到 owner 正在用的窗格，也可能直接撞限流。所以目前「这是真提问」的判据
-（`codebuddy-status.ts` 的 `ASKING`）是按 Claude-Code 风格对话框写的：
+需要批准的 Bash 会动到 owner 正在用的窗格，也可能直接撞限流。
 
-- `Do you want …`
-- `❯ 1. Yes` / `> 1. …` 这种带光标编号的选项
-- `1. Yes|No|Allow|Deny|Approve|Reject|Proceed|Cancel`
-- `[y/n]` / `(yes/no)`
-- `Enter to confirm`、`Esc to cancel`
+**答复（owner 从 `@tencent-ai/codebuddy-code` 的 dist 里扒到的真实措辞）**：
 
-如果 CodeBuddy 真正的权限对话框换了措辞（例如只写 `Allow Bash?` 而没有上述任何一行），在
-5 秒 hold（`holdMs`）之后会退回 herdr 的 `blocked`，但在这 5 秒窗口内会显示成 `working`。
-拿到一份真实确认提示的屏幕文本后，把它补进 `ASKING` 并加进
-`codebuddy-status.test.ts` 的 `askingScreen` 即可。
+- `Do you want to proceed?`
+- `Do you want to make this edit to <file>?`
+- `Do you want to create <file>?`
+- `Do you want to multi edit <file>?`
+- `Do you want to allow <product> to fetch this content?`
+- `Would you like to undo '<x>'?`
+- `Would you like to proceed?`
+
+配套的提示行是 `Enter to confirm` / `Esc to cancel` / `y/n`。
+
+核对结果：`ASKING` 原本已覆盖 `Do you want`、`Enter to confirm`、`Esc to cancel`、`y/n`，缺的只有
+`Would you like to`；已把 `/\bwould you like to\b/iu` 加进 `ASKING`，并在
+`codebuddy-status.test.ts` 加了 `Would you like to proceed?` 的用例（单独一行、以及画在运行标记旁边
+两种）。若以后再有新措辞，同样补进 `ASKING` 和该测试的 `askingScreen` 即可。
 
 ## 2. herdr 0.9.5 的误判触发行只是推测
 

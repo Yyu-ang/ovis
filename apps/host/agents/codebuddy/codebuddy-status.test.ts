@@ -72,6 +72,10 @@ describe("what a CodeBuddy screen says of its turn", () => {
     expect(codebuddyScreenRunning("Do you want to run this command?")).toBe(false);
     expect(codebuddyScreenRunning("Overwrite settings.json? (y/n)")).toBe(false);
     expect(codebuddyScreenRunning("Pick a model:\n  1. Yes\n  2. No")).toBe(false);
+    // the wording CodeBuddy's own dist asks with (Would you like to undo '<x>'?, Would you like to proceed?)
+    const wouldYouLike = ["● Bash(rm -rf build 2>&1)", "Would you like to proceed?", "Enter to confirm · Esc to cancel"].join("\n");
+    expect(codebuddyAsking(wouldYouLike)).toBe(true);
+    expect(codebuddyScreenRunning(`${bootingScreen}\nWould you like to proceed?`)).toBe(false);
     // a numbered list in a tool's own output is no question
     expect(codebuddyAsking("  └ 1. html-change-cards.test.ts\n    2. html-find.test.ts")).toBe(false);
   });

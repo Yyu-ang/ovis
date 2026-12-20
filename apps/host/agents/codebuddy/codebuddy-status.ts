@@ -3,8 +3,8 @@
  * inside one turn (herdr 0.9.5 reads a row that asks nothing — a `└ Tip:` or `└ Auto review:` one — as a question),
  * while the TUI paints the turn it runs: a spinner line (`✹ Waving… (1002s · running Bash)`), `esc to interrupt`,
  * and a spinner in the terminal title. Ovis corrects only what its screen proves: herdr's `blocked` reads `working`
- * while the visible screen paints a running mark and no question (`Do you want`, an option list, a y/n prompt). A
- * real question on screen keeps herdr's `blocked`, and every other status is herdr's alone.
+ * while the visible screen paints a running mark and no question (`Do you want` / `Would you like to`, an option
+ * list, a y/n prompt). A real question on screen keeps herdr's `blocked`, and every other status is herdr's alone.
  */
 import type { AgentStatus, HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 
@@ -18,9 +18,10 @@ const SPINNER_LINE = new RegExp(`^\\s*[${SPINNER_GLYPHS}]\\s+\\S.*…\\s*\\(`, "
  */
 const TITLE_SPINNER = /^\s*[\u2800-\u28ff]/u;
 const INTERRUPT = /\besc to interrupt\b/iu;
-/** What a question CodeBuddy waits on reads: a y/n prompt, an option list, or the words it asks with. */
+/** What a question CodeBuddy waits on reads: a y/n prompt, an option list, or the words it asks with (its dist's own: `Do you want to proceed?`, `Do you want to make this edit to <file>?`, `Would you like to undo '<x>'?`, `Would you like to proceed?`). */
 const ASKING: readonly RegExp[] = [
   /\bdo you want\b/iu,
+  /\bwould you like to\b/iu,
   /^\s*[❯›>]\s*\d+\.\s+\S/mu,
   /^\s*\d+\.\s+(?:yes|no|allow|deny|approve|reject|proceed|cancel)\b/imu,
   /[\[(]\s*(?:y(?:es)?)\s*\/\s*(?:n(?:o)?)\s*[\])]/iu,
