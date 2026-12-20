@@ -137,6 +137,10 @@ export function submitNote(code: string, message: string, agent?: string | null)
   if (code === "agent_blocked") return t("Not sent: the agent is waiting for an answer in the terminal. Answer it first.");
   if (code === "read_only") return t("Not sent: this view only watches the pane.");
   if (code === "held_input") return t("Not sent: send or discard the held input first.");
+  // a pane scrolled off its bottom is not a pane holding a draft: the two refusals ask for different things
+  if (code === "input_draft" && agent === "hermes" && /scrolled away from its bottom/.test(message)) {
+    return t("Not sent: the pane is scrolled away from its bottom. Bring it back to the bottom (End), then send this message.");
+  }
   if (code === "input_draft" && agent === "hermes") return t("Not sent: Hermes' input in the terminal is not empty. Send or clear it there, then send this message.");
   if (code === "input_draft" && message === CLAUDE_FOLDED_DRAFT_MESSAGE) return t("Not sent: Claude Code's input box in the terminal holds a paste or image it folded, whose lines are not shown here, so it cannot be sent over. Send or clear it there, then send this message.");
   // any other agent's box, refused only over text typed there (apps/host/core/composer.ts freeAgentInput); its message

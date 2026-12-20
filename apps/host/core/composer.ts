@@ -49,6 +49,8 @@ const claudeRefusalMessage = (live: string): string => {
   return content !== null && foldedPlaceholder(content, true) ? CLAUDE_FOLDED_DRAFT_MESSAGE : CLAUDE_INPUT_DRAFT_MESSAGE;
 };
 
+/** The pane is scrolled away from its bottom: what its composer holds cannot be read, and typing would land out of sight. */
+const HERMES_SCROLLED_MESSAGE = "the pane's output is scrolled away from its bottom; bring it back to the bottom, then send this message";
 const HERMES_INPUT_DRAFT_MESSAGE = "Hermes' input in the terminal is not empty (a draft, or an input that could not be read); send or clear it there, then send this message";
 
 
@@ -226,19 +228,32 @@ export function submitFraming(text: string, payload: string, typed: boolean): { 
 export const pendingFault = (error: unknown, view: HerdrFailureView | undefined) => error instanceof PendingInputError
   ? { code: error.code, message: error.message } : faultOf(error, "submit_failed", view);
 
+/**
+ * The pane's own composer, read before anything is typed into it: four screen reads that must agree on
+ * the composer's frame, the rows just above it and the hint under it.
+ *
+ * A paint caught between two of those reads looks like a box holding text, and a pane whose turn is
+ * streaming repaints many times a second — that made the refusal come and go at random. So a read that
+ * disagrees is read again, and only a state that survives three attempts is believed. The two states
+ * are told apart for the person: a box scrolled away from its bottom (where the composer cannot be
+ * read at all) is not the same as a box holding a draft.
+ */
 export async function freeHermesInput(paneId: string, identity?: PendingIdentity): Promise<string> {
-  const before = (await paneRead({ paneId, source: "detection", format: "text" })).text;
-  const scrollBefore = await paneScrollInfo(paneId);
-  const colors = (await paneRead({ paneId, source: "visible", format: "ansi" })).text;
-  const confirmed = (await paneRead({ paneId, source: "visible", format: "ansi" })).text;
-  const scrollAfter = await paneScrollInfo(paneId);
-  const live = (await paneRead({ paneId, source: "detection", format: "text" })).text;
-  const atBottom = scrollBefore === null && scrollAfter === null
-    || scrollBefore?.offset_from_bottom === 0 && scrollAfter?.offset_from_bottom === 0;
-  if (!atBottom || hermesInputDraft(before, colors, confirmed, live)) {
-    throw new InputDraftError(null, identity, null, HERMES_INPUT_DRAFT_MESSAGE);
+  let refusal = HERMES_INPUT_DRAFT_MESSAGE;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await Bun.sleep(60);
+    const before = (await paneRead({ paneId, source: "detection", format: "text" })).text;
+    const scrollBefore = await paneScrollInfo(paneId);
+    const colors = (await paneRead({ paneId, source: "visible", format: "ansi" })).text;
+    const confirmed = (await paneRead({ paneId, source: "visible", format: "ansi" })).text;
+    const scrollAfter = await paneScrollInfo(paneId);
+    const live = (await paneRead({ paneId, source: "detection", format: "text" })).text;
+    const atBottom = scrollBefore === null && scrollAfter === null
+      || scrollBefore?.offset_from_bottom === 0 && scrollAfter?.offset_from_bottom === 0;
+    if (atBottom && !hermesInputDraft(before, colors, confirmed, live)) return live;
+    refusal = atBottom ? HERMES_INPUT_DRAFT_MESSAGE : HERMES_SCROLLED_MESSAGE;
   }
-  return live;
+  throw new InputDraftError(null, identity, null, refusal);
 }
 
 /**
