@@ -51,6 +51,7 @@ import { AgentNews, MachineManager } from "../services/machines/machines.ts";
 import { omoPanes } from "../agents/omo/omo.ts";
 import { createOmoStatus, OMO_ALIASES, type OmoRest, type OmoStatus } from "../agents/omo/omo-status.ts";
 import { createHermesStatus, type HermesStatus } from "../agents/hermes/hermes-status.ts";
+import { createCodebuddyStatus, type CodebuddyStatus } from "../agents/codebuddy/codebuddy-status.ts";
 import { ownStatuses } from "../panes/own-status.ts";
 import type { OrderSequence } from "../platform/order-sequence.ts";
 import type { PendingInputs } from "../panes/pending-input.ts";
@@ -222,7 +223,15 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     onChange: (paneId, status) => { if (current()) broadcastAll(paneStatus(paneId, status)); },
     onContext: (paneId, context) => { if (current()) { contextChanged(paneId, context); options.onScreenContext?.(paneId, context); } },
   }), next => { hermes = next; if (!remoteHc) next.start(); }, old => old.stop());
-  let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }, { agent: "hermes", status: hermes, wraps: false }]), next => { ownStatus = next; });
+  // herdr's CodeBuddy detection flaps between working and blocked on rows that ask nothing: the pane's screen is
+  // read here, and the run it proves stands over herdr's blocked (codebuddy-status.ts). It wraps no other agent's
+  // program and keeps no turn, so a card is still read over its pane.
+  let codebuddy: CodebuddyStatus = lifetime.store((current) => createCodebuddyStatus({
+    panes: () => [...lastPanes.values()],
+    read: (paneId) => paneRead({ paneId, source: "visible", format: "text", timeoutMs: 2000 }).then((read) => read.text),
+    onChange: (paneId, status) => { if (current()) reportStatus(paneId, status, "codebuddy"); },
+  }), next => { codebuddy = next; if (!remoteHc) next.start(); }, old => old.stop());
+  let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }, { agent: "hermes", status: hermes, wraps: false }, { agent: "codebuddy", status: codebuddy, wraps: false }]), next => { ownStatus = next; });
   let waits: BackgroundWait = lifetime.store(() => new BackgroundWait(options.statusNow ?? Date.now, options.backgroundWait), next => { waits = next; });
   /**
    * GJC's waits on the jobs its turns left running (gjcChanged), kept apart from `waits`, which the other agents'
@@ -671,8 +680,9 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     passive(raw) {
       // A wait herdr reports now is never hidden behind an older recorded status (a tracker's or a completion's): a passive
       // read commits nothing, so it cannot tell a newer event from a stale one, and the fresh blocked wins. It is taken
-      // from the raw rows, before any overlay replaces it.
-      const freshBlocked = new Set([...raw.panes, ...raw.agents].filter((row) => row.agent_status === "blocked").map((row) => row.pane_id));
+      // from the raw rows, before any overlay replaces it, save where a CodeBuddy pane's screen proved it running
+      // (codebuddy-status.ts): that correction is the one no reading of herdr's may undo.
+      const freshBlocked = new Set([...raw.panes, ...raw.agents].filter((row) => row.agent_status === "blocked" && !codebuddy.provesRunning(row.pane_id)).map((row) => row.pane_id));
       const named = failedRests(ownStatus.apply(raw));
       const projectedStatus = (pane: { pane_id: string; agent?: string | null; agent_status: AgentStatus }): AgentStatus =>
         freshBlocked.has(pane.pane_id) ? "blocked" : completions.current(pane.pane_id) ?? resting(pane.pane_id, pane.agent, pane.agent_status);
@@ -915,7 +925,9 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
       lettaRests.delete(paneId);
     }
     const titled = agent === "letta" && read === "unknown" && capabilities().agents === "reported" && !letta.tracks(paneId) ? lettaTitled.get(paneId) : undefined;
-    const raw = resting(paneId, agent, launchedAgents.settle(paneId, titled ?? read));
+    const settled = resting(paneId, agent, launchedAgents.settle(paneId, titled ?? read));
+    // herdr reads a CodeBuddy pane blocked on rows that ask nothing: the screen proves whether it still runs
+    const raw = codebuddy.correct(paneId, agent, settled);
     void gjc.poll();
     if (letta.runs(paneId) && (agent !== "letta" || (replay === undefined && read !== "unknown"))) letta.ended(paneId);
     void letta.poll();
@@ -1375,6 +1387,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     get taskAgents() { return taskAgents; },
     get plans() { return plans; },
     get hermes() { return hermes; },
+    get codebuddy() { return codebuddy; },
     get cards() { return cards; },
     cardTick, clientSnapshot, passiveSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, waitTimer, hookTurn, contextChanged, codexLooks: () => codex.looks(),
     agyLooks: async () => { await Promise.all([...agyReads]); } };
