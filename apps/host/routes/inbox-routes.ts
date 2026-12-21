@@ -1,0 +1,103 @@
+import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
+import { inboxNotifyPrefsFrom, isReportType, reportInputFrom, type InboxFilter, type InboxReport } from "../../../packages/protocol/inbox.ts";
+import type { InboxStore } from "../services/inbox/inbox.ts";
+
+/** The AI report center: local post, filters, read/handled/archive/delete, preferences, notifications and incremental sync. */
+export async function handleInboxRequest(request: Request, url: URL, pathname: string, store: InboxStore, readOnly: boolean): Promise<Response> {
+  setRequestRoute(pathname);
+  const mutation = request.method !== "GET" && request.method !== "HEAD";
+  if (mutation && readOnly) return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
+
+  if (pathname === "/api/inbox/reports" && request.method === "GET") {
+    const q = url.searchParams;
+    const view = q.get("view");
+    if (view !== null && view !== "all" && view !== "unread" && view !== "pending") return badRequest("invalid_filter", "view must be all, unread or pending");
+    const type = q.get("type");
+    if (type !== null && !isReportType(type)) return badRequest("invalid_filter", "unknown report type");
+    const filter: InboxFilter = {
+      ...(view === null ? {} : { view }),
+      ...(q.get("machine") ? { machine: q.get("machine")! } : {}),
+      ...(q.get("workspace") ? { workspace: q.get("workspace")! } : {}),
+      ...(q.get("ai") ? { ai: q.get("ai")! } : {}),
+      ...(type === null ? {} : { type }),
+      ...(q.get("archived") === "1" ? { include_archived: true } : {}),
+    };
+    const answer = store.list(filter);
+    return jsonResponse({ ...answer, reports: answer.reports.map(present) });
+  }
+
+  if (pathname === "/api/inbox/summary" && request.method === "GET") return jsonResponse(store.summary());
+
+  if (pathname === "/api/inbox/sync" && request.method === "GET") {
+    const after = Number(url.searchParams.get("after") ?? "0");
+    if (!Number.isSafeInteger(after) || after < 0) return badRequest("invalid_cursor", "after must be a non-negative integer");
+    const answer = store.syncSince(after);
+    return jsonResponse({ reports: answer.reports.map(present), cursor: answer.cursor, host_id: answer.host_id });
+  }
+
+  if (pathname === "/api/inbox/notifications" && request.method === "GET") {
+    const after = Number(url.searchParams.get("after") ?? "0");
+    if (!Number.isSafeInteger(after) || after < 0) return badRequest("invalid_cursor", "after must be a non-negative integer");
+    const answer = store.notificationsSince(after);
+    return jsonResponse({ reports: answer.reports.map(present), cursor: answer.cursor });
+  }
+
+  if (pathname === "/api/inbox/preferences") {
+    if (request.method === "GET") return jsonResponse(store.preferences());
+    if (request.method !== "POST") return jsonResponse({ error: { code: "method_not_allowed", message: "Use GET or POST /api/inbox/preferences" } }, 405);
+    const body = await request.json().catch(() => null);
+    const prefs = inboxNotifyPrefsFrom(body);
+    if (prefs === null) return badRequest("invalid_preferences", "Expected { enabled?, types?, machines?, workspaces?, ais? } with boolean values");
+    return jsonResponse(store.setPreferences(prefs));
+  }
+
+  if (pathname === "/api/inbox/reports" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    const input = reportInputFrom(body);
+    if (input === null) return jsonResponse({ error: { code: "invalid_report", message: "Expected a report with machine, workspace, ai, type, body and optional action/jump fields" } }, 400);
+    const result = store.post(input);
+    if (!result.ok) return jsonResponse({ error: result.error }, result.status);
+    return jsonResponse({ outcome: result.outcome, report: present(result.report) }, result.outcome === "delivered" ? 201 : 200);
+  }
+
+  if (pathname === "/api/inbox/mark" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    if (!isJsonObject(body) || typeof body.id !== "string") return badRequest("invalid_body", "Expected { id, read?, handled?, archived? }");
+    for (const key of ["read", "handled", "archived"] as const) {
+      if (body[key] !== undefined && typeof body[key] !== "boolean") return badRequest("invalid_body", `${key} must be a boolean`);
+    }
+    const report = store.mark(body.id, {
+      ...(typeof body.read === "boolean" ? { read: body.read } : {}),
+      ...(typeof body.handled === "boolean" ? { handled: body.handled } : {}),
+      ...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
+    });
+    if (report === null) return jsonResponse({ error: { code: "not_found", message: "report not found" } }, 404);
+    return jsonResponse({ report: present(report) });
+  }
+
+  if (pathname === "/api/inbox/mark-all-read" && request.method === "POST") {
+    return jsonResponse({ changed: store.markAllRead() });
+  }
+
+  if (pathname === "/api/inbox/delete" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    if (!isJsonObject(body) || typeof body.id !== "string") return badRequest("invalid_body", "Expected { id }");
+    if (!store.remove(body.id)) return jsonResponse({ error: { code: "not_found", message: "report not found" } }, 404);
+    return jsonResponse({ deleted: true });
+  }
+
+  return jsonResponse({ error: { code: "not_found", message: "unknown inbox endpoint" } }, 404);
+}
+
+/** State flags are derived on the wire so every client agrees what "needs handling" means: read and handled stay independent. */
+function present(report: InboxReport): InboxReport & { state: { read: boolean; handled: boolean; archived: boolean; needs_action: boolean } } {
+  return {
+    ...report,
+    state: {
+      read: report.read_at !== null,
+      handled: report.handled_at !== null,
+      archived: report.archived_at !== null,
+      needs_action: report.action && report.handled_at === null,
+    },
+  };
+}

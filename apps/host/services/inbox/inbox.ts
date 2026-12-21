@@ -1,0 +1,319 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  defaultInboxNotifyPrefs, inboxNotifyAllowed, inboxNotifyPrefsFrom, isInboxReport, REPORT_DEFAULT_POLL_MS, REPORT_JUMP_LABEL, REPORT_MAX_CHARS,
+  reportInputFrom, reportVisibleLength, type InboxFilter, type InboxNotifyPrefs, type InboxReport, type InboxReportInput,
+} from "../../../../packages/protocol/inbox.ts";
+
+export type PostOutcome =
+  | { readonly ok: true; readonly outcome: "delivered" | "duplicate"; readonly report: InboxReport }
+  | { readonly ok: false; readonly status: 422; readonly error: { readonly code: "report_too_long"; readonly message: string; readonly length: number; readonly max: number } }
+  | { readonly ok: false; readonly status: 400; readonly error: { readonly code: "invalid_report"; readonly message: string } };
+
+export interface InboxPeer { readonly id: string; readonly name: string; readonly url: string; readonly token: string }
+
+interface InboxCursor { readonly host_id: string; readonly seq: number }
+
+interface InboxDocument {
+  version: 1;
+  host_id: string;
+  seq: number;
+  reports: InboxReport[];
+  cursors: Record<string, InboxCursor>;
+}
+
+const MAX_REPORTS = 2000;
+const DEDUPE_WINDOW_MS = 60 * 60_000;
+const QUEUE_FILE = "inbox-queue.json";
+const PREFS_FILE = "inbox-prefs.json";
+
+/**
+ * Durable inbox shared by local CLI reports, reports synced from other PCs, and notification preferences.
+ * Mutations are synchronous and atomic (temp file + rename), so one process cannot interleave a write.
+ * A report's id is its global identity; imported reports keep their id and get a local monotonic seq so every
+ * client can poll incrementally.
+ */
+export class InboxStore {
+  private readonly path: string;
+  private readonly queuePath: string;
+  private readonly prefsPath: string;
+  private doc: InboxDocument;
+  private prefs: InboxNotifyPrefs = defaultInboxNotifyPrefs();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private syncing = false;
+  private readonly hostId: string;
+  private readonly peers: () => readonly InboxPeer[];
+  private readonly pollMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(stateDir: string, options: { peers?: () => readonly InboxPeer[]; pollMs?: number; fetch?: typeof fetch } = {}) {
+    this.path = join(stateDir, "inbox.json");
+    this.queuePath = join(stateDir, QUEUE_FILE);
+    this.prefsPath = join(stateDir, PREFS_FILE);
+    this.peers = options.peers ?? (() => []);
+    this.fetchImpl = options.fetch ?? fetch;
+    const envPoll = Number(process.env["OVIS_INBOX_POLL_MS"] ?? "");
+    this.pollMs = Math.min(60_000, Math.max(1_000, options.pollMs ?? (Number.isFinite(envPoll) && envPoll > 0 ? envPoll : REPORT_DEFAULT_POLL_MS)));
+    this.doc = this.read();
+    this.hostId = this.doc.host_id;
+    this.prefs = this.readPrefs();
+  }
+
+  private read(): InboxDocument {
+    try {
+      const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<InboxDocument>;
+      if (parsed.version === 1 && typeof parsed.host_id === "string" && Array.isArray(parsed.reports)) {
+        const reports = parsed.reports.filter(isInboxReport);
+        const cursors: Record<string, InboxCursor> = {};
+        if (typeof parsed.cursors === "object" && parsed.cursors !== null) {
+          for (const [key, value] of Object.entries(parsed.cursors as Record<string, unknown>)) {
+            if (typeof value === "object" && value !== null && typeof (value as InboxCursor).host_id === "string" && typeof (value as InboxCursor).seq === "number") {
+              cursors[key] = { host_id: (value as InboxCursor).host_id, seq: (value as InboxCursor).seq };
+            }
+          }
+        }
+        return {
+          version: 1, host_id: parsed.host_id,
+          seq: typeof parsed.seq === "number" && parsed.seq >= 0 ? parsed.seq : reports.reduce((max, item) => Math.max(max, item.seq), 0),
+          reports, cursors,
+        };
+      }
+    } catch { /* missing or unreadable: start empty rather than fail the host; saves are atomic so a partial file cannot be from this store */ }
+    return { version: 1, host_id: randomUUID(), seq: 0, reports: [], cursors: {} };
+  }
+
+  private readPrefs(): InboxNotifyPrefs {
+    try {
+      const parsed = inboxNotifyPrefsFrom(JSON.parse(readFileSync(this.prefsPath, "utf8")));
+      if (parsed !== null) return parsed;
+    } catch { /* defaults */ }
+    return defaultInboxNotifyPrefs();
+  }
+
+  private save(): void {
+    mkdirSync(dirname(this.path), { recursive: true });
+    const temp = `${this.path}.${process.pid}.tmp`;
+    writeFileSync(temp, JSON.stringify(this.doc), { mode: 0o600 });
+    renameSync(temp, this.path);
+  }
+
+  private savePrefs(): void {
+    mkdirSync(dirname(this.prefsPath), { recursive: true });
+    const temp = `${this.prefsPath}.${process.pid}.tmp`;
+    writeFileSync(temp, JSON.stringify(this.prefs), { mode: 0o600 });
+    renameSync(temp, this.prefsPath);
+  }
+
+  post(input: InboxReportInput, now = new Date()): PostOutcome {
+    const jumpLabel = input.jump_label ?? REPORT_JUMP_LABEL;
+    const length = reportVisibleLength({ ...input, jump_label: jumpLabel });
+    if (length > REPORT_MAX_CHARS) {
+      return {
+        ok: false, status: 422,
+        error: { code: "report_too_long", length, max: REPORT_MAX_CHARS, message: `报告可见文字 ${length} 字，超过 ${REPORT_MAX_CHARS} 字上限。请压缩机器、工作区、AI、正文和跳转文字后重发；不会截断保存。` },
+      };
+    }
+    if (input.id !== undefined) {
+      const existing = this.doc.reports.find((item) => item.id === input.id);
+      if (existing) return { ok: true, outcome: "duplicate", report: existing };
+    }
+    if (input.dedupe_key !== undefined) {
+      const since = now.getTime() - DEDUPE_WINDOW_MS;
+      const existing = this.doc.reports.find((item) => item.dedupe_key === input.dedupe_key && item.archived_at === null && Date.parse(item.created_at) >= since);
+      if (existing) return { ok: true, outcome: "duplicate", report: existing };
+    }
+    const report: InboxReport = {
+      ...input,
+      id: input.id ?? randomUUID(),
+      jump_label: jumpLabel,
+      origin_host: this.hostId,
+      seq: ++this.doc.seq,
+      created_at: now.toISOString(),
+      read_at: null, handled_at: null, archived_at: null,
+    };
+    this.doc.reports.push(report);
+    if (this.doc.reports.length > MAX_REPORTS) {
+      const drop = this.doc.reports.length - MAX_REPORTS;
+      const archived = this.doc.reports.map((item, index) => ({ item, index })).filter(({ item }) => item.archived_at !== null).slice(0, drop);
+      const kill = new Set(archived.map(({ item }) => item.id));
+      this.doc.reports = this.doc.reports.filter((item) => !kill.has(item.id));
+    }
+    this.save();
+    return { ok: true, outcome: "delivered", report };
+  }
+
+  private static needsAction(item: InboxReport): boolean { return item.action && item.handled_at === null; }
+
+  list(filter: InboxFilter = {}): { reports: InboxReport[]; unread: number; pending: number } {
+    const visible = this.doc.reports.filter((item) => filter.include_archived === true || item.archived_at === null);
+    const matched = visible.filter((item) => {
+      const read = item.read_at !== null;
+      if (filter.view === "unread" && read) return false;
+      if (filter.view === "pending" && !InboxStore.needsAction(item)) return false;
+      if (filter.machine !== undefined && item.machine !== filter.machine && item.machine_id !== filter.machine) return false;
+      if (filter.workspace !== undefined && item.workspace !== filter.workspace && item.workspace_id !== filter.workspace) return false;
+      if (filter.ai !== undefined && item.ai !== filter.ai) return false;
+      if (filter.type !== undefined && item.type !== filter.type) return false;
+      return true;
+    }).sort((a, b) => b.seq - a.seq);
+    return {
+      reports: matched,
+      unread: visible.filter((item) => item.read_at === null).length,
+      pending: visible.filter((item) => InboxStore.needsAction(item)).length,
+    };
+  }
+
+  summary(): { unread: number; pending: number; needs_action: number; last_seq: number } {
+    const visible = this.doc.reports.filter((item) => item.archived_at === null);
+    const pending = visible.filter((item) => InboxStore.needsAction(item)).length;
+    return {
+      unread: visible.filter((item) => item.read_at === null).length,
+      pending,
+      needs_action: pending,
+      last_seq: this.doc.seq,
+    };
+  }
+
+  find(id: string): InboxReport | undefined { return this.doc.reports.find((item) => item.id === id); }
+
+  /** Read and handled are independent: setting one never changes the other. */
+  mark(id: string, patch: { read?: boolean; handled?: boolean; archived?: boolean }, now = new Date()): InboxReport | null {
+    const report = this.find(id);
+    if (!report) return null;
+    const stamp = now.toISOString();
+    const updated: InboxReport = {
+      ...report,
+      read_at: patch.read === undefined ? report.read_at : patch.read ? report.read_at ?? stamp : null,
+      handled_at: patch.handled === undefined ? report.handled_at : patch.handled ? report.handled_at ?? stamp : null,
+      archived_at: patch.archived === undefined ? report.archived_at : patch.archived ? report.archived_at ?? stamp : null,
+    };
+    this.replace(updated);
+    return updated;
+  }
+
+  markAllRead(now = new Date()): number {
+    const stamp = now.toISOString();
+    let changed = 0;
+    this.doc.reports = this.doc.reports.map((item) => {
+      if (item.read_at !== null || item.archived_at !== null) return item;
+      changed++;
+      return { ...item, read_at: stamp };
+    });
+    if (changed > 0) this.save();
+    return changed;
+  }
+
+  remove(id: string): boolean {
+    const before = this.doc.reports.length;
+    this.doc.reports = this.doc.reports.filter((item) => item.id !== id);
+    if (this.doc.reports.length === before) return false;
+    this.save();
+    return true;
+  }
+
+  preferences(): InboxNotifyPrefs { return this.prefs; }
+
+  setPreferences(prefs: InboxNotifyPrefs): InboxNotifyPrefs {
+    this.prefs = prefs;
+    this.savePrefs();
+    return this.prefs;
+  }
+
+  /** Incremental export of this PC's own reports only; imported reports are not echoed back. */
+  syncSince(after: number): { reports: InboxReport[]; cursor: number; host_id: string } {
+    const reports = this.doc.reports.filter((item) => item.origin_host === this.hostId && item.seq > after).sort((a, b) => a.seq - b.seq);
+    return { reports, cursor: this.doc.seq, host_id: this.hostId };
+  }
+
+  importReports(reports: readonly InboxReport[]): { added: number; duplicate: number } {
+    const existing = new Set(this.doc.reports.map((item) => item.id));
+    let added = 0;
+    let duplicate = 0;
+    for (const report of reports) {
+      if (!isInboxReport(report) || existing.has(report.id)) { duplicate++; continue; }
+      existing.add(report.id);
+      const local: InboxReport = { ...report, seq: ++this.doc.seq };
+      this.doc.reports.push(local);
+      added++;
+    }
+    if (added > 0) this.save();
+    return { added, duplicate };
+  }
+
+  /** Reports newer than `after` in local seq order that should raise a desktop notification under the stored preferences. */
+  notificationsSince(after: number): { reports: InboxReport[]; cursor: number } {
+    const reports = this.doc.reports
+      .filter((item) => item.seq > after && item.archived_at === null && inboxNotifyAllowed(this.prefs, item))
+      .sort((a, b) => a.seq - b.seq);
+    return { reports, cursor: this.doc.seq };
+  }
+
+  /** Reports written by `ovis report` while the host was down: deliver them now, at most once each (their ids dedupe). */
+  drainQueue(): number {
+    if (!existsSync(this.queuePath)) return 0;
+    let raw: unknown;
+    try { raw = JSON.parse(readFileSync(this.queuePath, "utf8")); } catch { return 0; }
+    const items = Array.isArray(raw) ? raw : typeof raw === "object" && raw !== null && Array.isArray((raw as { items?: unknown }).items) ? (raw as { items: unknown[] }).items : [];
+    let delivered = 0;
+    for (const item of items) {
+      const input = reportInputFrom(item);
+      if (input === null) continue;
+      const outcome = this.post(input);
+      if (outcome.ok) delivered++;
+    }
+    try { rmSync(this.queuePath, { force: true }); } catch { /* next start tries again */ }
+    return delivered;
+  }
+
+  private replace(report: InboxReport): void {
+    this.doc.reports = this.doc.reports.map((item) => item.id === report.id ? report : item);
+    this.save();
+  }
+
+  startSync(): void {
+    this.drainQueue();
+    if (this.timer !== null) return;
+    this.timer = setInterval(() => { void this.syncPeers(); }, this.pollMs);
+    this.timer.unref?.();
+    void this.syncPeers();
+  }
+
+  stop(): void {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** Pull each connected peer's reports after its durable cursor; failure backs off until the next poll without losing the cursor. */
+  async syncPeers(): Promise<void> {
+    if (this.syncing) return;
+    this.syncing = true;
+    try {
+      for (const peer of this.peers()) {
+        try {
+          const known = Object.entries(this.doc.cursors).filter(([key]) => key.startsWith(`${peer.id}:`));
+          const current = known.length === 1 ? known[0]![1] : undefined;
+          const after = current?.seq ?? 0;
+          const response = await this.fetchImpl(`${peer.url}/api/inbox/sync?after=${after}`, {
+            headers: { authorization: `Bearer ${peer.token}` }, signal: AbortSignal.timeout(4_000),
+          });
+          if (!response.ok) continue;
+          const body = await response.json() as { reports?: unknown; cursor?: unknown; host_id?: unknown };
+          if (!Array.isArray(body.reports) || typeof body.cursor !== "number" || !Number.isSafeInteger(body.cursor) || typeof body.host_id !== "string") continue;
+          const key = `${peer.id}:${body.host_id}`;
+          const baseline = current?.host_id === body.host_id ? after : 0;
+          const added = this.importReports(body.reports as InboxReport[]);
+          const next = Math.max(baseline, body.cursor);
+          const changed = current?.host_id !== body.host_id || current?.seq !== next || known.length !== 1;
+          if (changed) {
+            for (const [oldKey] of known) delete this.doc.cursors[oldKey];
+            this.doc.cursors[key] = { host_id: body.host_id, seq: next };
+            this.save();
+          } else if (added.added > 0) {
+            this.save();
+          }
+        } catch { /* next poll retries from the last durable cursor */ }
+      }
+    } finally { this.syncing = false; }
+  }
+}

@@ -14,6 +14,7 @@ import { DEFAULT_PORT, type SessionSnapshot } from "../../../packages/protocol/p
 import { type DeviceMatch, type DeviceStore, newStreamKey, streamCookie, streamKeys } from "../services/access/devices.ts";
 import type { PreferenceStore } from "../services/preferences.ts";
 import type { SeenStore } from "../services/notify/seen.ts";
+import type { InboxStore } from "../services/inbox/inbox.ts";
 import type { TailnetIdentity, TailnetNode } from "../services/access/tailscale.ts";
 import { jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { errorResponse, wordHerdrFailures } from "../herdr/worded-errors.ts";
@@ -113,6 +114,8 @@ export interface RequestServices {
   readonly browserSnapshot: <S extends SessionSnapshot>(snapshot: S) => S;
   readonly core: ReturnType<typeof createCore>;
   readonly seen: SeenStore;
+  /** AI report center: durable local inbox and peer cursor state */
+  readonly inbox: InboxStore;
   readonly piReader: PiSessionReader;
   readonly orderSequence: OrderSequence;
   readonly clientConnectionLog: ClientConnectionLog;

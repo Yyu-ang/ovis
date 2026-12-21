@@ -1,0 +1,285 @@
+import { describe, expect, it } from "bun:test";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { InboxStore } from "./inbox.ts";
+import { handleInboxRequest } from "../../routes/inbox-routes.ts";
+import { REPORT_JUMP_LABEL, REPORT_MAX_CHARS, reportVisibleLength, type InboxReport, type InboxReportInput } from "../../../../packages/protocol/inbox.ts";
+
+const dir = (): string => mkdtempSync(join(tmpdir(), "ovis-inbox-"));
+
+const report = (overrides: Partial<InboxReportInput> = {}): InboxReportInput => ({
+  machine: "PC", workspace: "ws1", ai: "codex", type: "delivery", body: "done", action: false, ...overrides,
+});
+
+const visibleLength = (body: string): number => reportVisibleLength({ machine: "PC", workspace: "ws1", ai: "codex", body, jump_label: REPORT_JUMP_LABEL });
+
+describe("InboxStore delivery and limits", () => {
+  it("stores a report locally and counts unread and pending separately", () => {
+    const store = new InboxStore(dir());
+    const result = store.post(report());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.outcome).toBe("delivered");
+    expect(result.report.seq).toBe(1);
+    expect(result.report.read_at).toBeNull();
+    expect(result.report.handled_at).toBeNull();
+    expect(store.summary()).toEqual({ unread: 1, pending: 0, needs_action: 0, last_seq: 1 });
+  });
+
+  it("accepts exactly 100 visible characters and refuses 101 without truncating", () => {
+    const store = new InboxStore(dir());
+    const atLimit = "a".repeat(REPORT_MAX_CHARS - (visibleLength("" )));
+    expect(visibleLength(atLimit)).toBe(REPORT_MAX_CHARS);
+    expect(store.post(report({ body: atLimit })).ok).toBe(true);
+
+    const overLimit = "a".repeat(REPORT_MAX_CHARS - visibleLength("") + 1);
+    expect(visibleLength(overLimit)).toBe(REPORT_MAX_CHARS + 1);
+    const refused = store.post(report({ body: overLimit }));
+    expect(refused.ok).toBe(false);
+    if (refused.ok) return;
+    expect(refused.status).toBe(422);
+    expect(refused.error.code).toBe("report_too_long");
+    expect(refused.error.length).toBe(101);
+    expect(refused.error.max).toBe(100);
+    expect(store.list().reports).toHaveLength(1);
+  });
+
+  it("counts Chinese characters as single visible characters", () => {
+    const store = new InboxStore(dir());
+    const body = "字".repeat(REPORT_MAX_CHARS - visibleLength(""));
+    expect(store.post(report({ body })).ok).toBe(true);
+  });
+
+  it("dedupes by id and by dedupe_key inside the window", () => {
+    const store = new InboxStore(dir());
+    const first = store.post(report({ id: "report-0001" }));
+    expect(first.ok && first.outcome).toBe("delivered");
+    const again = store.post(report({ id: "report-0001", body: "different" }));
+    expect(again.ok && again.outcome).toBe("duplicate");
+    expect(store.list().reports).toHaveLength(1);
+
+    const keyed = store.post(report({ dedupe_key: "pane-1:delivery:done" }));
+    expect(keyed.ok && keyed.outcome).toBe("delivered");
+    const repeat = store.post(report({ dedupe_key: "pane-1:delivery:done" }));
+    expect(repeat.ok && repeat.outcome).toBe("duplicate");
+    expect(store.list().reports).toHaveLength(2);
+  });
+
+  it("keeps read and handled independent", () => {
+    const store = new InboxStore(dir());
+    const posted = store.post(report({ type: "decision", action: true }));
+    if (!posted.ok) throw new Error("expected delivery");
+    const id = posted.report.id;
+    const read = store.mark(id, { read: true });
+    expect(read?.read_at).not.toBeNull();
+    expect(read?.handled_at).toBeNull();
+    expect(store.list({ view: "pending" }).reports.map((item) => item.id)).toEqual([id]);
+    expect(store.list({ view: "unread" }).reports).toHaveLength(0);
+
+    const handled = store.mark(id, { handled: true });
+    expect(handled?.read_at).not.toBeNull();
+    expect(handled?.handled_at).not.toBeNull();
+    expect(store.list({ view: "pending" }).reports).toHaveLength(0);
+
+    const archived = store.mark(id, { archived: true });
+    expect(archived?.archived_at).not.toBeNull();
+    expect(store.list().reports).toHaveLength(0);
+    expect(store.list({ include_archived: true }).reports).toHaveLength(1);
+  });
+
+  it("filters by view, machine, workspace, ai and type", () => {
+    const store = new InboxStore(dir());
+    store.post(report({ machine: "A", machine_id: "m-a", workspace: "ws1", workspace_id: "w-1", ai: "codex", type: "delivery" }));
+    store.post(report({ machine: "B", machine_id: "m-b", workspace: "ws2", workspace_id: "w-2", ai: "claude", type: "decision", action: true }));
+    expect(store.list({ machine: "m-a" }).reports).toHaveLength(1);
+    expect(store.list({ workspace: "w-2" }).reports[0]?.machine).toBe("B");
+    expect(store.list({ ai: "claude" }).reports).toHaveLength(1);
+    expect(store.list({ type: "decision" }).reports).toHaveLength(1);
+    expect(store.list({ view: "pending" }).reports).toHaveLength(1);
+    expect(store.summary().pending).toBe(1);
+  });
+});
+
+describe("InboxStore persistence, concurrency and offline queue", () => {
+  it("reloads reports, cursor and preferences from disk", () => {
+    const stateDir = dir();
+    const first = new InboxStore(stateDir);
+    const posted = first.post(report({ id: "report-persist" }));
+    if (!posted.ok) throw new Error("expected delivery");
+    first.mark(posted.report.id, { read: true });
+    first.setPreferences({ enabled: true, types: { delivery: true }, machines: { PC: false }, workspaces: {}, ais: {} });
+
+    const again = new InboxStore(stateDir);
+    expect(again.list().reports.map((item) => item.id)).toEqual(["report-persist"]);
+    expect(again.list().reports[0]?.read_at).not.toBeNull();
+    expect(again.preferences().machines).toEqual({ PC: false });
+    expect(again.preferences().types.delivery).toBe(true);
+    const next = again.post(report({ id: "report-persist2" }));
+    expect(next.ok && next.report.seq).toBe(2);
+  });
+
+  it("delivers concurrent posts without losing or duplicating any", async () => {
+    const store = new InboxStore(dir());
+    const results = await Promise.all(Array.from({ length: 25 }, async (_, index) => {
+      const request = new Request("http://localhost/api/inbox/reports", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(report({ id: `concurrent-${index}`.padEnd(12, "0"), body: `item ${index}` })),
+      });
+      return handleInboxRequest(request, new URL("http://localhost/api/inbox/reports"), "/api/inbox/reports", store, false);
+    }));
+    expect(results.every((response) => response.status === 201)).toBe(true);
+    const list = store.list().reports;
+    expect(list).toHaveLength(25);
+    expect(new Set(list.map((item) => item.id)).size).toBe(25);
+    expect(new Set(list.map((item) => item.seq)).size).toBe(25);
+  });
+
+  it("drains reports queued while the host was down, once each", () => {
+    const stateDir = dir();
+    const queued = [report({ id: "queued-report-1", body: "while down" })];
+    writeFileSync(join(stateDir, "inbox-queue.json"), JSON.stringify({ version: 1, items: queued }));
+    const store = new InboxStore(stateDir);
+    store.startSync();
+    store.stop();
+    expect(store.list().reports.map((item) => item.id)).toEqual(["queued-report-1"]);
+    // a stale copy of the same queue cannot duplicate the report
+    writeFileSync(join(stateDir, "inbox-queue.json"), JSON.stringify(queued));
+    expect(new InboxStore(stateDir).drainQueue()).toBe(1);
+    expect(new InboxStore(stateDir).list().reports).toHaveLength(1);
+  });
+});
+
+describe("cross-PC incremental sync", () => {
+  it("pulls a peer's reports after its durable cursor and never echoes them back", async () => {
+    const officeDir = dir();
+    const remoteDir = dir();
+    const remote = new InboxStore(remoteDir);
+    const remotePosted = remote.post(report({ id: "remote-report-1", machine: "xyp", workspace: "ovis", ai: "claude", type: "progress", body: "first" }));
+    if (!remotePosted.ok) throw new Error("expected delivery");
+
+    const calls: string[] = [];
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      calls.push(`${url.pathname}${url.search}`);
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer peer-token");
+      return handleInboxRequest(new Request(url), url, url.pathname, remote, false);
+    }) as typeof fetch;
+
+    const office = new InboxStore(officeDir, {
+      peers: () => [{ id: "xyp", name: "xyp", url: "http://peer.test", token: "peer-token" }],
+      fetch: fakeFetch,
+    });
+    await office.syncPeers();
+    expect(calls).toEqual(["/api/inbox/sync?after=0"]);
+    expect(office.list().reports.map((item) => item.id)).toEqual(["remote-report-1"]);
+    expect(office.list().reports[0]?.origin_host).toBe(remotePosted.report.origin_host);
+
+    await office.syncPeers();
+    expect(calls).toEqual(["/api/inbox/sync?after=0", "/api/inbox/sync?after=1"]);
+    expect(office.list().reports).toHaveLength(1);
+
+    remote.post(report({ id: "remote-report-2", machine: "xyp", workspace: "ovis", ai: "claude", type: "finding", body: "second" }));
+    await office.syncPeers();
+    expect(calls.at(-1)).toBe("/api/inbox/sync?after=1");
+    expect(office.list().reports).toHaveLength(2);
+
+    // the office PC exports only its own reports, never the ones it imported
+    expect(office.syncSince(0).reports).toHaveLength(0);
+
+    // the cursor survives a restart
+    const restarted = new InboxStore(officeDir, { peers: () => [], fetch: fakeFetch });
+    expect(restarted.list().reports).toHaveLength(2);
+  });
+
+  it("keeps the cursor and retries on the next poll when the peer fails", async () => {
+    const officeDir = dir();
+    let response: () => Promise<Response> = () => Promise.reject(new Error("offline"));
+    const office = new InboxStore(officeDir, {
+      peers: () => [{ id: "xyp", name: "xyp", url: "http://peer.test", token: "t" }],
+      fetch: ((input: string | URL | Request, init?: RequestInit) => response()) as typeof fetch,
+    });
+    await office.syncPeers();
+    const remote = new InboxStore(dir());
+    const posted = remote.post(report({ id: "retry-report-1" }));
+    if (!posted.ok) throw new Error("expected delivery");
+    response = async () => Response.json(remote.syncSince(0));
+    await office.syncPeers();
+    expect(office.list().reports.map((item) => item.id)).toEqual(["retry-report-1"]);
+    const saved = JSON.parse(readFileSync(join(officeDir, "inbox.json"), "utf8")) as { cursors: Record<string, { seq: number }> };
+    expect(Object.values(saved.cursors)[0]?.seq).toBe(1);
+  });
+});
+
+describe("inbox HTTP routes and notification preferences", () => {
+  const call = (store: InboxStore, path: string, method = "GET", body?: unknown, readOnly = false): Promise<Response> => {
+    const url = new URL(`http://localhost${path}`);
+    const request = new Request(url, method === "GET" ? {} : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
+    return handleInboxRequest(request, url, url.pathname, store, readOnly);
+  };
+
+  it("refuses over-long reports with 422 and mutations from a watching device with 403", async () => {
+    const store = new InboxStore(dir());
+    const tooLong = "x".repeat(REPORT_MAX_CHARS);
+    const refused = await call(store, "/api/inbox/reports", "POST", report({ body: tooLong }));
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toMatchObject({ error: { code: "report_too_long", max: 100 } });
+
+    const watch = await call(store, "/api/inbox/reports", "POST", report(), true);
+    expect(watch.status).toBe(403);
+    expect((await call(store, "/api/inbox/reports", "GET", undefined, true)).status).toBe(200);
+  });
+
+  it("lists, marks, archives, marks all read and deletes through the routes", async () => {
+    const store = new InboxStore(dir());
+    const created = await call(store, "/api/inbox/reports", "POST", report({ type: "decision", action: true }));
+    expect(created.status).toBe(201);
+    const { report: stored } = await created.json() as { report: InboxReport & { state: { needs_action: boolean } } };
+    expect(stored.state.needs_action).toBe(true);
+
+    const marked = await call(store, "/api/inbox/mark", "POST", { id: stored.id, read: true });
+    const markedBody = await marked.json() as { report: { state: { read: boolean; handled: boolean; needs_action: boolean } } };
+    expect(markedBody.report.state).toMatchObject({ read: true, handled: false, needs_action: true });
+
+    expect((await call(store, "/api/inbox/reports?view=pending")).status).toBe(200);
+    await call(store, "/api/inbox/mark-all-read", "POST", {});
+    expect((await (await call(store, "/api/inbox/summary")).json() as { unread: number }).unread).toBe(0);
+    expect((await call(store, "/api/inbox/mark", "POST", { id: stored.id, archived: true })).status).toBe(200);
+    expect((await (await call(store, "/api/inbox/reports")).json() as { reports: unknown[] }).reports).toHaveLength(0);
+    expect((await (await call(store, "/api/inbox/reports?archived=1")).json() as { reports: unknown[] }).reports).toHaveLength(1);
+    expect((await call(store, "/api/inbox/delete", "POST", { id: stored.id })).status).toBe(200);
+    expect((await call(store, "/api/inbox/delete", "POST", { id: stored.id })).status).toBe(404);
+  });
+
+  it("notifies by default only for decision/blocked/error and follows type/machine/workspace/AI preferences", async () => {
+    const store = new InboxStore(dir());
+    await call(store, "/api/inbox/reports", "POST", report({ id: "notify-d-1", type: "delivery" }));
+    const decision = await call(store, "/api/inbox/reports", "POST", report({ id: "notify-1", type: "decision", action: true, machine: "A", workspace: "ws1", ai: "codex" }));
+    const decisionId = (await decision.json() as { report: InboxReport }).report.id;
+
+    const initial = await (await call(store, "/api/inbox/notifications?after=0")).json() as { reports: InboxReport[]; cursor: number };
+    expect(initial.reports.map((item) => item.id)).toEqual([decisionId]);
+    expect(initial.cursor).toBe(2);
+
+    const saved = await call(store, "/api/inbox/preferences", "POST", { enabled: true, types: { progress: true }, machines: { A: false }, workspaces: {}, ais: {} });
+    expect(saved.status).toBe(200);
+    const afterMute = await (await call(store, "/api/inbox/notifications?after=0")).json() as { reports: InboxReport[] };
+    expect(afterMute.reports).toHaveLength(0);
+
+    await call(store, "/api/inbox/preferences", "POST", { enabled: true, types: { progress: true }, machines: {}, workspaces: { ws1: false }, ais: {} });
+    await call(store, "/api/inbox/reports", "POST", report({ id: "notify-2", type: "progress", workspace: "ws2", body: "p2" }));
+    const progress = await (await call(store, "/api/inbox/notifications?after=0")).json() as { reports: InboxReport[] };
+    expect(progress.reports.map((item) => item.id)).toEqual(["notify-2"]);
+
+    expect((await call(store, "/api/inbox/preferences", "POST", { enabled: "yes" })).status).toBe(400);
+  });
+
+  it("rejects malformed filters and reports", async () => {
+    const store = new InboxStore(dir());
+    expect((await call(store, "/api/inbox/reports?view=weird")).status).toBe(400);
+    expect((await call(store, "/api/inbox/reports?type=spam")).status).toBe(400);
+    expect((await call(store, "/api/inbox/reports", "POST", { machine: "PC" })).status).toBe(400);
+    expect((await call(store, "/api/inbox/sync?after=-1")).status).toBe(400);
+  });
+});
