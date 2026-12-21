@@ -15,6 +15,7 @@ import { type DeviceMatch, type DeviceStore, newStreamKey, streamCookie, streamK
 import type { PreferenceStore } from "../services/preferences.ts";
 import type { SeenStore } from "../services/notify/seen.ts";
 import type { InboxStore } from "../services/inbox/inbox.ts";
+import type { TeamStore } from "../services/team/team.ts";
 import type { TailnetIdentity, TailnetNode } from "../services/access/tailscale.ts";
 import { jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { errorResponse, wordHerdrFailures } from "../herdr/worded-errors.ts";
@@ -116,6 +117,8 @@ export interface RequestServices {
   readonly seen: SeenStore;
   /** AI report center: durable local inbox and peer cursor state */
   readonly inbox: InboxStore;
+  /** team desk: requirement cards and confirmed dispatch */
+  readonly team: TeamStore;
   readonly piReader: PiSessionReader;
   readonly orderSequence: OrderSequence;
   readonly clientConnectionLog: ClientConnectionLog;

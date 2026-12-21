@@ -3,6 +3,7 @@ import { handleTelemetryRequest } from "../services/telemetry.ts";
 import { handlePreferencesRequest } from "../services/preferences.ts";
 import { handleSeenRequest } from "../services/notify/seen.ts";
 import { handleInboxRequest } from "./inbox-routes.ts";
+import { handleTeamRequest } from "./team-routes.ts";
 import { handleSystemRequest } from "../services/system-stats.ts";
 import { USER_FONTS_PATH } from "../../../packages/protocol/user-fonts.ts";
 import { handleUserFontsRequest } from "../services/user-fonts.ts";
@@ -22,6 +23,8 @@ export function serviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteA
   if (pathname === "/api/seen") { setRequestRoute(pathname); return handleSeenRequest(request, seen); }
   // AI report center: local reports and synced PC reports live in one durable local store
   if (pathname === "/api/inbox" || pathname.startsWith("/api/inbox/")) { setRequestRoute(pathname); return handleInboxRequest(request, url, pathname, ctx.services.inbox, route.readOnly); }
+  // team desk: requirement cards, coordinator plans and confirmed dispatch
+  if (pathname === "/api/team" || pathname.startsWith("/api/team/")) { setRequestRoute(pathname); return handleTeamRequest(request, url, pathname, ctx.services.team, route.readOnly); }
 
   if (pathname === "/api/system") { setRequestRoute(pathname); return handleSystemRequest(request, ctx.services.systemSampler); }
   if (pathname === USER_FONTS_PATH || pathname.startsWith(`${USER_FONTS_PATH}/`)) return handleUserFontsRequest(request, pathname, ctx.services.fontsDir, url.search);

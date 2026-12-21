@@ -14,7 +14,6 @@ export const INBOX_ZH: Record<string, string> = {
   "Mark unread": "标未读",
   "Mark handled": "已处理",
   "Mark not handled": "取消处理",
-  "Archive": "归档",
   "Unarchive": "取消归档",
   "Delivery": "交付",
   "Progress": "进展",
@@ -35,4 +34,5 @@ export const INBOX_ZH: Record<string, string> = {
   "Open in separate window": "在独立窗口打开",
   "Pin on top": "置顶",
   "Cannot locate the target machine or workspace on this PC.": "找不到目标机器或工作区，无法跳转。",
+  "The original AI session has ended; opened its workspace instead.": "原始 AI 会话已结束，已打开其工作区。",
 };

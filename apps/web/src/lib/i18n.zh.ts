@@ -23,6 +23,7 @@ import { RUNTIME_MOVE_ZH } from "./i18n/runtime-move.zh.ts";
 import { MOVE_SUGGESTION_ZH } from "./i18n/move-suggestion.zh.ts";
 import { APP_NAMES_ZH } from "./i18n/app-names.ts";
 import { INBOX_ZH } from "./i18n/inbox.zh.ts";
+import { TEAM_ZH } from "./i18n/team.zh.ts";
 
 /**
  * Simplified Chinese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than
@@ -38,6 +39,8 @@ import { INBOX_ZH } from "./i18n/inbox.zh.ts";
  * Placeholders in braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Archive": "归档",
+  "Team desk": "团队需求中心",
   "Device {number}": "设备 {number}",
   "Last used {date}": "上次使用 {date}",
   "Last use unknown": "无使用记录",
@@ -797,6 +800,7 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   "runtime-move": RUNTIME_MOVE_ZH,
   "move-suggestion": MOVE_SUGGESTION_ZH,
   inbox: INBOX_ZH,
+  team: TEAM_ZH,
 };
 
 export const ZH: Record<string, string> = Object.assign({}, ...Object.values(ZH_PARTS));

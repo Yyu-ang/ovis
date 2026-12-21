@@ -147,6 +147,7 @@ import { sessionMenuLines, sizeWords, useSessionStats, workedWords } from "./lib
 import { LazyFilesHost, LazySurface } from "./components/LazySurface.tsx";
 import { FapThreadView, FilesDialog, SettingsDialog, SetupGuide } from "./components/lazySurfaces.ts";
 import { InboxPanel, navigateToInboxReport, useInbox } from "./components/InboxPanel.tsx";
+import { TeamDeskPanel } from "./components/TeamDeskPanel.tsx";
 import { FileViewer } from "./components/lazyViewers.ts";
 import { readFapLink, stripFapParams, writeFapParams, type FapSurfaceLink } from "./lib/fapSurface.ts";
 
@@ -284,6 +285,7 @@ export function App() {
   const { selectedMachineId, setSelectedMachineId, selectedMachine, snapshot } = useSelectedMachine({ initialLink, machines });
   const { machinesRef } = useMachinesRef({ machines, store });
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [teamOpen, setTeamOpen] = useState(false);
   const inbox = useInbox({
     enabled: locked === false,
     machines,
@@ -830,7 +832,7 @@ export function App() {
         stripInHeader={stripInHeader} statusBarShown={statusBarShown} showWaiting={showWaiting} moreBase={moreBase}
         moreCrumbGoal={moreCrumbGoal} filesBeside={filesBeside} toggleFiles={toggleFiles}
         fapAvailable={fapActivated} fapOpen={fapOpen} onToggleFap={toggleFapSurface}
-        inboxUnread={inbox.summary?.unread ?? 0} inboxOpen={inboxOpen} onToggleInbox={() => setInboxOpen((open) => !open)} />
+        inboxUnread={inbox.summary?.unread ?? 0} inboxOpen={inboxOpen} onToggleInbox={() => setInboxOpen((open) => !open)} teamOpen={teamOpen} onToggleTeam={() => setTeamOpen((open) => !open)} />
 
       <PanePressContext.Provider value={pressPane}>
       <div className="app-body flex flex-auto min-h-0">
@@ -968,7 +970,10 @@ export function App() {
         machines={machines}
         summary={inbox.summary}
         onChanged={inbox.refresh}
+        onJump={(target) => { if (target.machineId !== null) selectTarget(target.machineId, target.paneId); }}
       />
+
+      <TeamDeskPanel open={teamOpen} onClose={() => setTeamOpen(false)} machines={machines} />
 
       <AppDialogs
         settings={settings} hiddenMachines={hiddenMachines} auth={auth} security={security} readBridgeHealth={readBridgeHealth} machineSessions={machineSessions}

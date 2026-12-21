@@ -59,14 +59,14 @@ describe("resolveReportContext source detection", () => {
     if (!result.ok) return;
     expect(result.context).toMatchObject({
       machine: "xyp", machine_id: "0123456789abcdef0123456789abcdef",
-      workspace: "ovis", workspace_id: "w1", ai: "Claude Code", session_id: "sess-123", pane_id: "w1:p1", time: now,
+      workspace: "ovis", workspace_id: "w1", ai: "Claude Code", ai_id: "claude", session_id: "sess-123", pane_id: "w1:p1", time: now,
       sources: { machine: "local", workspace: "env", ai: "pane", pane: "env", session: "pane" },
     });
   });
 
   it("falls back to the pane agent when display_agent is null", () => {
     const result = resolveReportContext({ env: { HERDR_PANE_ID: "w2:p2" }, machines: MACHINES, explicit: {}, host: "xyp", now });
-    expect(result.ok && result.context).toMatchObject({ workspace: "docs", workspace_id: "w2", ai: "codex", pane_id: "w2:p2" });
+    expect(result.ok && result.context).toMatchObject({ workspace: "docs", workspace_id: "w2", ai: "Codex", ai_id: "codex", pane_id: "w2:p2" });
   });
 
   it("refuses to guess the workspace without a pane or --workspace", () => {
@@ -86,7 +86,7 @@ describe("resolveReportContext source detection", () => {
   it("uses explicit flags and HERDR_AGENT, and rejects an unknown pane or workspace", () => {
     const env = { HERDR_AGENT: "hermes" };
     const byEnv = resolveReportContext({ env, machines: MACHINES, explicit: { workspace: "w2" }, host: "xyp", now });
-    expect(byEnv.ok && byEnv.context).toMatchObject({ workspace: "docs", workspace_id: "w2", ai: "hermes", sources: { workspace: "flag", ai: "env" } });
+    expect(byEnv.ok && byEnv.context).toMatchObject({ workspace: "docs", workspace_id: "w2", ai: "Hermes", ai_id: "hermes", sources: { workspace: "flag", ai: "env" } });
 
     const badPane = resolveReportContext({ env: { HERDR_PANE_ID: "w9:p9" }, machines: MACHINES, explicit: {}, host: "xyp", now });
     expect(badPane.ok === false && badPane.code).toBe("pane_unknown");
@@ -102,14 +102,14 @@ describe("resolveReportContext source detection", () => {
     const result = resolveReportContext({ env: {}, machines: null, explicit: { machine: "xyp", workspace: "ovis", ai: "claude", pane: "w1:p1" }, host: "xyp", now });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.context).toMatchObject({ machine: "xyp", workspace: "ovis", ai: "claude", pane_id: "w1:p1", sources: { machine: "flag", workspace: "flag", ai: "flag", pane: "flag" } });
+    expect(result.context).toMatchObject({ machine: "xyp", workspace: "ovis", ai: "Claude Code", ai_id: "claude", pane_id: "w1:p1", sources: { machine: "flag", workspace: "flag", ai: "flag", pane: "flag" } });
     expect(result.context.machine_id).toBeUndefined();
   });
 });
 
 describe("buildReportInput", () => {
   const context = {
-    machine: "xyp", workspace: "ovis", workspace_id: "w1", ai: "Claude Code", time: "2026-12-21T10:00:00.000Z",
+    machine: "xyp", workspace: "ovis", workspace_id: "w1", ai: "Claude Code", ai_id: "claude", time: "2026-12-21T10:00:00.000Z",
     sources: { machine: "local", workspace: "env", ai: "pane", pane: "env", session: "none" as const },
   };
 
@@ -151,7 +151,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     });
     expect(code).toBe(0);
     expect(stream.last()).toMatchObject({ outcome: "delivered", delivery: "local", center_sync: "pending" });
-    expect(posted[0]).toMatchObject({ machine: "xyp", workspace: "ovis", ai: "Claude Code", type: "delivery", body: "构建完成，可以验收", pane_id: "w1:p1" });
+    expect(posted[0]).toMatchObject({ machine: "xyp", workspace: "ovis", ai: "Claude Code", ai_id: "claude", type: "delivery", body: "构建完成，可以验收", pane_id: "w1:p1" });
   });
 
   it("reports duplicate and refused outcomes with the right exit code", async () => {
@@ -223,7 +223,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
   it("keeps the queue when the host is still offline and dedupes an enqueued id", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "ovis-report-"));
     const input = buildReportInput({
-      machine: "xyp", workspace: "ovis", workspace_id: "w1", ai: "claude", time: "2026-12-21T10:00:00.000Z",
+      machine: "xyp", workspace: "ovis", workspace_id: "w1", ai: "Claude Code", ai_id: "claude", time: "2026-12-21T10:00:00.000Z",
       sources: { machine: "local", workspace: "env", ai: "pane", pane: "none", session: "none" },
     }, { body: "same", type: "progress", action: false });
     enqueueReport(stateDir, input);
@@ -239,7 +239,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
       transport: async () => Response.json({}), stateDir: mkdtempSync(join(tmpdir(), "ovis-report-")), stdout: stream.stdout, stderr: stream.stderr,
     });
     expect(code).toBe(0);
-    expect(stream.last()).toMatchObject({ outcome: "context", context: { machine: "xyp", workspace: "ovis", ai: "Claude Code", pane_id: "w1:p1" } });
+    expect(stream.last()).toMatchObject({ outcome: "context", context: { machine: "xyp", workspace: "ovis", ai: "Claude Code", ai_id: "claude", pane_id: "w1:p1" } });
 
     const bad = io();
     const badCode = await runReportCommand(["--context"], {

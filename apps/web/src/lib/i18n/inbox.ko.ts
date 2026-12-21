@@ -14,7 +14,6 @@ export const INBOX_KO: Record<string, string> = {
   "Mark unread": "읽지 않음으로 표시",
   "Mark handled": "처리됨으로 표시",
   "Mark not handled": "처리 안 됨으로 표시",
-  "Archive": "보관",
   "Unarchive": "보관 해제",
   "Delivery": "납품",
   "Progress": "진행",
@@ -35,4 +34,5 @@ export const INBOX_KO: Record<string, string> = {
   "Open in separate window": "별도 창에서 열기",
   "Pin on top": "맨 위 고정",
   "Cannot locate the target machine or workspace on this PC.": "대상 PC 또는 작업 공간을 찾을 수 없습니다.",
+  "The original AI session has ended; opened its workspace instead.": "원래 AI 세션이 종료되어 작업 공간을 열었습니다.",
 };

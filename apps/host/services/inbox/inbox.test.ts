@@ -92,7 +92,7 @@ describe("InboxStore delivery and limits", () => {
     store.post(report({ machine: "B", machine_id: "m-b", workspace: "ws2", workspace_id: "w-2", ai: "claude", type: "decision", action: true }));
     expect(store.list({ machine: "m-a" }).reports).toHaveLength(1);
     expect(store.list({ workspace: "w-2" }).reports[0]?.machine).toBe("B");
-    expect(store.list({ ai: "claude" }).reports).toHaveLength(1);
+    expect(store.list({ ai: "Claude Code" }).reports).toHaveLength(1);
     expect(store.list({ type: "decision" }).reports).toHaveLength(1);
     expect(store.list({ view: "pending" }).reports).toHaveLength(1);
     expect(store.summary().pending).toBe(1);

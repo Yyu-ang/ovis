@@ -21,6 +21,8 @@ export interface InboxReportInput {
   readonly workspace: string;
   readonly workspace_id?: string;
   readonly ai: string;
+  /** Stable agent kind id from the discovered/catalog agent set (report-agent.ts); ai is its display name. */
+  readonly ai_id?: string;
   readonly session_id?: string;
   readonly pane_id?: string;
   readonly type: ReportType;
@@ -90,6 +92,7 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
   const workspaceId = optionalText("workspace_id", 128); if (workspaceId === null) return null;
   const sessionId = optionalText("session_id", 128); if (sessionId === null) return null;
   const paneId = optionalText("pane_id", 128); if (paneId === null) return null;
+  const aiId = optionalText("ai_id", 64); if (aiId === null) return null;
   const jumpLabel = optionalText("jump_label", 32); if (jumpLabel === null) return null;
   const dedupeKey = optionalText("dedupe_key", 128); if (dedupeKey === null) return null;
   if (row.action !== undefined && typeof row.action !== "boolean") return null;
@@ -98,7 +101,7 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
     ...(id === undefined ? {} : { id }),
     machine, ...(machineId === undefined ? {} : { machine_id: machineId }),
     workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
-    ai, ...(sessionId === undefined ? {} : { session_id: sessionId }), ...(paneId === undefined ? {} : { pane_id: paneId }),
+    ai, ...(aiId === undefined ? {} : { ai_id: aiId }), ...(sessionId === undefined ? {} : { session_id: sessionId }), ...(paneId === undefined ? {} : { pane_id: paneId }),
     type, body, action,
     ...(jumpLabel === undefined ? {} : { jump_label: jumpLabel }),
     ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }),

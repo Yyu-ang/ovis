@@ -1,6 +1,6 @@
 // first: every module below may call a built-in older browsers lack (lib/builtins.ts)
 import "./lib/builtins.ts";
-import { StrictMode } from "react";
+import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
 
@@ -12,6 +12,7 @@ import "./fonts/fonts.css";
 import "./styles.css";
 import { App } from "./App.tsx";
 import { InboxPage } from "./components/InboxPanel.tsx";
+import { TeamDeskPage } from "./components/TeamDeskPanel.tsx";
 import { AppCrash, CrashProbe } from "./components/AppCrash.tsx";
 import { LazySurface } from "./components/LazySurface.tsx";
 import { loadChatView } from "./components/chatViewLoader.ts";
@@ -57,6 +58,7 @@ function startupSettings() {
 const initialSettings = startupSettings();
 const query = new URLSearchParams(pageSearch());
 const inboxOnly = query.get("inbox") === "1";
+const teamOnly = query.get("team") === "1";
 const SLOW_ENTRY_MS = 50;
 const slowEntry = () => (performance.getEntriesByName(import.meta.url, "resource")[0]?.duration ?? 0) >= SLOW_ENTRY_MS;
 if (signInReturn === null && reader === null && !query.get("settings")) {
@@ -79,6 +81,21 @@ window.addEventListener("unhandledrejection", (event) => console.error("Ovis: un
 // A render error the parts below do not catch would unmount the whole tree and leave the page
 // blank, and an installed web app has no reload button: AppCrash offers one. It sits outside
 // SettingsProvider, which may be what threw.
+function RootSurface() {
+  // ?inbox=1 / ?team=1 standalone pages swap to the main app in place on jump: no reload.
+  const [standalone, setStandalone] = useState(inboxOnly || teamOnly);
+  useEffect(() => {
+    const openMain = (): void => setStandalone(false);
+    window.addEventListener("ovis:open-main", openMain);
+    return () => window.removeEventListener("ovis:open-main", openMain);
+  }, []);
+  if (signInReturn !== null) return <SignInReturn params={signInReturn} />;
+  if (reader !== null) return <LazySurface mode="page"><FileReader target={reader} /></LazySurface>;
+  if (standalone && inboxOnly) return <InboxPage />;
+  if (standalone && teamOnly) return <TeamDeskPage />;
+  return <App />;
+}
+
 function renderApp(): Root {
   const root = createRoot(mount);
   root.render(
@@ -86,7 +103,7 @@ function renderApp(): Root {
       <RenderBoundary resetKey={null} fallback={(_retry, error) => <AppCrash error={error} />}>
         <CrashProbe region="root" />
         <SettingsProvider>
-          {signInReturn !== null ? <SignInReturn params={signInReturn} /> : reader !== null ? <LazySurface mode="page"><FileReader target={reader} /></LazySurface> : inboxOnly ? <InboxPage /> : <App />}
+          <RootSurface />
         </SettingsProvider>
       </RenderBoundary>
     </StrictMode>,

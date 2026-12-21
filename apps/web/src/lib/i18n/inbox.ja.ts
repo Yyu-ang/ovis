@@ -14,7 +14,6 @@ export const INBOX_JA: Record<string, string> = {
   "Mark unread": "未読にする",
   "Mark handled": "対応済みにする",
   "Mark not handled": "未対応にする",
-  "Archive": "アーカイブ",
   "Unarchive": "アーカイブ解除",
   "Delivery": "納品",
   "Progress": "進捗",
@@ -35,4 +34,5 @@ export const INBOX_JA: Record<string, string> = {
   "Open in separate window": "別ウィンドウで開く",
   "Pin on top": "最前面に固定",
   "Cannot locate the target machine or workspace on this PC.": "対象のマシンまたはワークスペースが見つかりません。",
+  "The original AI session has ended; opened its workspace instead.": "元の AI セッションは終了しています。ワークスペースを開きました。",
 };

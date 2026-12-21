@@ -23,6 +23,7 @@ import { RUNTIME_MOVE_JA } from "./i18n/runtime-move.ja.ts";
 import { MOVE_SUGGESTION_JA } from "./i18n/move-suggestion.ja.ts";
 import { APP_NAMES_JA } from "./i18n/app-names.ts";
 import { INBOX_JA } from "./i18n/inbox.ja.ts";
+import { TEAM_JA } from "./i18n/team.ja.ts";
 
 /**
  * Japanese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -36,6 +37,8 @@ import { INBOX_JA } from "./i18n/inbox.ja.ts";
  * in English. Placeholders in braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Archive": "アーカイブ",
+  "Team desk": "チーム要件",
   "Device {number}": "デバイス {number}",
   "Last used {date}": "最終使用日 {date}",
   "Last use unknown": "使用履歴なし",
@@ -792,6 +795,7 @@ export const JA_PARTS: Record<string, Record<string, string>> = {
   "runtime-move": RUNTIME_MOVE_JA,
   "move-suggestion": MOVE_SUGGESTION_JA,
   inbox: INBOX_JA,
+  team: TEAM_JA,
 };
 
 export const JA: Record<string, string> = Object.assign({}, ...Object.values(JA_PARTS));

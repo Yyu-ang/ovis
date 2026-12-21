@@ -23,6 +23,7 @@ import { RUNTIME_MOVE_KO } from "./i18n/runtime-move.ko.ts";
 import { MOVE_SUGGESTION_KO } from "./i18n/move-suggestion.ko.ts";
 import { APP_NAMES_KO } from "./i18n/app-names.ts";
 import { INBOX_KO } from "./i18n/inbox.ko.ts";
+import { TEAM_KO } from "./i18n/team.ko.ts";
 
 /**
  * Korean for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -34,6 +35,8 @@ import { INBOX_KO } from "./i18n/inbox.ko.ts";
  * braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Archive": "보관",
+  "Team desk": "팀 요구사항",
   "Device {number}": "기기 {number}",
   "Last used {date}": "마지막 사용 {date}",
   "Last use unknown": "마지막 사용 기록 없음",
@@ -790,6 +793,7 @@ export const KO_PARTS: Record<string, Record<string, string>> = {
   "runtime-move": RUNTIME_MOVE_KO,
   "move-suggestion": MOVE_SUGGESTION_KO,
   inbox: INBOX_KO,
+  team: TEAM_KO,
 };
 
 export const KO: Record<string, string> = Object.assign({}, ...Object.values(KO_PARTS));

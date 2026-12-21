@@ -14,6 +14,7 @@ import { getJson, postJson } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { cn } from "./ui/cn.ts";
+import { AgentMark } from "./AgentMark.tsx";
 
 export interface InboxReportView extends InboxReport {
   readonly state: InboxReportState;
@@ -119,13 +120,59 @@ export function inboxJumpSearch(
   });
 }
 
-export type InboxJumpResult = "opened" | "missing" | "failed";
+export type InboxJumpResult = "opened" | "workspace" | "missing" | "failed";
 
-/** Marks the report read, then opens its stable deep link in the main window (or in the inbox window's own page). */
+export interface InboxJumpTarget {
+  readonly kind: "pane" | "workspace" | "missing";
+  readonly machineId: string | null;
+  readonly paneId: string | null;
+  readonly workspaceId: string | null;
+}
+
+/**
+ * Three-tier jump resolution against the live roster: the exact pane when its session
+ * still exists; its workspace when the AI session has closed; missing when the
+ * workspace is gone too (the panel then stays put and says so — never a wrong session).
+ */
+export function resolveInboxJumpTarget(
+  machines: readonly Machine[],
+  report: Pick<InboxReport, "machine" | "machine_id" | "workspace" | "workspace_id" | "pane_id">,
+): InboxJumpTarget {
+  const target = machines.find((machine) =>
+    (report.machine_id !== undefined && (machine.id === report.machine_id || pcServerId(machine) === report.machine_id))
+    || machine.name === report.machine);
+  if (target === undefined) return { kind: "missing", machineId: null, paneId: null, workspaceId: null };
+  const snapshot = target.snapshot;
+  if (snapshot === null || snapshot === undefined) {
+    return { kind: "workspace", machineId: target.id, paneId: null, workspaceId: report.workspace_id ?? null };
+  }
+  const workspace = snapshot.workspaces.find((item) =>
+    (report.workspace_id !== undefined && item.workspace_id === report.workspace_id)
+    || item.label.trim() === report.workspace);
+  const pane = report.pane_id === undefined ? undefined
+    : snapshot.panes.find((item) => item.pane_id === report.pane_id);
+  if (pane !== undefined && (workspace === undefined || pane.workspace_id === workspace.workspace_id)) {
+    return { kind: "pane", machineId: target.id, paneId: pane.pane_id, workspaceId: pane.workspace_id };
+  }
+  if (workspace !== undefined) {
+    return { kind: "workspace", machineId: target.id, paneId: null, workspaceId: workspace.workspace_id };
+  }
+  return { kind: "missing", machineId: target.id, paneId: null, workspaceId: null };
+}
+
+/**
+ * Marks the report read, then switches inside the SPA (machine/workspace/pane state) —
+ * never a page reload. From the standalone ?inbox=1 page the main app is swapped in
+ * without reloading (main.tsx listens for ovis:open-main); the desktop inbox window
+ * asks its bridge to focus the main window at the deep link.
+ */
 export async function navigateToInboxReport(
   machines: readonly Machine[] | undefined,
   report: InboxReportView,
-  hooks: { readonly onBeforeNavigate?: () => void } = {},
+  hooks: {
+    readonly onBeforeNavigate?: () => void;
+    readonly onJump?: (target: InboxJumpTarget) => void;
+  } = {},
 ): Promise<InboxJumpResult> {
   let roster = machines;
   if (roster === undefined) {
@@ -135,19 +182,28 @@ export async function navigateToInboxReport(
       return "failed";
     }
   }
-  const search = inboxJumpSearch(roster, report);
-  if (search === null) return "missing";
+  const target = resolveInboxJumpTarget(roster, report);
+  if (target.kind === "missing") return "missing";
   try {
     await postJson("/api/inbox/mark", { id: report.id, read: true });
   } catch { /* the jump still goes ahead: the report stays unread */ }
   hooks.onBeforeNavigate?.();
-  const bridge = inboxBridge();
-  if (bridge !== null && bridge.inboxWindow === true && typeof bridge.openMain === "function") {
-    bridge.openMain(search);
-    return "opened";
+  if (hooks.onJump !== undefined) {
+    hooks.onJump(target);
+    return target.kind === "workspace" ? "workspace" : "opened";
   }
-  window.location.assign(`${window.location.pathname}${search}${window.location.hash}`);
-  return "opened";
+  const bridge = inboxBridge();
+  const search = inboxJumpSearch(roster, report);
+  if (bridge !== null && bridge.inboxWindow === true && typeof bridge.openMain === "function" && search !== null) {
+    bridge.openMain(search);
+    return target.kind === "workspace" ? "workspace" : "opened";
+  }
+  if (search !== null && typeof window !== "undefined") {
+    window.history.pushState(window.history.state, "", `${window.location.pathname}${search}${window.location.hash}`);
+    window.dispatchEvent(new CustomEvent("ovis:open-main", { detail: { search } }));
+    return target.kind === "workspace" ? "workspace" : "opened";
+  }
+  return "missing";
 }
 
 export function useInbox(options: {
@@ -243,12 +299,13 @@ export function useInbox(options: {
   return { summary, refresh };
 }
 
-function InboxBoard({ standalone, machines, summary, onChanged, onClose }: {
+function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump }: {
   readonly standalone: boolean;
   readonly machines?: readonly Machine[] | undefined;
   readonly summary: InboxSummary | null | undefined;
   readonly onChanged?: (() => void) | undefined;
   readonly onClose?: (() => void) | undefined;
+  readonly onJump?: ((target: InboxJumpTarget) => void) | undefined;
 }) {
   const t = useT();
   const [view, setView] = useState<"all" | "unread" | "pending">("all");
@@ -356,9 +413,12 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose }: {
   const jump = async (report: InboxReportView): Promise<void> => {
     setNotice(null);
     const result = await navigateToInboxReport(machines, report, {
-      onBeforeNavigate: () => { onChanged?.(); if (machines !== undefined) onClose?.(); },
+      onBeforeNavigate: () => { onChanged?.(); },
+      ...(onJump === undefined ? {} : { onJump }),
     });
-    if (result === "missing") setNotice(t("Cannot locate the target machine or workspace on this PC."));
+    if (result === "workspace") { setNotice(t("The original AI session has ended; opened its workspace instead.")); if (machines !== undefined) onClose?.(); }
+    else if (result === "opened" && machines !== undefined) onClose?.();
+    else if (result === "missing") setNotice(t("Cannot locate the target machine or workspace on this PC."));
     else if (result === "failed") setNotice(t("Could not update the report."));
     else if (standalone || machines === undefined) await load();
   };
@@ -550,7 +610,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose }: {
               </span>
               <span className="ml-auto text-meta text-text-dim whitespace-nowrap">{formatTime(report.created_at)}</span>
             </div>
-            <div className="text-xs text-text-dim truncate">{report.machine} · {report.ai}</div>
+            <div className="flex items-center gap-[var(--space-1)] text-xs text-text-dim truncate"><AgentMark agent={report.ai_id ?? report.ai} size={14} /><span className="truncate">{report.machine} · {report.ai}</span></div>
             <div className="text-sm text-text break-words whitespace-pre-wrap">{report.body}</div>
             <div className="flex flex-wrap items-center gap-[var(--space-1)] text-meta text-text-dim">
               {!report.state.read && <span className="text-accent">● {t("Unread")}</span>}
@@ -578,12 +638,13 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose }: {
   );
 }
 
-export function InboxPanel({ open, onClose, machines, summary, onChanged }: {
+export function InboxPanel({ open, onClose, machines, summary, onChanged, onJump }: {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly machines?: readonly Machine[] | undefined;
   readonly summary?: InboxSummary | null | undefined;
   readonly onChanged?: (() => void) | undefined;
+  readonly onJump?: ((target: InboxJumpTarget) => void) | undefined;
 }) {
   const t = useT();
   usePhoneSheetBack(onClose, open);
@@ -601,7 +662,7 @@ export function InboxPanel({ open, onClose, machines, summary, onChanged }: {
         aria-label={t("AI reports")}
         className="relative flex flex-col w-[min(100vw,420px)] h-full bg-panel border-l [border-left-width:var(--hairline)] border-border shadow-drawer text-text"
       >
-        <InboxBoard standalone={false} machines={machines} summary={summary} onChanged={onChanged} onClose={onClose} />
+        <InboxBoard standalone={false} machines={machines} summary={summary} onChanged={onChanged} onClose={onClose} onJump={onJump} />
       </div>
     </div>
   );

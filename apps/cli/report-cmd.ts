@@ -16,6 +16,7 @@ import {
   REPORT_JUMP_LABEL, REPORT_MAX_CHARS, REPORT_NEEDS_ACTION_TYPES, REPORT_TYPES, isReportType,
   reportInputFrom, reportVisibleLength, type InboxReportInput, type ReportType,
 } from "../../packages/protocol/inbox.ts";
+import { knownReportAgentList, resolveReportAgent } from "../../packages/protocol/report-agent.ts";
 
 export const REPORT_USAGE = `Usage: ovis report "内容" [--type ${REPORT_TYPES.join("|")}] [--action]
        ovis report --context
@@ -26,7 +27,7 @@ Flags:
   --context              print the detected machine, workspace, AI, pane and session, then exit
   --machine <name|id>    override the machine
   --workspace <id|name>  override the workspace
-  --ai <name>            override the AI name
+  --ai <agent>           agent kind/name from Settings → Agents discovery (e.g. pi, claude, muse); unknown agents are refused
   --pane <pane_id>       override the pane
   --session <id>         override the session
   --id <report_id>       reuse one report id when retrying
@@ -137,6 +138,7 @@ export interface ResolvedReportContext {
   readonly workspace: string;
   readonly workspace_id?: string;
   readonly ai: string;
+  readonly ai_id: string;
   readonly session_id?: string;
   readonly pane_id?: string;
   readonly time: string;
@@ -241,7 +243,7 @@ export function resolveReportContext(input: {
     ai = explicit.ai.trim();
     aiSource = "flag";
   } else if (pane !== null) {
-    ai = (pane.display_agent ?? pane.agent ?? "").trim() || undefined;
+    ai = (pane.agent ?? pane.display_agent ?? "").trim() || undefined;
     aiSource = paneSource === "flag" ? "flag" : "pane";
   } else {
     ai = undefined;
@@ -252,7 +254,12 @@ export function resolveReportContext(input: {
     aiSource = "env";
   }
   if (ai === undefined || ai === "") {
-    return { ok: false, code: "ai_unknown", message: "Cannot tell which AI sent this report. Pass --ai <name> (or run inside a herdr pane with an agent)." };
+    return { ok: false, code: "ai_unknown", message: "Cannot tell which AI sent this report. Pass --ai <agent> (or run inside a herdr pane with an agent)." };
+  }
+  const discovered = (snapshot?.panes ?? []).flatMap((item) => [item.agent ?? "", item.display_agent ?? ""]).filter((item) => item.trim() !== "");
+  const identity = resolveReportAgent(ai, discovered);
+  if (identity === null) {
+    return { ok: false, code: "ai_unknown", message: `Unknown agent "${ai}": reports carry only agents Ovis discovers (Settings → Agents). Known agents: ${knownReportAgentList()}.` };
   }
 
   const explicitSession = explicit.session?.trim() || undefined;
@@ -263,7 +270,7 @@ export function resolveReportContext(input: {
   const context: ResolvedReportContext = {
     machine, ...(machineId === undefined ? {} : { machine_id: machineId }),
     workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
-    ai,
+    ai: identity.ai, ai_id: identity.ai_id,
     ...(sessionId === undefined ? {} : { session_id: sessionId }),
     ...(paneId === undefined ? {} : { pane_id: paneId }),
     time: input.now,
@@ -294,7 +301,7 @@ export function buildReportInput(context: ResolvedReportContext, options: {
     ...(context.machine_id === undefined ? {} : { machine_id: context.machine_id }),
     workspace: context.workspace,
     ...(context.workspace_id === undefined ? {} : { workspace_id: context.workspace_id }),
-    ai: context.ai,
+    ai: context.ai, ai_id: context.ai_id,
     ...(context.session_id === undefined ? {} : { session_id: context.session_id }),
     ...(context.pane_id === undefined ? {} : { pane_id: context.pane_id }),
     type: options.type,

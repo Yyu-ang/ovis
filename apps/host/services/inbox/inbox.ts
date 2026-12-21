@@ -5,6 +5,7 @@ import {
   defaultInboxNotifyPrefs, inboxNotifyAllowed, inboxNotifyPrefsFrom, isInboxReport, REPORT_DEFAULT_POLL_MS, REPORT_JUMP_LABEL, REPORT_MAX_CHARS,
   reportInputFrom, reportVisibleLength, type InboxFilter, type InboxNotifyPrefs, type InboxReport, type InboxReportInput,
 } from "../../../../packages/protocol/inbox.ts";
+import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
 
 export type PostOutcome =
   | { readonly ok: true; readonly outcome: "delivered" | "duplicate"; readonly report: InboxReport }
@@ -105,7 +106,14 @@ export class InboxStore {
     renameSync(temp, this.prefsPath);
   }
 
-  post(input: InboxReportInput, now = new Date()): PostOutcome {
+  post(rawInput: InboxReportInput, now = new Date()): PostOutcome {
+    // One agent identity set: the catalog/discovered kinds Settings → Agents lists.
+    // A hand-typed name that resolves to none of them is refused, never shown as an agent.
+    const identity = resolveReportAgent(rawInput.ai_id ?? rawInput.ai);
+    if (identity === null) {
+      return { ok: false, status: 400, error: { code: "invalid_report", message: `Unknown agent "${rawInput.ai}": reports carry only agents Ovis discovers (Settings → Agents).` } };
+    }
+    const input: InboxReportInput = { ...rawInput, ai: identity.ai, ai_id: identity.ai_id };
     const jumpLabel = input.jump_label ?? REPORT_JUMP_LABEL;
     const length = reportVisibleLength({ ...input, jump_label: jumpLabel });
     if (length > REPORT_MAX_CHARS) {

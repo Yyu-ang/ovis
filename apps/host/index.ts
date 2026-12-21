@@ -33,6 +33,7 @@ import { driverApprovals } from "./agents/agent-driver.ts";
 import { CodexServers, codexSession } from "./approvals/codex-servers.ts";
 import { SeenStore } from "./services/notify/seen.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
+import { TeamStore } from "./services/team/team.ts";
 import type { SeenFinish } from "../../packages/protocol/seen.ts";
 import { TailnetIdentitySource } from "./services/access/tailscale.ts";
 import { SHELL_AGENTS, ShellAgentLocator } from "./agents/shell-agents.ts";
@@ -593,6 +594,36 @@ export function createServer(
     }),
   });
   inbox.startSync();
+  const localSnapshot = () => machines?.list().find((machine) => machine.id === LOCAL_MACHINE)?.snapshot ?? null;
+  const team = new TeamStore(stateDir, {
+    localMachineNames: () => {
+      const local = machines?.list().find((machine) => machine.id === LOCAL_MACHINE);
+      return local ? [local.name, LOCAL_MACHINE] : [];
+    },
+    paneStatus: (paneId) => {
+      const pane = localSnapshot()?.panes.find((item) => item.pane_id === paneId);
+      return pane === undefined ? null : (pane.agent_status ?? "idle");
+    },
+    idlePane: (workspaceId, workspace, agentId) => {
+      const snapshot = localSnapshot();
+      if (snapshot === null) return null;
+      const ws = snapshot.workspaces.find((item) => item.workspace_id === workspaceId || item.label.trim() === workspace);
+      if (ws === undefined) return null;
+      const pane = snapshot.panes.find((item) => item.workspace_id === ws.workspace_id
+        && (item.agent === agentId || item.display_agent === agentId)
+        && item.agent_status !== "working" && item.agent_status !== "blocked");
+      return pane?.pane_id ?? null;
+    },
+    send: async (paneId, prompt) => {
+      try {
+        const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe" });
+        const code = await proc.exited;
+        return code === 0 ? { ok: true } : { ok: false, reason: `herdr pane run exited ${code}` };
+      } catch (error) {
+        return { ok: false, reason: `herdr pane run failed: ${error instanceof Error ? error.message : String(error)}` };
+      }
+    },
+  });
   machines?.subscribe((event) => {
     if (event.type !== "machine-message" || event.machine_id === LOCAL_MACHINE || event.message.type !== "pane-moved") return;
     void seen.moved(event.machine_id, event.message.from, event.message.to).catch((error) => console.warn("seen: could not carry remote reads:", error));
@@ -780,7 +811,7 @@ export function createServer(
       ...(options.herdrCoreInstaller ? { installer: options.herdrCoreInstaller } : {}),
       ...(options.herdrImport ? { importFrom: options.herdrImport } : {}),
     }) : null,
-    options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), dispatch: handleRequest, hostname, token, windowSecret, bridgeToken, bootId, devices, joins, accountMailbox, accountHolds, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, cliProxyRoutes, usageLogin, usage, usageAccounts, peerUsageSync, systemSampler, fontsDir: join(stateDir, "fonts"), voice, browserSnapshot, core, seen, inbox, piReader, orderSequence, clientConnectionLog, requestLog, portalStartup,
+    options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), dispatch: handleRequest, hostname, token, windowSecret, bridgeToken, bootId, devices, joins, accountMailbox, accountHolds, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, cliProxyRoutes, usageLogin, usage, usageAccounts, peerUsageSync, systemSampler, fontsDir: join(stateDir, "fonts"), voice, browserSnapshot, core, seen, inbox, team, piReader, orderSequence, clientConnectionLog, requestLog, portalStartup,
     accountMove,
     bridgeChannel: channelKey !== undefined,
     get localConfirms() { return devices.accountPolicyActive() ? localConfirms : undefined; },

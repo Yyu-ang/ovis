@@ -9,7 +9,7 @@
 import { mcpHelp } from "./mcp-server.ts";
 import { sdkHelp } from "./sdk-cmd.ts";
 
-export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp" | "report";
+export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp" | "report" | "task";
 
 export type Parsed =
   | { readonly kind: "help"; readonly text: string }
@@ -112,6 +112,11 @@ const SPECS: Readonly<Record<string, Spec>> = {
     ],
     more: "Reports are at most 100 visible characters (machine + workspace + AI + body + jump label).\nPrints one JSON line: delivered, queued, duplicate or failed.",
   },
+  task: {
+    command: "task", passThrough: true,
+    summary: "Team Desk requirement cards: create, refine, confirm, dispatch",
+    usage: "ovis task <list|create|prepare|submit-plan|confirm|dispatch> [arguments]",
+  },
   mcp: {
     command: "mcp", passThrough: true,
     summary: "Run the Ovis MCP server over stdio or loopback HTTP",
@@ -124,7 +129,7 @@ const SPECS: Readonly<Record<string, Spec>> = {
 const GROUPS: readonly (readonly [string, readonly string[]])[] = [
   ["Connect", ["login", "logout", "pair", "approve", "phone"]],
   ["Run", ["status", "start", "stop", "tui"]],
-  ["Tools", ["report", "sdk", "mcp"]],
+  ["Tools", ["report", "task", "sdk", "mcp"]],
 ];
 
 export const GUIDE = "https://github.com/ovis-sh/ovis/blob/main/docs/guide.md";
@@ -179,7 +184,7 @@ export function parseCommand(words: readonly string[], context: CliContext): Par
   }
   if (!Object.hasOwn(SPECS, word)) return { kind: "unknown", word };
   const spec = SPECS[word]!;
-  if (spec.command === "sdk" || spec.command === "mcp" || spec.command === "report") {
+  if (spec.command === "sdk" || spec.command === "mcp" || spec.command === "report" || spec.command === "task") {
     if (rest.length === 1 && HELP.has(rest[0]!)) return { kind: "help", text: commandHelp(word, spec) };
     return { kind: "run", command: spec.command, args: rest };
   }

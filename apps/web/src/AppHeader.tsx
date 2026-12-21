@@ -1,5 +1,5 @@
 import type { ReactNode, RefObject } from "react";
-import { ChevronDown, Ellipsis, Eye, FolderOpen, Inbox, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
+import { ChevronDown, ClipboardList, Ellipsis, Eye, FolderOpen, Inbox, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
 import { cn } from "./components/ui/cn.ts";
 import { AgentMark } from "./components/AgentMark.tsx";
 import { agentName } from "./lib/runtimeMove.ts";
@@ -235,6 +235,8 @@ export interface AppHeaderProps {
   inboxUnread?: number;
   inboxOpen?: boolean;
   onToggleInbox?: () => void;
+  teamOpen?: boolean;
+  onToggleTeam?: () => void;
 }
 
 /** The app's header and its More menus: what it draws comes from App, which owns all of it. */
@@ -246,7 +248,7 @@ export function AppHeader({
   connWord, session, sessionLines, sessionShort, position, actions, herdrPrefixWaiting, pcSwitch, shortcutTitle, isSheetWidth, tabsInHeader, tabSheet,
   toggleTabSheet, closeTabSheet, more, toggleMore, closeMore, moreGroup, closeMoreGroup, groupItems, moreItems, chatShown, preloadFiles, phoneTabRow,
   workspaceTabCount, stripInHeader, statusBarShown, showWaiting, moreBase, moreCrumbGoal, filesBeside, toggleFiles,
-  fapAvailable = false, fapOpen = false, onToggleFap, inboxUnread = 0, inboxOpen = false, onToggleInbox
+  fapAvailable = false, fapOpen = false, onToggleFap, inboxUnread = 0, inboxOpen = false, onToggleInbox, teamOpen = false, onToggleTeam
 }: AppHeaderProps) {
   const t = useT();
   const moreButton = <SessionSummaryContext.Consumer>{({ waiting }) => {
@@ -454,6 +456,12 @@ export function AppHeader({
                   {inboxUnread > 99 ? "99+" : inboxUnread}
                 </span>
               )}
+            </button>
+          )}
+          {onToggleTeam !== undefined && (
+            <button type="button" className={`${HEADER_TEXT_BTN_CLS} relative w-[var(--bar-control-h)] h-[var(--bar-control-h)] p-0 justify-center`}
+              data-testid="team-toggle" aria-label={t("Team desk")} title={t("Team desk")} aria-expanded={teamOpen} onClick={onToggleTeam}>
+              <ClipboardList aria-hidden="true" />
             </button>
           )}
           {moreButton}
