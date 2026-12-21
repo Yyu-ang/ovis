@@ -6,6 +6,10 @@ import type { MachineAction, MachineEvent } from "./machines.ts";
 import type { CoreStatusTime, PaneContext, PlanSummary, SessionSnapshot } from "./protocol.ts";
 import type { AgentStatus } from "./runtime-api.ts";
 
+/** The error a bridge answers a conversation-watch enable with when the connection holds no attachment for the pane yet.
+ *  A chat's interest can race an attach that failed on the way (herdr down): the client asks again once the attach is proven. */
+export const CONVERSATION_INTEREST_UNATTACHED = "conversation interest requires an attached pane";
+
 /** WebSocket at /ws
  *
  *  Client -> server frames: attach {pane_id, cols, rows} | detach {pane_id} | input {pane_id, text}

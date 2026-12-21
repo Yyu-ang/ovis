@@ -98,6 +98,11 @@ export class SocketState {
   /** the herdr this connection proved by a trusted features frame or its snapshot (`herdr_lifetime`); null until then */
   lifetime: string | undefined | null = null;
   readonly conversationWanted = new Set<string>();
+  /**
+   * panes whose conversation pushes this connection asked the server for. Cleared when a connection opens, and
+   * when the bridge refuses an interest with `not_attached`: it is asked again once the pane's attach is proven.
+   */
+  readonly conversationSent = new Set<string>();
   retries = 0;
   /** When this connection opened; a brief open must not restart a flapping connection's retries. */
   openedAt: number | null = null;

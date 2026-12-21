@@ -1867,6 +1867,34 @@ it("sends no conversation-watch to a bridge without the feature, and reports no 
   client.close();
 });
 
+it("asks for a visible chat's conversation pushes only once the reconnect's attach is proven, and again after a refusal", () => {
+  const client = new HerdrSocket("ws://test/ws"); client.connect();
+  let socket = FakeSocket.last; socket.open();
+  socket.receive(snapshot(["conversation-watch"]));
+  client.watchConversation("w1:p1", true);
+  client.attach("w1:p1", 80, 24, true);
+  const watches = () => socket.sent.filter((frame) => frame.type === "conversation-watch");
+  expect(watches()).toHaveLength(1);
+  // a reconnect replays the attach: the features/snapshot frame alone asks for nothing, since that attach may fail
+  socket.disconnect();
+  client.connect();
+  socket = FakeSocket.last; socket.open();
+  socket.receive(snapshot(["conversation-watch"]));
+  expect(socket.sent.filter((frame) => frame.type === "attach").map((frame) => frame.pane_id)).toEqual(["w1:p1"]);
+  expect(watches()).toEqual([]);
+  // the bridge's answer to the attach proves the pane is attached: the interest goes out after the attach frame
+  socket.receive({ type: "input-ready", pane_id: "w1:p1" });
+  expect(watches()).toEqual([{ type: "conversation-watch", pane_id: "w1:p1", enabled: true, visible_cards: true }]);
+  const order = socket.sent.filter((frame) => frame.type === "attach" || frame.type === "conversation-watch").map((frame) => frame.type);
+  expect(order).toEqual(["attach", "conversation-watch"]);
+  // refused (the attach had failed on the way): the interest is asked again once an attach is proven
+  socket.receive({ type: "error", code: "not_attached", message: "conversation interest requires an attached pane", pane_id: "w1:p1" });
+  expect(watches()).toHaveLength(1);
+  socket.receive({ type: "pane-geometry", pane_id: "w1:p1", cols: 80, rows: 24 });
+  expect(watches()).toHaveLength(2);
+  client.close();
+});
+
 it("tells the server whether the page is in use: on connect, on a change, and again after a reconnect", () => {
   const presence = (socket: FakeSocket) => socket.sent.filter((frame) => frame.type === "presence");
   const client = new HerdrSocket("ws://test/ws");

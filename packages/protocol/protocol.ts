@@ -829,6 +829,7 @@ export type { SlashCommand, CommandForm, CommandOutcome } from "./slash-commands
 export type { PanePromptResponse, InteractivePrompt, CardText, InteractivePromptStep, InteractivePromptAnswer, InteractivePromptOption, PromptAnswer } from "./pane-prompt.ts";
 
 export type { ClientRole, PendingRemoval, PendingMessage, ClientMessage, ClientConnectionEventKind, ClientConnectionEvent, ClientConnectionTrace, ServerFeature, MachineEventsFallback, ServerMessage } from "./socket-frames.ts";
+export { CONVERSATION_INTEREST_UNATTACHED } from "./socket-frames.ts";
 
 /** POST /api/updates/install: the full commit id of the release the person was offered (UpdateStatus.latest_revision). */
 export interface UpdateInstallRequest {

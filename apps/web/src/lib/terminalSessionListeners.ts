@@ -4,6 +4,7 @@ import { fitLineHeight } from "./terminalLineHeight.ts";
 import { adoptPaneGrid } from "./terminalViewport.ts";
 import { VIEW_BUFFER_MAX, inUse, releaseViews } from "./paneTerminalShared.ts";
 import { herdrUiKnown, loadHerdrUi } from "./herdrUi.ts";
+import { CONVERSATION_INTEREST_UNATTACHED } from "../../../../packages/protocol/protocol.ts";
 import type { FrameStamp } from "./inputRow.ts";
 import type { TerminalMount } from "./terminalMountContext.ts";
 
@@ -336,6 +337,18 @@ export function createSessionListeners(m: TerminalMount) {
               if (!m.disposed && stalledRef.current && socket.stoppedWhileHidden && inUse()) reattachRef.current();
             });
           }
+          return;
+        }
+        // A transient disconnect cancels the requests in flight (`closed`): the reconnect resynchronizes the pane,
+        // so it is no error the terminal shows. `not_attached` for the chat's conversation interest raced an attach
+        // that failed on the way; the connection asks again once the pane's attach is proven (lib/wsDispatch.ts).
+        // Every other refusal, the typing one that says a key never left this page above all, still shows.
+        if (message.code === "closed") {
+          console.debug(`[Ovis] closed: ${message.message}`);
+          return;
+        }
+        if (message.code === "not_attached" && message.message === CONVERSATION_INTEREST_UNATTACHED) {
+          console.debug(`[Ovis] not_attached: ${message.message}`);
           return;
         }
         writeOutput(`\r\n\u001b[31m[Ovis] ${message.code}: ${message.message}\u001b[0m\r\n`);

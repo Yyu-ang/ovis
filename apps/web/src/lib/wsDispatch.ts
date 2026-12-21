@@ -1,5 +1,5 @@
 import { ACCOUNT_OPENS_ALL_CAPABILITY } from "../../../../packages/protocol/account-devices-api.ts";
-import type { ServerFeature, ServerMessage } from "../../../../packages/protocol/protocol.ts";
+import { CONVERSATION_INTEREST_UNATTACHED, type ServerFeature, type ServerMessage } from "../../../../packages/protocol/protocol.ts";
 import { opensZstdStream, terminalText, zstdBytes } from "../../../../packages/protocol/terminal-zstd.ts";
 import { parseWriteStamp } from "../../../../packages/protocol/input-ledger.ts";
 import { inputReady, submitReceipts } from "../../../../packages/protocol/submit.ts";
@@ -25,6 +25,16 @@ export interface Link {
   earlyNoticeOffer: boolean;
   receivedSnapshot: boolean;
   readonly pendingNotices: Extract<ServerMessage, { type: "device-notice-replay" | "device-notice" }>[];
+}
+
+/**
+ * Asks this connection for the pane's conversation pushes, once the pane's attach is proven: the chat's interest
+ * asked before that raced an attach that failed on the way (herdr down) and was refused (not_attached).
+ */
+function requestConversation(conn: SocketState, ports: SocketPorts, paneId: string): void {
+  if (conn.conversationSent.has(paneId) || !conn.conversationWanted.has(paneId) || !conn.features.has("conversation-watch")) return;
+  conn.conversationSent.add(paneId);
+  ports.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
 }
 
 type PtyData = Extract<ServerMessage, { type: "pty-data" }>;
@@ -170,13 +180,9 @@ const STEPS: readonly Step[] = [
       conn.inputFence = null;
     }
     if (!conn.features.has("input-ready")) for (const pane of conn.outputSeen) if (conn.attached.has(pane)) conn.inputReady.add(pane);
-    // Capabilities arrive after open's role/attach replay. Restore only current interest,
-    // never send an unknown frame to an older bridge or replay a hidden/detached chat.
-    if (first && conn.features.has("conversation-watch")) {
-      for (const paneId of conn.attached.keys()) {
-        if (conn.conversationWanted.has(paneId)) ports.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
-      }
-    }
+    // Capabilities arrive after open's role/attach replay. Chat interest is not asked here: the attach the replay
+    // sent may still fail on the server (a herdr that hangs or drops), and an interest asked then is refused with
+    // not_attached. It is asked below, on the frame that proves the pane's attach (or on the next attach).
     if (conn.features.has("watch")) {
       if (first) for (const [paneId, grid] of conn.watched) ports.rawSend({ type: "watch", pane_id: paneId, cols: grid.cols, rows: grid.rows });
     } else {
@@ -185,8 +191,21 @@ const STEPS: readonly Step[] = [
     }
     conn.markFeatures();
   }),
-  on(["error"], (message, _conn, ports) => {
-    if (message.code === "attach_held") ports.trace.record("input_held", {}, true);
+  // A pane's attach is proven by a frame the server sends an attached viewer: the readiness or grid its attach
+  // answers, a replay's output, a resume. A held attach still holds the pane on the connection, so the interest
+  // is accepted. Only then may the chat's conversation pushes be asked for.
+  on(["pane-geometry", "input-ready", "output-recovering", "attach-resumed", "pty-data"], (message, conn, ports) => {
+    if (typeof message.pane_id === "string") requestConversation(conn, ports, message.pane_id);
+  }),
+  on(["error"], (message, conn, ports) => {
+    if (message.code === "attach_held") {
+      ports.trace.record("input_held", {}, true);
+      if (typeof message.pane_id === "string") requestConversation(conn, ports, message.pane_id);
+    }
+    // the bridge refused an interest asked without a live attachment: ask again once an attach is proven
+    if (message.code === "not_attached" && message.message === CONVERSATION_INTEREST_UNATTACHED && typeof message.pane_id === "string") {
+      conn.conversationSent.delete(message.pane_id);
+    }
   }),
   on(["watch-end"], (message, conn, ports) => {
     // Before the fence's pong, the end may be a superseded view's, sent before the server read the

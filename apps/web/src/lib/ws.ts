@@ -251,6 +251,7 @@ export class HerdrSocket {
     this.conn.paneWrites.clear();
     this.conn.inputReady.clear();
     this.conn.outputSeen.clear();
+    this.conn.conversationSent.clear();
     this.conn.zstdStreams.clear();
     this.conn.featuresKnown = false;
     this.conn.lifetime = null;
@@ -718,9 +719,7 @@ export class HerdrSocket {
     this.changeLease(paneId);
     this.conn.attached.set(paneId, { cols, rows, keepSize, releaseSizeOwed: !keepSize, windowsFit, announcementOwed: keepSize || this.conn.mode === "observe" });
     this.send({ type: "attach", pane_id: paneId, cols, rows, flow_control: "ack", compress: TERMINAL_ZSTD, ...(windowsFit ? { windows_fit: true } : {}), receipt_resume_id: receiptResumeId(), ...(keepSize ? { keep_size: true } : {}) });
-    if (this.conn.conversationWanted.has(paneId) && this.conn.features.has("conversation-watch")) {
-      this.send({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
-    }
+    if (this.conn.conversationWanted.has(paneId)) this.sendConversationInterest(paneId, true);
     if (this.conn.stopped) {
       this.conn.stopped = false;
       this.conn.stoppedHidden = false;
@@ -733,8 +732,21 @@ export class HerdrSocket {
     if (this.conn.conversationWanted.has(paneId) === enabled) return;
     if (enabled) this.conn.conversationWanted.add(paneId);
     else this.conn.conversationWanted.delete(paneId);
-    if (this.conn.attached.has(paneId) && this.conn.features.has("conversation-watch")) {
-      this.send({ type: "conversation-watch", pane_id: paneId, enabled, ...(enabled ? { visible_cards: true } : {}) });
+    if (this.conn.attached.has(paneId)) this.sendConversationInterest(paneId, enabled);
+  }
+
+  /**
+   * Asks this connection for the pane's conversation pushes, or takes the interest back. Only after the pane's
+   * attach frame (whatever the connection's own attach answers prove) and only on a bridge that lists the feature.
+   */
+  private sendConversationInterest(paneId: string, enabled: boolean): void {
+    if (!this.connected || !this.conn.features.has("conversation-watch")) return;
+    if (enabled) {
+      this.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
+      this.conn.conversationSent.add(paneId);
+    } else {
+      this.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: false });
+      this.conn.conversationSent.delete(paneId);
     }
   }
 
