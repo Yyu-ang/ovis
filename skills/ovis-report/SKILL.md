@@ -1,0 +1,63 @@
+---
+name: ovis-report
+description: Send a short proactive report to the Ovis AI report center (Agent Inbox) when a task is delivered, blocked, needs a decision, hits an error, or finds something the user should see without opening the session. Use from any agent session running under Ovis/herdr on any connected PC.
+---
+
+# Ovis report
+
+Agents report to the user through one command, the same on every PC:
+
+```sh
+ovis report "Ovis 看板功能已完成，可以验收。"
+ovis report "两种技术方案需要确认。" --type decision --action
+ovis report "发现主要性能瓶颈集中在数据传输。" --type finding
+ovis report --context
+```
+
+## When to report
+
+- `delivery`: work is finished and ready to check.
+- `progress`: a long task reached a meaningful milestone (sparingly).
+- `finding`: something important was discovered that the user should know.
+- `decision`: the user must choose before work can continue (add `--action`).
+- `blocked`: work cannot continue without outside help (add `--action`).
+- `error`: something failed in a way the user should see.
+
+## When not to report
+
+- Ordinary status changes, routine tool output, or every small step.
+- Long analysis, logs, code, or anything that belongs in the session or a file.
+- Anything you have not verified. Never report a result you did not check.
+
+## Rules
+
+- The whole visible report — machine, workspace, AI name, body and jump text —
+  must fit in 100 characters. Over the limit the command fails with an explicit
+  error; shorten the body, never rely on truncation.
+- One report, one point. Say what happened and what, if anything, the user
+  should do next.
+- Source (machine / workspace / AI / pane) is detected from the herdr session.
+  Run `ovis report --context` to see what will be attached. If detection fails,
+  pass `--machine/--workspace/--ai/--pane` explicitly; the command refuses to
+  guess rather than misattribute a report.
+- The result is JSON: `delivered`, `queued` (host unreachable; stored locally
+  and sent when the host returns), `duplicate`, or `failed`, with exit codes
+  0/1/2. `queued` is not delivered — do not claim the user has seen it.
+- Reports carry no task or requirement id and never update any task state.
+- Repeating the same report is deduplicated; use `--dedupe-key` for a stable
+  identity across retries.
+
+## Installing this skill per client
+
+Copy this folder (`skills/ovis-report/`) into the client's skill directory on
+each PC where agents should report; the `ovis` command itself comes with the
+Ovis install on that PC and needs no per-PC configuration.
+
+- Claude Code: `~/.claude/skills/ovis-report/`
+- Codex: `~/.codex/skills/ovis-report/`
+- Hermes: the Hermes skills directory configured for the profile in use
+- Pi / other agents with a skills folder: `<skills-dir>/ovis-report/`
+
+For clients without skill support, add one line to their standing instructions:
+"When work is delivered, blocked, needs a decision, or fails, run
+`ovis report "<one short sentence>" --type <delivery|decision|blocked|error|finding|progress>`."

@@ -305,6 +305,33 @@ left ([#2314](https://github.com/ovis-sh/ovis/issues/2314)): check the Terminal 
 | **Watch your plan limits** | Beside the Settings gear, how much of each AI subscription signed in on the PC is left, or used. See [Subscription usage](#subscription-usage). |
 | **Make it yours** | English, Korean, Japanese or Simplified Chinese. Dark, light or system mode, with a dark theme and a light theme picked from Codex (the default), Amber, Charcoal, Catppuccin, Black and herdr's built-in themes, or imported from a [theme file](themes.md) of colors (a Base16 scheme works as it is); density, fonts and sizes, Enter behavior and thinking visibility. |
 
+### AI report center
+
+Agents can send you a short report instead of waiting for you to open their session:
+`ovis report "看板功能已完成，可以验收。"`, with `--type` one of `delivery`, `progress`,
+`finding`, `decision`, `blocked` or `error` (the last three, and anything sent with
+`--action`, wait for you to handle them). The whole visible report fits in 100
+characters; longer reports are refused, never truncated. Machine, workspace, AI and
+pane are detected from the agent's herdr session, and `ovis report --context` shows
+what will be attached.
+
+Reports collect in one inbox: the header entry with its unread badge, the standalone
+`?inbox=1` page, and in the desktop app a 420x680 **AI Reports** window from the tray
+that remembers its place and can stay on top. Filter by unread or needs-action (and by
+PC, workspace, AI or type), mark read or handled independently, archive or delete, and
+jump from a card straight to that PC, workspace and pane — if the pane has closed, the
+jump lands on its workspace and says so. Decision, blocked and error reports notify by
+default; notification preferences can be set per type, PC, workspace and AI, and
+turning notifications off never stops reports arriving.
+
+The same command works on every connected PC. A report is stored on its own PC first
+and synced incrementally over the existing SSH machine connection, so a PC that is
+offline or asleep delivers its reports when it returns, each exactly once. If the
+local host is unreachable when an agent reports, the report is queued on that PC and
+sent when the host is back; the command answers `delivered`, `queued`, `duplicate` or
+`failed` so an agent never claims you saw something that only queued. The
+`skills/ovis-report` skill teaches agents when to report and when to stay quiet.
+
 ### Send a follow-up
 
 While an agent works, type a message and press **Send**. By default, Ovis sends ordinary

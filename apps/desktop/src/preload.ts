@@ -46,6 +46,18 @@ if (isConnectionScreen) {
   contextBridge.exposeInMainWorld("ovisLink", {
     onOpen: (listener: (query: string) => void): void => links.onOpen(listener),
   });
+  // AI report center: the main window and the standalone inbox window; main accepts calls only from those two server pages
+  const inboxWindow = ipcRenderer.sendSync("ovis:inbox-window") === true;
+  contextBridge.exposeInMainWorld("ovisInbox", {
+    inboxWindow,
+    openInbox: (): void => ipcRenderer.send("ovis:inbox-open"),
+    openMain: (search: string): void => ipcRenderer.send("ovis:inbox-open-main", search),
+    notify: (title: string, body: string, search?: string): void => ipcRenderer.send("ovis:inbox-notify", title, body, search),
+    setUnread: (count: number): void => ipcRenderer.send("ovis:inbox-unread", count),
+    setPinned: (pinned: boolean): void => ipcRenderer.send("ovis:inbox-pinned", pinned),
+    pinned: (): Promise<boolean> => ipcRenderer.invoke("ovis:inbox-pinned-state"),
+    closeWindow: (): void => ipcRenderer.send("ovis:inbox-close"),
+  });
   // Settings → Browser for links (apps/web/src/lib/externalLink.ts): a page names a browser main found by its id, never a program
   contextBridge.exposeInMainWorld("ovisBrowsers", {
     list: (): Promise<unknown> => ipcRenderer.invoke("ovis:browsers"),

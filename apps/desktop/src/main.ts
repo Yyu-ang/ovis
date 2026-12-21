@@ -1,6 +1,6 @@
 /** The core and its terminals keep running, as for every hc client. */
-import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, type WriteStream } from "node:fs";
+import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, screen, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, type WriteStream } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -91,6 +91,10 @@ const refreshDesktopIcon = latestRefresh(readWindowsSystemLightTheme, (systemLig
 });
 
 let window: BrowserWindow | null = null;
+let inboxWindow: BrowserWindow | null = null;
+let inboxUnread = 0;
+const inboxNotifications = new Set<Notification>();
+let inboxBoundsTimer: ReturnType<typeof setTimeout> | null = null;
 const closePolicy = windowClosePolicy(process.platform);
 let cancelHide: (() => void) | null = null;
 let tray: Tray | null = null;
@@ -199,6 +203,7 @@ function setStatus(next: Partial<Status>): void {
 
 function showConnect(): void {
   if (window && !window.webContents.getURL().startsWith("file:")) void window.loadFile(connectPage);
+  if (inboxWindow && !inboxWindow.isDestroyed() && !inboxWindow.webContents.getURL().startsWith("file:")) void inboxWindow.loadFile(connectPage);
 }
 
 function showWindow(): void {
@@ -368,7 +373,13 @@ async function launchOnce(session?: Choice): Promise<void> {
   } finally {
     if (log && !server) log.end();
   }
-  if (server) await window?.loadURL(server.url).catch((error: unknown) => console.error(`Opening ${server?.url} failed: ${message(error)}`));
+  if (server) {
+    await window?.loadURL(server.url).catch((error: unknown) => console.error(`Opening ${server?.url} failed: ${message(error)}`));
+    const inbox = inboxUrl();
+    if (inbox !== null && inboxWindow !== null && !inboxWindow.isDestroyed()) {
+      await inboxWindow.loadURL(inbox).catch((error: unknown) => console.error(`Opening ${inbox} failed: ${message(error)}`));
+    }
+  }
 }
 
 async function waitUntilEnded(pid: number, timeoutMs: number): Promise<void> {
@@ -454,6 +465,160 @@ function createWindow(): void {
  * A blank window a page opens to send somewhere next (a sign-in) is allowed: once it heads for
  * another address, that address opens in the default browser and the window closes.
  */
+interface InboxWindowState {
+  readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  readonly pinned?: boolean;
+}
+
+function inboxStatePath(): string {
+  return join(app.getPath("userData"), "inbox-window.json");
+}
+
+function readInboxWindowState(): InboxWindowState {
+  try {
+    const raw = JSON.parse(readFileSync(inboxStatePath(), "utf8")) as unknown;
+    if (typeof raw !== "object" || raw === null) return {};
+    const row = raw as Record<string, unknown>;
+    const state: { bounds?: { x: number; y: number; width: number; height: number }; pinned?: boolean } = {};
+    if (row.pinned === true) state.pinned = true;
+    const bounds = row.bounds;
+    if (typeof bounds === "object" && bounds !== null) {
+      const rect = bounds as Record<string, unknown>;
+      if ([rect.x, rect.y, rect.width, rect.height].every((value) => typeof value === "number" && Number.isFinite(value))) {
+        state.bounds = { x: Math.round(rect.x as number), y: Math.round(rect.y as number), width: Math.round(rect.width as number), height: Math.round(rect.height as number) };
+      }
+    }
+    return state;
+  } catch { return {}; }
+}
+
+function saveInboxWindowState(patch: Partial<InboxWindowState>): void {
+  const next = { ...readInboxWindowState(), ...patch };
+  try { writeFileSync(inboxStatePath(), JSON.stringify(next)); } catch (error) { console.error(`Saving ${inboxStatePath()} failed: ${message(error)}`); }
+}
+
+/** 420x680 by default; a saved position is reused only while part of it is on a display. */
+function inboxWindowPlacement(saved: InboxWindowState): { readonly width: number; readonly height: number; readonly x: number | null; readonly y: number | null; readonly alwaysOnTop: boolean } {
+  const width = saved.bounds !== undefined && saved.bounds.width >= 320 ? Math.min(saved.bounds.width, 2400) : 420;
+  const height = saved.bounds !== undefined && saved.bounds.height >= 420 ? Math.min(saved.bounds.height, 2400) : 680;
+  let x: number | null = null;
+  let y: number | null = null;
+  if (saved.bounds !== undefined) {
+    const b = saved.bounds;
+    const visible = screen.getAllDisplays().some((display) => {
+      const area = display.workArea;
+      return b.x < area.x + area.width && b.x + width > area.x && b.y < area.y + area.height && b.y + height > area.y;
+    });
+    if (visible) { x = b.x; y = b.y; }
+  }
+  return { width, height, x, y, alwaysOnTop: saved.pinned === true };
+}
+
+function inboxUrl(): string | null {
+  if (server === null) return null;
+  const url = new URL(server.url);
+  url.searchParams.set("inbox", "1");
+  return url.toString();
+}
+
+/** A standalone window for the AI report center: 420x680, resizable, movable, pinned if chosen, never auto-opened. */
+function createInboxWindow(): void {
+  if (inboxWindow !== null && !inboxWindow.isDestroyed()) return;
+  const placement = inboxWindowPlacement(readInboxWindowState());
+  const win = new BrowserWindow({
+    width: placement.width,
+    height: placement.height,
+    ...(placement.x === null || placement.y === null ? {} : { x: placement.x, y: placement.y }),
+    minWidth: 320,
+    minHeight: 420,
+    resizable: true,
+    movable: true,
+    alwaysOnTop: placement.alwaysOnTop,
+    title: text("AI Reports"),
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#12100e" : "#faf8f3",
+    autoHideMenuBar: true,
+    show: false,
+    ...(process.platform !== "darwin" ? { icon: appIconPath } : {}),
+    webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false },
+  });
+  inboxWindow = win;
+  keepMenuBarHidden(win);
+  // shown without taking focus from what the person is typing in
+  win.once("ready-to-show", () => { if (inboxWindow === win && !win.isDestroyed()) win.showInactive(); });
+  const remember = (): void => {
+    if (inboxBoundsTimer !== null) clearTimeout(inboxBoundsTimer);
+    inboxBoundsTimer = setTimeout(() => {
+      inboxBoundsTimer = null;
+      if (win.isDestroyed() || win.isMaximized() || win.isMinimized() || win.isFullScreen()) return;
+      saveInboxWindowState({ bounds: win.getBounds() });
+    }, 400);
+  };
+  win.on("move", remember);
+  win.on("resize", remember);
+  win.on("close", () => {
+    if (inboxBoundsTimer !== null) { clearTimeout(inboxBoundsTimer); inboxBoundsTimer = null; }
+    if (!win.isDestroyed() && !win.isMaximized() && !win.isMinimized() && !win.isFullScreen()) saveInboxWindowState({ bounds: win.getBounds() });
+  });
+  win.on("closed", () => { if (inboxWindow === win) inboxWindow = null; });
+  guard(win.webContents);
+  const url = inboxUrl();
+  if (url !== null) void win.loadURL(url).catch((error: unknown) => console.error(`Opening ${url} failed: ${message(error)}`));
+  else void win.loadFile(connectPage);
+}
+
+function showInboxWindow(): void {
+  if (server === null) { showWindow(); return; }
+  if (inboxWindow === null || inboxWindow.isDestroyed()) { createInboxWindow(); return; }
+  if (inboxWindow.isMinimized()) inboxWindow.restore();
+  inboxWindow.showInactive();
+}
+
+const INBOX_JUMP_NAMES = ["machine", "ws", "pane", "view", "file", "settings", "section", "sidebar"] as const;
+
+/** Only the deep link's own names pass: no address, path, scheme or script reaches the main window. */
+function inboxJumpSearch(search: unknown): string | null {
+  if (typeof search !== "string" || search.length === 0 || search.length > 1024) return null;
+  let query: URLSearchParams;
+  try { query = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search); } catch { return null; }
+  const out = new URLSearchParams();
+  for (const name of INBOX_JUMP_NAMES) {
+    const value = query.get(name)?.trim();
+    if (value === undefined || value.length === 0) continue;
+    if (value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) return null;
+    out.set(name, value);
+  }
+  if (!out.has("ws") && !out.has("pane") && !out.has("file") && !out.has("settings")) return null;
+  return `?${out.toString()}`;
+}
+
+function openInboxJump(search: unknown): void {
+  const query = inboxJumpSearch(search);
+  if (query === null) return;
+  showWindow();
+  if (server === null || window === null) return;
+  const url = new URL(server.url);
+  url.search = query;
+  void window.loadURL(url.toString()).catch((error: unknown) => console.error(`Opening ${url} failed: ${message(error)}`));
+}
+
+function notifyInbox(title: unknown, body: unknown, search: unknown): void {
+  if (typeof title !== "string" || typeof body !== "string" || title.length === 0 || title.length > 300 || body.length > 600) return;
+  if (!Notification.isSupported()) return;
+  const query = inboxJumpSearch(search);
+  const note = new Notification({
+    title,
+    body,
+    ...(process.platform === "linux" ? { icon: nativeImage.createFromPath(appIconPath).resize({ width: 128 }) } : {}),
+  });
+  inboxNotifications.add(note);
+  let done = false;
+  const drop = (): void => { if (done) return; done = true; inboxNotifications.delete(note); };
+  note.on("close", drop);
+  note.on("failed", (_event, error: unknown) => { drop(); updateLog(`An AI report notification could not be shown${error ? `: ${String(error)}` : ""}.`); });
+  note.on("click", () => { drop(); if (query !== null) openInboxJump(query); else showWindow(); });
+  note.show();
+}
+
 function guard(contents: Electron.WebContents, blank?: BrowserWindow): void {
   contents.setWindowOpenHandler(({ url }) => {
     if (ours(url) || (url === "about:blank" && ours(contents.getURL()))) {
@@ -553,6 +718,7 @@ function rebuildTrayMenu(): void {
   const items: MenuItemConstructorOptions[] = [
     ...(holding ? [{ label: holding, enabled: false }, { type: "separator" as const }] : []),
     { label: text("Open Ovis"), click: showWindow },
+    { label: inboxUnread > 0 ? `${text("AI Reports")} (${inboxUnread})` : text("AI Reports"), enabled: url !== null, click: showInboxWindow },
     { label: text("Open in Browser"), enabled: url !== null, click: () => url && openOutside(url) },
     { type: "separator" },
     {
@@ -914,6 +1080,44 @@ if (!app.requestSingleInstanceLock()) {
     else if (app.isReady()) showWindow();
   });
   ipcMain.handle("ovis:status", () => status);
+  // AI report center: the main window and the standalone inbox window alone (both the server's own pages)
+  ipcMain.on("ovis:inbox-window", (event) => {
+    event.returnValue = inboxWindow !== null && !inboxWindow.isDestroyed() && event.sender === inboxWindow.webContents;
+  });
+  const fromInboxWindows = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => {
+    if (!serverPage(event.senderFrame)) return false;
+    const main = window?.webContents;
+    const panel = inboxWindow !== null && !inboxWindow.isDestroyed() ? inboxWindow.webContents : null;
+    return (main !== undefined && event.sender === main) || (panel !== null && event.sender === panel);
+  };
+  ipcMain.on("ovis:inbox-open", (event) => {
+    if (!fromInboxWindows(event)) return;
+    if (inboxWindow !== null && !inboxWindow.isDestroyed() && event.sender === inboxWindow.webContents) return;
+    showInboxWindow();
+  });
+  ipcMain.on("ovis:inbox-open-main", (event, search: unknown) => { if (fromInboxWindows(event)) openInboxJump(search); });
+  ipcMain.on("ovis:inbox-notify", (event, title: unknown, body: unknown, search: unknown) => { if (fromInboxWindows(event)) notifyInbox(title, body, search); });
+  ipcMain.on("ovis:inbox-unread", (event, count: unknown) => {
+    if (!fromInboxWindows(event)) return;
+    const next = typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? Math.min(count, 9_999) : 0;
+    if (next === inboxUnread) return;
+    inboxUnread = next;
+    try { app.setBadgeCount(next); } catch { /* not every desktop shows badges */ }
+    rebuildTrayMenu();
+  });
+  ipcMain.on("ovis:inbox-pinned", (event, pinned: unknown) => {
+    if (!fromInboxWindows(event) || typeof pinned !== "boolean") return;
+    if (inboxWindow !== null && !inboxWindow.isDestroyed()) inboxWindow.setAlwaysOnTop(pinned);
+    saveInboxWindowState({ pinned });
+  });
+  ipcMain.handle("ovis:inbox-pinned-state", (event) => {
+    if (!fromInboxWindows(event)) return false;
+    return inboxWindow !== null && !inboxWindow.isDestroyed() ? inboxWindow.isAlwaysOnTop() : readInboxWindowState().pinned === true;
+  });
+  ipcMain.on("ovis:inbox-close", (event) => {
+    if (!fromInboxWindows(event) || inboxWindow === null || inboxWindow.isDestroyed() || event.sender !== inboxWindow.webContents) return;
+    inboxWindow.close();
+  });
   ipcMain.on("ovis:retry", (event) => {
     if (event.senderFrame?.url.startsWith("file:")) void (server ? restart() : start());
   });
