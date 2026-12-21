@@ -62,7 +62,7 @@ adoptLegacyEnv(process.env);
 const words = process.argv.slice(2);
 const cliContext: CliContext = { tui: platform() !== "win32" };
 const early = parseCommand(words, cliContext);
-if (early.kind === "help" && (words[0] === "tui" || words[1] === "tui" || words[0] === "sdk" || words[1] === "sdk" || words[0] === "mcp" || words[1] === "mcp")) {
+if (early.kind === "help" && (words[0] === "tui" || words[1] === "tui" || words[0] === "sdk" || words[1] === "sdk" || words[0] === "mcp" || words[1] === "mcp" || words[0] === "report" || words[1] === "report")) {
   process.stdout.write(early.text);
   process.exit(0);
 }
@@ -876,6 +876,7 @@ export async function runPlugin(): Promise<void> {
     case "tui": process.exit(await runTui(args));
     case "sdk": process.exit(await (await import("./sdk-cmd.ts")).runSdkCommand(args));
     case "mcp": process.exit(await (await import("./mcp-server.ts")).runMcpCommand(args));
+    case "report": process.exit(await (await import("./report-cmd.ts")).runReportCommand(args));
   }
 }
 

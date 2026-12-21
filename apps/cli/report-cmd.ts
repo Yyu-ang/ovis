@@ -1,0 +1,548 @@
+/**
+ * `ovis report "内容" [--type ...] [--action] [--context]`
+ *
+ * One short report from any AI on this PC to the Ovis AI report center. The report is posted to this PC's
+ * Ovis host (which stores it and syncs it to connected PCs over the existing SSH/bridge link). When the
+ * host is down the report is queued under the state folder and delivered on the next reachable call or host
+ * start, with the same id so a retry cannot duplicate it. Machine, workspace, AI, pane and session are
+ * resolved from herdr environment variables, the host's machine roster and metadata; anything unknown is
+ * refused rather than guessed, and --machine/--workspace/--ai/--pane/--session override it.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import {
+  REPORT_JUMP_LABEL, REPORT_MAX_CHARS, REPORT_NEEDS_ACTION_TYPES, REPORT_TYPES, isReportType,
+  reportInputFrom, reportVisibleLength, type InboxReportInput, type ReportType,
+} from "../../packages/protocol/inbox.ts";
+
+export const REPORT_USAGE = `Usage: ovis report "内容" [--type ${REPORT_TYPES.join("|")}] [--action]
+       ovis report --context
+
+Flags:
+  --type <type>          delivery (default), progress, finding, decision, blocked, error
+  --action               mark the report as needing a person's action (decision/blocked/error always do)
+  --context              print the detected machine, workspace, AI, pane and session, then exit
+  --machine <name|id>    override the machine
+  --workspace <id|name>  override the workspace
+  --ai <name>            override the AI name
+  --pane <pane_id>       override the pane
+  --session <id>         override the session
+  --id <report_id>       reuse one report id when retrying
+  --jump <label>         jump button text (default ${REPORT_JUMP_LABEL})
+  --dedupe-key <key>     explicit repeat-suppression key
+
+The visible text (machine + workspace + AI + body + jump label) must be at most ${REPORT_MAX_CHARS} characters.
+Prints one JSON line whose outcome is delivered, queued, duplicate, failed or context.
+Exit codes: 0 delivered/duplicate/queued/context, 1 failed, 2 bad arguments.
+delivered means this PC stored the report; other PCs receive it on the next sync (poll every ${6} s by default).
+`;
+
+export const REPORT_HELP = `${REPORT_USAGE}\nSend a short report to the Ovis AI report center.\n`;
+
+export interface MachineLike {
+  readonly id: string;
+  readonly name: string;
+  readonly kind?: string;
+  readonly server_id?: string;
+  readonly relay?: { readonly server_id?: string } | null;
+  readonly snapshot?: {
+    readonly workspaces?: readonly { readonly workspace_id: string; readonly label?: string | null }[];
+    readonly panes?: readonly PaneLike[];
+  } | null;
+}
+
+export interface PaneLike {
+  readonly pane_id: string;
+  readonly workspace_id: string;
+  readonly agent?: string | null;
+  readonly display_agent?: string | null;
+  readonly agent_session?: { readonly value?: string | null } | null;
+}
+
+export interface ReportExplicit {
+  readonly machine?: string;
+  readonly workspace?: string;
+  readonly ai?: string;
+  readonly pane?: string;
+  readonly session?: string;
+  readonly id?: string;
+  readonly jumpLabel?: string;
+  readonly dedupeKey?: string;
+}
+
+export interface ReportOptions {
+  readonly contextOnly: boolean;
+  readonly action: boolean;
+  readonly type: ReportType;
+  readonly body: string;
+  readonly explicit: ReportExplicit;
+}
+
+export type ParsedReportArgs =
+  | { readonly kind: "help" }
+  | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "run"; readonly options: ReportOptions };
+
+const VALUE_FLAGS: Readonly<Record<string, keyof ReportExplicit | "type">> = {
+  "--type": "type",
+  "--machine": "machine",
+  "--workspace": "workspace",
+  "--ai": "ai",
+  "--pane": "pane",
+  "--session": "session",
+  "--id": "id",
+  "--jump": "jumpLabel",
+  "--dedupe-key": "dedupeKey",
+};
+
+export function parseReportArgs(args: readonly string[]): ParsedReportArgs {
+  if (args.some((arg) => arg === "-h" || arg === "--help")) return { kind: "help" };
+  let contextOnly = false;
+  let action = false;
+  let type: ReportType = "delivery";
+  const explicit: Record<string, string> = {};
+  const words: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--context") { contextOnly = true; continue; }
+    if (arg === "--action") { action = true; continue; }
+    if (arg.startsWith("-")) {
+      const equals = arg.indexOf("=");
+      const name = equals > 0 ? arg.slice(0, equals) : arg;
+      const target = VALUE_FLAGS[name];
+      if (target === undefined) return { kind: "error", message: `ovis report: unknown flag ${name}` };
+      const value = equals > 0 ? arg.slice(equals + 1) : args[index + 1];
+      if (value === undefined || value === "" || (equals < 0 && value.startsWith("-"))) {
+        return { kind: "error", message: `ovis report: ${name} needs a value` };
+      }
+      if (equals < 0) index++;
+      if (target === "type") {
+        if (!isReportType(value)) return { kind: "error", message: `ovis report: unknown type ${value} (use ${REPORT_TYPES.join(", ")})` };
+        type = value;
+      } else explicit[target] = value;
+      continue;
+    }
+    words.push(arg);
+  }
+  const body = words.join(" ").trim();
+  if (!contextOnly && body === "") return { kind: "error", message: `ovis report: needs a message, e.g. ovis report "已完成构建"` };
+  return { kind: "run", options: { contextOnly, action, type, body, explicit: explicit as ReportExplicit } };
+}
+
+export interface ResolvedReportContext {
+  readonly machine: string;
+  readonly machine_id?: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly ai: string;
+  readonly session_id?: string;
+  readonly pane_id?: string;
+  readonly time: string;
+  readonly sources: { readonly machine: string; readonly workspace: string; readonly ai: string; readonly pane: string; readonly session: string };
+}
+
+export type ContextResult =
+  | { readonly ok: true; readonly context: ResolvedReportContext }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+const stableMachineId = (machine: Pick<MachineLike, "server_id" | "relay">): string | undefined => {
+  const id = machine.relay?.server_id ?? machine.server_id;
+  return typeof id === "string" && id.length > 0 && id.length <= 128 ? id : undefined;
+};
+
+export function resolveReportContext(input: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly machines: readonly MachineLike[] | null;
+  readonly explicit: ReportExplicit;
+  readonly host: string;
+  readonly now: string;
+}): ContextResult {
+  const { env, explicit } = input;
+  const machines = input.machines;
+  const local = machines?.find((machine) => machine.kind === "local" || machine.id === "local") ?? null;
+  const snapshot = local?.snapshot ?? null;
+
+  let machine: string;
+  let machineId: string | undefined;
+  let machineSource: string;
+  if (explicit.machine !== undefined) {
+    if (machines !== null) {
+      const match = machines.find((candidate) => candidate.id === explicit.machine || candidate.name === explicit.machine);
+      if (match === undefined) {
+        const names = machines.map((candidate) => candidate.name).join(", ");
+        return { ok: false, code: "machine_unknown", message: `Unknown machine ${explicit.machine}. Known machines: ${names || "none"}.` };
+      }
+      machine = match.name;
+      machineId = stableMachineId(match);
+    } else {
+      machine = explicit.machine;
+      machineId = undefined;
+    }
+    machineSource = "flag";
+  } else if (local !== null) {
+    machine = local.name;
+    machineId = stableMachineId(local);
+    machineSource = "local";
+  } else {
+    machine = input.host;
+    machineId = undefined;
+    machineSource = "hostname";
+  }
+
+  const envPane = env["HERDR_PANE_ID"]?.trim() || undefined;
+  const explicitPane = explicit.pane?.trim() || undefined;
+  const askedPane = explicitPane ?? envPane;
+  const paneSource = explicitPane !== undefined ? "flag" : envPane !== undefined ? "env" : "none";
+  let pane: PaneLike | null = null;
+  if (askedPane !== undefined && snapshot !== null) {
+    pane = snapshot.panes?.find((candidate) => candidate.pane_id === askedPane) ?? null;
+    if (pane === null && explicit.workspace === undefined) {
+      const message = explicitPane !== undefined
+        ? `Pane ${askedPane} is not in this PC's Ovis snapshot. Pass --workspace and --ai to report without it, or check Ovis is connected to this herdr session.`
+        : `HERDR_PANE_ID=${askedPane} is not in this PC's Ovis snapshot. Pass --workspace and --ai to report without it, or check Ovis is connected to this herdr session.`;
+      return { ok: false, code: "pane_unknown", message };
+    }
+  }
+
+  let workspace: string;
+  let workspaceId: string | undefined;
+  let workspaceSource: string;
+  if (explicit.workspace !== undefined) {
+    if (snapshot !== null) {
+      const list = snapshot.workspaces ?? [];
+      const match = list.find((candidate) => candidate.workspace_id === explicit.workspace || candidate.label === explicit.workspace);
+      if (match === undefined) {
+        const names = list.map((candidate) => `${candidate.workspace_id}${candidate.label ? ` (${candidate.label})` : ""}`).join(", ");
+        return { ok: false, code: "workspace_unknown", message: `Unknown workspace ${explicit.workspace}. Open workspaces: ${names || "none"}.` };
+      }
+      workspaceId = match.workspace_id;
+      workspace = match.label?.trim() || match.workspace_id;
+    } else {
+      workspace = explicit.workspace;
+      workspaceId = undefined;
+    }
+    workspaceSource = "flag";
+  } else if (pane !== null) {
+    workspaceId = pane.workspace_id;
+    workspace = snapshot?.workspaces?.find((candidate) => candidate.workspace_id === pane.workspace_id)?.label?.trim() || pane.workspace_id;
+    workspaceSource = paneSource;
+  } else {
+    return {
+      ok: false, code: "workspace_unknown",
+      message: "Cannot tell the workspace. Run inside a herdr pane (HERDR_PANE_ID), or pass --workspace <id|name>.",
+    };
+  }
+
+  let ai: string | undefined;
+  let aiSource: string;
+  if (explicit.ai !== undefined) {
+    ai = explicit.ai.trim();
+    aiSource = "flag";
+  } else if (pane !== null) {
+    ai = (pane.display_agent ?? pane.agent ?? "").trim() || undefined;
+    aiSource = paneSource === "flag" ? "flag" : "pane";
+  } else {
+    ai = undefined;
+    aiSource = "none";
+  }
+  if ((ai === undefined || ai === "") && (env["HERDR_AGENT"] ?? "").trim() !== "") {
+    ai = env["HERDR_AGENT"]!.trim();
+    aiSource = "env";
+  }
+  if (ai === undefined || ai === "") {
+    return { ok: false, code: "ai_unknown", message: "Cannot tell which AI sent this report. Pass --ai <name> (or run inside a herdr pane with an agent)." };
+  }
+
+  const explicitSession = explicit.session?.trim() || undefined;
+  const paneSession = pane?.agent_session?.value?.trim() || undefined;
+  const sessionId = explicitSession ?? paneSession;
+  const paneId = pane?.pane_id ?? askedPane;
+
+  const context: ResolvedReportContext = {
+    machine, ...(machineId === undefined ? {} : { machine_id: machineId }),
+    workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+    ai,
+    ...(sessionId === undefined ? {} : { session_id: sessionId }),
+    ...(paneId === undefined ? {} : { pane_id: paneId }),
+    time: input.now,
+    sources: {
+      machine: machineSource, workspace: workspaceSource, ai: aiSource, pane: paneSource,
+      session: explicitSession !== undefined ? "flag" : paneSession !== undefined ? "pane" : "none",
+    },
+  };
+  return { ok: true, context };
+}
+
+export function buildReportInput(context: ResolvedReportContext, options: {
+  readonly body: string;
+  readonly type: ReportType;
+  readonly action: boolean;
+  readonly id?: string;
+  readonly jumpLabel?: string;
+  readonly dedupeKey?: string;
+}): InboxReportInput {
+  const jumpLabel = options.jumpLabel ?? REPORT_JUMP_LABEL;
+  const action = options.action || REPORT_NEEDS_ACTION_TYPES.has(options.type);
+  const dedupeKey = options.dedupeKey ?? `ovis-report-${createHash("sha256")
+    .update(`${context.machine_id ?? context.machine}|${context.pane_id ?? context.workspace_id ?? context.workspace}|${options.type}|${options.body}`)
+    .digest("hex").slice(0, 32)}`;
+  return {
+    ...(options.id === undefined ? {} : { id: options.id }),
+    machine: context.machine,
+    ...(context.machine_id === undefined ? {} : { machine_id: context.machine_id }),
+    workspace: context.workspace,
+    ...(context.workspace_id === undefined ? {} : { workspace_id: context.workspace_id }),
+    ai: context.ai,
+    ...(context.session_id === undefined ? {} : { session_id: context.session_id }),
+    ...(context.pane_id === undefined ? {} : { pane_id: context.pane_id }),
+    type: options.type,
+    body: options.body,
+    action,
+    jump_label: jumpLabel,
+    dedupe_key: dedupeKey,
+  };
+}
+
+export type ReportTransport = (path: string, init?: RequestInit) => Promise<Response>;
+
+type PostResult =
+  | { readonly kind: "delivered"; readonly report?: unknown }
+  | { readonly kind: "duplicate"; readonly report?: unknown }
+  | { readonly kind: "failed"; readonly error: { readonly code: string; readonly message: string; readonly length?: number; readonly max?: number } }
+  | { readonly kind: "offline"; readonly error: { readonly code: string; readonly message: string } };
+
+interface InboxPostBody {
+  outcome?: unknown;
+  report?: unknown;
+  error?: { code?: unknown; message?: unknown; length?: unknown; max?: unknown };
+}
+
+async function postOne(transport: ReportTransport, input: InboxReportInput, token: string | undefined): Promise<PostResult> {
+  let response: Response;
+  try {
+    response = await transport("/api/inbox/reports", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-herdr-machine": "1",
+        ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+      },
+      body: JSON.stringify(input),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch (error) {
+    return { kind: "offline", error: { code: "host_unreachable", message: `Ovis is not reachable on this PC (${error instanceof Error ? error.message : String(error)})` } };
+  }
+  let body: InboxPostBody | null = null;
+  try { body = await response.json() as InboxPostBody; } catch { /* keep null */ }
+  if (response.status === 201 || response.status === 200) {
+    if (body?.outcome === "duplicate") return { kind: "duplicate", ...(body.report === undefined ? {} : { report: body.report }) };
+    return { kind: "delivered", ...(body?.report === undefined ? {} : { report: body.report }) };
+  }
+  const code = typeof body?.error?.code === "string" ? body.error.code : `http_${response.status}`;
+  const message = typeof body?.error?.message === "string" ? body.error.message : `Ovis refused the report (${response.status})`;
+  return {
+    kind: "failed",
+    error: {
+      code, message,
+      ...(typeof body?.error?.length === "number" ? { length: body.error.length } : {}),
+      ...(typeof body?.error?.max === "number" ? { max: body.error.max } : {}),
+    },
+  };
+}
+
+async function fetchMachines(transport: ReportTransport, token: string | undefined): Promise<readonly MachineLike[] | null> {
+  try {
+    const response = await transport("/api/machines", {
+      headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (!response.ok) return null;
+    const body = await response.json() as { machines?: unknown };
+    return Array.isArray(body.machines) ? body.machines as MachineLike[] : null;
+  } catch {
+    return null;
+  }
+}
+
+export function queueFilePath(stateDir: string): string { return join(stateDir, "inbox-queue.json"); }
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function withQueueLock<T>(stateDir: string, fn: () => T): T {
+  mkdirSync(stateDir, { recursive: true });
+  const path = queueFilePath(stateDir);
+  const lockPath = `${path}.lock`;
+  let fd: number | null = null;
+  for (let attempt = 0; attempt < 100 && fd === null; attempt++) {
+    try {
+      fd = openSync(lockPath, "wx");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // a crashed writer leaves its lock behind: a lock older than 30 s is stale
+      try { if (Date.now() - statSync(lockPath).mtimeMs > 30_000) rmSync(lockPath, { force: true }); } catch { /* raced */ }
+      sleepSync(20);
+    }
+  }
+  if (fd === null) throw new Error("the report queue is busy; try again");
+  try { return fn(); } finally {
+    try { closeSync(fd); } catch { /* already closed */ }
+    try { rmSync(lockPath, { force: true }); } catch { /* already gone */ }
+  }
+}
+
+function readQueue(stateDir: string): InboxReportInput[] {
+  try {
+    const raw = JSON.parse(readFileSync(queueFilePath(stateDir), "utf8")) as unknown;
+    const items = Array.isArray(raw) ? raw : typeof raw === "object" && raw !== null && Array.isArray((raw as { items?: unknown }).items) ? (raw as { items: unknown[] }).items : [];
+    const out: InboxReportInput[] = [];
+    for (const item of items) {
+      const input = reportInputFrom(item);
+      if (input !== null && input.id !== undefined) out.push(input);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writeQueue(stateDir: string, items: readonly InboxReportInput[]): void {
+  const path = queueFilePath(stateDir);
+  if (items.length === 0) {
+    rmSync(path, { force: true });
+    return;
+  }
+  mkdirSync(stateDir, { recursive: true });
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify({ version: 1, items }), { mode: 0o600 });
+  renameSync(temp, path);
+}
+
+export function enqueueReport(stateDir: string, input: InboxReportInput): InboxReportInput {
+  return withQueueLock(stateDir, () => {
+    const items = readQueue(stateDir);
+    const existing = items.find((item) => (input.id !== undefined && item.id === input.id) || (input.dedupe_key !== undefined && item.dedupe_key === input.dedupe_key));
+    if (existing !== undefined) return existing;
+    const withId: InboxReportInput = input.id === undefined ? { ...input, id: randomUUID() } : input;
+    items.push(withId);
+    writeQueue(stateDir, items);
+    return withId;
+  });
+}
+
+/** Deliver queued reports now; items the host accepts are removed, items that fail while it is offline stay for the next try. */
+export async function flushQueue(transport: ReportTransport, stateDir: string, token: string | undefined): Promise<{ delivered: number; remaining: number }> {
+  if (!existsSync(queueFilePath(stateDir))) return { delivered: 0, remaining: 0 };
+  const items = withQueueLock(stateDir, () => readQueue(stateDir));
+  if (items.length === 0) return { delivered: 0, remaining: 0 };
+  const settled = new Set<string>();
+  let offline = false;
+  for (const item of items) {
+    if (offline) break;
+    const result = await postOne(transport, item, token);
+    if (result.kind === "offline") { offline = true; break; }
+    // delivered, duplicate, and reports the host will never accept (too long/invalid) leave the queue
+    if (item.id !== undefined) settled.add(item.id);
+  }
+  if (settled.size > 0) {
+    withQueueLock(stateDir, () => {
+      writeQueue(stateDir, readQueue(stateDir).filter((item) => !(item.id !== undefined && settled.has(item.id))));
+    });
+  }
+  const remaining = withQueueLock(stateDir, () => readQueue(stateDir).length);
+  return { delivered: settled.size, remaining };
+}
+
+export interface ReportDeps {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly transport: ReportTransport;
+  readonly stateDir: string;
+  readonly hostname: string;
+  readonly machines?: readonly MachineLike[] | null;
+  readonly now?: string;
+  readonly stdout?: (text: string) => void;
+  readonly stderr?: (text: string) => void;
+}
+
+export async function runReportCommand(args: readonly string[], deps: Partial<ReportDeps> = {}): Promise<number> {
+  const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text));
+  const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text));
+  const parsed = parseReportArgs(args);
+  if (parsed.kind === "help") { stdout(REPORT_HELP); return 0; }
+  if (parsed.kind === "error") { stderr(`${parsed.message}\n${REPORT_USAGE}`); return 2; }
+  const options = parsed.options;
+
+  let env = deps.env;
+  let transport = deps.transport;
+  let stateDir = deps.stateDir;
+  let localHost = deps.hostname;
+  if (env === undefined || transport === undefined || stateDir === undefined || localHost === undefined) {
+    const context = await import("./plugin-context.ts");
+    const server = await import("./plugin-server.ts");
+    env ??= context.env;
+    transport ??= (path, init) => server.serverFetch(path, init);
+    stateDir ??= context.APP_STATE_DIR;
+    localHost ??= hostname();
+  }
+  const token = (env["OVIS_TOKEN"] ?? "").trim() || undefined;
+  const machines = deps.machines !== undefined ? deps.machines : await fetchMachines(transport, token);
+  const resolved = resolveReportContext({ env, machines, explicit: options.explicit, host: localHost, now: deps.now ?? new Date().toISOString() });
+  if (!resolved.ok) {
+    stdout(`${JSON.stringify({ outcome: "failed", error: { code: resolved.code, message: resolved.message } })}\n`);
+    stderr(`ovis report: ${resolved.message}\n`);
+    return 1;
+  }
+  if (options.contextOnly) {
+    stdout(`${JSON.stringify({ outcome: "context", context: resolved.context })}\n`);
+    return 0;
+  }
+
+  const input = buildReportInput(resolved.context, {
+    body: options.body, type: options.type, action: options.action,
+    ...(options.explicit.id === undefined ? {} : { id: options.explicit.id }),
+    ...(options.explicit.jumpLabel === undefined ? {} : { jumpLabel: options.explicit.jumpLabel }),
+    ...(options.explicit.dedupeKey === undefined ? {} : { dedupeKey: options.explicit.dedupeKey }),
+  });
+  const length = reportVisibleLength(input);
+  if (length > REPORT_MAX_CHARS) {
+    const message = `报告可见文字 ${length} 字，超过 ${REPORT_MAX_CHARS} 字上限。请压缩机器、工作区、AI、正文和跳转文字后重发；不会截断保存。`;
+    stdout(`${JSON.stringify({ outcome: "failed", error: { code: "report_too_long", message, length, max: REPORT_MAX_CHARS } })}\n`);
+    stderr(`ovis report: ${message}\n`);
+    return 1;
+  }
+
+  // flush anything queued while the host was down before sending this new report
+  const flushed = await flushQueue(transport, stateDir, token);
+  const result = await postOne(transport, input, token);
+  if (result.kind === "delivered" || result.kind === "duplicate") {
+    stdout(`${JSON.stringify({
+      outcome: result.kind, delivery: "local", center_sync: result.kind === "duplicate" ? "already_stored" : "pending",
+      ...(flushed.delivered > 0 ? { queued_delivered: flushed.delivered } : {}),
+      report: result.report,
+    })}\n`);
+    return 0;
+  }
+  if (result.kind === "offline") {
+    try {
+      const queued = enqueueReport(stateDir, input);
+      stdout(`${JSON.stringify({
+        outcome: "queued", delivery: "queued", center_sync: "pending", queued_file: queueFilePath(stateDir),
+        ...(flushed.delivered > 0 ? { queued_delivered: flushed.delivered } : {}),
+        report: queued,
+      })}\n`);
+      return 0;
+    } catch (error) {
+      const message = `Could not queue the report: ${error instanceof Error ? error.message : String(error)}`;
+      stdout(`${JSON.stringify({ outcome: "failed", error: { code: "queue_failed", message } })}\n`);
+      stderr(`ovis report: ${message}\n`);
+      return 1;
+    }
+  }
+  stdout(`${JSON.stringify({ outcome: "failed", error: result.error })}\n`);
+  stderr(`ovis report: ${result.error.message}\n`);
+  return 1;
+}

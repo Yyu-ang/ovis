@@ -9,7 +9,7 @@
 import { mcpHelp } from "./mcp-server.ts";
 import { sdkHelp } from "./sdk-cmd.ts";
 
-export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp";
+export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp" | "report";
 
 export type Parsed =
   | { readonly kind: "help"; readonly text: string }
@@ -101,6 +101,17 @@ const SPECS: Readonly<Record<string, Spec>> = {
     summary: "List, describe, and call Ovis SDK surface tools",
     usage: "ovis sdk <list|describe|call> [arguments]",
   },
+  report: {
+    command: "report", passThrough: true,
+    summary: "Send a short AI report to the Ovis report center",
+    usage: "ovis report \"内容\" [--type delivery|progress|finding|decision|blocked|error] [--action]",
+    flags: [
+      ["--type <type>", "delivery (default), progress, finding, decision, blocked or error"],
+      ["--action", "Mark the report as needing a person's action"],
+      ["--context", "Print the detected machine, workspace, AI, pane and session"],
+    ],
+    more: "Reports are at most 100 visible characters (machine + workspace + AI + body + jump label).\nPrints one JSON line: delivered, queued, duplicate or failed.",
+  },
   mcp: {
     command: "mcp", passThrough: true,
     summary: "Run the Ovis MCP server over stdio or loopback HTTP",
@@ -113,7 +124,7 @@ const SPECS: Readonly<Record<string, Spec>> = {
 const GROUPS: readonly (readonly [string, readonly string[]])[] = [
   ["Connect", ["login", "logout", "pair", "approve", "phone"]],
   ["Run", ["status", "start", "stop", "tui"]],
-  ["Tools", ["sdk", "mcp"]],
+  ["Tools", ["report", "sdk", "mcp"]],
 ];
 
 export const GUIDE = "https://github.com/ovis-sh/ovis/blob/main/docs/guide.md";
@@ -168,7 +179,7 @@ export function parseCommand(words: readonly string[], context: CliContext): Par
   }
   if (!Object.hasOwn(SPECS, word)) return { kind: "unknown", word };
   const spec = SPECS[word]!;
-  if (spec.command === "sdk" || spec.command === "mcp") {
+  if (spec.command === "sdk" || spec.command === "mcp" || spec.command === "report") {
     if (rest.length === 1 && HELP.has(rest[0]!)) return { kind: "help", text: commandHelp(word, spec) };
     return { kind: "run", command: spec.command, args: rest };
   }

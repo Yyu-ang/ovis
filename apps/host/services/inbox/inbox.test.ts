@@ -39,9 +39,7 @@ describe("InboxStore delivery and limits", () => {
     expect(refused.ok).toBe(false);
     if (refused.ok) return;
     expect(refused.status).toBe(422);
-    expect(refused.error.code).toBe("report_too_long");
-    expect(refused.error.length).toBe(101);
-    expect(refused.error.max).toBe(100);
+    expect(refused.error).toMatchObject({ code: "report_too_long", length: 101, max: 100 });
     expect(store.list().reports).toHaveLength(1);
   });
 
