@@ -235,6 +235,68 @@ describe("MirrorSession backpressure, pause, and recovery (#5616)", () => {
     expect(exited).toBe(false);
   });
 
+  it("retries closed and socket_error reads of a live pane, and ends at once when herdr says the pane is not found", async () => {
+    jest.useFakeTimers();
+    let reads = 0;
+    let exits = 0;
+    const frames: string[] = [];
+
+    const session = new MirrorSession({
+      paneId: "closed-pane",
+      cols: 80,
+      rows: 24,
+      activeMs: 15,
+      idleMs: 25,
+      echoMs: 5,
+      read: async () => {
+        reads++;
+        if (reads === 1) throw new HerdrError("closed", "herdr closed the connection");
+        if (reads === 2) throw new HerdrError("socket_error", "herdr socket error");
+        return "recovered-after-close";
+      },
+      write: async () => {},
+      mark: () => 0,
+      onData: (frame) => { frames.push(frame); },
+      onExit: () => { exits++; },
+    });
+    sessions.push(session);
+
+    await flushMicrotasks();
+    await advance(0);
+    expect(reads).toBe(1);
+    await advance(24);
+    expect(reads).toBe(1);
+    await advance(1);
+    expect(reads).toBe(2);
+    await advance(49);
+    expect(reads).toBe(2);
+    await advance(1);
+    expect(reads).toBe(3);
+    expect(exits).toBe(0);
+    expect(frames.some((frame) => frame.includes("recovered-after-close"))).toBe(true);
+
+    let goneReads = 0;
+    let goneExits = 0;
+    const gone = new MirrorSession({
+      paneId: "gone-pane",
+      cols: 80,
+      rows: 24,
+      read: async () => {
+        goneReads++;
+        throw new HerdrError("pane_not_found", "no such pane");
+      },
+      write: async () => {},
+      mark: () => 0,
+      onData: () => {},
+      onExit: () => { goneExits++; },
+    });
+    sessions.push(gone);
+    await flushMicrotasks();
+    await advance(0);
+    expect(goneReads).toBe(1);
+    expect(goneExits).toBe(1);
+  });
+
   it("issues zero pane reads for unwatched panes (startPaused / hasViewers) and delivers immediately once a viewer returns", async () => {
     jest.useFakeTimers();
     let watching = false;

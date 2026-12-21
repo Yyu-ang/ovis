@@ -17,6 +17,7 @@
  * the browser's. It is a stopgap that ends when herdr reports attach.
  */
 import { HerdrError } from "../herdr/client.ts";
+import { transportFailureCode } from "../platform/connection-diagnostics.ts";
 import type { Writer } from "./input-ledger.ts";
 
 export const MIRROR_ACTIVE_MS = 80;
@@ -459,7 +460,9 @@ export class MirrorSession {
       if (this.pendingRead === handle) this.pendingRead = null;
       if (this.closed || generation !== this.generation) return;
       this.reading = false;
-      const gone = error instanceof HerdrError && error.code !== "connect_failed" && error.code !== "timeout";
+      // A dropped or timed-out herdr connection is retried: giving up here tells every viewer the pane ended while its
+      // program still runs. Only herdr's own refusal (pane_not_found, ...) means the pane is gone.
+      const gone = error instanceof HerdrError && transportFailureCode(error.code) === null;
       const failures = ++this.failures;
       if (!this.options.retryRead?.() && (gone || failures >= MIRROR_FAILURES)) {
         this.closed = true;

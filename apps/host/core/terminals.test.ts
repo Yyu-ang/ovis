@@ -1807,3 +1807,53 @@ it("does not poll pane.read when a mirrored attach is abandoned before viewers j
     jest.useRealTimers();
   }
 });
+
+it("keeps a mirrored pane open through a dropped pane.read instead of sending pty-exit, as Windows chat showed terminal ended", async () => {
+  mock.restore();
+  jest.useFakeTimers();
+  let reads = 0;
+  spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({
+    workspaces: [],
+    tabs: [],
+    panes: [{ pane_id: "m2", workspace_id: "w1", tab_id: "t1", terminal_id: "term-m2", grid: { cols: 80, rows: 24 }, revision: 1 }],
+    agents: [],
+    layouts: [],
+  }) as unknown as Awaited<ReturnType<typeof herdr.sessionSnapshot>>);
+  spyOn(herdr, "paneRead").mockImplementation(async () => {
+    reads++;
+    if (reads === 1) throw new herdr.HerdrError("closed", "herdr closed the connection");
+    return { pane_id: "m2", workspace_id: "w1", tab_id: "t1", source: "visible", format: "ansi", text: "mirror-after-close", revision: reads, truncated: false };
+  });
+
+  const frames: ServerMessage[] = [];
+  const client = {
+    data: connectionData({ deviceId: undefined, readOnly: false }),
+    readyState: WebSocket.OPEN,
+    getBufferedAmount: () => 0,
+    send: (raw: string) => { frames.push(JSON.parse(raw)); return raw.length; },
+    close() {},
+  };
+  const registry = createTerminalRegistry({
+    options: {}, clients: new Set([client]), stopped: () => false, terminalAttach: async () => false,
+    holdFor: 0, heldRetry: 0, retryFor: 0, relookupFor: 0,
+    holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end() {},
+  });
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+
+  try {
+    await registry.terminalFrames.attach(client, { type: "attach", pane_id: "m2", cols: 80, rows: 24, flow_control: "ack" });
+    await flush();
+    expect(reads).toBe(1);
+    jest.advanceTimersByTime(500);
+    await flush();
+    expect(reads).toBeGreaterThan(1);
+    expect(frames.some((frame) => frame.type === "pty-exit" && frame.pane_id === "m2")).toBe(false);
+    expect(frames.some((frame) => frame.type === "pty-data" && frame.data.includes("mirror-after-close"))).toBe(true);
+  } finally {
+    registry.closeAttachments();
+    registry.conversations.stop();
+    jest.useRealTimers();
+  }
+});
