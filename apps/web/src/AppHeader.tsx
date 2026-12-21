@@ -1,5 +1,5 @@
 import type { ReactNode, RefObject } from "react";
-import { ChevronDown, Ellipsis, Eye, FolderOpen, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
+import { ChevronDown, Ellipsis, Eye, FolderOpen, Inbox, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
 import { cn } from "./components/ui/cn.ts";
 import { AgentMark } from "./components/AgentMark.tsx";
 import { agentName } from "./lib/runtimeMove.ts";
@@ -232,6 +232,9 @@ export interface AppHeaderProps {
   fapAvailable?: boolean;
   fapOpen?: boolean;
   onToggleFap?: () => void;
+  inboxUnread?: number;
+  inboxOpen?: boolean;
+  onToggleInbox?: () => void;
 }
 
 /** The app's header and its More menus: what it draws comes from App, which owns all of it. */
@@ -243,7 +246,7 @@ export function AppHeader({
   connWord, session, sessionLines, sessionShort, position, actions, herdrPrefixWaiting, pcSwitch, shortcutTitle, isSheetWidth, tabsInHeader, tabSheet,
   toggleTabSheet, closeTabSheet, more, toggleMore, closeMore, moreGroup, closeMoreGroup, groupItems, moreItems, chatShown, preloadFiles, phoneTabRow,
   workspaceTabCount, stripInHeader, statusBarShown, showWaiting, moreBase, moreCrumbGoal, filesBeside, toggleFiles,
-  fapAvailable = false, fapOpen = false, onToggleFap
+  fapAvailable = false, fapOpen = false, onToggleFap, inboxUnread = 0, inboxOpen = false, onToggleInbox
 }: AppHeaderProps) {
   const t = useT();
   const moreButton = <SessionSummaryContext.Consumer>{({ waiting }) => {
@@ -435,6 +438,24 @@ export function AppHeader({
               : localFreshness === "unavailable" && (health?.herdr.runtime === "herdr-core"
                 ? <span className={PILL_OFFLINE_CLS} title={t("Open the Herdr app on this PC, or check HC_SESSION and HC_SOCKET.")}>{t("herdr-core unavailable")}</span>
                 : <span className={PILL_OFFLINE_CLS} title={t("Start herdr on this PC, or check HERDR_SOCKET.")}>{t("herdr unavailable")}</span>)}
+          {onToggleInbox !== undefined && (
+            <button
+              type="button"
+              className={`${HEADER_TEXT_BTN_CLS} header-inbox-button relative w-[var(--bar-control-h)] h-[var(--bar-control-h)] p-0 justify-center`}
+              data-testid="inbox-toggle"
+              aria-label={inboxUnread > 0 ? `${t("AI reports")} (${inboxUnread})` : t("AI reports")}
+              title={t("AI reports")}
+              aria-expanded={inboxOpen}
+              onClick={onToggleInbox}
+            >
+              <Inbox aria-hidden="true" />
+              {inboxUnread > 0 && (
+                <span className="inbox-unread-badge absolute -top-[var(--space-1)] -right-[var(--space-1)] inline-flex items-center justify-center min-w-[calc(1em*var(--lh-tight))] h-[calc(1em*var(--lh-tight))] px-[var(--space-half)] rounded-pill bg-accent text-bg text-meta font-semibold leading-[var(--lh-tight)] pointer-events-none">
+                  {inboxUnread > 99 ? "99+" : inboxUnread}
+                </span>
+              )}
+            </button>
+          )}
           {moreButton}
         </div>
         </div>

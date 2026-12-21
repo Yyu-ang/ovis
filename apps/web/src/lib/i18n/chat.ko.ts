@@ -90,7 +90,6 @@ export const CHAT_KO: Record<string, string> = {
   "{m}m {s}s": "{m}분 {s}초",
   "Image {n} from {tool}": "{tool}에서 가져온 이미지 {n}",
   "failed": "실패",
-  "Error": "오류",
   "{n} failed": "실패 {n}개",
   "succeeded": "성공",
   "pending": "대기 중",

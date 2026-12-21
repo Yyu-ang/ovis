@@ -146,6 +146,7 @@ import { useAddressBar } from "./lib/useAddressBar.ts";
 import { sessionMenuLines, sizeWords, useSessionStats, workedWords } from "./lib/sessionStats.ts";
 import { LazyFilesHost, LazySurface } from "./components/LazySurface.tsx";
 import { FapThreadView, FilesDialog, SettingsDialog, SetupGuide } from "./components/lazySurfaces.ts";
+import { InboxPanel, navigateToInboxReport, useInbox } from "./components/InboxPanel.tsx";
 import { FileViewer } from "./components/lazyViewers.ts";
 import { readFapLink, stripFapParams, writeFapParams, type FapSurfaceLink } from "./lib/fapSurface.ts";
 
@@ -282,6 +283,15 @@ export function App() {
   useRecentFolderMemory({ machines });
   const { selectedMachineId, setSelectedMachineId, selectedMachine, snapshot } = useSelectedMachine({ initialLink, machines });
   const { machinesRef } = useMachinesRef({ machines, store });
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const inbox = useInbox({
+    enabled: locked === false,
+    machines,
+    onAlert: (report) => {
+      setInboxOpen(true);
+      void navigateToInboxReport(machinesRef.current, report);
+    },
+  });
   const [updateRemote, setUpdateRemote] = useState(false);
   const { machineDialog, setMachineDialog, addPcPreset, setAddPcPreset, addPcFocusReturn, closeMachineDialog } = useMachineDialog();
   const { newSessionMachineId, setNewSessionMachineId } = useNewSessionMachine();
@@ -819,7 +829,8 @@ export function App() {
         moreItems={moreItems} chatShown={chatShown} preloadFiles={preloadFiles} phoneTabRow={phoneTabRow} workspaceTabCount={workspaceTabCount}
         stripInHeader={stripInHeader} statusBarShown={statusBarShown} showWaiting={showWaiting} moreBase={moreBase}
         moreCrumbGoal={moreCrumbGoal} filesBeside={filesBeside} toggleFiles={toggleFiles}
-        fapAvailable={fapActivated} fapOpen={fapOpen} onToggleFap={toggleFapSurface} />
+        fapAvailable={fapActivated} fapOpen={fapOpen} onToggleFap={toggleFapSurface}
+        inboxUnread={inbox.summary?.unread ?? 0} inboxOpen={inboxOpen} onToggleInbox={() => setInboxOpen((open) => !open)} />
 
       <PanePressContext.Provider value={pressPane}>
       <div className="app-body flex flex-auto min-h-0">
@@ -950,6 +961,14 @@ export function App() {
           <WebPanel key={webPage} url={webPage} docked={filePanelAvailable} covered={webDialogCover} onClose={() => closeWebPage()} panelStart={filePanelAvailable ? <FilePanelResizer width={filePanelWidth} onResize={setFilePanelWidth} /> : undefined} />}
       </div>
       </PanePressContext.Provider>
+
+      <InboxPanel
+        open={inboxOpen}
+        onClose={() => setInboxOpen(false)}
+        machines={machines}
+        summary={inbox.summary}
+        onChanged={inbox.refresh}
+      />
 
       <AppDialogs
         settings={settings} hiddenMachines={hiddenMachines} auth={auth} security={security} readBridgeHealth={readBridgeHealth} machineSessions={machineSessions}

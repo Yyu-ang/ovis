@@ -169,7 +169,6 @@ export const FILES_ZH: Record<string, string> = {
   "Open {name} on GitHub": "在 GitHub 上打开 {name}",
   "Outdated": "已过时",
   "Passed": "通过",
-  "Pending": "等待中",
   "Pull request": "拉取请求",
   "Ready for review": "待审查",
   "Rebase and merge": "变基并合并",

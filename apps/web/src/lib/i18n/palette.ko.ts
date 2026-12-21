@@ -6,13 +6,11 @@
 export const PALETTE_KO: Record<string, string> = {
   "Search": "검색",
   "Move tab to {workspace}": "탭을 {workspace}(으)로 이동",
-  "Enable notifications": "알림 켜기",
   "Toggle theme": "테마 전환",
   "Search panes and actions…": "패널과 명령 검색…",
   "Close command palette": "패널과 명령 검색 닫기",
   "Filter panes by status": "상태별 패널 필터",
   "Status filter": "상태 필터",
-  "Workspace": "워크스페이스",
   "Unknown workspace": "알 수 없는 워크스페이스",
   "Actions": "동작",
   "Plugin actions": "플러그인 동작",

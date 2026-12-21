@@ -90,7 +90,6 @@ export const CHAT_ZH: Record<string, string> = {
   "{m}m {s}s": "{m} 分 {s} 秒",
   "Image {n} from {tool}": "{tool} 读取的图片 {n}",
   "failed": "失败",
-  "Error": "错误",
   "{n} failed": "{n} 个失败",
   "succeeded": "成功",
   "pending": "等待中",

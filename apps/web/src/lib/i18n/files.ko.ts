@@ -169,7 +169,6 @@ export const FILES_KO: Record<string, string> = {
   "Open {name} on GitHub": "{name}을(를) GitHub에서 열기",
   "Outdated": "지난 코드",
   "Passed": "통과",
-  "Pending": "대기 중",
   "Pull request": "풀 리퀘스트",
   "Ready for review": "리뷰 대기",
   "Rebase and merge": "리베이스 후 머지",

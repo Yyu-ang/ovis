@@ -90,7 +90,6 @@ export const CHAT_JA: Record<string, string> = {
   "{m}m {s}s": "{m}分 {s}秒",
   "Image {n} from {tool}": "{tool} が読み込んだ画像 {n}",
   "failed": "失敗",
-  "Error": "エラー",
   "{n} failed": "失敗 {n} 件",
   "succeeded": "成功",
   "pending": "待機中",

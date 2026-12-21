@@ -22,6 +22,7 @@ import { DASHBOARD_KO } from "./i18n/dashboard.ko.ts";
 import { RUNTIME_MOVE_KO } from "./i18n/runtime-move.ko.ts";
 import { MOVE_SUGGESTION_KO } from "./i18n/move-suggestion.ko.ts";
 import { APP_NAMES_KO } from "./i18n/app-names.ts";
+import { INBOX_KO } from "./i18n/inbox.ko.ts";
 
 /**
  * Korean for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -761,6 +762,11 @@ const BASE: Record<string, string> = {
   "Saved order": "기본 순서",
   "Most left": "여유 순",
   "Most used": "사용량 순",
+  "AI reports": "AI 리포트",
+  "Pending": "처리 대기",
+  "Workspace": "작업 공간",
+  "Enable notifications": "알림 켜기",
+  "Error": "오류",
 };
 
 export const KO_PARTS: Record<string, Record<string, string>> = {
@@ -783,6 +789,7 @@ export const KO_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_KO,
   "runtime-move": RUNTIME_MOVE_KO,
   "move-suggestion": MOVE_SUGGESTION_KO,
+  inbox: INBOX_KO,
 };
 
 export const KO: Record<string, string> = Object.assign({}, ...Object.values(KO_PARTS));

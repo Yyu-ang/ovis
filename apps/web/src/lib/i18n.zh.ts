@@ -22,6 +22,7 @@ import { DASHBOARD_ZH } from "./i18n/dashboard.zh.ts";
 import { RUNTIME_MOVE_ZH } from "./i18n/runtime-move.zh.ts";
 import { MOVE_SUGGESTION_ZH } from "./i18n/move-suggestion.zh.ts";
 import { APP_NAMES_ZH } from "./i18n/app-names.ts";
+import { INBOX_ZH } from "./i18n/inbox.zh.ts";
 
 /**
  * Simplified Chinese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than
@@ -768,6 +769,11 @@ const BASE: Record<string, string> = {
   "Saved order": "默认顺序",
   "Most left": "剩余最多",
   "Most used": "用量最高",
+  "AI reports": "AI 汇报中心",
+  "Pending": "待处理",
+  "Workspace": "工作区",
+  "Enable notifications": "开启通知",
+  "Error": "错误",
 };
 
 export const ZH_PARTS: Record<string, Record<string, string>> = {
@@ -790,6 +796,7 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_ZH,
   "runtime-move": RUNTIME_MOVE_ZH,
   "move-suggestion": MOVE_SUGGESTION_ZH,
+  inbox: INBOX_ZH,
 };
 
 export const ZH: Record<string, string> = Object.assign({}, ...Object.values(ZH_PARTS));

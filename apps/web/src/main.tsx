@@ -11,6 +11,7 @@ import "./tailwind.css";
 import "./fonts/fonts.css";
 import "./styles.css";
 import { App } from "./App.tsx";
+import { InboxPage } from "./components/InboxPanel.tsx";
 import { AppCrash, CrashProbe } from "./components/AppCrash.tsx";
 import { LazySurface } from "./components/LazySurface.tsx";
 import { loadChatView } from "./components/chatViewLoader.ts";
@@ -55,6 +56,7 @@ function startupSettings() {
 }
 const initialSettings = startupSettings();
 const query = new URLSearchParams(pageSearch());
+const inboxOnly = query.get("inbox") === "1";
 const SLOW_ENTRY_MS = 50;
 const slowEntry = () => (performance.getEntriesByName(import.meta.url, "resource")[0]?.duration ?? 0) >= SLOW_ENTRY_MS;
 if (signInReturn === null && reader === null && !query.get("settings")) {
@@ -84,7 +86,7 @@ function renderApp(): Root {
       <RenderBoundary resetKey={null} fallback={(_retry, error) => <AppCrash error={error} />}>
         <CrashProbe region="root" />
         <SettingsProvider>
-          {signInReturn !== null ? <SignInReturn params={signInReturn} /> : reader !== null ? <LazySurface mode="page"><FileReader target={reader} /></LazySurface> : <App />}
+          {signInReturn !== null ? <SignInReturn params={signInReturn} /> : reader !== null ? <LazySurface mode="page"><FileReader target={reader} /></LazySurface> : inboxOnly ? <InboxPage /> : <App />}
         </SettingsProvider>
       </RenderBoundary>
     </StrictMode>,

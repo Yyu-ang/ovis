@@ -169,7 +169,6 @@ export const FILES_JA: Record<string, string> = {
   "Open {name} on GitHub": "{name} を GitHub で開く",
   "Outdated": "古いコード",
   "Passed": "成功",
-  "Pending": "待機中",
   "Pull request": "プルリクエスト",
   "Ready for review": "レビュー待ち",
   "Rebase and merge": "リベースしてマージ",

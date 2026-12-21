@@ -22,6 +22,7 @@ import { DASHBOARD_JA } from "./i18n/dashboard.ja.ts";
 import { RUNTIME_MOVE_JA } from "./i18n/runtime-move.ja.ts";
 import { MOVE_SUGGESTION_JA } from "./i18n/move-suggestion.ja.ts";
 import { APP_NAMES_JA } from "./i18n/app-names.ts";
+import { INBOX_JA } from "./i18n/inbox.ja.ts";
 
 /**
  * Japanese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -763,6 +764,11 @@ const BASE: Record<string, string> = {
   "Saved order": "保存順",
   "Most left": "残量が多い順",
   "Most used": "使用量が多い順",
+  "AI reports": "AI レポート",
+  "Pending": "対応待ち",
+  "Workspace": "ワークスペース",
+  "Enable notifications": "通知を有効にする",
+  "Error": "エラー",
 };
 
 export const JA_PARTS: Record<string, Record<string, string>> = {
@@ -785,6 +791,7 @@ export const JA_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_JA,
   "runtime-move": RUNTIME_MOVE_JA,
   "move-suggestion": MOVE_SUGGESTION_JA,
+  inbox: INBOX_JA,
 };
 
 export const JA: Record<string, string> = Object.assign({}, ...Object.values(JA_PARTS));
