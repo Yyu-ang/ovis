@@ -42,19 +42,20 @@ export async function waitForBridgeHealth(wait: BridgeHealthProbe): Promise<Brid
   const sleep = wait.sleep ?? Bun.sleep;
   const now = wait.now ?? Date.now;
   const startedAt = now();
-  let nextLogAt = startedAt + (wait.noticeMs ?? BRIDGE_SLOW_START_NOTICE_MS);
+  // The wait itself has no deadline; each round of probing is bounded by the next still-waiting
+  // log, and rounds repeat until the bridge answers, ends, refuses, or Ovis stops.
+  let logDeadline = startedAt + (wait.noticeMs ?? BRIDGE_SLOW_START_NOTICE_MS);
   for (;;) {
-    if (wait.refusal() !== null) return "refused";
-    if (!wait.running()) return "exited";
-    if (wait.stopping()) return "stopping";
-    let ready = false;
-    try { ready = await wait.probe(); } catch { /* no answer yet: keep waiting */ }
-    if (ready) return "ready";
-    const at = now();
-    if (at >= nextLogAt) {
-      wait.onStillWaiting?.(at - startedAt);
-      nextLogAt = at + (wait.logEveryMs ?? BRIDGE_STILL_WAITING_LOG_MS);
+    while (now() < logDeadline) {
+      if (wait.refusal() !== null) return "refused";
+      if (!wait.running()) return "exited";
+      if (wait.stopping()) return "stopping";
+      let ready = false;
+      try { ready = await wait.probe(); } catch { /* no answer yet: keep waiting */ }
+      if (ready) return "ready";
+      await sleep(wait.pollMs ?? 100);
     }
-    await sleep(wait.pollMs ?? 100);
+    wait.onStillWaiting?.(now() - startedAt);
+    logDeadline = now() + (wait.logEveryMs ?? BRIDGE_STILL_WAITING_LOG_MS);
   }
 }
