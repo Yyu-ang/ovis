@@ -39,8 +39,10 @@ import { CodexServers, codexSession } from "./approvals/codex-servers.ts";
 import { SeenStore } from "./services/notify/seen.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
 import { TeamStore } from "./services/team/team.ts";
-import type { TeamDispatchTarget } from "../../packages/protocol/team-desk.ts";
 import { resolveReportAgent } from "../../packages/protocol/report-agent.ts";
+import { canonicalAgentId, paneMatchesAgent, paneReadiness, paneReadyStatus, resolveMachineRoute, resolveWorkspaceTarget } from "./services/team/targets.ts";
+import type { TeamDispatchTarget } from "../../packages/protocol/team-desk.ts";
+import { applyPaneModelChange } from "./panes/pane-model.ts";
 import type { SeenFinish } from "../../packages/protocol/seen.ts";
 import { TailnetIdentitySource } from "./services/access/tailscale.ts";
 import { SHELL_AGENTS, ShellAgentLocator } from "./agents/shell-agents.ts";
@@ -603,123 +605,224 @@ export function createServer(
   });
   inbox.startSync();
   const localSnapshot = () => machines?.list().find((machine) => machine.id === LOCAL_MACHINE)?.snapshot ?? null;
+  const localMachineRow = () => machines?.list().find((machine) => machine.id === LOCAL_MACHINE);
+  const localMachineNames = () => {
+    const local = localMachineRow();
+    return local ? [local.name, LOCAL_MACHINE] : [];
+  };
+  const peerList = () => (machines?.list() ?? []).flatMap((machine) => {
+    if (machine.id === LOCAL_MACHINE || !machine.enabled) return [];
+    const endpoint = machines!.endpoint(machine.id);
+    return endpoint ? [{ id: machine.id, name: machine.name, url: endpoint.url, token: endpoint.token }] : [];
+  });
+  const resolveHostMachine = (target: { machine: string; machine_id?: string | undefined }) => {
+    const rows = machines?.list() ?? [];
+    const local = rows.find((machine) => machine.id === LOCAL_MACHINE);
+    const route = resolveMachineRoute(target, local ? [local.name, LOCAL_MACHINE] : [], rows
+      .filter((machine) => machine.id !== LOCAL_MACHINE)
+      .map((machine) => ({ id: machine.id, name: machine.name })));
+    if (!route.ok) return { ok: false as const, code: route.code, message: route.message };
+    if (route.kind === "local") {
+      if (local === undefined) return { ok: false as const, code: "machine_not_found", message: `本机机器 ${target.machine} 不在机器列表中` };
+      return { ok: true as const, machine: local };
+    }
+    const machine = rows.find((item) => item.id === route.peer.id);
+    if (machine === undefined) return { ok: false as const, code: "machine_not_found", message: `机器 ${target.machine} 不在机器列表中` };
+    return { ok: true as const, machine };
+  };
+  const modelControlFor = async (paneId: string) => {
+    const services = core.readPaneServices();
+    const interaction = core.agents.interaction({
+      approvals, openCodeState, serialize: core.serialize, readOnly: false,
+      claudeTranscript: (id: string) => services.claudeAgents.sessionOf(id)?.path ?? null,
+    });
+    return interaction.model(paneId, AbortSignal.timeout(10_000));
+  };
   const teamSessions = new Map<string, { pane_id: string; workspace_id?: string; workspace?: string; agent_id: string; machine: string }>();
-  const findLocalWorkspace = (snapshot: SessionSnapshot | null, workspaceId: string | undefined, workspace: string) =>
-    snapshot?.workspaces.find((item) => (workspaceId !== undefined && item.workspace_id === workspaceId)
-      || item.workspace_id === workspace || item.label.trim() === workspace);
-
+  const teamStartCommands = new Set<string>();
   const paneMatchesTarget = (paneId: string, target: TeamDispatchTarget, action: "reused" | "created"): boolean => {
     const snapshot = localSnapshot();
+    const agentId = target.agent_id ?? "";
     const pane = snapshot?.panes.find((item) => item.pane_id === paneId);
     const recorded = teamSessions.get(paneId);
-    const agentId = target.agent_id ?? "";
     if (pane !== undefined) {
-      if (agentId !== "" && pane.agent !== agentId && pane.display_agent !== agentId) return false;
+      if (agentId !== "" && !paneMatchesAgent(pane, agentId)) return false;
       if (target.workspace_id !== undefined && pane.workspace_id !== target.workspace_id) return false;
-      const ws = findLocalWorkspace(snapshot, target.workspace_id, target.workspace);
-      if (ws !== undefined && pane.workspace_id !== ws.workspace_id) return false;
-      if (recorded !== undefined && recorded.agent_id !== "" && agentId !== "" && recorded.agent_id !== agentId) return false;
-      if (action === "reused" && (pane.agent_status === "working" || pane.agent_status === "blocked")) return false;
+      if (target.workspace !== undefined && target.workspace !== "") {
+        const resolution = resolveWorkspaceTarget({ workspace: target.workspace, ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }) }, snapshot?.workspaces ?? []);
+        if (!resolution.ok || pane.workspace_id !== resolution.workspace.workspace_id) return false;
+      }
+      if (recorded !== undefined) {
+        if (recorded.agent_id !== "" && agentId !== "" && canonicalAgentId(recorded.agent_id) !== canonicalAgentId(agentId)) return false;
+        if (recorded.workspace_id !== undefined && target.workspace_id !== undefined && recorded.workspace_id !== target.workspace_id) return false;
+        if (recorded.workspace !== undefined && target.workspace !== undefined && target.workspace !== "" && recorded.workspace !== target.workspace) return false;
+      }
       return true;
     }
-    if (recorded !== undefined && action === "created") {
-      return (recorded.agent_id === "" || recorded.agent_id === agentId)
-        && (target.workspace_id === undefined || recorded.workspace_id === target.workspace_id)
-        && (recorded.workspace === undefined || recorded.workspace === target.workspace)
-        && recorded.machine === target.machine;
-    }
-    return false;
+    if (action !== "created") return false;
+    if (recorded === undefined) return false;
+    if (agentId !== "" && recorded.agent_id !== "" && canonicalAgentId(recorded.agent_id) !== canonicalAgentId(agentId)) return false;
+    if (target.workspace_id !== undefined && recorded.workspace_id !== undefined && recorded.workspace_id !== target.workspace_id) return false;
+    if (target.workspace !== undefined && target.workspace !== "" && recorded.workspace !== undefined && recorded.workspace !== target.workspace) return false;
+    const resolved = resolveHostMachine({ machine: target.machine, ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }) });
+    return resolved.ok && resolved.machine.id === LOCAL_MACHINE;
   };
   const team = new TeamStore(stateDir, {
-    readyWait: async (paneId, timeoutMs) => {
-      const deadline = Date.now() + Math.max(0, timeoutMs);
-      while (Date.now() <= deadline) {
-        const pane = localSnapshot()?.panes.find((item) => item.pane_id === paneId);
-        const status = pane?.agent_status;
-        if (status === "idle" || status === "done") return true;
-        if (pane !== undefined && (status === "working" || status === "blocked")) return false;
-        await Bun.sleep(50);
-      }
-      return false;
-    },
-    localMachineNames: () => {
-      const local = machines?.list().find((machine) => machine.id === LOCAL_MACHINE);
-      return local ? [local.name, LOCAL_MACHINE] : [];
-    },
+    localMachineNames,
     paneStatus: (paneId) => {
       const snapshot = localSnapshot();
-      if (snapshot === null) return teamSessions.has(paneId) ? "idle" : null;
+      if (snapshot === null) return null;
       const pane = snapshot.panes.find((item) => item.pane_id === paneId);
-      return pane === undefined ? null : (pane.agent_status ?? "idle");
+      return pane === undefined ? null : (pane.agent_status ?? "unknown");
     },
     paneMatches: (paneId, target, action) => paneMatchesTarget(paneId, target, action),
+    readyWait: async (paneId, timeoutMs) => {
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      while (true) {
+        const snapshot = localSnapshot();
+        const pane = snapshot?.panes.find((item) => item.pane_id === paneId);
+        if (pane !== undefined && paneReadyStatus(pane.agent_status)) return true;
+        if (Date.now() >= deadline) return false;
+        await Bun.sleep(Math.min(50, Math.max(1, deadline - Date.now())));
+      }
+    },
     idlePane: (workspaceId, workspace, agentId) => {
       const snapshot = localSnapshot();
       if (snapshot === null) return null;
-      const ws = findLocalWorkspace(snapshot, workspaceId, workspace);
-      if (ws === undefined) return null;
-      const pane = snapshot.panes.find((item) => item.workspace_id === ws.workspace_id
-        && (item.agent === agentId || item.display_agent === agentId)
-        && item.agent_status !== "working" && item.agent_status !== "blocked");
+      const resolution = resolveWorkspaceTarget({
+        workspace,
+        ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+      }, snapshot.workspaces);
+      if (!resolution.ok) return null;
+      const pane = snapshot.panes.find((item) => item.workspace_id === resolution.workspace.workspace_id
+        && paneMatchesAgent(item, agentId)
+        && paneReadyStatus(item.agent_status));
       return pane?.pane_id ?? null;
     },
-    peers: () => (machines?.list() ?? []).flatMap((machine) => {
-      if (machine.id === LOCAL_MACHINE || !machine.enabled) return [];
-      const endpoint = machines!.endpoint(machine.id);
-      return endpoint ? [{ id: machine.id, name: machine.name, url: endpoint.url, token: endpoint.token }] : [];
-    }),
+    peers: peerList,
+    validatePane: (paneId, target) => {
+      if ((target.machine !== undefined && target.machine.trim() !== "") || target.machine_id !== undefined) {
+        const machine = resolveHostMachine({
+          machine: target.machine ?? "",
+          ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+        });
+        if (!machine.ok) return { ok: false, code: machine.code, reason: machine.message };
+        if (machine.machine.id !== LOCAL_MACHINE) {
+          return { ok: false, code: "machine_not_allowed", reason: `本机派发通道不能校验远端机器 ${target.machine ?? target.machine_id}` };
+        }
+      }
+      const snapshot = localSnapshot();
+      if (snapshot === null) return { ok: false, code: "machine_offline", reason: "本机工作区快照尚未就绪" };
+      let workspaceId: string | undefined;
+      if (target.workspace_id !== undefined || (target.workspace !== undefined && target.workspace !== "")) {
+        const resolution = resolveWorkspaceTarget({
+          ...(target.workspace === undefined ? {} : { workspace: target.workspace }),
+          ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+        }, snapshot.workspaces);
+        if (!resolution.ok) return { ok: false, code: resolution.code, reason: resolution.message };
+        workspaceId = resolution.workspace.workspace_id;
+      }
+      const pane = snapshot.panes.find((item) => item.pane_id === paneId);
+      if (pane === undefined) return { ok: false, code: "session_missing", reason: `目标会话 ${paneId} 不存在或已关闭` };
+      if (workspaceId !== undefined && pane.workspace_id !== workspaceId) {
+        return { ok: false, code: "workspace_forbidden", reason: `会话 ${paneId} 不在目标工作区内` };
+      }
+      if (target.agent_id !== undefined && target.agent_id !== "" && !paneMatchesAgent(pane, target.agent_id)) {
+        return { ok: false, code: "agent_mismatch", reason: `会话 ${paneId} 运行的不是 ${target.agent_id}` };
+      }
+      return { ok: true, status: pane.agent_status ?? "unknown" };
+    },
     createSession: async (workspaceId, workspace, label, startCommand, spec) => {
       const snapshot = localSnapshot();
-      const ws = findLocalWorkspace(snapshot, workspaceId, workspace);
-      if (ws === undefined) return { pane_id: "", error: `工作区 ${workspace} 不存在`, code: "workspace_missing" };
+      if (snapshot === null) return { pane_id: "", error: "本机工作区快照尚未就绪", code: "machine_offline" };
+      const resolution = resolveWorkspaceTarget({
+        workspace,
+        ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+      }, snapshot.workspaces);
+      if (!resolution.ok) return { pane_id: "", error: resolution.message, code: resolution.code };
+      const ws = resolution.workspace;
       const agentId = spec?.agent_id ?? "";
       if (agentId === "" || resolveReportAgent(agentId) === null) return { pane_id: "", error: `未知 Agent ${agentId || "(empty)"}`, code: "agent_unknown" };
       const offered = await agentOffered(agentId, true);
-      const existing = snapshot?.panes.some((pane) => pane.workspace_id === ws.workspace_id && (pane.agent === agentId || pane.display_agent === agentId));
-      if (!existing && !offered) return { pane_id: "", error: `Agent ${agentId} 未安装或不可用`, code: "agent_unavailable" };
+      const existing = snapshot.panes.some((pane) => pane.workspace_id === ws.workspace_id && paneMatchesAgent(pane, agentId));
+      const command = startCommand?.trim() ?? "";
+      if (!existing && !offered && command === "") {
+        return { pane_id: "", error: `Agent ${agentId} 未安装或不可用`, code: "agent_unavailable" };
+      }
+      const machineName = localMachineRow()?.name ?? spec?.machine ?? LOCAL_MACHINE;
       const model = spec?.model?.trim();
       const args = model ? ["--model", model] : undefined;
+      const budget = Math.max(100, Math.min(15_000, typeof spec?.timeout_ms === "number" && Number.isFinite(spec.timeout_ms) ? Math.floor(spec.timeout_ms) : 15_000));
+      const deadline = Date.now() + budget;
+      let opened: { pane_id: string; workspace_id?: string; agent_started: boolean; error?: { code?: string; message?: string } };
       try {
-        const opened = await agents.open(
+        opened = await agents.open(
           { workspaceId: ws.workspace_id, label },
           { kind: agentId, ...(args === undefined ? {} : { args }) },
-        ).catch((error) => ({ pane_id: "", agent_started: false as const, error: { code: "session_create_failed", message: error instanceof Error ? error.message : String(error) } }));
-        const paneId = opened.pane_id;
-        if (!opened.agent_started) {
-          const reason = opened.error?.message ?? `Agent ${agentId} 未能启动`;
-          return { pane_id: paneId, workspace_id: ws.workspace_id, workspace: ws.label, agent_id: agentId, ready: false, error: reason, code: opened.error?.code ?? "session_create_failed" };
-        }
-        teamSessions.set(paneId, {
-          pane_id: paneId, workspace_id: ws.workspace_id, workspace: ws.label, agent_id: agentId, machine: LOCAL_MACHINE,
-        });
-        let ready = false;
-        const deadline = Date.now() + 10_000;
-        while (Date.now() < deadline) {
-          const pane = localSnapshot()?.panes.find((item) => item.pane_id === paneId);
-          if (pane !== undefined && pane.agent_status !== "working" && pane.agent_status !== "blocked" && pane.agent_status !== "unknown") {
-            ready = true;
-            break;
-          }
-          await Bun.sleep(100);
-        }
-        if (!ready && startCommand !== undefined && startCommand.trim() !== "") {
-          const launch = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, startCommand], { stdout: "pipe", stderr: "pipe" });
-          const code = await launch.exited;
-          if (code !== 0) return { pane_id: paneId, workspace_id: ws.workspace_id, workspace: ws.label, agent_id: agentId, ready: false, error: `启动命令退出 ${code}`, code: "session_create_failed" };
-          const fallbackDeadline = Date.now() + 2500;
-          while (Date.now() < fallbackDeadline) {
-            const pane = localSnapshot()?.panes.find((item) => item.pane_id === paneId);
-            if (pane !== undefined && pane.agent_status === "idle") { ready = true; break; }
-            await Bun.sleep(100);
-          }
-        }
-        return {
-          pane_id: paneId, workspace_id: ws.workspace_id, workspace: ws.label,
-          agent_id: agentId, machine: LOCAL_MACHINE, ready,
-          ...(ready ? {} : { error: `会话 ${paneId} 中的 Agent 尚未就绪`, code: "session_not_ready" }),
-        };
+        ).catch((error: unknown) => ({ pane_id: "", agent_started: false as const, error: { code: "session_create_failed", message: error instanceof Error ? error.message : String(error) } }));
       } catch (error) {
-        return { pane_id: "", error: error instanceof Error ? error.message : String(error), code: "session_create_failed" };
+        opened = { pane_id: "", agent_started: false, error: { code: "session_create_failed", message: error instanceof Error ? error.message : String(error) } };
+      }
+      const paneId = opened.pane_id;
+      if (paneId === "") return { pane_id: "", error: opened.error?.message ?? `Agent ${agentId} 未能创建会话`, code: opened.error?.code ?? "session_create_failed" };
+      teamSessions.set(paneId, {
+        pane_id: paneId, workspace_id: ws.workspace_id, workspace: ws.label, agent_id: agentId, machine: machineName,
+      });
+      const baseResult = { pane_id: paneId, workspace_id: ws.workspace_id, workspace: ws.label, agent_id: agentId, machine: machineName };
+      if (!opened.agent_started) {
+        const reason = opened.error?.message ?? `Agent ${agentId} 未能启动`;
+        if (command === "") {
+          return { ...baseResult, ready: false, error: reason, code: opened.error?.code ?? "session_create_failed" };
+        }
+        if (!teamStartCommands.has(paneId)) {
+          teamStartCommands.add(paneId);
+          const remaining = Math.max(100, deadline - Date.now());
+          let proc: ReturnType<typeof Bun.spawn>;
+          try {
+            proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, command], { stdout: "pipe", stderr: "pipe" });
+          } catch (error) {
+            return { ...baseResult, ready: false, error: `启动命令失败：${error instanceof Error ? error.message : String(error)}`, code: "session_create_failed" };
+          }
+          let commandTimedOut = false;
+          const timer = setTimeout(() => {
+            commandTimedOut = true;
+            try { proc.kill(); } catch { /* already exited */ }
+          }, remaining);
+          const code = await proc.exited.catch(() => -1);
+          clearTimeout(timer);
+          if (commandTimedOut) return { ...baseResult, ready: false, error: `启动命令在 ${budget}ms 预算内未完成`, code: "session_not_ready" };
+          if (code !== 0) return { ...baseResult, ready: false, error: `启动命令退出 ${code}`, code: "session_create_failed" };
+        }
+      }
+      while (true) {
+        const pane = localSnapshot()?.panes.find((item) => item.pane_id === paneId);
+        if (pane !== undefined && pane.workspace_id === ws.workspace_id && paneMatchesAgent(pane, agentId) && paneReadyStatus(pane.agent_status)) {
+          return { ...baseResult, ready: true };
+        }
+        if (Date.now() >= deadline) break;
+        await Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      }
+      return { ...baseResult, ready: false, error: `会话 ${paneId} 中的 Agent 尚未就绪`, code: "session_not_ready" };
+    },
+    readModel: async (paneId) => {
+      try {
+        const control = await modelControlFor(paneId);
+        if (control === null) return { ok: false, code: "model_unavailable", message: `会话 ${paneId} 的 Agent 不提供模型查询` };
+        const state = await control.read();
+        if (state === null) return { ok: false, code: "model_unavailable", message: `会话 ${paneId} 的 Agent 不提供模型查询或切换` };
+        return { ok: true, models: state.models.map((item) => ({ id: item.id, label: item.label })), currentModel: state.current.model };
+      } catch (error) {
+        return { ok: false, code: "model_unavailable", message: `模型查询失败：${error instanceof Error ? error.message : String(error)}` };
+      }
+    },
+    changeModel: async (paneId, model) => {
+      try {
+        const control = await modelControlFor(paneId);
+        const outcome = await applyPaneModelChange(control, { model });
+        if (!outcome.ok) return { ok: false, code: "model_unavailable", message: outcome.message };
+        return { ok: true, applied: outcome.applied, currentModel: outcome.state.current.model };
+      } catch (error) {
+        return { ok: false, code: "model_unavailable", message: `模型切换失败：${error instanceof Error ? error.message : String(error)}` };
       }
     },
     preflight: async (target, context) => {
@@ -736,14 +839,12 @@ export function createServer(
         ...(retryable === undefined ? {} : { retryable }),
         ...(paneId === undefined ? {} : { pane_id: paneId }),
       });
-      const rows = machines?.list() ?? [];
-      const machine = rows.find((item) => (target.machine_id !== undefined && item.id === target.machine_id)
-        || item.name === target.machine
-        || (target.machine_id === undefined && target.machine === "local" && item.id === LOCAL_MACHINE));
-      if (machine === undefined) {
-        push("machine", false, `目标机器 ${target.machine} 不在已连接的机器列表中`, "machine_not_found");
-        return result(false, "machine_not_found", `目标机器 ${target.machine} 不存在或未添加`, false);
+      const machineResolution = resolveHostMachine(target);
+      if (!machineResolution.ok) {
+        push("machine", false, machineResolution.message, machineResolution.code);
+        return result(false, machineResolution.code, machineResolution.message, false);
       }
+      const machine = machineResolution.machine;
       if (!machine.enabled) {
         push("machine", false, `目标机器 ${machine.name} 已停用`, "machine_disabled");
         return result(false, "machine_disabled", `目标机器 ${machine.name} 已停用`, false);
@@ -764,58 +865,69 @@ export function createServer(
         push("workspace", false, `目标机器 ${machine.name} 的工作区快照尚未就绪`, "machine_offline");
         return result(false, "machine_offline", `目标机器 ${machine.name} 的工作区快照尚未就绪`, true);
       }
-      const ws = snapshot.workspaces.find((item) => (target.workspace_id !== undefined && item.workspace_id === target.workspace_id)
-        || item.workspace_id === target.workspace || item.label.trim() === target.workspace);
-      if (ws === undefined) {
-        push("workspace", false, `工作区 ${target.workspace} 在 ${machine.name} 上不存在或已被删除`, "workspace_missing");
-        return result(false, "workspace_missing", `工作区 ${target.workspace} 在 ${machine.name} 上不存在或已被删除`, false);
+      const workspaceResolution = resolveWorkspaceTarget(target, snapshot.workspaces);
+      if (!workspaceResolution.ok) {
+        push("workspace", false, workspaceResolution.message, workspaceResolution.code);
+        return result(false, workspaceResolution.code, workspaceResolution.message, false);
       }
+      const ws = workspaceResolution.workspace;
       push("workspace", true, `工作区 ${ws.label} 存在且可访问`);
       const agentId = context.agent_id !== "" ? context.agent_id : (target.agent_id ?? "");
       if (agentId === "") {
         push("agent", false, "执行者未配置 Agent", "agent_unknown");
         return result(false, "agent_unknown", "Executor has no configured agent_id", false);
       }
-      const hasExistingAgentSession = snapshot.panes.some((pane) => pane.workspace_id === ws.workspace_id
-        && (pane.agent === agentId || pane.display_agent === agentId));
+      const hasExistingAgentSession = snapshot.panes.some((pane) => pane.workspace_id === ws.workspace_id && paneMatchesAgent(pane, agentId));
+      const startCommand = context.start_command?.trim() ?? "";
       if (machine.id === LOCAL_MACHINE) {
         const offered = await agentOffered(agentId, true);
-        if (!offered && !hasExistingAgentSession && !context.allow_new_session) {
+        if (!offered && !hasExistingAgentSession && !(context.allow_new_session && startCommand !== "")) {
           push("agent", false, `Agent ${agentId} 未安装或不可用`, "agent_unavailable");
           return result(false, "agent_unavailable", `Agent ${agentId} 在 ${machine.name} 上未安装或不可用`, false);
         }
-      } else if (!hasExistingAgentSession && !(context.allow_new_session && context.start_command !== undefined && context.start_command.trim() !== "")) {
+      } else if (!hasExistingAgentSession && !(context.allow_new_session && startCommand !== "")) {
         push("agent", false, `目标机器上没有 ${agentId} 会话，且未配置可用的启动命令`, "agent_unavailable");
         return result(false, "agent_unavailable", `Agent ${agentId} 在 ${machine.name} 上没有可用会话或启动命令`, false);
       }
       push("agent", true, `Agent ${agentId} 可用`);
-      if (target.model !== undefined && target.model.trim() !== "") push("model", true, `指定模型 ${target.model}`);
-      let chosen = target.pane_id;
+      let chosen: string | undefined = target.pane_id;
       if (chosen !== undefined) {
         const pane = snapshot.panes.find((item) => item.pane_id === chosen);
-        if (pane === undefined) chosen = undefined;
-        else if (pane.workspace_id !== ws.workspace_id) {
+        if (pane === undefined) {
+          push("session", false, `目标会话 ${chosen} 不存在`, "session_missing");
+          return result(false, "session_missing", `目标会话 ${chosen} 在 ${machine.name} 上不存在`, false);
+        }
+        if (pane.workspace_id !== ws.workspace_id) {
           push("session", false, `会话 ${chosen} 不在工作区 ${ws.label}`, "workspace_forbidden");
           return result(false, "workspace_forbidden", `会话 ${chosen} 不在工作区 ${ws.label}，拒绝越权派发`, false);
-        } else if (pane.agent_status === "working" || pane.agent_status === "blocked") {
-          push("session", false, `目标会话 ${chosen} 当前为 ${pane.agent_status}`, "session_busy");
-          return result(false, "session_busy", `Target session ${chosen} is ${pane.agent_status}`, false);
         }
-      }
-      if (chosen === undefined && context.allow_reuse_idle) {
-        const idle = snapshot.panes.find((pane) => pane.workspace_id === ws.workspace_id
-          && (pane.agent === agentId || pane.display_agent === agentId)
-          && pane.agent_status !== "working" && pane.agent_status !== "blocked");
-        if (idle !== undefined) chosen = idle.pane_id;
-      }
-      if (chosen === undefined) {
-        if (!context.allow_new_session) {
-          push("session", false, `工作区 ${ws.label} 没有可复用的空闲 ${agentId} 会话，且未允许新建会话`, "session_missing");
-          return result(false, "session_missing", `No idle ${agentId} session in workspace ${ws.label} and session creation is not allowed`, false);
+        if (!paneMatchesAgent(pane, agentId)) {
+          push("session", false, `会话 ${chosen} 运行的不是 ${agentId}`, "agent_mismatch");
+          return result(false, "agent_mismatch", `会话 ${chosen} 的 Agent 身份与目标 ${agentId} 不一致`, false);
         }
-        push("session", true, context.session_policy === "create" ? "将在提交时创建独立会话并等待 Agent 就绪" : "将在提交时创建新会话");
-      } else {
+        const readiness = paneReadiness(pane.agent_status, chosen);
+        if (!readiness.ok) {
+          push("session", false, readiness.message, readiness.code);
+          return result(false, readiness.code, readiness.message, false);
+        }
         push("session", true, `将使用会话 ${chosen}`);
+      } else {
+        if (context.allow_reuse_idle) {
+          const idle = snapshot.panes.find((pane) => pane.workspace_id === ws.workspace_id
+            && paneMatchesAgent(pane, agentId)
+            && paneReadyStatus(pane.agent_status));
+          if (idle !== undefined) {
+            chosen = idle.pane_id;
+            push("session", true, `将使用会话 ${chosen}`);
+          }
+        }
+        if (chosen === undefined) {
+          if (!context.allow_new_session) {
+            push("session", false, `工作区 ${ws.label} 没有可复用的空闲 ${agentId} 会话，且未允许新建会话`, "session_missing");
+            return result(false, "session_missing", `No idle ${agentId} session in workspace ${ws.label} and session creation is not allowed`, false);
+          }
+          push("session", true, context.session_policy === "create" ? "将在派发时创建独立会话并等待 Agent 就绪" : "将在派发时创建新会话并等待 Agent 就绪");
+        }
       }
       return result(true, undefined, undefined, undefined, chosen);
     },
@@ -823,9 +935,9 @@ export function createServer(
       try {
         const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe" });
         const code = await proc.exited;
-        return code === 0 ? { ok: true } : { ok: false, reason: `herdr pane run exited ${code}` };
+        return code === 0 ? { ok: true } : { ok: false, reason: `herdr pane run exited ${code}`, code: "delivery_failed", retryable: true };
       } catch (error) {
-        return { ok: false, reason: `herdr pane run failed: ${error instanceof Error ? error.message : String(error)}` };
+        return { ok: false, reason: `herdr pane run failed: ${error instanceof Error ? error.message : String(error)}`, code: "delivery_failed", retryable: true };
       }
     },
   });

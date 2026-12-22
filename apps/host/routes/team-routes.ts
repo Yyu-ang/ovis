@@ -27,6 +27,8 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
       session_policy: policy,
       allow_reuse_idle: typeof value.allow_reuse_idle === "boolean" ? value.allow_reuse_idle : undefined,
       allow_new_session: typeof value.allow_new_session === "boolean" ? value.allow_new_session : undefined,
+      model: text("model"),
+      timeout_ms: typeof value.timeout_ms === "number" && Number.isFinite(value.timeout_ms) ? value.timeout_ms : undefined,
       text: text("text"), idempotency_key: text("idempotency_key"),
     });
     return jsonResponse(result, result.ok ? 200 : 409);
