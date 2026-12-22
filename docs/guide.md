@@ -308,8 +308,10 @@ Codex's `update_plan`) and its done count (`2/5`). A turn that ends while such w
 Agents can send you a short report instead of waiting for you to open their session:
 `ovis report "看板功能已完成，可以验收。"`, with `--type` one of `delivery`, `progress`,
 `finding`, `decision`, `blocked` or `error` (the last three, and anything sent with
-`--action`, wait for you to handle them). The whole visible report fits in 100
-characters; longer reports are refused, never truncated. Machine, workspace, AI and
+`--action`, wait for you to handle them). The visible summary fits in 100
+characters; longer summaries are refused, never truncated. Optional long detail
+goes in `--detail <text>` or `--detail-file <path>` (up to 20000 characters) and is
+kept alongside the short summary. Machine, workspace, AI and
 pane are detected from the agent's herdr session, and `ovis report --context` shows
 what will be attached.
 
@@ -357,11 +359,11 @@ plan version, refuses busy sessions instead of typing over them, creates a sessi
 when the policy allows, dispatches across PCs over the existing machine connection,
 records where it landed, and is idempotent against double clicks and retries. If a
 PC is offline the card waits with the reason shown and can be retried after it
-returns. Executors report back through the independent report center; reports carry
-no requirement id and never change a card.
+returns. Executors report back through the independent report center; linked reports may carry
+a requirement id and appear on the card timeline, but never change card state.
 
-From the terminal: `ovis task list|create|prepare|submit-plan|confirm|dispatch|return|archive`
-and `ovis task team --file team.json`. Install the agent skills into detected
+From the terminal: `ovis task list|read|report|create|prepare|submit-plan|confirm|dispatch|return|archive`
+and `ovis task team --file team.json`; `ovis inbox summary|list|read|mark|mark-all-read` and `ovis report "..." --detail-file report.md` expose the same inbox interfaces. Install the agent skills into detected
 clients (Claude Code, Codex, Pi, Hermes, generic agents folders) with
 `ovis skill install ovis-report` / `ovis skill install ovis-coordinator`, check with
 `ovis skill status`, refresh with `ovis skill update`, remove with

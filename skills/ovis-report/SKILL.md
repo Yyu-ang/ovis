@@ -1,7 +1,7 @@
 ---
 name: ovis-report
 version: 2
-description: Send a short proactive report to the Ovis AI report center (Agent Inbox) when a task is delivered, blocked, needs a decision, hits an error, or finds something the user should see without opening the session. Use from any agent session running under Ovis/herdr on any connected PC.
+description: Send a short proactive report (with optional long detail) to the Ovis AI report center (Agent Inbox) when a task is delivered, blocked, needs a decision, hits an error, or finds something the user should see without opening the session. Use from any agent session running under Ovis/herdr on any connected PC.
 ---
 
 # Ovis report
@@ -12,6 +12,7 @@ Agents report to the user through one command, the same on every PC:
 ovis report "Ovis 看板功能已完成，可以验收。"
 ovis report "两种技术方案需要确认。" --type decision --action
 ovis report "发现主要性能瓶颈集中在数据传输。" --type finding
+ovis report "分析完成，详见长报告。" --type finding --detail-file report.md
 ovis report --context
 ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx
 ```
@@ -28,14 +29,18 @@ ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx
 ## When not to report
 
 - Ordinary status changes, routine tool output, or every small step.
-- Long analysis, logs, code, or anything that belongs in the session or a file.
+- Routine logs, raw stack traces, or unverified content. Put useful detail in the
+  optional long detail rather than bloating the short summary.
 - Anything you have not verified. Never report a result you did not check.
 
 ## Rules
 
-- The whole visible report — machine, workspace, AI name, body and jump text —
-  must fit in 100 characters. Over the limit the command fails with an explicit
-  error; shorten the body, never rely on truncation.
+- The visible summary — machine, workspace, AI name, body and jump text — must fit
+  in 100 characters. Over the limit the command fails with an explicit error;
+  shorten the body, never rely on truncation. Optional long detail (up to 20000
+  characters) uses `--detail <text>` or `--detail-file <path>` (alias
+  `--body-file`); keep the body a short point and put the longer explanation in
+  detail. Missing/empty/over-long detail fails cleanly before posting.
 - One report, one point. Say what happened and what, if anything, the user
   should do next.
 - Source (machine / workspace / AI / pane) is detected from the herdr session.
