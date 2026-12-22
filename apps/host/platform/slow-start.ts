@@ -1,53 +1,61 @@
 /**
- * A bridge still running when its startup health check gave up: slow to answer (a busy host, herdr
- * restoring its panes or answering a snapshot slowly), not seen to fail (#6980). It is kept apart from
- * a bridge that ended, whose failure is real: only the slow one is worth starting again, and only a
- * start with nothing behind it retries here -- a start that can fall back (a saved release, an update,
- * a chosen runtime) falls back at once instead of holding the PC dark through every retry.
+ * Waiting for a starting bridge to answer its startup health check.
+ *
+ * A bridge that is still running has not failed, however long it takes to answer (a busy host, herdr
+ * restoring its panes or answering a snapshot slowly): the wait has no deadline and never ends the
+ * bridge. Killing a slow one costs the PC its server until someone starts it again; waiting costs
+ * only the wait, and the still-waiting log says so while it lasts. The wait ends only when the
+ * bridge answers, ends, refuses its start in so many words (start-refusal.ts), or Ovis is stopping.
  */
-import { ShownFailure } from "./shown-failure.ts";
 
-export class SlowStart extends ShownFailure {}
+/** How long a starting bridge may stay silent before the wait is first said out loud. */
+export const BRIDGE_SLOW_START_NOTICE_MS = 90_000;
 
-/**
- * How long a starting bridge has to answer its health check. 20 s was not enough on a busy Windows
- * host: one herdr snapshot taking ~10 s, queued behind the rest of the start, kept the health answer
- * past the deadline, so the supervisor killed a bridge that was still starting and then exited with
- * nothing running. Waiting longer costs a wedged start a minute; killing a slow one costs the PC its
- * server until someone starts it again.
- */
-export const BRIDGE_HEALTH_DEADLINE_MS = 90_000;
+/** How often the wait is said again while the bridge still has not answered. */
+export const BRIDGE_STILL_WAITING_LOG_MS = 30_000;
 
-/** The waits between slow-start retries: three more starts, each given longer for the host to settle. */
-export const SLOW_START_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
+export type BridgeHealthWait = "ready" | "exited" | "refused" | "stopping";
 
-export interface SlowStartRetry {
-  delays?: readonly number[];
+export interface BridgeHealthProbe {
+  /** one health probe: true only when this exact bridge answered ready */
+  probe: () => Promise<boolean>;
+  /** the bridge process is still running */
+  running: () => boolean;
+  /** the bridge refused its start in so many words, or null */
+  refusal: () => string | null;
+  stopping: () => boolean;
+  /** said at the notice mark and every log interval after it, with how long the wait has lasted */
+  onStillWaiting?: (waitedMs: number) => void;
+  noticeMs?: number;
+  logEveryMs?: number;
+  pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
-  stopping?: () => boolean;
-  onRetry?: (retry: number, delayMs: number, error: SlowStart) => void;
 }
 
 /**
- * Starts again after a slow start, up to the waits in `delays`. Any other failure -- a bridge that
- * ended (`ShownFailure`), a refusal, a stop -- is thrown as it came, never retried into a pass.
+ * Probes until the bridge answers, ends, refuses, or Ovis stops. There is no deadline and no way
+ * for this wait to end the bridge: a bridge that keeps running is kept waiting for, and
+ * `onStillWaiting` is the only thing a long silence produces.
  */
-export async function retrySlowStart<T>(attempt: () => Promise<T>, retry: SlowStartRetry = {}): Promise<T> {
-  const delays = retry.delays ?? SLOW_START_RETRY_DELAYS_MS;
-  const sleep = retry.sleep ?? Bun.sleep;
-  const now = retry.now ?? Date.now;
-  for (let tries = 0; ; tries++) {
-    try {
-      return await attempt();
-    } catch (error) {
-      const delay = delays[tries];
-      if (!(error instanceof SlowStart) || delay === undefined || retry.stopping?.()) throw error;
-      retry.onRetry?.(tries + 1, delay, error);
-      // the wait is for the host to settle, bounded by its deadline and cut short by a stop
-      const deadline = now() + delay;
-      while (!retry.stopping?.() && now() < deadline) await sleep(Math.min(100, deadline - now()));
-      if (retry.stopping?.()) throw error;
+export async function waitForBridgeHealth(wait: BridgeHealthProbe): Promise<BridgeHealthWait> {
+  const sleep = wait.sleep ?? Bun.sleep;
+  const now = wait.now ?? Date.now;
+  const startedAt = now();
+  // The wait itself has no deadline; each round of probing is bounded by the next still-waiting
+  // log, and rounds repeat until the bridge answers, ends, refuses, or Ovis stops.
+  let logDeadline = startedAt + (wait.noticeMs ?? BRIDGE_SLOW_START_NOTICE_MS);
+  for (;;) {
+    while (now() < logDeadline) {
+      if (wait.refusal() !== null) return "refused";
+      if (!wait.running()) return "exited";
+      if (wait.stopping()) return "stopping";
+      let ready = false;
+      try { ready = await wait.probe(); } catch { /* no answer yet: keep waiting */ }
+      if (ready) return "ready";
+      await sleep(wait.pollMs ?? 100);
     }
+    wait.onStillWaiting?.(now() - startedAt);
+    logDeadline = now() + (wait.logEveryMs ?? BRIDGE_STILL_WAITING_LOG_MS);
   }
 }

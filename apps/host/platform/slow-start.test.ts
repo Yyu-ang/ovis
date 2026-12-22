@@ -1,95 +1,105 @@
 import { describe, expect, it } from "bun:test";
-import { ShownFailure } from "./shown-failure.ts";
-import { BRIDGE_HEALTH_DEADLINE_MS, retrySlowStart, SLOW_START_RETRY_DELAYS_MS, SlowStart } from "./slow-start.ts";
+import {
+  BRIDGE_SLOW_START_NOTICE_MS,
+  BRIDGE_STILL_WAITING_LOG_MS,
+  waitForBridgeHealth,
+  type BridgeHealthProbe,
+} from "./slow-start.ts";
 
-/** A clock the waits themselves advance, so a retry's whole wait is the sum of its intervals. */
+/** A clock the waits themselves advance, so a long silence costs no real time. */
 function fakeClock() {
   let clock = 0;
-  const waits: number[] = [];
   return {
-    waits,
     now: () => clock,
-    sleep: async (ms: number) => { waits.push(ms); clock += ms; },
-    waited: () => waits.reduce((total, ms) => total + ms, 0),
+    sleep: async (ms: number) => { clock += ms; },
+    at: () => clock,
   };
 }
 
-describe("a bridge slow to answer its startup health check", () => {
-  it("is given long enough for a busy host, and three more starts with growing waits", () => {
-    expect(BRIDGE_HEALTH_DEADLINE_MS).toBe(90_000);
-    expect(SLOW_START_RETRY_DELAYS_MS).toEqual([2_000, 5_000, 10_000]);
+/** A bridge that runs, never refuses, and Ovis never stops, unless a test says otherwise. */
+function bridge(clock: ReturnType<typeof fakeClock>, over: Partial<BridgeHealthProbe>): BridgeHealthProbe {
+  return {
+    probe: async () => false,
+    running: () => true,
+    refusal: () => null,
+    stopping: () => false,
+    sleep: clock.sleep,
+    now: clock.now,
+    ...over,
+  };
+}
+
+describe("waiting for a bridge to answer its startup health check", () => {
+  it("says the wait out loud after 90 s of silence, then every 30 s", () => {
+    expect(BRIDGE_SLOW_START_NOTICE_MS).toBe(90_000);
+    expect(BRIDGE_STILL_WAITING_LOG_MS).toBe(30_000);
   });
 
-  it("starts again until it answers", async () => {
+  it("keeps waiting past every old deadline until a slow bridge answers, and only logs", async () => {
     const clock = fakeClock();
-    const retries: number[] = [];
-    let starts = 0;
-    const answer = await retrySlowStart(async () => {
-      starts++;
-      if (starts < 4) throw new SlowStart("did not answer in time");
-      return "running";
-    }, { sleep: clock.sleep, now: clock.now, onRetry: (retry) => retries.push(retry) });
-    expect(answer).toBe("running");
-    expect(starts).toBe(4);
-    expect(clock.waited()).toBe(17_000);
-    expect(Math.max(...clock.waits)).toBeLessThanOrEqual(100);
-    expect(retries).toEqual([1, 2, 3]);
+    const logs: number[] = [];
+    let probes = 0;
+    const outcome = await waitForBridgeHealth(bridge(clock, {
+      // silent for 200 s -- far past the 90 s deadline that used to get it killed -- then it answers
+      probe: async () => { probes++; return clock.at() >= 200_000; },
+      onStillWaiting: (waitedMs) => logs.push(waitedMs),
+    }));
+    expect(outcome).toBe("ready");
+    expect(logs).toEqual([90_000, 120_000, 150_000, 180_000]);
+    expect(probes).toBe(2_001);
   });
 
-  it("gives up after the last retry, saying the start was slow", async () => {
+  it("treats a probe that throws as no answer yet, not as a failure", async () => {
     const clock = fakeClock();
-    let starts = 0;
-    const start = retrySlowStart(async () => {
-      starts++;
-      throw new SlowStart("did not answer in time");
-    }, { sleep: clock.sleep, now: clock.now });
-    await expect(start).rejects.toBeInstanceOf(SlowStart);
-    expect(starts).toBe(4);
-    expect(clock.waited()).toBe(17_000);
+    let probes = 0;
+    const outcome = await waitForBridgeHealth(bridge(clock, {
+      probe: async () => { if (++probes < 3) throw new Error("no answer yet"); return true; },
+    }));
+    expect(outcome).toBe("ready");
+    expect(probes).toBe(3);
   });
 
-  it("never retries a bridge that ended: that failure is real", async () => {
+  it("ends the wait when the bridge really ends, without probing it again", async () => {
     const clock = fakeClock();
-    let starts = 0;
-    const start = retrySlowStart(async () => {
-      starts++;
-      throw new ShownFailure("the bridge exited at start");
-    }, { sleep: clock.sleep, now: clock.now });
-    await expect(start).rejects.toThrow("the bridge exited at start");
-    expect(starts).toBe(1);
-    expect(clock.waits).toEqual([]);
+    let probes = 0;
+    const outcome = await waitForBridgeHealth(bridge(clock, {
+      probe: async () => { probes++; return false; },
+      running: () => probes < 3,
+    }));
+    expect(outcome).toBe("exited");
+    expect(probes).toBe(3);
   });
 
-  it("never retries any other failure either", async () => {
-    let starts = 0;
-    const start = retrySlowStart(async () => {
-      starts++;
-      throw new Error("Server is stopping");
-    }, { sleep: fakeClock().sleep });
-    await expect(start).rejects.toThrow("Server is stopping");
-    expect(starts).toBe(1);
-  });
-
-  it("does not start again once Ovis is stopping", async () => {
+  it("ends the wait when the bridge refuses its start in so many words", async () => {
     const clock = fakeClock();
-    let starts = 0;
-    const start = retrySlowStart(async () => {
-      starts++;
-      throw new SlowStart("did not answer in time");
-    }, { sleep: clock.sleep, now: clock.now, stopping: () => true });
-    await expect(start).rejects.toBeInstanceOf(SlowStart);
-    expect(starts).toBe(1);
-    expect(clock.waits).toEqual([]);
+    let probes = 0;
+    const outcome = await waitForBridgeHealth(bridge(clock, {
+      probe: async () => { probes++; return false; },
+      refusal: () => probes >= 2 ? "Ovis cannot listen on 127.0.0.1:7317: the port is in use." : null,
+    }));
+    expect(outcome).toBe("refused");
+    expect(probes).toBe(2);
   });
 
-  it("does not start again when the stop comes during the wait", async () => {
-    let starts = 0;
-    let stopping = false;
-    const start = retrySlowStart(async () => {
-      starts++;
-      throw new SlowStart("did not answer in time");
-    }, { sleep: async () => { stopping = true; }, now: () => 0, stopping: () => stopping });
-    await expect(start).rejects.toBeInstanceOf(SlowStart);
-    expect(starts).toBe(1);
+  it("ends the wait when Ovis is stopping, however the bridge is doing", async () => {
+    const clock = fakeClock();
+    let probes = 0;
+    const outcome = await waitForBridgeHealth(bridge(clock, {
+      probe: async () => { probes++; return false; },
+      stopping: () => probes >= 2,
+    }));
+    expect(outcome).toBe("stopping");
+    expect(probes).toBe(2);
+  });
+
+  it("says nothing while a bridge answers inside the notice mark", async () => {
+    const clock = fakeClock();
+    const logs: number[] = [];
+    const outcome = await waitForBridgeHealth(bridge(clock, {
+      probe: async () => clock.at() >= 5_000,
+      onStillWaiting: (waitedMs) => logs.push(waitedMs),
+    }));
+    expect(outcome).toBe("ready");
+    expect(logs).toEqual([]);
   });
 });
