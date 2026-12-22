@@ -861,6 +861,7 @@ it.each([
     spyOn(herdr, "agentGet").mockResolvedValue({ pane_id: root, agent: "codex", cwd: root } as Awaited<ReturnType<typeof herdr.agentGet>>),
     spyOn(herdr, "paneProcessInfo").mockImplementation(async () => ({ pane_id: root, foreground_processes: [replaced && reads++ > 0 ? next : codex] }) as Awaited<ReturnType<typeof herdr.paneProcessInfo>>),
     spyOn(herdr, "paneRead").mockResolvedValue({ text: "" } as Awaited<ReturnType<typeof herdr.paneRead>>),
+    spyOn(windows, "windowsProcessStarted").mockReturnValue(undefined),
     spyOn(restartManager, "windowsFileUsers").mockImplementation((paths) => paths.some((file) => file.endsWith(held.slice(home.length))) ? [{ pid: codex.pid, started: 1n }] : []),
   ];
   const platform = process.platform;

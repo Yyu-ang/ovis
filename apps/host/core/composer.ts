@@ -5,7 +5,7 @@ import { withoutTrailingBreaks } from "../../../packages/protocol/launch-rules.t
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
 import { displayWidth, firstGraphemeWidth, secretPrompt } from "../../../packages/protocol/secret-prompt.ts";
 import { CODEX_BUSY_MESSAGE, CODEX_TARGET_REFUSALS, codexTerminalRefusal } from "../../../packages/protocol/submit.ts";
-import { AGENT_INPUT_DRAFT_MESSAGE, CLAUDE_FOLDED_DRAFT_MESSAGE, FALLBACK_ENTER_WITHHELD_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE, NO_AGENT_MESSAGE, submitNotTyped, WITHHELD_CHANGED_MESSAGE, WITHHELD_WORKING_MESSAGE } from "../../../packages/protocol/submit-outcome.ts";
+import { AGENT_INPUT_DRAFT_MESSAGE, FALLBACK_ENTER_WITHHELD_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE, NO_AGENT_MESSAGE, WITHHELD_CHANGED_MESSAGE, WITHHELD_WORKING_MESSAGE } from "../../../packages/protocol/submit-outcome.ts";
 import { withCheck } from "../herdr/channel.ts";
 import { HerdrError, paneProcessInfo, paneRead, paneScrollInfo, type ProcessInfo, faultOf, type HerdrFailureView } from "../herdr/client.ts";
 import { claudeGeneration, claudeWriteTarget, localClaude, selectedPane as paneGet } from "../agents/claude/claude-selection.ts";
@@ -51,61 +51,14 @@ import { withFinalConfirm } from "./target-guard.ts";
 import { drawsColour, inputRowState, POWERLINE_WORKING_RULE, readsTypedDraft, screenFromAnsi, typedDraft } from "../../../packages/protocol/input-row.ts";
 import { openCodeEditor } from "../../../packages/protocol/opencode-input.ts";
 
-const CLAUDE_INPUT_DRAFT_MESSAGE = "Claude Code's input box is not empty (a draft, bash mode, or a box that could not be read); send or clear it in the terminal, then send this message";
-
-const claudeRefusalMessage = (live: string): string => {
-  const content = claudeInputBoxContent(live);
-  return content !== null && foldedPlaceholder(content, true) ? CLAUDE_FOLDED_DRAFT_MESSAGE : CLAUDE_INPUT_DRAFT_MESSAGE;
-};
-
-/** The pane is scrolled away from its bottom: what its composer holds cannot be read, and typing would land out of sight. */
-const HERMES_SCROLLED_MESSAGE = "the pane's output is scrolled away from its bottom; bring it back to the bottom, then send this message";
-const HERMES_INPUT_DRAFT_MESSAGE = "Hermes' input in the terminal is not empty (a draft, or an input that could not be read); send or clear it there, then send this message";
-
-
-export class InputDraftError extends HerdrError {
-  readonly draft: string | null;
-  constructor(draft: string | null, readonly identity?: PendingIdentity, readonly box: string | null = null, message = CLAUDE_INPUT_DRAFT_MESSAGE) {
-    super("input_draft", message);
-    withCheck(this, "input-draft");
-    this.draft = draft;
-  }
-}
-
-class ClaudeBoxMovedError extends InputDraftError {}
-
-/**
- * Claude Code's box took the paste but Ovis withheld Enter (FALLBACK_ENTER_WITHHELD_MESSAGE): `pasted` is the text as it
- * went into the box, and `identity` the Claude it went to, which Send it and Take it back must find again.
- */
-export class WithheldEnterError extends HerdrError {
-  constructor(readonly identity: PendingIdentity, readonly pasted: string) {
-    super("submit_partial", FALLBACK_ENTER_WITHHELD_MESSAGE);
-  }
-}
-
-/** What a withheld message's Send it or Take it back acts on: the WithheldEnterError it answers. */
-export type WithheldAction = { action: "send" | "take_back"; identity: PendingIdentity; pasted: string };
-
-const RESTORED_CLEAR_GAP_MS = 200;
-
-const RESTORED_CLEAR_SETTLE_MS = 300;
-
-const RESTORED_CLEAR_RESERVE_MS = 2_000;
-
-/**
- * The longest line the terminal's input line types raw; a longer one goes to the pane's agent as its prompt.
- * Typed raw, a line reaches the program in pty-sized reads, and Claude Code took each full one for a paste of
- * its own and dropped it before the Enter came: only the tail was sent (#1174). Lines of about 400 characters
- * still arrived whole; 200 (at most 600 bytes) stays well under the smallest read seen, 1,022 bytes.
- */
-const TYPED_LINE_MAX = 200;
-
-const PROMPT_REFUSED = new Set(["agent_not_found", "agent_not_ready", "agent_blocked"]);
-/** A reply from herdr refusing the first input, not a missing reply or a refusal after a paste. */
-export const refusedFirstWrite = (error: unknown): boolean => error instanceof HerdrError && error.fromReply
-  && (error.code === "agent_not_found" || submitNotTyped(error.code));
-
+import {
+  CLAUDE_INPUT_DRAFT_MESSAGE, ClaudeBoxMovedError, HERMES_INPUT_DRAFT_MESSAGE, HERMES_SCROLLED_MESSAGE,
+  InputDraftError, PROMPT_REFUSED, RESTORED_CLEAR_GAP_MS, RESTORED_CLEAR_RESERVE_MS, RESTORED_CLEAR_SETTLE_MS,
+  TYPED_LINE_MAX, WithheldEnterError, claudeRefusalMessage, refusedFirstWrite,
+} from "./composer-errors.ts";
+import type { WithheldAction } from "./composer-errors.ts";
+export { InputDraftError, WithheldEnterError, refusedFirstWrite } from "./composer-errors.ts";
+export type { WithheldAction } from "./composer-errors.ts";
 export const modelSwitchText = (agent: string | null, text: string): string =>
   agentDriver(agent).rewriteCommand?.(text) ?? text;
 

@@ -34,7 +34,6 @@ export const DISPATCH_MUTATIONS = {
     "/api/push/subscribe", "/api/push/status", "/api/push/test", "/api/runtime",
     "/api/runtime/move", "/api/runtime/move/install", "/api/runtime/move-suggestion", "/api/runtime/move/stop", "/api/runtime/move/stop-all", "/api/runtime/move/end-previous", "/api/runtime/move/reopen",
     "/api/updates/install", "/api/updates/check", "/api/updates/cancel", "/api/herdr/update",
-    "/api/account/lock", "/api/account/unlock", "/api/account/forget", "/api/account/confirm", "/api/account/confirm-page", "/api/account/leave",
     "/api/usage/peer",
     "/api/inbox/reports", "/api/inbox/mark", "/api/inbox/mark-all-read", "/api/inbox/delete", "/api/inbox/preferences",
     "/api/team/remote-send", "/api/team/teams", "/api/team/tasks",
