@@ -20,9 +20,14 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const value = await body();
     if (value === null) return badRequest("invalid_remote_send", "Expected { text, pane_id?, workspace?, agent_id?, idempotency_key? }");
     const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
+    const policy = value.session_policy === "create" || value.session_policy === "reuse_idle" ? value.session_policy : undefined;
     const result = await store.remoteSend({
       pane_id: text("pane_id"), workspace_id: text("workspace_id"), workspace: text("workspace"),
-      agent_id: text("agent_id"), text: text("text"), idempotency_key: text("idempotency_key"),
+      agent_id: text("agent_id"), machine: text("machine"), label: text("label"), start_command: text("start_command"),
+      session_policy: policy,
+      allow_reuse_idle: typeof value.allow_reuse_idle === "boolean" ? value.allow_reuse_idle : undefined,
+      allow_new_session: typeof value.allow_new_session === "boolean" ? value.allow_new_session : undefined,
+      text: text("text"), idempotency_key: text("idempotency_key"),
     });
     return jsonResponse(result, result.ok ? 200 : 409);
   }

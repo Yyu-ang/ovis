@@ -60,4 +60,13 @@ export const TEAM_JA: Record<string, string> = {
   "Include archived": "アーカイブ済みを表示",
   "Target machine": "対象マシン",
   "Archived card": "アーカイブ済み",
+  "Prepare environment": "環境の準備",
+  "Create session": "セッション作成",
+  "Wait until ready": "準備待ち",
+  "Deliver task": "タスクを配信",
+  "Started": "実行開始",
+  "Session preparation progress": "セッション準備の進行状況",
+  "Open session": "セッションを開く",
+  "Created session": "セッションを自動作成",
+  "Reused idle session": "待機中のセッションを再利用",
 };

@@ -60,4 +60,13 @@ export const TEAM_KO: Record<string, string> = {
   "Include archived": "보관됨 표시",
   "Target machine": "대상 머신",
   "Archived card": "보관됨",
+  "Prepare environment": "환경 준비",
+  "Create session": "세션 생성",
+  "Wait until ready": "준비 대기",
+  "Deliver task": "작업 전달",
+  "Started": "실행 시작",
+  "Session preparation progress": "세션 준비 진행 상황",
+  "Open session": "세션 열기",
+  "Created session": "세션 자동 생성",
+  "Reused idle session": "유휴 세션 재사용",
 };

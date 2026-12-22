@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ArrowUpRight, ClipboardList, Folder, Monitor, Plus, Send, Settings2, Sparkles, Trash2, User, X } from "lucide-react";
 import "./TeamDeskPanel.css";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
-import type { TeamConfig, TeamMember, TeamTask, TeamTaskState } from "../../../../packages/protocol/team-desk.ts";
+import type { TeamConfig, TeamMember, TeamTask, TeamTaskState, TeamDispatchRecord } from "../../../../packages/protocol/team-desk.ts";
 import { getJson, postJson } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
 import { AgentMark } from "./AgentMark.tsx";
@@ -26,6 +26,9 @@ const BTN = "team-btn";
 const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
 const LABEL = "team-field";
+const PROVISION_ORDER: Record<string, number> = {
+  prepare: 0, create: 1, ready: 2, deliver: 3, started: 4, failed: 5,
+};
 
 const blankMember = (id: string): TeamMember => ({
   id, name: "", agent_id: "", machine: "", capabilities: [], workspaces: [],
@@ -43,7 +46,7 @@ const splitList = (text: string): string[] => text.split(/[,，、\n]/).map((ite
  * detail view. Creating a card hands it to the coordinator automatically; the
  * person reviews the structured plan and confirms before anything dispatches.
  */
-function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | undefined }) {
+function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[] | undefined; readonly onJump?: ((machineId: string, paneId: string) => void) | undefined }) {
   const t = useT();
   const [state, setState] = useState<TeamState>({ teams: [], tasks: [] });
   const [teamId, setTeamId] = useState("");
@@ -148,6 +151,14 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const team = state.teams.find((item) => item.id === teamId);
   const detail = state.tasks.find((task) => task.id === detailId) ?? null;
   const detailTeam = detail === null ? team : state.teams.find((item) => item.id === detail.team_id);
+  const jumpToSession = (record: TeamDispatchRecord): void => {
+    const paneId = record.session?.pane_id ?? record.pane_id;
+    if (paneId === undefined || paneId === "") return;
+    const targetMachine = record.session?.machine ?? record.target.machine_id ?? record.target.machine;
+    const machineId = (machines ?? []).find((item) => item.id === targetMachine || item.name === targetMachine)?.id ?? targetMachine;
+    if (onJump !== undefined) onJump(machineId, paneId);
+    else window.dispatchEvent(new CustomEvent("ovis:open-pane", { detail: { machineId, paneId } }));
+  };
   const cards = state.tasks.filter((task) =>
     (teamId === "" || task.team_id === teamId)
     && (showArchived || task.archived_at === null)
@@ -697,6 +708,34 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                           {record.pane_id ? ` · 会话 ${record.pane_id}` : ""}
                           {record.target.model ? ` · 模型 ${record.target.model}` : ""}
                         </div>
+                        {(record.progress ?? []).length > 0 && (
+                          <ol className="team-provision-steps" aria-label={t("Session preparation progress")} data-testid={"dispatch-progress-" + record.target_id}>
+                            {[...(record.progress ?? [])].sort((a, b) => (PROVISION_ORDER[a.stage] ?? 99) - (PROVISION_ORDER[b.stage] ?? 99)).map((step, index) => (
+                              <li key={`${step.stage}-${index}`} className={"team-provision-step is-" + step.state}>
+                                <span className="team-provision-dot" aria-hidden="true" />
+                                <span className="team-provision-stage">{step.stage === "prepare" ? t("Prepare environment") : step.stage === "create" ? t("Create session") : step.stage === "ready" ? t("Wait until ready") : step.stage === "deliver" ? t("Deliver task") : step.stage === "started" ? t("Started") : t("Failed")}</span>
+                                <span className="team-provision-message">{step.message}</span>
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                        {record.session !== undefined && (
+                          <div className="team-dispatch-session">
+                            <span>{record.session.action === "created" ? t("Created session") : t("Reused idle session")} · {record.session.session_id}</span>
+                            {(record.session.pane_id ?? record.pane_id) !== undefined && (
+                              <button type="button" className={BTN} data-testid={"dispatch-jump-" + record.target_id}
+                                onClick={() => jumpToSession(record)}>
+                                {t("Open session")}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {record.session === undefined && record.pane_id !== undefined && record.pane_id !== "" && (
+                          <div className="team-dispatch-session">
+                            <span>会话 · {record.pane_id}</span>
+                            <button type="button" className={BTN} onClick={() => jumpToSession(record)}>{t("Open session")}</button>
+                          </div>
+                        )}
                         {record.failure !== undefined && (
                           <div className="team-dispatch-failure">
                             <div><b>{record.failure.message}</b></div>
@@ -793,10 +832,11 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   );
 }
 
-export function TeamDeskPanel({ open, onClose, machines }: {
+export function TeamDeskPanel({ open, onClose, machines, onJump }: {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly machines?: readonly Machine[] | undefined;
+  readonly onJump?: ((machineId: string, paneId: string) => void) | undefined;
 }) {
   const t = useT();
   if (!open) return null;
@@ -805,7 +845,7 @@ export function TeamDeskPanel({ open, onClose, machines }: {
       <div className="absolute inset-0 bg-[color-mix(in_srgb,var(--text)_22%,transparent)]" aria-hidden="true" onClick={onClose} />
       <div role="dialog" aria-modal="true" aria-label={t("Team desk")}
         className="team-drawer">
-        <TeamBoard machines={machines} />
+        <TeamBoard machines={machines} onJump={onJump} />
       </div>
     </div>
   );
@@ -832,4 +872,3 @@ export function TeamDeskPage({ machines }: { readonly machines?: readonly Machin
     </div>
   );
 }
-

@@ -746,6 +746,21 @@ export function App() {
   }, [selectTarget]);
   const machineIds = useMemo(() => machines.map((machine) => machine.id), [machines]);
   const onRosterOpen = useCallback((machineId: string, paneId: string | null, focusInput = true): void => { selectTarget(machineId, paneId, undefined, false, focusInput); }, [selectTarget]);
+  const onTeamJump = useCallback((machineId: string, paneId: string): void => {
+    selectTarget(machineId, paneId, undefined, false, true);
+    setTeamOpen(false);
+    void load();
+  }, [selectTarget, load]);
+  useEffect(() => {
+    const openPane = (event: Event): void => {
+      const detail = (event as CustomEvent<{ machineId?: unknown; paneId?: unknown }>).detail;
+      if (typeof detail?.machineId === "string" && typeof detail.paneId === "string" && detail.paneId !== "") {
+        onTeamJump(detail.machineId, detail.paneId);
+      }
+    };
+    window.addEventListener("ovis:open-pane", openPane);
+    return () => window.removeEventListener("ovis:open-pane", openPane);
+  }, [onTeamJump]);
   const closeDrawer = useCallback((): void => setDrawerOpen(false), []);
   const onSidebarUsageLogin = useCallback((paneId: string): void => { selectTarget("local", paneId, "terminal"); void load(); }, [selectTarget, load]);
   const onSidebarSetup = useCallback((machine: Machine, update = false): void => { setUpdateRemote(update); setMachineDialog(machine); }, []);
@@ -939,7 +954,7 @@ export function App() {
         onJump={(target) => { if (target.machineId !== null) selectTarget(target.machineId, target.paneId); }}
       />
 
-      <TeamDeskPanel open={teamOpen} onClose={() => setTeamOpen(false)} machines={machines} />
+      <TeamDeskPanel open={teamOpen} onClose={() => setTeamOpen(false)} machines={machines} onJump={onTeamJump} />
 
       <AppDialogs
         settings={settings} hiddenMachines={hiddenMachines} auth={auth} security={security} readBridgeHealth={readBridgeHealth} machineSessions={machineSessions}

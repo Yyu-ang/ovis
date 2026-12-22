@@ -60,4 +60,13 @@ export const TEAM_ZH: Record<string, string> = {
   "Include archived": "显示已归档",
   "Target machine": "目标机器",
   "Archived card": "已归档",
+  "Prepare environment": "准备环境",
+  "Create session": "创建会话",
+  "Wait until ready": "等待就绪",
+  "Deliver task": "投递任务",
+  "Started": "执行开始",
+  "Session preparation progress": "会话准备进度",
+  "Open session": "打开会话",
+  "Created session": "自动创建会话",
+  "Reused idle session": "复用空闲会话",
 };

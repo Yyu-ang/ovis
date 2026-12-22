@@ -139,6 +139,29 @@ export interface TeamDispatchFailure {
   readonly target: TeamDispatchTarget;
 }
 
+export type TeamProvisionStage = "prepare" | "create" | "ready" | "deliver" | "started" | "failed";
+
+export interface TeamProvisionStep {
+  readonly stage: TeamProvisionStage;
+  readonly state: "in_progress" | "done" | "failed";
+  readonly at: string;
+  readonly code?: string;
+  readonly message: string;
+}
+
+export interface TeamDispatchSession {
+  /** Session pane created or reused for this dispatch. */
+  readonly pane_id: string;
+  /** Stable session identity exposed by the host/peer; equals pane_id for current Ovis sessions. */
+  readonly session_id: string;
+  readonly machine: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly agent_id: string;
+  readonly action: "reused" | "created";
+  readonly ready_at?: string;
+}
+
 export interface TeamDispatchRecord {
   readonly dispatch_id: string;
   readonly target_id: string;
@@ -150,6 +173,8 @@ export interface TeamDispatchRecord {
   readonly updated_at: string;
   readonly finished_at?: string;
   readonly pane_id?: string;
+  readonly session?: TeamDispatchSession;
+  readonly progress?: readonly TeamProvisionStep[];
   readonly failure?: TeamDispatchFailure;
   readonly preflight?: TeamPreflightResult;
 }
