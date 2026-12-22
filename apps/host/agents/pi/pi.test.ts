@@ -860,6 +860,34 @@ it("reads the session the pane's pi names through the web UI's extension when he
   }
 });
 
+it("pins the file herdr names for a write when Pi has no Ovis extension (#5)", async () => {
+  // the office case: herdr reports the session path and Chat opens, but no herdr-web-ui.js
+  // extension is installed, so no bridge ever proves a branch and every send was refused
+  const profile = join(root, "no-extension-profile");
+  const sessions = join(profile, "sessions", "--project--");
+  mkdirSync(sessions, { recursive: true });
+  const written = join(sessions, "2026-12-22T09-00-00-000Z_2b0e7f1c-3c62-4a51-9b5e-5d1f2a3b4c5d.jsonl");
+  writeFileSync(written, "{\"type\":\"session\"}\n");
+  const report = { agent: "pi", source: "herdr:pi", kind: "path", value: written };
+  const agent = { agent: "pi", agent_status: "idle", terminal_id: "term-1", agent_session: report } as never;
+  const processes = [{ pid: 840, argv: ["/usr/bin/pi"] }];
+  const options = { agent, agentAfter: async () => agent, processes, processesAfter: async () => processes,
+    environOf: () => [`PI_CODING_AGENT_DIR=${profile}`], home: root };
+  const confirm = { ...options, confirmExtensionSession: true, requireBranch: true };
+  // without the write-check allowance the branch proof is still required
+  expect(await piTranscriptPath("pane", undefined, confirm)).toBeNull();
+  const found = await piTranscriptPath("pane", undefined, { ...confirm, allowFileOnlyConfirm: true });
+  expect(found).toEqual({ path: written, named: written, agentDir: profile, identity: expect.any(String) });
+  // two Pis in front, or herdr's report moving in the final round, still refuse
+  expect(await piTranscriptPath("pane", undefined, { ...confirm, allowFileOnlyConfirm: true,
+    processes: [...processes, { pid: 841, argv: ["/usr/bin/pi"] }] })).toBeNull();
+  const other = join(sessions, "2026-12-22T09-05-00-000Z_3b0e7f1c-3c62-4a51-9b5e-5d1f2a3b4c5d.jsonl");
+  writeFileSync(other, "{\"type\":\"session\"}\n");
+  expect(await piTranscriptPath("pane", undefined, { ...confirm, allowFileOnlyConfirm: true,
+    agentAfter: async () => ({ agent: "pi", agent_status: "idle", terminal_id: "term-1",
+      agent_session: { ...report, value: other } }) as never })).toBeNull();
+});
+
 it("reads the pi a pane herdr labels gentle-shell runs, from gentle-shell's own home (#4198)", async () => {
   // herdr 0.9.5's answers for a gentle-shell pane: its own agent name, no session (herdr drops a custom source's)
   const recorded = JSON.parse(readFileSync(join(import.meta.dir, "../../fixtures/herdr-0.9.5-gentle-shell-pane.json"), "utf8"));

@@ -315,7 +315,7 @@ export function createTargetWriter(
     // same-PID branch switch during `stillInFront` cannot commit paste or Enter into the wrong branch.
     if (identity.agent === "pi") {
       if (!identity.piSession) {
-        return fail(new HerdrError("input_not_ready", "Pi's session could not be confirmed; review the saved message before sending it"));
+        return fail(new HerdrError("input_not_ready", "Pi's session could not be confirmed, so nothing was sent. Check the Pi terminal is still on the same conversation, then send again. Installing the Ovis Pi extension lets Ovis confirm the session automatically."));
       }
       try {
         checkPiTarget(identity, await piTarget(paneId, identity));

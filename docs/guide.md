@@ -245,7 +245,9 @@ carries with its own server, `cd ~/.local/share/herdr-web-ui/remote-vN && BUN_BE
 (or `install-pi-integration.js`; on Windows, in `%LOCALAPPDATA%\herdr-web-ui\remote-vN`, `set BUN_BE_BUN=1`
 then `ovis-server.exe scripts\install-gjc-integration.js` or `ovis-server.exe scripts\install-pi-integration.js`), where `N` is the bundle version. Without
 the extension a GJC pane uses Terminal, and its status can stay on working after a turn ends; a pi-ask
-form stays in Terminal, and a pi pane on `herdr-core` stays in Terminal. [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell)
+form stays in Terminal, and a pi pane on `herdr-core` stays in Terminal. Where herdr itself names
+Pi's session file, Chat can still open and send: the write pins that file and re-checks it and the
+foreground Pi before typing, without the extension's branch proof. [gentle-shell](https://github.com/Gentleman-Programming/gentle-shell)
 runs pi under a home of its own: on Linux, install the pi extension there with
 `PI_CODING_AGENT_DIR=~/.gentle-shell/agent bun scripts/install-pi-integration.ts`.
 

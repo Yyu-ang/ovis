@@ -29,7 +29,8 @@ export async function heldToPiLookup(options: PiTranscriptOptions | undefined, a
   if (!record || labelledAgent(record.agent) !== "pi" || found === null) return null;
   const session = record.agent_session;
   if (session && (session.agent !== "pi" || session.source !== "herdr:pi" || session.kind !== "path" || typeof session.value !== "string")) return null;
-  if ((options?.requireBranch || options?.confirmExtensionSession) && !("path" in found && found.selection)) return null;
+  if ((options?.requireBranch || options?.confirmExtensionSession) && !options?.allowFileOnlyConfirm && !("path" in found && found.selection)) return null;
+  if (options?.allowFileOnlyConfirm && !("path" in found)) return null;
   const selection = "path" in found ? found.selection : undefined;
   if (selection && (!selection.leaf.trim() || selection.leaf.length > 256 || !/^\S{1,128}$/.test(selection.generation))) return null;
   const first = options?.processInfo !== undefined ? options.processInfo?.foreground_processes ?? [] : options?.processes;

@@ -71,6 +71,13 @@ export type PiTranscriptOptions = {
   onRound?: (() => void) | undefined;
   /** A file-only legacy bridge cannot identify the branch for Chat. */
   requireBranch?: boolean;
+  /**
+   * A write check may pin the session file herdr (or a legacy extension) names when no branch
+   * selection can be proven -- the Ovis extension is not installed in that Pi, or predates branch
+   * proof. Only with exactly one Pi in front, the file authorized in its store, and a final round
+   * re-reading herdr's record and the foreground Pi. Chat binding never uses this: it needs the branch.
+   */
+  allowFileOnlyConfirm?: boolean;
   /** The pane's pi processes this lookup went by, for a caller that names one of them alongside its answer. */
   onResolved?: ((pis: readonly { pid: number; cwd?: string | null }[]) => void) | undefined;
   home?: string;
@@ -703,10 +710,23 @@ export async function piTranscriptPath(
   if (piProcesses.length > 0) options.onForegroundPi?.();
   // the pis just resolved, not the pane snapshot they were resolved from
   const bridge = piProcesses.length === 1 ? await piForegroundBridge(paneId, undefined, { ...options, processInfo: undefined, processes: piProcesses }) : null;
+  /** The same one Pi is still the pane's one Pi in front, asked again (a file-only confirm has no bridge to ask). */
+  const stillOnePi = async (): Promise<boolean> => {
+    if (piProcesses.length !== 1) return false;
+    const freshAfter = windowsTableWatermark();
+    const afterInfo = options.processesAfter
+      ? await options.processesAfter().then((list) => list === null ? null : { shell_pid: options.shellPid ?? null, foreground_processes: list }).catch(() => null)
+      : await paneProcessInfo(paneId).catch(() => null);
+    const now = await panePidsAndPis(afterInfo, options, true, options.processesAfter !== undefined, freshAfter);
+    return now.pis !== null && now.pis.length === 1 && now.pis[0]!.pid === piProcesses[0]!.pid;
+  };
   const live = bridge && await extensionSession(bridge, options.confirmExtensionSession === true, platform);
-  // A reported file alone can serve history, never authorize a pending write.
-  if (options.requireBranch && options.confirmExtensionSession && !live?.selection) return null;
-  if (bridge && (!live || ((options.requireBranch || options.confirmExtensionSession) && !live.selection))) return null;
+  // A reported file alone can serve history; a write may pin it only as allowFileOnlyConfirm says:
+  // one Pi in front and a file named by herdr's report or the extension, never a guess.
+  const fileOnly = options.confirmExtensionSession === true && options.allowFileOnlyConfirm === true
+    && piProcesses.length === 1 && (live?.path ?? (absent ? null : session.value)) !== null;
+  if (options.requireBranch && options.confirmExtensionSession && !live?.selection && !fileOnly) return null;
+  if (bridge && (!live || ((options.requireBranch || options.confirmExtensionSession) && !live.selection)) && !fileOnly) return null;
   if (options.confirmExtensionSession && live && !absent && live.path !== session.value) return null;
   const reported = live?.path ?? (absent ? null : session.value);
   if (reported === null) return null;
@@ -745,7 +765,7 @@ export async function piTranscriptPath(
   const agentDir = named !== UNREAD ? named : bridge && live ? dirname(dirname(bridge.socket)) : bridgeAgentDirOwning(matches[0]!);
   if (authorized !== null) {
     if (authorized.size === 0n) return null;
-    if (options.confirmExtensionSession && bridge && live?.selection) {
+    if (options.confirmExtensionSession && ((bridge && live?.selection) || fileOnly)) {
       // One last round before a write: herdr's record (report and terminal), the pane's one Pi in front, and the extension's
       // branch proof are read at once; then the file is authorized again without yielding. A change from before this round
       // is seen. One during it is not: herdr cannot compare and write in one call, and this round is the window left.
@@ -755,19 +775,20 @@ export async function piTranscriptPath(
           if (record) options.onAgent?.(record);
           return record;
         }),
-        bridge.still().catch(() => false),
-        bridgeState(bridge.socket, undefined, platform),
+        bridge ? bridge.still().catch(() => false) : stillOnePi(),
+        bridge && live?.selection ? bridgeState(bridge.socket, undefined, platform) : Promise.resolve(null),
       ]);
       const before = agentSessionKey(session ?? null), after = agentSessionKey(again?.agent_session ?? null);
       // A report that appeared meanwhile passes when it is herdr's own, of the extension's file.
       const appeared = before === null && after !== null && again?.agent_session?.agent === "pi" && again.agent_session.source === "herdr:pi"
-        && again.agent_session.kind === "path" && again.agent_session.value === live.path;
+        && again.agent_session.kind === "path" && again.agent_session.value === reported;
       if (!again || labelledAgent(again.agent) !== "pi" || again.terminal_id !== agent.terminal_id || (after !== before && !appeared) || !front) return null;
-      if (last?.pid !== bridge.pid || last.sessionFile !== live.path || last.selection?.generation !== live.selection.generation
-        || typeof last.selection.leaf !== "string" || !last.selection.leaf.trim() || last.selection.leaf.length > 256) return null;
+      if (bridge && live?.selection && (last?.pid !== bridge.pid || last.sessionFile !== live.path || last.selection?.generation !== live.selection.generation
+        || typeof last.selection.leaf !== "string" || !last.selection.leaf.trim() || last.selection.leaf.length > 256)) return null;
       const file = authorizedTranscript(reported, matches[0]!);
       if (file?.path !== authorized.path || file.identity !== authorized.identity || file.size === 0n) return null;
-      return { path: authorized.path, named: reported, agentDir, identity: authorized.identity, selection: last.selection };
+      return { path: authorized.path, named: reported, agentDir, identity: authorized.identity,
+        ...(last?.selection ? { selection: last.selection } : {}) };
     }
     return { path: authorized.path, agentDir, identity: authorized.identity, ...(live?.selection ? { selection: live.selection } : {}) };
   }

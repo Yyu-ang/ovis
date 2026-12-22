@@ -138,7 +138,7 @@ function runsOtherProgram(entry: { name?: string | null; argv0?: string | null; 
   return name !== "" && !["node", "bun", "python", "python3"].includes(name);
 }
 const agentRuns = (identity: PendingIdentity, recognized: boolean): boolean => identity.agent !== null && identity.processPid !== null && recognized;
-export const PI_SESSION_UNKNOWN = { code: "input_not_ready", message: "Pi's session could not be confirmed; review the saved message before sending it" };
+export const PI_SESSION_UNKNOWN = { code: "input_not_ready", message: "Pi's session could not be confirmed, so nothing was sent. Check the Pi terminal is still on the same conversation, then send again. Installing the Ovis Pi extension lets Ovis confirm the session automatically." };
 /** why a message that waited for a starting omp is held: its paste would follow what was typed into omp's input box meanwhile, and its Enter send both */
 const TYPED_WHILE_WAITING = { code: "typed_while_waiting", message: "Something was typed in this terminal while omp was starting. Check its input line there, then send this message" };
 const FIRST_MESSAGE_RECEIPTS = 8;
@@ -443,7 +443,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       failPi(paneId, currentItems.filter((item) => !same.includes(item)));
       if (same.length === 0) return;
       let found: Awaited<ReturnType<typeof piTranscriptPath>>;
-      try { found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true }); } catch { return; }
+      try { found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, allowFileOnlyConfirm: true }); } catch { return; }
       if (found === null) return;
       const path = "unwritten" in found ? found.unwritten.path : found.path;
       let matching = same.filter((item) => activePiReceipt(paneId, item) && path === item.anchor.path);
@@ -459,7 +459,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       for (let attempt = 0; result.retry && attempt < 4; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 25));
         if (selection) {
-          const fresh = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true });
+          const fresh = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, allowFileOnlyConfirm: true });
           if (!fresh || !("path" in fresh) || fresh.path !== path || fresh.selection?.generation !== selection.generation
             || fresh.selection.leaf !== selection.leaf) return;
         }

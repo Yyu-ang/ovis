@@ -83,7 +83,7 @@ export function snapshotRead(report: AgentSessionInfo | null, asked: number): Re
 async function look(paneId: string, options: PiTranscriptOptions = {}, askedAt = reportClock(), answered?: (read: ReportRead) => void): Promise<Look> {
   const reads: ReportRead[] = [];
   let terminalId: string | undefined, roundAt = askedAt;
-  const found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, ...options,
+  const found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, allowFileOnlyConfirm: true, ...options,
     onRound: () => { roundAt = reportClock(); },
     onAgent: (agent) => {
       terminalId ??= agent.terminal_id;
