@@ -7,13 +7,17 @@
 import { readFileSync } from "node:fs";
 
 export const TASK_USAGE = `Usage: ovis task list
+       ovis task options [--machine <name_or_id>]
        ovis task create --team <team_id> "需求" [--ref <link>]...
-       ovis task prepare <REQ-id>
+       ovis task prepare <REQ-id> [--print]
        ovis task submit-plan <REQ-id> --file <plan.json>
-       ovis task confirm <REQ-id> [--executor <member_id>] [--workspace <name>] [--pane <pane_id>]
+       ovis task confirm <REQ-id> [--executor <member_id>] [--machine <name>] [--workspace <name>] [--pane <pane_id>] [--agent <id>] [--model <id>] [--session-policy reuse_idle|create] [--start-command <cmd>] [--env-ref <ref>] [--file <override.json>]
        ovis task dispatch <REQ-id>
        ovis task team --file <team.json>
-       ovis task return <REQ-id> [--note "返工意见"]
+       ovis task test-coordinator (--team <team_id> | --file <coordinator.json>)
+       ovis task return <REQ-id> [--note "返工意见"] [--tag <tag>]... [--no-note]
+       ovis task ack <REQ-id> [--delivery <id>] [--message "..."]
+       ovis task retry-feedback <REQ-id>
        ovis task archive|queue-cancel|queue-up|delete <REQ-id>
        ovis task read <REQ-id>
        ovis task report <REQ-id> "汇报内容" [--type delivery|progress|finding|decision|blocked|error]
@@ -43,13 +47,20 @@ export async function runTaskCommand(
   const call = async (path: string, init: RequestInit = {}): Promise<{ status: number; body: unknown }> => {
     const response = await transport!(path, {
       ...init,
-      headers: { "content-type": "application/json", ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...(init.headers ?? {}) },
+      headers: (() => { const h = new Headers(init.headers); h.set("content-type", "application/json"); if (token !== undefined) h.set("authorization", `Bearer ${token}`); return h; })(),
     });
     return { status: response.status, body: await response.json().catch(() => null) };
   };
   const flag = (name: string): string | undefined => {
     const at = rest.indexOf(name);
     return at >= 0 ? rest[at + 1] : undefined;
+  };
+  const flags = (name: string): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === name && rest[i + 1] !== undefined) { out.push(rest[i + 1]!); i++; }
+    }
+    return out;
   };
   const done = (result: { status: number; body: unknown }): number => {
     stdout(`${JSON.stringify(result.body)}\n`);
@@ -59,12 +70,29 @@ export async function runTaskCommand(
     switch (command) {
       case "list":
         return done(await call("/api/team/state"));
+      case "options": {
+        const machine = flag("--machine");
+        const q = machine ? `?machine=${encodeURIComponent(machine)}` : "";
+        return done(await call(`/api/team/options${q}`));
+      }
+      case "test-coordinator": {
+        const teamId = flag("--team");
+        const file = flag("--file");
+        if (teamId === undefined && file === undefined) { stderr(TASK_USAGE); return 2; }
+        const payload = file !== undefined
+          ? { coordinator: JSON.parse(readFileSync(file, "utf8")) as unknown }
+          : { team_id: teamId };
+        return done(await call("/api/team/coordinator/test", { method: "POST", body: JSON.stringify(payload) }));
+      }
       case "read": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         const task = await call(`/api/team/tasks/${encodeURIComponent(rest[0])}`);
         if (task.status !== 200) return done(task);
         const linked = await call(`/api/inbox/reports?archived=1&requirement_id=${encodeURIComponent(rest[0])}`);
-        return done({ status: 200, body: { task: task.body, linked_reports: (linked.body as any)?.reports ?? [] } });
+        const reports = linked.body && typeof linked.body === "object" && "reports" in linked.body
+          ? (linked.body as { reports?: unknown[] }).reports ?? []
+          : [];
+        return done({ status: 200, body: { task: task.body, linked_reports: reports } });
       }
       case "report": {
         const words = rest.slice(1).filter((w, i, a) => w !== "--type" && a[i - 1] !== "--type");
@@ -84,8 +112,6 @@ export async function runTaskCommand(
         return done(await call("/api/team/tasks", { method: "POST", body: JSON.stringify({ team_id: team, requirement: words.join(" "), references: refs }) }));
       }
       case "prepare": {
-        // Hand the card to the coordinator session (host sends the refining prompt);
-        // --print only shows the requirement + team without contacting anyone.
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         if (!rest.includes("--print")) {
           return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/prepare`, { method: "POST", body: "{}" }));
@@ -107,23 +133,50 @@ export async function runTaskCommand(
       }
       case "confirm": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        const file = flag("--file");
+        const fromFile = file !== undefined ? JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown> : {};
         return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/confirm`, {
           method: "POST",
-          body: JSON.stringify({ executor_id: flag("--executor"), workspace: flag("--workspace"), pane_id: flag("--pane") }),
+          body: JSON.stringify({
+            ...fromFile,
+            ...(flag("--executor") === undefined ? {} : { executor_id: flag("--executor") }),
+            ...(flag("--machine") === undefined ? {} : { machine: flag("--machine") }),
+            ...(flag("--workspace") === undefined ? {} : { workspace: flag("--workspace") }),
+            ...(flag("--pane") === undefined ? {} : { pane_id: flag("--pane") }),
+            ...(flag("--agent") === undefined ? {} : { agent_id: flag("--agent") }),
+            ...(flag("--model") === undefined ? {} : { model: flag("--model") }),
+            ...(flag("--session-policy") === undefined ? {} : { session_policy: flag("--session-policy") }),
+            ...(flag("--start-command") === undefined ? {} : { start_command: flag("--start-command") }),
+            ...(flag("--env-ref") === undefined ? {} : { env_ref: flag("--env-ref") }),
+          }),
         }));
       }
       case "dispatch":
       case "delete":
       case "archive":
       case "queue-cancel":
-      case "queue-up": {
+      case "queue-up":
+      case "retry-feedback": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/${command}`, { method: "POST", body: "{}" }));
       }
       case "return": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        const tags = flags("--tag");
         return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/return`, {
-          method: "POST", body: JSON.stringify({ note: flag("--note") }),
+          method: "POST",
+          body: JSON.stringify({
+            note: flag("--note"),
+            ...(tags.length > 0 ? { tags } : {}),
+            ...(rest.includes("--no-note") ? { no_note_explicit: true } : {}),
+          }),
+        }));
+      }
+      case "ack": {
+        if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/ack`, {
+          method: "POST",
+          body: JSON.stringify({ delivery_id: flag("--delivery"), message: flag("--message") }),
         }));
       }
       case "team": {

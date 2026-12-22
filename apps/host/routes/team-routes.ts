@@ -1,7 +1,7 @@
 import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import type { TeamStore } from "../services/team/team.ts";
 
-/** Team Desk （团队需求中心）: teams, requirement cards, coordinator plans, confirm, dispatch, archive. */
+/** Team Desk （团队需求中心）: teams, requirement cards, coordinator plans, confirm, dispatch, feedback, archive. */
 export async function handleTeamRequest(request: Request, url: URL, pathname: string, store: TeamStore, readOnly: boolean): Promise<Response> {
   setRequestRoute(pathname);
   const mutation = request.method !== "GET" && request.method !== "HEAD";
@@ -12,17 +12,29 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
   };
   const answer = <T,>(outcome: { ok: true; value: T } | { ok: false; status: number; error: { code: string; message: string } }): Response =>
     outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: outcome.error }, outcome.status);
+  const text = (obj: Record<string, unknown>, key: string): string | undefined =>
+    typeof obj[key] === "string" && (obj[key] as string).trim() !== "" ? obj[key] as string : undefined;
+  const strArr = (obj: Record<string, unknown>, key: string): string[] | undefined =>
+    Array.isArray(obj[key]) ? (obj[key] as unknown[]).filter((item): item is string => typeof item === "string") : undefined;
 
   if (pathname === "/api/team/state" && request.method === "GET") {
     return jsonResponse(store.state(url.searchParams.get("archived") === "1"));
   }
+  if (pathname === "/api/team/options" && request.method === "GET") {
+    return jsonResponse(store.options(url.searchParams.get("machine") ?? undefined));
+  }
+  if (pathname === "/api/team/coordinator/test" && request.method === "POST") {
+    const value = await body();
+    if (value === null) return badRequest("invalid_coordinator", "Expected { team_id } or { coordinator }");
+    const result = await store.testCoordinator({ team_id: text(value, "team_id"), coordinator: value.coordinator });
+    return jsonResponse(result, result.ok ? 200 : 400);
+  }
   if (pathname === "/api/team/remote-send" && request.method === "POST") {
     const value = await body();
     if (value === null) return badRequest("invalid_remote_send", "Expected { text, pane_id?, workspace?, agent_id?, idempotency_key? }");
-    const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
     const result = await store.remoteSend({
-      pane_id: text("pane_id"), workspace_id: text("workspace_id"), workspace: text("workspace"),
-      agent_id: text("agent_id"), text: text("text"), idempotency_key: text("idempotency_key"),
+      pane_id: text(value, "pane_id"), workspace_id: text(value, "workspace_id"), workspace: text(value, "workspace"),
+      agent_id: text(value, "agent_id"), text: text(value, "text"), idempotency_key: text(value, "idempotency_key"),
     });
     return jsonResponse(result, result.ok ? 200 : 409);
   }
@@ -38,10 +50,10 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     if (value === null || typeof value.team_id !== "string" || typeof value.requirement !== "string") {
       return badRequest("invalid_task", "Expected { team_id, requirement, references? }");
     }
-    const references = Array.isArray(value.references) ? value.references.filter((item): item is string => typeof item === "string") : [];
+    const references = strArr(value, "references") ?? [];
     return answer(store.createTask(value.team_id, value.requirement, references));
   }
-  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
+  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|ack|retry-feedback|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
   if (match !== null) {
     const id = decodeURIComponent(match[1]!);
     const action = match[2];
@@ -57,18 +69,45 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     }
     if (action === "confirm") {
       const value = (await body()) ?? {};
-      const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
+      const policy = value.session_policy === "reuse_idle" || value.session_policy === "create" ? value.session_policy : undefined;
       return answer(store.confirm(id, {
-        executor_id: text("executor_id"), workspace: text("workspace"),
-        workspace_id: text("workspace_id"), pane_id: text("pane_id"),
+        executor_id: text(value, "executor_id"),
+        machine: text(value, "machine"),
+        machine_id: text(value, "machine_id"),
+        workspace: text(value, "workspace"),
+        workspace_id: text(value, "workspace_id"),
+        pane_id: text(value, "pane_id"),
+        agent_id: text(value, "agent_id"),
+        model: text(value, "model"),
+        session_policy: policy,
+        start_command: text(value, "start_command"),
+        launch_args: strArr(value, "launch_args"),
+        env_ref: text(value, "env_ref"),
+        prompt: text(value, "prompt"),
+        refined_requirement: text(value, "refined_requirement"),
+        constraints: strArr(value, "constraints"),
+        acceptance: strArr(value, "acceptance"),
+        save_only: value.save_only === true,
       }));
     }
     if (action === "prepare") return answer(await store.prepare(id));
     if (action === "dispatch") return answer(await store.dispatch(id));
     if (action === "return") {
       const value = (await body()) ?? {};
-      return answer(store.returnToCoordinator(id, typeof value.note === "string" ? value.note : undefined));
+      return answer(store.returnToCoordinator(id, {
+        note: typeof value.note === "string" ? value.note : undefined,
+        tags: strArr(value, "tags"),
+        no_note_explicit: value.no_note_explicit === true,
+      }));
     }
+    if (action === "ack") {
+      const value = (await body()) ?? {};
+      return answer(store.ackTask(id, {
+        delivery_id: text(value, "delivery_id"),
+        message: text(value, "message"),
+      }));
+    }
+    if (action === "retry-feedback") return answer(await store.retryFeedback(id));
     if (action === "queue-cancel") return answer(store.cancelQueue(id));
     if (action === "queue-up") return answer(store.moveQueue(id));
     if (action === "archive") return answer(store.archive(id));

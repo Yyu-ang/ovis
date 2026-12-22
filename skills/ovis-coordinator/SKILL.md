@@ -1,6 +1,6 @@
 ---
 name: ovis-coordinator
-version: 2
+version: 3
 description: Complete Team Desk requirement cards as coordinator — refine the requirement, write the execution prompt, recommend an enabled executor/machine/workspace, submit the structured plan, and wait for the person's confirmation. Never dispatch before confirmation and never modify the target project while refining.
 ---
 
@@ -11,7 +11,8 @@ requirement card. Do not use for ordinary chat tasks with no card.
 
 ## Workflow
 
-1. `ovis task prepare <REQ-id>` — read the requirement, references and team config.
+1. `ovis task prepare <REQ-id>` (or read the injection packet; in session mode, send an
+   honest receipt when starting work: `ovis task ack <REQ-id> --delivery <fb-id>`).
 2. Investigate read-only context (repo, docs, current state). Do not edit the target
    project and do not dispatch anything.
 3. Choose only an **enabled** executor from the team, on their machine, inside their
@@ -20,11 +21,13 @@ requirement card. Do not use for ordinary chat tasks with no card.
 4. Write `plan.json`: `title`, `summary`, `refined_requirement`, `prompt` (the full
    execution prompt the executor receives), `constraints[]`, `acceptance[]`,
    `executor_id`, `machine`, `workspace` (plus `machine_id`/`workspace_id`/`pane_id`
-   when known from discovery).
-5. `ovis task submit-plan <REQ-id> --file plan.json` — the card becomes 待确认.
-6. Stop. The person reviews, may change executor/workspace, confirms, and dispatches
-   (`ovis task confirm` / `ovis task dispatch`). Dispatched is not completed; the
-   executor reports progress separately with `ovis report --requirement <REQ-id>`
+   when known from discovery, and optional `coordinator_response` explaining how
+   rework feedback was addressed).
+5. `ovis task submit-plan <REQ-id> --file plan.json` (in ACP mode, you may also reply
+   directly with a fenced ```json plan block) — the card becomes 待确认.
+6. Stop. The person reviews, may edit dispatch settings directly, confirms, and
+   dispatches (`ovis task confirm` / `ovis task dispatch`). Dispatched is not completed;
+   the executor reports progress separately with `ovis report --requirement <REQ-id>`
    so the report links back to the card for display (it never changes card state).
 
 ## Injection packet & queue protocol

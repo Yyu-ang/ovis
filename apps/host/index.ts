@@ -620,6 +620,15 @@ export function createServer(
         && item.agent_status !== "working" && item.agent_status !== "blocked");
       return pane?.pane_id ?? null;
     },
+    machines: () => (machines?.list() ?? []).map((machine) => ({
+      id: machine.id, name: machine.name, state: machine.state, enabled: machine.enabled, error: machine.error ?? null,
+      workspaces: (machine.snapshot?.workspaces ?? []).map((ws) => ({ id: ws.workspace_id, label: ws.label })),
+      panes: (machine.snapshot?.panes ?? []).filter((pane) => pane.agent).map((pane) => ({
+        pane_id: pane.pane_id, workspace_id: pane.workspace_id,
+        workspace: machine.snapshot?.workspaces.find((ws) => ws.workspace_id === pane.workspace_id)?.label ?? pane.workspace_id,
+        agent: pane.agent!, status: pane.agent_status ?? "idle",
+      })),
+    })),
     peers: () => (machines?.list() ?? []).flatMap((machine) => {
       if (machine.id === LOCAL_MACHINE || !machine.enabled) return [];
       const endpoint = machines!.endpoint(machine.id);
