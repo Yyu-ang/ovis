@@ -60,4 +60,12 @@ export const TEAM_ZH: Record<string, string> = {
   "Include archived": "显示已归档",
   "Target machine": "目标机器",
   "Archived card": "已归档",
+  "Search requirements…": "搜索需求…",
+  "Recently updated": "最近更新",
+  "By priority": "按优先级",
+  "All executors": "全部执行者",
+  "Created": "创建",
+  "Updated": "更新",
+  "No requirement cards match these filters.": "没有符合筛选的需求卡片。",
+  "Try another search or clear the filters.": "换个关键词，或清除筛选。",
 };

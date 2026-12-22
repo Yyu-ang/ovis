@@ -1,11 +1,7 @@
 ﻿export const INBOX_KO: Record<string, string> = {
   "Unread": "읽지 않음",
-  "Filters": "필터",
-  "Machine": "PC",
   "AI": "AI",
   "Type": "유형",
-  "All machines": "모든 PC",
-  "All workspaces": "모든 작업 공간",
   "All AIs": "모든 AI",
   "All types": "모든 유형",
   "Show archived": "보관함 표시",
@@ -38,4 +34,6 @@
   "Check you are signed in, then retry.": "로그인 상태를 확인한 뒤 다시 시도하세요.",
   "AI reports sent with ovis report will appear here.": "ovis report로 보낸 AI 보고가 여기에 표시됩니다.",
   "Open requirement": "요구사항 열기",
+  "Search reports…": "리포트 검색…",
+  "Priority": "우선순위",
 };

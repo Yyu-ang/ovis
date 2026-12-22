@@ -60,4 +60,12 @@ export const TEAM_JA: Record<string, string> = {
   "Include archived": "アーカイブ済みを表示",
   "Target machine": "対象マシン",
   "Archived card": "アーカイブ済み",
+  "Search requirements…": "要件を検索…",
+  "Recently updated": "最近更新",
+  "By priority": "優先度順",
+  "All executors": "すべての実行者",
+  "Created": "作成",
+  "Updated": "更新",
+  "No requirement cards match these filters.": "条件に合う要件カードはありません。",
+  "Try another search or clear the filters.": "別のキーワードを試すか、絞り込みを解除してください。",
 };

@@ -8,7 +8,6 @@ export const PALETTE_JA: Record<string, string> = {
   "Toggle theme": "テーマを切り替え",
   "Search panes and actions…": "ペインとコマンドを検索…",
   "Close command palette": "ペインとコマンドの検索を閉じる",
-  "Clear search": "検索語を消去",
   "All panes": "すべてのペイン",
   "Current": "現在",
   "Filter panes by status": "状態でペインを絞り込む",

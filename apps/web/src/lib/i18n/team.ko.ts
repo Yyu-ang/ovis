@@ -60,4 +60,12 @@ export const TEAM_KO: Record<string, string> = {
   "Include archived": "보관됨 표시",
   "Target machine": "대상 머신",
   "Archived card": "보관됨",
+  "Search requirements…": "요구사항 검색…",
+  "Recently updated": "최근 업데이트순",
+  "By priority": "우선순위순",
+  "All executors": "모든 실행자",
+  "Created": "생성",
+  "Updated": "업데이트",
+  "No requirement cards match these filters.": "필터에 맞는 요구사항 카드가 없습니다.",
+  "Try another search or clear the filters.": "다른 검색어를 입력하거나 필터를 지우세요.",
 };

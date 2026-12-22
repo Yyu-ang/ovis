@@ -1,11 +1,7 @@
 ﻿export const INBOX_JA: Record<string, string> = {
   "Unread": "未読",
-  "Filters": "絞り込み",
-  "Machine": "マシン",
   "AI": "AI",
   "Type": "種類",
-  "All machines": "すべてのマシン",
-  "All workspaces": "すべてのワークスペース",
   "All AIs": "すべての AI",
   "All types": "すべての種類",
   "Show archived": "アーカイブを表示",
@@ -38,4 +34,6 @@
   "Check you are signed in, then retry.": "サインイン状態を確認して再試行してください。",
   "AI reports sent with ovis report will appear here.": "ovis report で送信された AI 報告がここに表示されます。",
   "Open requirement": "要件を開く",
+  "Search reports…": "レポートを検索…",
+  "Priority": "優先度",
 };

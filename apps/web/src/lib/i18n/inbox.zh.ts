@@ -1,11 +1,7 @@
 ﻿export const INBOX_ZH: Record<string, string> = {
   "Unread": "未读",
-  "Filters": "筛选",
-  "Machine": "机器",
   "AI": "AI",
   "Type": "类型",
-  "All machines": "全部机器",
-  "All workspaces": "全部工作区",
   "All AIs": "全部 AI",
   "All types": "全部类型",
   "Show archived": "显示已归档",
@@ -38,4 +34,6 @@
   "Check you are signed in, then retry.": "请确认已登录后重试。",
   "AI reports sent with ovis report will appear here.": "AI 用 ovis report 发送的汇报会出现在这里。",
   "Open requirement": "打开需求",
+  "Search reports…": "搜索汇报…",
+  "Priority": "优先级",
 };

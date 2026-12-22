@@ -71,8 +71,6 @@ export const SIDEBAR_JA: Record<string, string> = {
   "Sort agents": "エージェントを並べ替え",
   "A to Z": "昇順（A→Z）",
   "Z to A": "降順（Z→A）",
-  "Newest first": "新しい変化を先頭",
-  "Oldest first": "古い変化を先頭",
   "{n} selected": "{n} 件を選択中",
   "In selection": "選択中",
   "Close {n} agent?": "エージェント {n} 件を閉じますか？",
