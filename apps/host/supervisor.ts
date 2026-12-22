@@ -12,6 +12,7 @@ import { acquireOwnerDirectory } from "./platform/owner-guard.ts";
 import { profileFolderRefusal } from "./platform/profile-marker.ts";
 import { stateFolderRefusal } from "./platform/state-folder.ts";
 import { FAILED_START, ShownFailure, stoppedAt } from "./platform/shown-failure.ts";
+import { BRIDGE_HEALTH_DEADLINE_MS, retrySlowStart, SlowStart } from "./platform/slow-start.ts";
 import { readStartRefusal } from "./platform/start-refusal.ts";
 import { updateChannel, Updater, type Release } from "./services/updates/updater.ts";
 import { boundedStop, installMissingRustHost } from "./services/updates/rust-host-install.ts";
@@ -32,8 +33,6 @@ function legacyCheckout(appStateDir: string, port: number): { root: string; stat
   } catch { return null; }
 }
 
-/** A bridge still running when its startup health check gave up: slow to answer (a busy host), not seen to fail (#6980). */
-class SlowStart extends ShownFailure {}
 /** how long the last words of a bridge that ended may still be on their way */
 const LAST_WORDS_MS = 1_000;
 
@@ -153,7 +152,7 @@ export async function runSupervisor(source?: string) {
       },
     });
     child = candidate;
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + BRIDGE_HEALTH_DEADLINE_MS;
     const ours = (body: { web_ui?: { boot_id?: string } }) => body.web_ui?.boot_id === bootId;
     while (Date.now() < deadline && !stopping && candidate.exitCode === null && candidate.signalCode === null) {
       try {
@@ -184,6 +183,19 @@ export async function runSupervisor(source?: string) {
     const message = refusal ?? FAILED_START;
     throw running ? new SlowStart(message) : new ShownFailure(message);
   }
+  /**
+   * A start with nothing behind it: the first start when no saved release can fall back to the
+   * checkout, and every fallback start itself. A bridge still running unanswered at the deadline is
+   * started again instead of leaving the PC with no server (platform/slow-start.ts). A start that
+   * can fall back is launched once, so its fallback is not held up by retries of a slow trial.
+   */
+  function launchRetrying(release: Release | null) {
+    return retrySlowStart(() => launch(release), {
+      stopping: () => stopping,
+      onRetry: (retry, delayMs) => console.error(
+        `Bridge did not answer its startup health check in time; starting it again in ${delayMs / 1000} s (retry ${retry}).`),
+    });
+  }
   let lane: Promise<unknown> = Promise.resolve();
   function exclusive<T>(change: () => Promise<T>): Promise<T> {
     const run = lane.then(change, change);
@@ -207,7 +219,7 @@ export async function runSupervisor(source?: string) {
           if (stopping || !restoreRuntime(appStateDir, port, id)) throw error;
           console.error(`The bridge failed to start on the chosen runtime (${error instanceof Error ? error.message : error}); going back to the previous one.`);
           await stopChild();
-          await launch(active);
+          await launchRetrying(active);
         }
       } catch (error) {
         console.error(error);
@@ -243,7 +255,7 @@ export async function runSupervisor(source?: string) {
           catch (error) {
             await stopChild();
             if (replacedSwitch !== null && restoreRuntime(appStateDir, port, replacedSwitch)) console.error("Going back to the runtime from before the switch made during the update.");
-            await launch(active);
+            await launchRetrying(active);
             const shown = error instanceof ShownFailure ? error.shown : stoppedAt("restart");
             throw new ShownFailure(`${error instanceof Error ? error.message : error} Previous version restored.`, `${shown} Previous version restored.`);
           }
@@ -268,18 +280,21 @@ export async function runSupervisor(source?: string) {
   process.on("SIGINT", () => void shutdown(0));
   try {
     active = await updater.initialize();
-    try { await launch(active); }
+    // a saved release can fall back to the checkout below, so its start is tried once; a start with
+    // no fallback behind it retries a slow bridge instead of exiting with nothing running
+    const canFallBack = active !== null && active.directory !== root && legacy === null;
+    try { await (canFallBack ? launch(active) : launchRetrying(active)); }
     catch (error) {
       // a launcher from before the rename cannot run its checkout's bridge: it rescues with the previous release, which
       // finds current.json as it was; a stop is no failure of the release
-      if (stopping || !active || active.directory === root || legacy !== null) throw error;
+      if (stopping || !canFallBack) throw error;
       // only a bridge that ended during its start forgets the release; one still running was slow (herdr restoring its
       // panes on a busy host), so the checkout runs this time and the next start tries the release again (#6980)
       const slow = error instanceof SlowStart;
       console.error(slow ? "Saved release did not answer in time; starting the source checkout for this run only." : "Saved release failed; starting the source checkout.", error);
       if (!slow) rmSync(join(stateDir, "current.json"), { force: true });
       active = await updater.initialize(!slow);
-      await launch(active);
+      await launchRetrying(active);
     }
     switching = false;
     started.resolve();

@@ -53,7 +53,7 @@ describe("supervisor Rust PTY host install and state dir migration", () => {
       const launches = [];
       let bootId = "";
       const failing = ${JSON.stringify(failing)};
-      // a release still starting never answers; while it is asked, the clock moves past the supervisor's 20 s deadline
+      // a release still starting never answers; while it is asked, the clock moves past the supervisor's 90 s deadline
       // instead of the test waiting it out
       let starting = false, ahead = 0;
       const now = Date.now;
@@ -197,7 +197,7 @@ describe("supervisor Rust PTY host install and state dir migration", () => {
     expect(existsSync(join(dirname(release), "current.json"))).toBe(false);
   }, 30_000);
 
-  // #6980: herdr restoring its panes on a busy host kept the release's bridge from answering in 20 s, and the
+  // #6980: herdr restoring its panes on a busy host kept the release's bridge from answering in time, and the
   // installed update was gone for good
   it.skipIf(process.platform === "win32")("keeps the saved release whose bridge still runs at the health check's deadline: the checkout runs this time, the release on the next start", async () => {
     const { directory, root, config, release } = installedRelease();
