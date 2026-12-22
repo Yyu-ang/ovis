@@ -314,6 +314,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
   const [notice, setNotice] = useState<string | null>(null);
   const [known, setKnown] = useState<InboxKnown>({ machines: [], workspaces: [], ais: [] });
   const [prefs, setPrefs] = useState<InboxNotifyPrefs | null>(null);
+  const [reqTitles, setReqTitles] = useState<Record<string, string>>({});
   const [permission, setPermission] = useState<NotificationPermission | "unsupported">(
     () => typeof Notification === "undefined" ? "unsupported" : Notification.permission,
   );
@@ -351,6 +352,9 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
   }, [load]);
 
   useEffect(() => {
+    void getJson<{ tasks: { id: string; plan: { title: string } | null; requirement: string }[] }>("/api/team/state?archived=1")
+      .then((state) => setReqTitles(Object.fromEntries(state.tasks.map((task) => [task.id, task.plan?.title ?? task.requirement]))))
+      .catch(() => undefined);
     void getJson<InboxNotifyPrefs>("/api/inbox/preferences").then(setPrefs).catch(() => undefined);
     const current = inboxBridge();
     if (current?.pinned !== undefined) {
@@ -599,6 +603,17 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
             </div>
             <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.ai}</span></div>
             <div className="inbox-body">{report.body.replace(/^[\"\u201c](.*)[\"\u201d]$/s, "$1")}</div>
+            {report.requirement_id !== undefined && (
+              <button type="button" className="inbox-req-badge" title={t("Open requirement")}
+                onClick={() => {
+                  const id = report.requirement_id!;
+                  history.pushState(null, "", `?team=1&detail=${encodeURIComponent(id)}`);
+                  window.dispatchEvent(new CustomEvent("ovis:open-main"));
+                  window.dispatchEvent(new CustomEvent("ovis:open-team", { detail: id }));
+                }}>
+                需求 {report.requirement_id}{reqTitles[report.requirement_id] ? ` · ${reqTitles[report.requirement_id]}` : ""}
+              </button>
+            )}
             {(!report.state.read || report.state.needs_action || report.state.handled || report.state.archived) && (
               <div className="inbox-state-row">
                 {!report.state.read && <span className="inbox-state is-unread">{t("Unread")}</span>}

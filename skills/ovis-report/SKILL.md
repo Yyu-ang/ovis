@@ -1,6 +1,6 @@
 ---
 name: ovis-report
-version: 1
+version: 2
 description: Send a short proactive report to the Ovis AI report center (Agent Inbox) when a task is delivered, blocked, needs a decision, hits an error, or finds something the user should see without opening the session. Use from any agent session running under Ovis/herdr on any connected PC.
 ---
 
@@ -13,6 +13,7 @@ ovis report "Ovis 看板功能已完成，可以验收。"
 ovis report "两种技术方案需要确认。" --type decision --action
 ovis report "发现主要性能瓶颈集中在数据传输。" --type finding
 ovis report --context
+ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx
 ```
 
 ## When to report
@@ -44,7 +45,9 @@ ovis report --context
 - The result is JSON: `delivered`, `queued` (host unreachable; stored locally
   and sent when the host returns), `duplicate`, or `failed`, with exit codes
   0/1/2. `queued` is not delivered — do not claim the user has seen it.
-- Reports carry no task or requirement id and never update any task state.
+- Standalone reports carry no requirement id. When you are executing a Team
+  Desk requirement, add `--requirement <REQ-id>` so the report links to that
+  card for display; linking never updates the card's state automatically.
 - Repeating the same report is deduplicated; use `--dedupe-key` for a stable
   identity across retries.
 

@@ -286,6 +286,11 @@ export function App() {
   const { machinesRef } = useMachinesRef({ machines, store });
   const [inboxOpen, setInboxOpen] = useState(false);
   const [teamOpen, setTeamOpen] = useState(false);
+  useEffect(() => {
+    const openTeam = (): void => { setInboxOpen(false); setTeamOpen(true); };
+    window.addEventListener("ovis:open-team", openTeam);
+    return () => window.removeEventListener("ovis:open-team", openTeam);
+  }, []);
   const inbox = useInbox({
     enabled: locked === false,
     machines,

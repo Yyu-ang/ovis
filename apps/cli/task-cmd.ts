@@ -13,7 +13,8 @@ export const TASK_USAGE = `Usage: ovis task list
        ovis task confirm <REQ-id> [--executor <member_id>] [--workspace <name>] [--pane <pane_id>]
        ovis task dispatch <REQ-id>
        ovis task team --file <team.json>
-       ovis task return|archive <REQ-id>
+       ovis task return <REQ-id> [--note "返工意见"]
+       ovis task archive|queue-cancel|queue-up <REQ-id>
 Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
 export const TASK_HELP = `${TASK_USAGE}\nTeam Desk requirement cards: refine, confirm, then dispatch.\n`;
@@ -98,10 +99,17 @@ export async function runTaskCommand(
         }));
       }
       case "dispatch":
-      case "return":
-      case "archive": {
+      case "archive":
+      case "queue-cancel":
+      case "queue-up": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/${command}`, { method: "POST", body: "{}" }));
+      }
+      case "return": {
+        if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/return`, {
+          method: "POST", body: JSON.stringify({ note: flag("--note") }),
+        }));
       }
       case "team": {
         const file = flag("--file");

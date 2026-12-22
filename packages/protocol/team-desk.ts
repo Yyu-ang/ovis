@@ -4,6 +4,8 @@
  * dispatched to an executor session. Independent of the AI report center: reports carry
  * no requirement id and never change a card. Card states cover planning/dispatch only —
  * dispatched is not completed, and there is no progress percentage.
+ * Reports may optionally carry requirement_id to link back for display; a report
+ * never changes a card's state, and standalone reports stay fully independent.
  */
 export const TEAM_TASK_STATES = ["refining", "awaiting_confirm", "awaiting_dispatch", "dispatched", "needs_action"] as const;
 export type TeamTaskState = (typeof TEAM_TASK_STATES)[number];
@@ -56,6 +58,9 @@ export interface TeamTaskPlan {
   readonly workspace_id?: string;
   readonly pane_id?: string;
   readonly version: number;
+  /** Echo of the requirement id + version the coordinator refined; validated to prevent cross-talk. */
+  readonly requirement_id?: string;
+  readonly requirement_version?: number;
 }
 
 export interface TeamTask {
@@ -70,6 +75,12 @@ export interface TeamTask {
   readonly dispatch_target: { readonly machine: string; readonly workspace: string; readonly pane_id?: string } | null;
   readonly note: string | null;
   readonly archived_at: string | null;
+  /** Requirement version: 1 at creation, +1 per rework round. Coordinator plans must echo it. */
+  readonly version?: number;
+  /** 1-based place in the coordinator queue while refining; null/absent when not queued. */
+  readonly queue_position?: number | null;
+  /** Latest rework feedback from the person, carried into the next refining round. */
+  readonly rework_note?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }

@@ -25,7 +25,14 @@ type Fail = { readonly ok: false; readonly status: number; readonly error: { rea
 export type TeamOutcome<T> = { readonly ok: true; readonly value: T } | Fail;
 const fail = (status: number, code: string, message: string): Fail => ({ ok: false, status, error: { code, message } });
 
-interface TeamDocument { version: 1; teams: TeamConfig[]; tasks: TeamTask[]; remote_keys?: string[] }
+interface QueueItem { task_id: string; team_id: string; version: number; rework_note: string | null; enqueued_at: string }
+interface ActivePrepare { task_id: string; version: number; started_at: string }
+interface TeamDocument {
+  version: 1; teams: TeamConfig[]; tasks: TeamTask[]; remote_keys?: string[];
+  /** FIFO coordinator queue (persisted): one active refine per team, the rest wait their turn. */
+  queue?: QueueItem[];
+  active?: Record<string, ActivePrepare>;
+}
 
 /** Durable Team Desk store: teams + requirement cards in one JSON file under the state dir. */
 export class TeamStore {
@@ -33,11 +40,27 @@ export class TeamStore {
   private doc: TeamDocument;
   private readonly sender: TeamDispatchSender | null;
   private readonly prepareRetries = new Map<string, number>();
+  private readonly pumping = new Set<string>();
 
   constructor(stateDir: string, sender: TeamDispatchSender | null = null) {
     this.path = join(stateDir, "team-desk.json");
     this.sender = sender;
     this.doc = this.read();
+    this.doc.queue ??= [];
+    this.doc.active ??= {};
+    // Restart recovery: an active refine whose coordinator never answered is re-queued at the head.
+    for (const [teamId, active] of Object.entries(this.doc.active)) {
+      const task = this.task(active.task_id);
+      if (task !== undefined && task.state === "refining" && task.plan === null
+        && !this.doc.queue.some((item) => item.task_id === task.id)) {
+        this.doc.queue.unshift({ task_id: task.id, team_id: teamId, version: active.version, rework_note: task.rework_note ?? null, enqueued_at: new Date().toISOString() });
+      }
+    }
+    this.doc.active = {};
+    if (this.doc.queue.length > 0) {
+      const timer = setTimeout(() => { for (const team of this.doc.teams) void this.pump(team.id).catch(() => {}); }, 5_000);
+      (timer as { unref?: () => void }).unref?.();
+    }
   }
 
   private read(): TeamDocument {
@@ -48,10 +71,13 @@ export class TeamStore {
           version: 1,
           teams: parsed.teams.map(teamConfigFrom).filter((item): item is TeamConfig => item !== null),
           tasks: parsed.tasks as TeamTask[],
+          ...(Array.isArray(parsed.remote_keys) ? { remote_keys: parsed.remote_keys as string[] } : {}),
+          queue: Array.isArray(parsed.queue) ? parsed.queue as QueueItem[] : [],
+          active: typeof parsed.active === "object" && parsed.active !== null ? parsed.active as Record<string, ActivePrepare> : {},
         };
       }
     } catch { /* first run */ }
-    return { version: 1, teams: [], tasks: [] };
+    return { version: 1, teams: [], tasks: [], queue: [], active: {} };
   }
 
   private save(): void {
@@ -61,8 +87,36 @@ export class TeamStore {
     renameSync(tmp, this.path);
   }
 
-  state(includeArchived = false): { teams: TeamConfig[]; tasks: TeamTask[] } {
-    return { teams: this.doc.teams, tasks: this.doc.tasks.filter((task) => includeArchived || task.archived_at === null) };
+  state(includeArchived = false): { teams: TeamConfig[]; tasks: TeamTask[]; queue: QueueItem[] } {
+    const positions = new Map<string, number>();
+    (this.doc.queue ?? []).forEach((item, index) => positions.set(item.task_id, index + 1));
+    return {
+      teams: this.doc.teams,
+      tasks: this.doc.tasks
+        .filter((task) => includeArchived || task.archived_at === null)
+        .map((task) => ({ ...task, version: task.version ?? 1, queue_position: positions.get(task.id) ?? null })),
+      queue: this.doc.queue ?? [],
+    };
+  }
+
+  queueList(): QueueItem[] { return this.doc.queue ?? []; }
+
+  cancelQueue(id: string): TeamOutcome<TeamTask> {
+    const task = this.task(id);
+    if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    this.doc.queue = (this.doc.queue ?? []).filter((item) => item.task_id !== id);
+    const next: TeamTask = { ...task, note: "已取消排队，可随时再次请协调员完善。", updated_at: new Date().toISOString() };
+    this.replace(next);
+    return { ok: true, value: next };
+  }
+
+  moveQueue(id: string): TeamOutcome<TeamTask> {
+    const task = this.task(id);
+    if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    const queue = this.doc.queue ?? [];
+    const at = queue.findIndex((item) => item.task_id === id);
+    if (at > 0) { const [item] = queue.splice(at, 1); queue.splice(at - 1, 0, item!); this.doc.queue = queue; this.save(); }
+    return { ok: true, value: task };
   }
 
   deleteTeam(id: string): TeamOutcome<{ deleted: string }> {
@@ -93,7 +147,7 @@ export class TeamStore {
     const task: TeamTask = {
       id: `REQ-${randomUUID().slice(0, 8)}`, team_id: teamId, requirement, references,
       state: "refining", plan: null, confirmed_version: null, dispatched_at: null,
-      dispatch_target: null, note: null, archived_at: null, created_at: now, updated_at: now,
+      dispatch_target: null, note: null, archived_at: null, version: 1, rework_note: null, created_at: now, updated_at: now,
     };
     this.doc.tasks.push(task);
     this.save();
@@ -113,7 +167,24 @@ export class TeamStore {
   submitPlan(id: string, value: unknown): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    if (task.state === "dispatched") return fail(409, "already_dispatched", "A dispatched card cannot take a new plan");
+    if (task.state === "dispatched" && task.plan !== null && task.confirmed_version === task.plan.version) {
+      // A rework round may replace a dispatched plan only after returnToCoordinator bumped the version.
+      if ((value as Record<string, unknown>).requirement_version === undefined) {
+        return fail(409, "already_dispatched", "A dispatched card cannot take a new plan; return it for rework first");
+      }
+    }
+    const echo = value as Record<string, unknown>;
+    if (echo.requirement_id !== undefined && echo.requirement_id !== id) {
+      return fail(409, "requirement_mismatch", `Plan echoes ${String(echo.requirement_id)} but was submitted for ${id}; refusing to cross requirements`);
+    }
+    const expectedVersion = task.version ?? 1;
+    if (echo.requirement_version !== undefined && echo.requirement_version !== expectedVersion) {
+      return fail(409, "version_mismatch", `Plan is for ${id} v${String(echo.requirement_version)} but the card is at v${expectedVersion}; stale round refused`);
+    }
+    const active = this.doc.active?.[task.team_id];
+    if (active !== undefined && active.task_id === id && echo.requirement_version === undefined) {
+      return fail(409, "version_required", `Coordinator plan for ${id} must echo requirement_id and requirement_version=${expectedVersion}`);
+    }
     const plan = teamPlanFrom(value, (task.plan?.version ?? 0) + 1);
     if (plan === null) return fail(400, "invalid_plan", "Expected title, summary, refined_requirement, prompt, executor_id, machine, workspace");
     const team = this.doc.teams.find((item) => item.id === task.team_id);
@@ -123,9 +194,21 @@ export class TeamStore {
       && !(plan.workspace_id !== undefined && executor.workspaces.includes(plan.workspace_id))) {
       return fail(400, "workspace_not_allowed", `Workspace ${plan.workspace} is outside ${executor.name}'s allowed workspaces`);
     }
-    const next: TeamTask = { ...task, plan, state: "awaiting_confirm", confirmed_version: null, note: null, updated_at: new Date().toISOString() };
+    const linked: TeamTaskPlan = { ...plan, requirement_id: id, requirement_version: expectedVersion };
+    const next: TeamTask = { ...task, plan: linked, state: "awaiting_confirm", confirmed_version: null, note: null, updated_at: new Date().toISOString() };
     this.replace(next);
+    this.finishActive(task.team_id, id);
     return { ok: true, value: next };
+  }
+
+  /** Active refine finished (plan in or failed): free the coordinator and take the next queued card. */
+  private finishActive(teamId: string, taskId: string): void {
+    const active = this.doc.active?.[teamId];
+    if (active !== undefined && active.task_id === taskId) {
+      delete this.doc.active![teamId];
+      this.save();
+    }
+    void this.pump(teamId).catch(() => {});
   }
 
   /** The person confirms (optionally overriding executor/workspace); only then may it dispatch. */
@@ -153,12 +236,34 @@ export class TeamStore {
     return { ok: true, value: next };
   }
 
-  returnToCoordinator(id: string): TeamOutcome<TeamTask> {
+  returnToCoordinator(id: string, reworkNote?: string): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    if (task.state === "dispatched") return fail(409, "already_dispatched", "A dispatched card cannot go back");
-    const next: TeamTask = { ...task, state: "refining", confirmed_version: null, updated_at: new Date().toISOString() };
+    const note = reworkNote?.trim() ? reworkNote.trim().slice(0, 4000) : (task.rework_note ?? null);
+    const queue = this.doc.queue ?? [];
+    const queued = queue.find((item) => item.task_id === id);
+    if (queued !== undefined) {
+      // Already waiting: merge the rework feedback into its queue slot, never queue twice.
+      queued.rework_note = note;
+      queued.version = (task.version ?? 1) + 1;
+      const next: TeamTask = { ...task, state: "refining", version: queued.version, rework_note: note, confirmed_version: null, updated_at: new Date().toISOString() };
+      this.replace(next);
+      return { ok: true, value: next };
+    }
+    const active = this.doc.active?.[task.team_id];
+    const version = (task.version ?? 1) + 1;
+    const next: TeamTask = {
+      ...task, state: "refining", version, rework_note: note, confirmed_version: null,
+      dispatched_at: null, updated_at: new Date().toISOString(),
+    };
     this.replace(next);
+    if (active !== undefined && active.task_id === id) {
+      // Mid-refine rework: queue the new round behind the current one; it runs when this round lands.
+      queue.push({ task_id: id, team_id: task.team_id, version, rework_note: note, enqueued_at: new Date().toISOString() });
+      this.doc.queue = queue;
+      this.save();
+      return { ok: true, value: next };
+    }
     void this.prepare(id).catch(() => { /* recorded */ });
     return { ok: true, value: next };
   }
@@ -172,52 +277,104 @@ export class TeamStore {
   }
 
   /**
-   * Hand a refining card to the team's coordinator session automatically: the
-   * coordinator investigates read-only and submits the structured plan back with
-   * `ovis task submit-plan`. Local pane via herdr, remote PC via the peer channel.
-   * Busy/offline coordinator leaves the card refining with an explanatory note.
+   * Enqueue a refining card for the coordinator. One active refine per team;
+   * the rest wait FIFO with a visible queue position instead of erroring.
    */
   async prepare(id: string): Promise<TeamOutcome<TeamTask>> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    if (task.state === "dispatched") return fail(409, "already_dispatched", "A dispatched card needs no coordinator");
-    const team = this.doc.teams.find((item) => item.id === task.team_id);
+    if (task.state === "dispatched" && task.confirmed_version !== null) return fail(409, "already_dispatched", "A dispatched card needs no coordinator; return it for rework first");
+    const queue = this.doc.queue ?? [];
+    if (!queue.some((item) => item.task_id === id)) {
+      queue.push({ task_id: id, team_id: task.team_id, version: task.version ?? 1, rework_note: task.rework_note ?? null, enqueued_at: new Date().toISOString() });
+      this.doc.queue = queue;
+      this.save();
+    }
+    void this.pump(task.team_id).catch(() => {});
+    const current = this.task(id) ?? task;
+    const position = (this.doc.queue ?? []).findIndex((item) => item.task_id === id);
+    return { ok: true, value: { ...current, queue_position: position >= 0 ? position + 1 : null } };
+  }
+
+  /** Take the head of the team's queue when the coordinator is free and send the injection packet. */
+  async pump(teamId: string): Promise<void> {
+    if (this.pumping.has(teamId)) return;
+    this.pumping.add(teamId);
+    try { await this.pumpInner(teamId); } finally { this.pumping.delete(teamId); }
+  }
+
+  private async pumpInner(teamId: string): Promise<void> {
+    this.doc.queue ??= [];
+    this.doc.active ??= {};
+    if (this.doc.active[teamId] !== undefined) return;
+    const head = this.doc.queue.find((item) => item.team_id === teamId);
+    if (head === undefined) return;
+    const task = this.task(head.task_id);
+    if (task === undefined || task.archived_at !== null) {
+      this.doc.queue = this.doc.queue.filter((item) => item !== head);
+      this.save();
+      return this.pumpInner(teamId);
+    }
+    const team = this.doc.teams.find((item) => item.id === teamId);
     const coordinator = team?.coordinator ?? null;
-    const note = (text: string): TeamOutcome<TeamTask> => {
-      const current = this.task(id) ?? task;
-      if (current.state !== "refining" || current.plan !== null) return { ok: true, value: current };
-      const next: TeamTask = { ...current, state: "refining", note: text, updated_at: new Date().toISOString() };
-      this.replace(next);
-      return { ok: true, value: next };
+    const setNote = (text: string): void => {
+      const current = this.task(head.task_id);
+      if (current !== undefined && current.state === "refining") {
+        this.replace({ ...current, note: text, updated_at: new Date().toISOString() });
+      }
     };
     if (team === undefined || coordinator === null || !coordinator.enabled) {
-      return note("No enabled coordinator in the team config yet — add one in Team configuration.");
+      setNote("团队还没有启用的协调员——在团队配置里选一个，需求会排队等待。");
+      return;
     }
+    const version = head.version;
     const prompt = [
-      `You are the Team Desk coordinator for team "${team.name}". Refine requirement ${task.id}; do NOT dispatch it and do NOT modify the target project before the person confirms.`,
-      `Requirement: ${task.requirement}`,
-      ...(task.references.length > 0 ? [`References: ${task.references.join(" | ")}`] : []),
-      `Team executors (recommend only an enabled one, workspace within its allowed list): ${JSON.stringify(team.executors.filter((m) => m.enabled))}`,
-      `Investigate read-only context as needed, then submit the structured plan (never chat text) with: ovis task submit-plan ${task.id} --file <plan.json>`,
-      `Plan JSON fields: title, summary, refined_requirement, prompt (complete execution prompt), constraints[], acceptance[], executor_id, machine, workspace (plus machine_id/workspace_id/pane_id when known).`,
-      `If something material cannot be determined, say so in the plan summary instead of guessing. Then stop and wait for confirmation.`,
+      `[Ovis 协调员注入包] 你是团队「${team.name}」的协调员。职责：完善需求、推荐执行者与工作区；边界：只完善不派发、确认前不改目标项目、不用聊天文本交方案。`,
+      `这是独立需求 ${task.id}（第 ${version} 版），与你之前处理过的任何需求无关，不要引用、合并或串用其他需求的内容。`,
+      `原始需求：${task.requirement}`,
+      ...(task.references.length > 0 ? [`参考资料：${task.references.join(" | ")}`] : []),
+      ...(head.rework_note ? [`返工意见（本轮必须解决）：${head.rework_note}`] : []),
+      ...(task.plan !== null ? [`上一版方案（供返工对照，不要照抄）：${JSON.stringify({ title: task.plan.title, summary: task.plan.summary, executor_id: task.plan.executor_id, workspace: task.plan.workspace })}`] : []),
+      `团队可用执行者（只能推荐启用的，工作区须在其允许范围）：${JSON.stringify(team.executors.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name, agent_id: m.agent_id, machine: m.machine, capabilities: m.capabilities, workspaces: m.workspaces })))}`,
+      `只读调查必要上下文后，把结构化方案写成 JSON 文件并回交：ovis task submit-plan ${task.id} --file <plan.json>`,
+      `plan.json 字段：title, summary, refined_requirement, prompt（完整执行提示词）, constraints[], acceptance[], executor_id, machine, workspace, 以及必须原样回显的 requirement_id: "${task.id}", requirement_version: ${version}（版本对不上会被拒绝，防串需求）。`,
+      `无法确定的关键事项写进 summary 说明，不要猜。回交后停下等用户确认。`,
     ].join("\n");
-    const sent = await this.sendToMember(coordinator, prompt, `prepare:${task.id}:${task.updated_at}`);
+    const sent = await this.sendToMember(coordinator, prompt, `prepare:${task.id}:v${version}`);
     if (!sent.ok) {
-      const attempts = (this.prepareRetries.get(id) ?? 0) + 1;
-      this.prepareRetries.set(id, attempts);
-      if (attempts <= 40) {
-        const timer = setTimeout(() => { void this.prepare(id).catch(() => {}); }, 30_000);
+      const attempts = (this.prepareRetries.get(task.id) ?? 0) + 1;
+      this.prepareRetries.set(task.id, attempts);
+      setNote(`协调员 ${coordinator.name} 暂时联系不上（${sent.reason ?? "unavailable"}），需求在队列中等待，恢复后自动继续。`);
+      if (attempts <= 120) {
+        const timer = setTimeout(() => { void this.pump(teamId).catch(() => {}); }, 30_000);
         (timer as { unref?: () => void }).unref?.();
       }
-      return note(`Coordinator ${coordinator.name} not reached: ${sent.reason ?? "unavailable"}. Retrying automatically.`);
+      return;
     }
-    this.prepareRetries.delete(id);
-    const current = this.task(id) ?? task;
-    if (current.state !== "refining" || current.plan !== null) return { ok: true, value: current };
-    const next: TeamTask = { ...current, state: "refining", note: null, updated_at: new Date().toISOString() };
-    this.replace(next);
-    return { ok: true, value: next };
+    this.prepareRetries.delete(task.id);
+    this.doc.queue = this.doc.queue.filter((item) => item !== head);
+    this.doc.active[teamId] = { task_id: task.id, version, started_at: new Date().toISOString() };
+    this.save();
+    const current = this.task(task.id);
+    if (current !== undefined) this.replace({ ...current, note: null, updated_at: new Date().toISOString() });
+    // Watchdog: coordinator session goes idle without submitting -> free the slot for the next card.
+    const watchdog = setInterval(() => {
+      const active = this.doc.active?.[teamId];
+      if (active === undefined || active.task_id !== task.id) { clearInterval(watchdog); return; }
+      const started = Date.parse(active.started_at);
+      const paneId = coordinator.pane_id;
+      const status = paneId !== undefined && this.sender !== null ? this.sender.paneStatus(paneId) : null;
+      const idleLong = status !== null && status !== "working" && status !== "blocked" && Date.now() - started > 10 * 60_000;
+      if (idleLong || Date.now() - started > 60 * 60_000) {
+        clearInterval(watchdog);
+        const stuck = this.task(task.id);
+        if (stuck !== undefined && stuck.state === "refining") {
+          this.replace({ ...stuck, note: "协调员这一轮没有回交方案，已释放队列；可再次请协调员完善。", updated_at: new Date().toISOString() });
+        }
+        this.finishActive(teamId, task.id);
+      }
+    }, 60_000);
+    (watchdog as { unref?: () => void }).unref?.();
   }
 
   /** Send text to a member's session: local pane, idle pane in its workspace, or the peer PC that owns it. */
@@ -320,7 +477,7 @@ export class TeamStore {
         { ...executor, machine: plan.machine, ...(plan.machine_id === undefined ? {} : { machine_id: plan.machine_id }),
           ...(plan.pane_id === undefined ? {} : { pane_id: plan.pane_id }),
           ...(plan.workspace_id === undefined ? {} : { workspace_id: plan.workspace_id }), workspace: plan.workspace },
-        plan.prompt, `dispatch:${task.id}:v${plan.version}`,
+        this.executorPrompt(task, plan), `dispatch:${task.id}:v${plan.version}`,
       );
       if (!sent.ok) return needsAction(`Cross-PC dispatch to ${plan.machine} failed: ${sent.reason ?? "unavailable"}. Card kept; retry after reconnecting.`);
       const next: TeamTask = {
@@ -358,7 +515,7 @@ export class TeamStore {
     if (paneId === null) {
       return needsAction(`No idle ${executor?.agent_id ?? "agent"} session in workspace ${plan.workspace} and none could be created; open one or pick another executor.`);
     }
-    const sent = await this.sender.send(paneId, plan.prompt);
+    const sent = await this.sender.send(paneId, this.executorPrompt(task, plan));
     if (!sent.ok) return needsAction(sent.reason ?? "Could not send the prompt to the target session.");
     const next: TeamTask = {
       ...task, state: "dispatched", dispatched_at: new Date().toISOString(), note: null,
@@ -367,6 +524,18 @@ export class TeamStore {
     };
     this.replace(next);
     return { ok: true, value: next };
+  }
+
+  /** Self-contained executor injection: role, requirement, acceptance, and the linked report-back command. */
+  private executorPrompt(task: TeamTask, plan: TeamTaskPlan): string {
+    return [
+      `[Ovis 执行者注入包] 你是团队需求 ${task.id}（第 ${task.version ?? 1} 版）的执行者。这是独立需求，与其他需求无关。`,
+      `原始需求：${task.requirement}`,
+      `验收要求：${plan.acceptance.join("；") || "见执行提示词"}`,
+      `回报方式：完成/进展/阻塞时用 ovis report "简短内容" --requirement ${task.id} 回报（交付用 --type delivery，需要用户决策加 --action）；不要只在会话里说。`,
+      `--- 执行提示词 ---`,
+      plan.prompt,
+    ].join("\n");
   }
 
   private replace(task: TeamTask): void {

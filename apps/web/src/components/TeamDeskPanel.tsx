@@ -57,6 +57,9 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     typeof location !== "undefined" && new URLSearchParams(location.search).get("config") === "1");
   const [draft, setDraft] = useState<TeamConfig | null>(null);
   const [busy, setBusy] = useState(false);
+  const [linked, setLinked] = useState<Record<string, { count: number; latest: string; delivery: boolean; items: { id: string; type: string; body: string; created_at: string }[] }>>({});
+  const [reworkNote, setReworkNote] = useState("");
+  const [wizard, setWizard] = useState<null | { step: number; coordinatorKey: string; picked: Record<string, boolean> }>(null);
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -66,6 +69,37 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     } catch { setNotice(t("Could not load the team desk.")); }
   }, [t, showArchived]);
   useEffect(() => { void load(); const timer = setInterval(() => void load(), 6000); return () => clearInterval(timer); }, [load]);
+  useEffect(() => {
+    const openDetail = (event: Event): void => {
+      const id = (event as CustomEvent<string>).detail;
+      if (typeof id === "string") { setDetailId(id); void load(); }
+    };
+    window.addEventListener("ovis:open-team", openDetail);
+    return () => window.removeEventListener("ovis:open-team", openDetail);
+  }, [load]);
+  useEffect(() => {
+    let live = true;
+    const pull = (): void => {
+      void getJson<{ reports: { id: string; type: string; body: string; created_at: string; requirement_id?: string }[] }>("/api/inbox/reports?archived=1")
+        .then((answer) => {
+          if (!live) return;
+          const grouped: typeof linked = {};
+          for (const report of answer.reports) {
+            if (report.requirement_id === undefined) continue;
+            const entry = grouped[report.requirement_id] ?? { count: 0, latest: "", delivery: false, items: [] };
+            entry.count += 1;
+            if (entry.latest === "") entry.latest = report.body;
+            if (report.type === "delivery") entry.delivery = true;
+            entry.items.push(report);
+            grouped[report.requirement_id] = entry;
+          }
+          setLinked(grouped);
+        }).catch(() => undefined);
+    };
+    pull();
+    const timer = setInterval(pull, 8000);
+    return () => { live = false; clearInterval(timer); };
+  }, []);
   useEffect(() => {
     if (!creating) return;
     const onKey = (event: KeyboardEvent): void => { if (event.key === "Escape") setCreating(false); };
@@ -184,6 +218,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
           ))}
         </select>
       </label>
+      <details className="team-member-advanced"><summary>高级字段（选会话后已自动填，一般不用改）</summary>
       <div className="team-member-grid">
         <label className={LABEL}>{t("AI client")}
           <select className={INPUT} value={member.agent_id}
@@ -224,6 +259,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
             onChange={(event) => onChange({ ...member, start_command: event.target.value })} />
         </label>
       </div>
+      </details>
       {(member.pane_id !== undefined || member.workspace !== undefined) && (
         <span className="team-member-foot"><Monitor aria-hidden="true" size={14} />{member.machine} / {member.workspace ?? "—"} / {member.pane_id ?? "—"}</span>
       )}
@@ -254,6 +290,72 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
         </div>
         {notice !== null && <p className="team-notice">{notice}</p>}
         <div className="team-config-scroll">
+          <section className="team-config-section team-wizard">
+            <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">快速组队</span>
+              <span className="flex-1" />
+              {wizard === null
+                ? <button type="button" className={BTN_PRIMARY} disabled={discovered.length === 0}
+                    onClick={() => setWizard({ step: 1, coordinatorKey: discovered[0]?.key ?? "", picked: Object.fromEntries(discovered.map((d) => [d.key, d.status !== "working"])) })}>
+                    一键开始（发现 {discovered.length} 个会话）</button>
+                : <button type="button" className={BTN} onClick={() => setWizard(null)}>取消</button>}
+            </div>
+            <span className="team-config-section-sub">三步完成：① 选协调员会话 ② 勾执行者（默认勾空闲会话）③ 保存。字段自动填，能力按 AI 类型预填。</span>
+            {wizard !== null && wizard.step === 1 && (
+              <div className="team-wizard-body">
+                <div className="team-wizard-label">① 谁当协调员？</div>
+                {discovered.map((d) => (
+                  <label key={d.key} className="team-wizard-row">
+                    <input type="radio" name="wizard-coord" checked={wizard.coordinatorKey === d.key}
+                      onChange={() => setWizard({ ...wizard, coordinatorKey: d.key })} />
+                    <AgentMark agent={d.agent} size={18} />
+                    <span><b>{d.agent}</b> · {d.machine} / {d.workspace}</span>
+                    <span className={"team-live-dot" + (d.status === "working" ? " is-busy" : "")} />
+                    <span className="team-wizard-status">{d.status}</span>
+                  </label>
+                ))}
+                <button type="button" className={BTN_PRIMARY} disabled={wizard.coordinatorKey === ""}
+                  onClick={() => setWizard({ ...wizard, step: 2 })}>下一步：选执行者</button>
+              </div>
+            )}
+            {wizard !== null && wizard.step === 2 && (
+              <div className="team-wizard-body">
+                <div className="team-wizard-label">② 哪些会话当执行者？（按机器/工作区分组）</div>
+                {discovered.filter((d) => d.key !== wizard.coordinatorKey).map((d) => (
+                  <label key={d.key} className="team-wizard-row">
+                    <input type="checkbox" checked={wizard.picked[d.key] === true}
+                      onChange={(event) => setWizard({ ...wizard, picked: { ...wizard.picked, [d.key]: event.target.checked } })} />
+                    <AgentMark agent={d.agent} size={18} />
+                    <span><b>{d.agent}</b> · {d.machine} / {d.workspace}</span>
+                    <span className={"team-live-dot" + (d.status === "working" ? " is-busy" : "")} />
+                    <span className="team-wizard-status">{d.status}</span>
+                  </label>
+                ))}
+                <span className="team-wizard-actions">
+                  <button type="button" className={BTN} onClick={() => setWizard({ ...wizard, step: 1 })}>上一步</button>
+                  <button type="button" className={BTN_PRIMARY} onClick={() => {
+                    const caps = (agent: string): string[] =>
+                      agent.includes("pi") || agent.includes("codex") || agent.includes("claude") ? ["代码开发", "软件维护"]
+                      : agent.includes("hermes") ? ["科研计算", "数值模拟"] : ["通用任务"];
+                    const memberOf = (d: Discovered, id: string): TeamMember => ({
+                      id, name: `${d.agent} · ${d.workspace}`, agent_id: d.agent, machine: d.machine,
+                      machine_id: d.machineId, pane_id: d.pane, workspace_id: d.workspaceId, workspace: d.workspace,
+                      capabilities: caps(d.agent), workspaces: [d.workspace],
+                      session_policy: "reuse_idle", enabled: true,
+                    });
+                    const coord = discovered.find((d) => d.key === wizard.coordinatorKey);
+                    if (coord === undefined) return;
+                    const executors = discovered
+                      .filter((d) => d.key !== wizard.coordinatorKey && wizard.picked[d.key] === true)
+                      .map((d, index) => memberOf(d, `executor-${index + 1}-${Date.now().toString(36)}`));
+                    setDraft({ ...draft, coordinator: memberOf(coord, "coordinator"), executors });
+                    setWizard(null);
+                    setNotice(`已生成团队：协调员 ${coord.agent}，执行者 ${executors.length} 个。检查后点「保存配置」。`);
+                  }}>③ 生成团队（再点保存配置）</button>
+                </span>
+              </div>
+            )}
+          </section>
+
           <label className={LABEL}>{t("Team name")}
             <input className={INPUT} value={draft.name}
               onChange={(event) => setDraft({ ...draft, name: event.target.value })} />
@@ -360,7 +462,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
             <div className="team-empty">
               <span className="team-empty-icon"><ClipboardList aria-hidden="true" /></span>
               <span className="team-empty-title">{t("No requirement cards here yet.")}</span>
-              <span className="team-empty-sub">{t("What should the team do?")}</span>
+              <span className="team-empty-sub">{teamId === "" ? "还没有团队：点「团队配置」用快速组队三步建好。" : t("What should the team do?")}</span>
               <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
                 <Plus size={15} />{t("New requirement")}
               </button>
@@ -378,6 +480,15 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                 </div>
                 <span className="team-card-title">{task.plan?.title ?? task.requirement}</span>
                 <p className="team-card-summary">{task.plan?.summary ?? task.requirement}</p>
+                {task.queue_position != null && (
+                  <p className="team-card-note">排队第 {task.queue_position} 位，协调员处理完上一条自动轮到它。
+                    <button type="button" className="team-ghost" onClick={(event) => { event.stopPropagation(); void act(`/api/team/tasks/${task.id}/queue-up`); }}>上移</button>
+                    <button type="button" className="team-ghost" onClick={(event) => { event.stopPropagation(); void act(`/api/team/tasks/${task.id}/queue-cancel`); }}>取消排队</button>
+                  </p>
+                )}
+                {linked[task.id] !== undefined && (
+                  <p className="team-linked">关联汇报 {linked[task.id]!.count} 条{linked[task.id]!.delivery ? " · 有交付汇报" : ""}：{linked[task.id]!.latest}</p>
+                )}
                 {task.note !== null && <p className="team-card-note">{task.note.replace(/Coordinator .* not reached: session \S+ is working\..*/, "协调员正忙，空闲后会自动继续完善，不用手动重试。").replace(/Coordinator .* not reached:.*/, "暂时联系不上协调员，恢复后会自动继续完善。")}</p>}
                 <div className="team-meta">
                   <span className="team-meta-row">
@@ -429,6 +540,18 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
               <div><div className="team-section-label">{t("References")}</div><p className="team-section-body">{detail.references.join(" · ")}</p></div>
             )}
             {detail.note !== null && <p className="team-card-note">{detail.note}</p>}
+            {detail.queue_position != null && <p className="team-card-note">协调员队列第 {detail.queue_position} 位（第 {detail.version ?? 1} 版）</p>}
+            {linked[detail.id] !== undefined && (
+              <div><div className="team-section-label">关联汇报（{linked[detail.id]!.count}）</div>
+                {linked[detail.id]!.items.map((item) => (
+                  <p key={item.id} className="team-section-body">[{item.type}] {item.body}</p>
+                ))}
+              </div>
+            )}
+            <label className={LABEL}>返工意见（退回协调员时带上）
+              <input className={INPUT} value={reworkNote} placeholder="哪里排得不好、要改什么…"
+                onChange={(event) => setReworkNote(event.target.value)} />
+            </label>
             {detail.plan === null
               ? <>
                   <p className="team-section-body" style={{color:"var(--text-dim)"}}>{t("The coordinator is refining this requirement; the completed plan will appear here for your confirmation.")}</p>
@@ -470,10 +593,8 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${detail.id}/dispatch`)}>{t("Dispatch")}</button>
                   )}
-                  {detail.state !== "dispatched" && (
-                    <button type="button" className={BTN} disabled={busy}
-                      onClick={() => void act(`/api/team/tasks/${detail.id}/return`)}>{t("Back to coordinator")}</button>
-                  )}
+                  <button type="button" className={BTN} disabled={busy}
+                    onClick={() => void act(`/api/team/tasks/${detail.id}/return`, { note: reworkNote })}>{t("Back to coordinator")}</button>
                   {detail.state === "dispatched" && detail.archived_at === null && (
                     <button type="button" className={BTN} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${detail.id}/archive`)}>{t("Archive")}</button>

@@ -39,15 +39,16 @@ describe("TeamStore", () => {
     if (!created.ok) throw new Error("create failed");
     await new Promise((resolve) => setTimeout(resolve, 10)); // auto-prepare to coordinator
     expect((await teamStore.dispatch(created.value.id)).ok).toBe(false);
-    expect(teamStore.submitPlan(created.value.id, plan).ok).toBe(true);
+    expect(teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 }).ok).toBe(true);
     expect((await teamStore.dispatch(created.value.id)).ok).toBe(false);
     expect(teamStore.confirm(created.value.id, {}).ok).toBe(true);
     const dispatched = await teamStore.dispatch(created.value.id);
     expect(dispatched.ok && dispatched.value.state).toBe("dispatched");
     const again = await teamStore.dispatch(created.value.id);
     expect(again.ok && again.value.state).toBe("dispatched");
-    expect(sent[sent.length-1]).toBe("Do the jump fix");
-    expect(sent.filter((item) => item === "Do the jump fix").length).toBe(1);
+    expect(sent[sent.length-1]).toContain("Do the jump fix");
+    expect(sent[sent.length-1]).toContain(`--requirement ${created.value.id}`);
+    expect(sent.filter((item) => item.includes("Do the jump fix")).length).toBe(1);
   });
   it("busy session becomes needs_action and receives nothing", async () => {
     const { teamStore, sent } = store("working");
@@ -55,7 +56,7 @@ describe("TeamStore", () => {
     const created = teamStore.createTask("main", "x", []);
     if (!created.ok) throw new Error("create failed");
     await new Promise((resolve) => setTimeout(resolve, 10));
-    teamStore.submitPlan(created.value.id, plan);
+    teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
     teamStore.confirm(created.value.id, {});
     const result = await teamStore.dispatch(created.value.id);
     expect(result.ok && result.value.state).toBe("needs_action");
@@ -107,6 +108,62 @@ describe("TeamStore full-spec paths", () => {
     const result = await teamStore.dispatch(created.value.id);
     expect(result.ok && result.value.state).toBe("dispatched");
     expect(result.ok && result.value.dispatch_target?.pane_id).toBe("w9:p1");
-    expect(sent).toEqual(["Do the jump fix"]);
+    expect(sent.length).toBe(1);
+    expect(sent[0]).toContain("Do the jump fix");
+  });
+});
+
+describe("TeamStore coordinator queue, rework, anti-cross-talk", () => {
+  it("queues FIFO, shows position, auto-advances after submit-plan", async () => {
+    const { teamStore, sent } = store();
+    teamStore.saveTeam(team);
+    const a = teamStore.createTask("main", "first", []);
+    const b = teamStore.createTask("main", "second", []);
+    if (!a.ok || !b.ok) throw new Error("create failed");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent.length).toBe(1); // only the head was sent to the coordinator
+    expect(sent[0]).toContain(a.value.id);
+    const state = teamStore.state();
+    expect(state.tasks.find((t) => t.id === b.value.id)?.queue_position).toBe(1);
+    // wrong-version plan is refused (cross-talk guard)
+    expect(teamStore.submitPlan(a.value.id, { ...plan, requirement_id: a.value.id, requirement_version: 99 }).ok).toBe(false);
+    expect(teamStore.submitPlan(a.value.id, { ...plan, requirement_id: b.value.id, requirement_version: 1 }).ok).toBe(false);
+    expect(teamStore.submitPlan(a.value.id, { ...plan, requirement_id: a.value.id, requirement_version: 1 }).ok).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent.length).toBe(2); // next queued card auto-sent
+    expect(sent[1]).toContain(b.value.id);
+    expect(sent[1]).toContain("与你之前处理过的任何需求无关");
+  });
+  it("rework merges into the queued slot and bumps version once per round", async () => {
+    const { teamStore, sent } = store();
+    teamStore.saveTeam(team);
+    const a = teamStore.createTask("main", "first", []);
+    const b = teamStore.createTask("main", "second", []);
+    if (!a.ok || !b.ok) throw new Error("create failed");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const rework = teamStore.returnToCoordinator(b.value.id, "换个执行者");
+    expect(rework.ok && rework.value.version).toBe(2);
+    expect(teamStore.queueList().filter((item) => item.task_id === b.value.id).length).toBe(1);
+    teamStore.submitPlan(a.value.id, { ...plan, requirement_id: a.value.id, requirement_version: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sent[sent.length-1]).toContain("换个执行者");
+    expect(sent[sent.length-1]).toContain("requirement_version: 2");
+    // stale v1 plan for b refused
+    expect(teamStore.submitPlan(b.value.id, { ...plan, requirement_id: b.value.id, requirement_version: 1 }).ok).toBe(false);
+    expect(teamStore.submitPlan(b.value.id, { ...plan, requirement_id: b.value.id, requirement_version: 2 }).ok).toBe(true);
+  });
+  it("queue cancel and move-up work", async () => {
+    const { teamStore } = store();
+    teamStore.saveTeam(team);
+    const a = teamStore.createTask("main", "first", []);
+    const b = teamStore.createTask("main", "second", []);
+    const c = teamStore.createTask("main", "third", []);
+    if (!a.ok || !b.ok || !c.ok) throw new Error("create failed");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(teamStore.queueList().map((i) => i.task_id)).toEqual([b.value.id, c.value.id]);
+    teamStore.moveQueue(c.value.id);
+    expect(teamStore.queueList().map((i) => i.task_id)).toEqual([c.value.id, b.value.id]);
+    teamStore.cancelQueue(c.value.id);
+    expect(teamStore.queueList().map((i) => i.task_id)).toEqual([b.value.id]);
   });
 });

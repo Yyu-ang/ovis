@@ -32,6 +32,8 @@ export interface InboxReportInput {
   readonly jump_label?: string;
   /** Stable key for repeat suppression (same pane + type + body); optional. */
   readonly dedupe_key?: string;
+  /** Optional Team Desk requirement this report belongs to (REQ-xxxxxxxx). Absent = standalone report. */
+  readonly requirement_id?: string;
 }
 
 export interface InboxReport extends InboxReportInput {
@@ -58,6 +60,7 @@ export interface InboxFilter {
   readonly workspace?: string;
   readonly ai?: string;
   readonly type?: ReportType;
+  readonly requirement_id?: string;
   readonly include_archived?: boolean;
 }
 
@@ -95,6 +98,8 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
   const aiId = optionalText("ai_id", 64); if (aiId === null) return null;
   const jumpLabel = optionalText("jump_label", 32); if (jumpLabel === null) return null;
   const dedupeKey = optionalText("dedupe_key", 128); if (dedupeKey === null) return null;
+  const requirementId = optionalText("requirement_id", 64); if (requirementId === null) return null;
+  if (requirementId !== undefined && !/^REQ-[A-Za-z0-9-]{4,60}$/.test(requirementId)) return null;
   if (row.action !== undefined && typeof row.action !== "boolean") return null;
   const action = row.action === true;
   return {
@@ -105,6 +110,7 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
     type, body, action,
     ...(jumpLabel === undefined ? {} : { jump_label: jumpLabel }),
     ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }),
+    ...(requirementId === undefined ? {} : { requirement_id: requirementId }),
   };
 }
 

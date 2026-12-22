@@ -57,6 +57,16 @@ export class InboxStore {
     const envPoll = Number(process.env["OVIS_INBOX_POLL_MS"] ?? "");
     this.pollMs = Math.min(60_000, Math.max(1_000, options.pollMs ?? (Number.isFinite(envPoll) && envPoll > 0 ? envPoll : REPORT_DEFAULT_POLL_MS)));
     this.doc = this.read();
+    // Backfill requirement links for history: a body naming its REQ id links to that card.
+    let backfilled = false;
+    this.doc.reports = this.doc.reports.map((item) => {
+      if (item.requirement_id !== undefined) return item;
+      const found = /\bREQ-[a-f0-9]{8}\b/.exec(item.body);
+      if (found === null) return item;
+      backfilled = true;
+      return { ...item, requirement_id: found[0] };
+    });
+    if (backfilled) this.save();
     this.hostId = this.doc.host_id;
     this.prefs = this.readPrefs();
   }
@@ -163,6 +173,7 @@ export class InboxStore {
       if (filter.workspace !== undefined && item.workspace !== filter.workspace && item.workspace_id !== filter.workspace) return false;
       if (filter.ai !== undefined && item.ai !== filter.ai) return false;
       if (filter.type !== undefined && item.type !== filter.type) return false;
+      if (filter.requirement_id !== undefined && item.requirement_id !== filter.requirement_id) return false;
       return true;
     }).sort((a, b) => b.seq - a.seq);
     return {

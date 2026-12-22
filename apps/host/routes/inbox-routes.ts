@@ -20,6 +20,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
       ...(q.get("workspace") ? { workspace: q.get("workspace")! } : {}),
       ...(q.get("ai") ? { ai: q.get("ai")! } : {}),
       ...(type === null ? {} : { type }),
+      ...(q.get("requirement_id") ? { requirement_id: q.get("requirement_id")! } : {}),
       ...(q.get("archived") === "1" ? { include_archived: true } : {}),
     };
     const answer = store.list(filter);

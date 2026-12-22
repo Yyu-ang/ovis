@@ -109,3 +109,5 @@
   .inbox-disclosure,.inbox-notice,.inbox-error { margin-left:16px; margin-right:16px; }
   .inbox-filter-grid { grid-template-columns:1fr; }
 }
+.inbox-req-badge{display:inline-flex;align-items:center;gap:6px;margin-top:8px;padding:3px 10px;border-radius:999px;border:1px solid color-mix(in srgb,var(--accent,#3b82f6) 45%,transparent);background:color-mix(in srgb,var(--accent,#3b82f6) 12%,transparent);color:var(--text);font-size:12px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inbox-req-badge:hover{background:color-mix(in srgb,var(--accent,#3b82f6) 22%,transparent)}

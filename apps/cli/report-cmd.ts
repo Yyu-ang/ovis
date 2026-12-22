@@ -33,6 +33,7 @@ Flags:
   --id <report_id>       reuse one report id when retrying
   --jump <label>         jump button text (default ${REPORT_JUMP_LABEL})
   --dedupe-key <key>     explicit repeat-suppression key
+  --requirement <REQ-id> link this report to a Team Desk requirement (optional; standalone otherwise)
 
 The visible text (machine + workspace + AI + body + jump label) must be at most ${REPORT_MAX_CHARS} characters.
 Prints one JSON line whose outcome is delivered, queued, duplicate, failed or context.
@@ -71,6 +72,7 @@ export interface ReportExplicit {
   readonly id?: string;
   readonly jumpLabel?: string;
   readonly dedupeKey?: string;
+  readonly requirement?: string;
 }
 
 export interface ReportOptions {
@@ -96,6 +98,7 @@ const VALUE_FLAGS: Readonly<Record<string, keyof ReportExplicit | "type">> = {
   "--id": "id",
   "--jump": "jumpLabel",
   "--dedupe-key": "dedupeKey",
+  "--requirement": "requirement",
 };
 
 export function parseReportArgs(args: readonly string[]): ParsedReportArgs {
@@ -126,6 +129,9 @@ export function parseReportArgs(args: readonly string[]): ParsedReportArgs {
       continue;
     }
     words.push(arg);
+  }
+  if (explicit["requirement"] !== undefined && !/^REQ-[A-Za-z0-9-]{4,60}$/.test(explicit["requirement"])) {
+    return { kind: "error", message: `ovis report: --requirement must look like REQ-xxxxxxxx` };
   }
   const body = words.join(" ").trim();
   if (!contextOnly && body === "") return { kind: "error", message: `ovis report: needs a message, e.g. ovis report "已完成构建"` };
@@ -289,6 +295,7 @@ export function buildReportInput(context: ResolvedReportContext, options: {
   readonly id?: string;
   readonly jumpLabel?: string;
   readonly dedupeKey?: string;
+  readonly requirement?: string;
 }): InboxReportInput {
   const jumpLabel = options.jumpLabel ?? REPORT_JUMP_LABEL;
   const action = options.action || REPORT_NEEDS_ACTION_TYPES.has(options.type);
@@ -309,6 +316,7 @@ export function buildReportInput(context: ResolvedReportContext, options: {
     action,
     jump_label: jumpLabel,
     dedupe_key: dedupeKey,
+    ...(options.requirement === undefined ? {} : { requirement_id: options.requirement }),
   };
 }
 
@@ -513,6 +521,7 @@ export async function runReportCommand(args: readonly string[], deps: Partial<Re
     ...(options.explicit.id === undefined ? {} : { id: options.explicit.id }),
     ...(options.explicit.jumpLabel === undefined ? {} : { jumpLabel: options.explicit.jumpLabel }),
     ...(options.explicit.dedupeKey === undefined ? {} : { dedupeKey: options.explicit.dedupeKey }),
+    ...(options.explicit.requirement === undefined ? {} : { requirement: options.explicit.requirement }),
   });
   const length = reportVisibleLength(input);
   if (length > REPORT_MAX_CHARS) {

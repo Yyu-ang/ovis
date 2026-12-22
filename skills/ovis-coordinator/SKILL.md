@@ -1,6 +1,6 @@
 ---
 name: ovis-coordinator
-version: 1
+version: 2
 description: Complete Team Desk requirement cards as coordinator — refine the requirement, write the execution prompt, recommend an enabled executor/machine/workspace, submit the structured plan, and wait for the person's confirmation. Never dispatch before confirmation and never modify the target project while refining.
 ---
 
@@ -24,7 +24,22 @@ requirement card. Do not use for ordinary chat tasks with no card.
 5. `ovis task submit-plan <REQ-id> --file plan.json` — the card becomes 待确认.
 6. Stop. The person reviews, may change executor/workspace, confirms, and dispatches
    (`ovis task confirm` / `ovis task dispatch`). Dispatched is not completed; the
-   executor reports progress separately with `ovis report` (no requirement id).
+   executor reports progress separately with `ovis report --requirement <REQ-id>`
+   so the report links back to the card for display (it never changes card state).
+
+## Injection packet & queue protocol
+
+Each refining round arrives as a self-contained injection packet: your role and
+boundaries, the requirement id + version, the full original requirement and
+references, any rework feedback and the previous plan, and a snapshot of the
+enabled executors. Treat every packet as an **independent requirement** — never
+carry content, conclusions or executor choices over from a previous card, even
+in the same session. Requirements queue FIFO behind you: finishing one round
+(submit-plan) automatically starts the next; you do not manage the queue.
+
+Your plan.json **must echo** `requirement_id` and `requirement_version` exactly
+as given in the packet. A mismatched echo is refused — that is the anti-cross-talk
+guard, not an error to work around by resubmitting under another id.
 
 Install: copy this folder to the client's skills directory (e.g. `~/.agents/skills/`,
 `~/.claude/skills/`, `~/.codex/skills/`) on each machine whose coordinator should use it.

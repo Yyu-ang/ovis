@@ -273,6 +273,17 @@ describe("inbox HTTP routes and notification preferences", () => {
     expect((await call(store, "/api/inbox/preferences", "POST", { enabled: "yes" })).status).toBe(400);
   });
 
+  it("links reports to a requirement only when requirement_id is carried", async () => {
+    const store = new InboxStore(dir());
+    await call(store, "/api/inbox/reports", "POST", report({ id: "link-0001", body: "done", requirement_id: "REQ-abcd1234" }));
+    await call(store, "/api/inbox/reports", "POST", report({ id: "link-0002", body: "standalone" }));
+    const linked = await (await call(store, "/api/inbox/reports?requirement_id=REQ-abcd1234")).json() as { reports: InboxReport[] };
+    expect(linked.reports.map((item) => item.id)).toEqual(["link-0001"]);
+    const all = await (await call(store, "/api/inbox/reports")).json() as { reports: InboxReport[] };
+    expect(all.reports.find((item) => item.id === "link-0002")?.requirement_id).toBeUndefined();
+    expect((await call(store, "/api/inbox/reports", "POST", report({ id: "link-0003", requirement_id: "nope" }))).status).toBe(400);
+  });
+
   it("rejects malformed filters and reports", async () => {
     const store = new InboxStore(dir());
     expect((await call(store, "/api/inbox/reports?view=weird")).status).toBe(400);
