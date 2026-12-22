@@ -56,6 +56,16 @@ export interface UpdateStatus {
    * from green main. Absent from a supervisor older than the field, which offers releases only.
    */
   channel?: UpdateChannel;
+  /**
+   * The prebuilt package's download size in bytes, when the offered update is a downloaded package whose
+   * manifest names its platform archive; null otherwise. Absent from an older supervisor.
+   */
+  download_size?: number | null;
+  /**
+   * Progress of a prebuilt package download while the install is downloading: bytes received and total bytes;
+   * null outside one. Absent from an older supervisor.
+   */
+  download_progress?: { downloaded: number; size: number } | null;
 }
 
 /**

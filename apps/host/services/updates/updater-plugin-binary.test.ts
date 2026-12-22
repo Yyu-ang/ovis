@@ -29,6 +29,9 @@ function pluginCheckout(): { checkout: string; root: string; stateDir: string } 
 it("marks only a compiled server under the plugin's launcher as the plugin's binary", () => {
   const { checkout } = pluginCheckout();
   expect(pluginBinaryOf(checkout, true)).toEqual({ checkout, version: "0.5.4" });
+  expect(pluginBinaryOf(checkout, true, join(checkout, ".ovis", "server"))).toEqual({ checkout, version: "0.5.4" });
+  expect(pluginBinaryOf(checkout, true, join(checkout, ".ovis", "server", "releases", "0.5.4-abcd"))).toEqual({ checkout, version: "0.5.4" });
+  expect(pluginBinaryOf(checkout, true, join(checkout, "elsewhere"))).toBeUndefined();
   expect(pluginBinaryOf(checkout, false)).toBeUndefined();
   expect(pluginBinaryOf(undefined, true)).toBeUndefined();
 });

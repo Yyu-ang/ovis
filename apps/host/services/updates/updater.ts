@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { CHECKOUT_CHANGED_REASON, latestTag, noInstalledNotes, readUpdateChannel, tagVersion, type UpdateChannel, noUpdateNotes, unmanagedUpdateStatus, type InstalledNotes, type UpdateCommand, type UpdateNotes, type UpdateStatus } from "../../../../packages/protocol/update.ts";
 import { BUN_GONE, bunRefusalText, readBunRefusal } from "../../../../packages/protocol/bun-requirement.ts";
 import { hcUpdateFirst, readHcRefusal } from "../../../../packages/protocol/hc-version.ts";
@@ -9,6 +9,7 @@ import { ShownFailure, stoppedAt } from "../../platform/shown-failure.ts";
 import { compareVersions, releaseNotes, releaseSummaries, SUMMARIES_FILE } from "./release-notes.ts";
 import { isReleaseFolder, releaseIn, sameDir } from "../../platform/update-state.ts";
 import { builtVersion, packageVersion, releaseVersion } from "../../platform/build-version.ts";
+import { laterOvisVersion } from "../../platform/semver.ts";
 
 export interface Release {
   directory: string; revision: string; source_revision: string;
@@ -40,8 +41,12 @@ export function readNotesFile(path: string): string {
 }
 const SHA = /^[0-9a-f]{40,64}$/;
 const NOT_MAIN_REASON = "Switch the source checkout to main to update.";
-export function pluginBinaryOf(checkout: string | undefined, compiled: boolean): { checkout: string; version: string } | undefined {
+export function pluginBinaryOf(checkout: string | undefined, compiled: boolean, root?: string): { checkout: string; version: string } | undefined {
   if (!compiled || !checkout) return undefined;
+  if (root !== undefined) {
+    const inside = relative(resolve(checkout, ".ovis", "server"), resolve(root));
+    if (inside.startsWith("..") || /^[\\/]/.test(inside) || /^[A-Za-z]:/.test(inside)) return undefined;
+  }
   try { return { checkout, version: String((JSON.parse(readFileSync(join(checkout, "package.json"), "utf8")) as { version?: unknown }).version) }; }
   catch { return { checkout, version: "" }; }
 }
@@ -63,12 +68,12 @@ export interface BinaryUpdates {
   /** the release that runs: its folder, the version its manifest names, and the commit its client was built from */
   running: { directory: string; version: string | null; revision: string | null };
   /** the newest release tag and its commit; null when there is none */
-  latest(signal: AbortSignal): Promise<{ version: string; revision: string } | null>;
+  latest(signal: AbortSignal): Promise<{ version: string; revision: string; notes?: string | null; date?: string | null; size?: number | null } | null>;
   /** whether `version`'s signed manifest is published, with this platform's binary: a tag is pushed before its files */
   ships(version: string, signal: AbortSignal): Promise<boolean>;
   /** `version`, downloaded and checked into a release folder beside the one that runs, and built from `revision`;
    * `fresh` unless it is the release the install's link names already (an installer run since this server started) */
-  stage(version: string, revision: string, signal: AbortSignal): Promise<{ directory: string; fresh: boolean }>;
+  stage(version: string, revision: string, signal: AbortSignal, onProgress?: (downloaded: number, size: number) => void): Promise<{ directory: string; fresh: boolean }>;
 }
 
 export const RELEASE_FOLDER_REASON = "This server runs from an installed update's folder, not from its source checkout. Restart Ovis from its source checkout (the herdr plugin's Stop, then Start, or bun run start there) to update.";
@@ -271,8 +276,21 @@ export class Updater {
     const binary = this.options.binary?.running;
     if (binary) {
       this.sourceRevision = binary.revision ?? "";
-      this.release = { directory: binary.directory, revision: this.sourceRevision, source_revision: this.sourceRevision };
-      this.patch({ current_revision: binary.revision, current_version: binary.version, blocked_reason: null });
+      let saved: Partial<Release> = {};
+      try {
+        const current = JSON.parse(readFileSync(join(this.options.stateDir, "current.json"), "utf8")) as Release;
+        const directory = releaseIn(this.options.stateDir, current.directory);
+        if (directory !== null && sameDir(directory, binary.directory)) {
+          saved = {
+            ...(current.previous_version !== undefined ? { previous_version: current.previous_version } : {}),
+            ...(current.installed_at !== undefined ? { installed_at: current.installed_at } : {}),
+          };
+        }
+      } catch { }
+      this.release = { directory: binary.directory, revision: this.sourceRevision, source_revision: this.sourceRevision, ...saved };
+      const version = binary.version ?? builtVersion(binary.directory);
+      this.installed = this.brought(this.release, version);
+      this.patch({ current_revision: binary.revision, current_version: version, blocked_reason: null });
       return this.release;
     }
     try {
@@ -413,14 +431,20 @@ export class Updater {
     const offer = async () => {
       const latest = await binary.latest(signal);
       const current = this.status.current_version;
-      if (latest === null || current === null || !((compareVersions(latest.version, current) ?? 0) > 0)) return { latest, available: false };
+      if (latest === null || current === null || !laterOvisVersion(latest.version, current)) return { latest, available: false };
       return { latest, available: await binary.ships(latest.version, signal) };
     };
     let found: Awaited<ReturnType<typeof offer>>;
     try { found = await offer(); } finally { this.fetching = null; }
     const { latest, available } = found;
-    this.notes = available && latest ? { ...noUpdateNotes(), revision: latest.revision } : noUpdateNotes();
-    this.patch({ latest_revision: latest?.revision ?? null, latest_version: latest?.version ?? null, checked_at: new Date().toISOString(), blocked_reason: null, available });
+    const note = latest?.notes?.trim();
+    this.notes = available && latest
+      ? note ? { revision: latest.revision, releases: [{ version: latest.version, date: latest.date ?? null, notes: note }], omitted: 0 }
+        : { ...noUpdateNotes(), revision: latest.revision }
+      : noUpdateNotes();
+    this.patch({ latest_revision: latest?.revision ?? null, latest_version: latest?.version ?? null,
+      checked_at: new Date().toISOString(), blocked_reason: null, available,
+      download_size: available && latest ? latest.size ?? null : null, download_progress: null });
   }
 
   /**
@@ -561,16 +585,22 @@ export class Updater {
         attempted = revision;
         if (this.cancelPending) {
           this.cancelledRevision = revision;
-          this.patch({ phase: "error", step: null, error_code: "update_cancelled", error: "The update was cancelled before it was installed." });
+          this.patch({ phase: "error", step: null, error_code: "update_cancelled", error: "The update was cancelled before it was installed.", download_progress: null });
           return;
         }
         this.installing = new AbortController();
         const signal = AbortSignal.any([this.controller.signal, this.installing.signal]);
-        this.patch({ phase: "building", step: "download" });
+        this.patch({ phase: "building", step: "download", download_progress: null });
         let directory: string;
         if (this.options.binary) {
-          // an installed binary's release is downloaded, checked and ready to run: nothing to build
-          const staged = await this.options.binary.stage(this.status.latest_version!, revision, signal);
+          // a prebuilt release is downloaded, checked and ready to run: nothing to build
+          let progressAt = 0;
+          const staged = await this.options.binary.stage(this.status.latest_version!, revision, signal, (downloaded, size) => {
+            const now = Date.now();
+            if (downloaded < size && now - progressAt < 250) return;
+            progressAt = now;
+            this.patch({ download_progress: { downloaded: Math.max(0, Math.min(downloaded, size)), size } });
+          });
           directory = staged.directory;
           // the release the install's link names already is never removed when its start fails
           stage = staged.fresh ? directory : null;
@@ -617,7 +647,7 @@ export class Updater {
         this.notes = noUpdateNotes();
         const version = builtVersion(next.directory);
         this.installed = this.brought(next, version);
-        this.patch({ current_revision: revision, current_version: version, available: false });
+        this.patch({ current_revision: revision, current_version: version, available: false, download_size: null, download_progress: null });
         this.failedRevision = null;
         rmSync(join(this.options.stateDir, "failed.json"), { force: true });
         for (const entry of readdirSync(this.options.stateDir, { withFileTypes: true })) {
@@ -633,7 +663,7 @@ export class Updater {
     } catch (error) {
       if ((this.installing?.signal.aborted || this.cancelPending) && !this.controller.signal.aborted) {
         this.cancelledRevision = attempted ?? expectedRevision ?? null;
-        this.patch({ phase: "error", step: null, error_code: "update_cancelled", error: "The update was cancelled before it was installed." });
+        this.patch({ phase: "error", step: null, error_code: "update_cancelled", error: "The update was cancelled before it was installed.", download_progress: null });
         return;
       }
       if (attempted && !this.controller.signal.aborted) {
@@ -643,7 +673,7 @@ export class Updater {
         } catch { }
       }
       this.failureDetail = error instanceof Error ? error.message : String(error);
-      this.patch({ phase: "error", step: null, error: this.shown(error, this.failureDetail), ...(checked ? {} : { available: false }) });
+      this.patch({ phase: "error", step: null, error: this.shown(error, this.failureDetail), download_progress: null, ...(checked ? {} : { available: false }) });
     } finally {
       if (stage) rmSync(stage, { recursive: true, force: true });
       this.installing = null;

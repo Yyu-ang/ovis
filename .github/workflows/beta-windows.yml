@@ -1,4 +1,4 @@
-name: Windows beta build
+name: Windows beta package
 
 on:
   workflow_dispatch:
@@ -9,21 +9,28 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: beta-windows-package
+  cancel-in-progress: false
+
 jobs:
-  windows:
+  build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 30
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
           no-cache: true
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           package-manager-cache: false
@@ -31,29 +38,79 @@ jobs:
       - name: Install packages
         run: bun install --frozen-lockfile
 
+      - name: Choose the beta package version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(bun scripts/beta-package.ts version "${GITHUB_RUN_NUMBER}")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then
+            echo "::error::bad beta package version: $version"
+            exit 1
+          fi
+          git tag "beta/v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building Windows x64 beta package $version for $GITHUB_SHA"
+
       - name: Build the client
         run: bun run build
 
-      - name: Compile the Windows server
-        run: bun scripts/build-server.ts windows-x64 out
+      - name: Stage the prebuilt server package
+        run: bun scripts/beta-package.ts stage windows-x64 out
 
-      - name: Assemble the portable beta
-        shell: pwsh
+      - name: Assemble the package and channel manifest
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          New-Item -ItemType Directory -Force out/dist | Out-Null
-          Copy-Item -Recurse -Force dist/* out/dist/
-          @"
-          Ovis beta for Windows x64
-          Branch: $env:GITHUB_REF_NAME
-          Commit: $env:GITHUB_SHA
+          set -euo pipefail
+          bun scripts/beta-package.ts marker out "$VERSION" "$GITHUB_SHA" windows-x64
+          {
+            echo "Ovis Windows x64 beta package v$VERSION"
+            echo
+            echo "Built from ${GITHUB_REF_NAME} at ${GITHUB_SHA}."
+            echo
+            echo "### Changes"
+            git log -25 --pretty=format:'- %s (%h)' HEAD
+            echo
+          } > notes.md
+          mkdir -p release
+          archive="release/ovis-beta-${VERSION}-windows-x64.tar.gz"
+          tar -czf "$archive" -C out .
+          bun scripts/beta-package.ts feed "$archive" out "$VERSION" "$GITHUB_SHA" notes.md release/ovis-beta-package.json
+          bun scripts/beta-package.ts verify out "$archive" release/ovis-beta-package.json
 
-          Run out\ovis-server.exe serve from this folder.
-          The server serves the built client from out\dist.
-          "@ | Set-Content out\README-beta.txt
-          Compress-Archive -Path out/* -DestinationPath ovis-beta-windows-x64.zip -Force
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ovis-beta-windows-x64
-          path: ovis-beta-windows-x64.zip
+          name: ovis-beta-package-windows-x64
+          path: release
           if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ovis-beta-package-windows-x64
+          path: release
+
+      - name: Publish the package, then the manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: beta-packages
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="release/ovis-beta-${VERSION}-windows-x64.tar.gz"
+          test -s "$archive"
+          test -s release/ovis-beta-package.json
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "Ovis Windows beta packages" --notes "Rolling prerelease of prebuilt Windows x64 beta packages. Workstations download ovis-beta-package.json, verify the versioned archive's size and SHA-256, then install it without a local toolchain."
+          fi
+          gh release upload "$RELEASE_TAG" "$archive" --clobber
+          gh release upload "$RELEASE_TAG" release/ovis-beta-package.json --clobber

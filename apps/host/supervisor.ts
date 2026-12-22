@@ -8,6 +8,7 @@ import { defaultStateDir, HANDOVER_EXIT, sameDir, updateStateDir } from "./platf
 import { herdrMayListen, herdrSocketPath } from "./herdr/client.ts";
 import { COMPILED, entryCommand, ROOT } from "./platform/entries.ts";
 import { installedBinaryAt, pluginBinaryOf } from "./services/updates/updater.ts";
+import { packageRunFor, packageServeCommand, packageUpdates } from "./services/updates/package-updates.ts";
 import { acquireOwnerDirectory } from "./platform/owner-guard.ts";
 import { profileFolderRefusal } from "./platform/profile-marker.ts";
 import { stateFolderRefusal } from "./platform/state-folder.ts";
@@ -119,8 +120,10 @@ export async function runSupervisor(source?: string) {
     let refusal: string | null = null;
     const silent = Promise.withResolvers<void>();
     const settings = { OVIS_MANAGED: "1", OVIS_RUNTIME_SWITCH: "1", OVIS_BOOT_ID: bootId, OVIS_STATE_DIR: appStateDir, OVIS_REVISION: release?.revision ?? "" };
-    // The selected release can be older than this supervisor. Both layouts expose this installed entry.
-    const candidate = Bun.spawn(entryCommand("serve", "."), {
+    // The selected release can be older than this supervisor. A prebuilt package runs its own binary; a source
+    // release exposes the installed entry (server/index.ts, or `serve` in a compiled binary).
+    const command = (release ? packageServeCommand(release.directory) : null) ?? entryCommand("serve", ".");
+    const candidate = Bun.spawn(command, {
       cwd: release && release.directory !== root ? release.directory : bridgeHome, windowsHide: true, stdin: "ignore", stdout: "inherit", stderr: "inherit",
       env: { ...process.env, ...settings, HERDR_SOCKET: socketPath },
       onDisconnect: () => silent.resolve(),
@@ -228,12 +231,17 @@ export async function runSupervisor(source?: string) {
   }
   const pluginRoot = process.env["HERDR_PLUGIN_ROOT"];
   const launched = typeof process.send === "function";
+  const pluginBinary = pluginBinaryOf(process.env["OVIS_PLUGIN_CHECKOUT"], COMPILED, ROOT);
+  const installedBinary = installedBinaryAt(root, COMPILED);
+  const packageRunning = pluginBinary || installedBinary ? undefined : packageRunFor(ROOT, root, { env: process.env, platform: process.platform, arch: process.arch });
+  const packageBackend = packageRunning ? packageUpdates({ running: packageRunning, stateDir }) : undefined;
   const updater = new Updater({ root, stateDir, autoUpdate: process.env["OVIS_AUTO_UPDATE"] === "1", publish,
     channel: () => updateChannel(process.env, appStateDir),
     pluginCheckout: pluginRoot !== undefined && resolve(pluginRoot) === root,
     // the herdr plugin's launcher runs this compiled server from its checkout's .ovis/server: herdr updates it
-    pluginBinary: pluginBinaryOf(process.env["OVIS_PLUGIN_CHECKOUT"], COMPILED),
-    installedBinary: installedBinaryAt(root, COMPILED),
+    pluginBinary,
+    installedBinary,
+    binary: packageBackend,
     // under a launcher from before the rename this release runs whatever the checkout's state (#6546)
     runningRelease: legacy === null ? undefined : resolve(ROOT),
     notice: process.env["OVIS_SUPERVISOR_FALLBACK"]
