@@ -8,7 +8,7 @@ import { parseWorkflow, root } from "./shell-workflow-rules.ts";
 const workflow = parseWorkflow(join(root, ".github/workflows/beta-windows.yml")) as unknown as {
   on: Record<string, unknown>;
   permissions: Record<string, string>;
-  jobs: Record<string, { "runs-on": string; needs?: string; permissions?: Record<string, string>; steps: Array<Record<string, Record<string, string> | string | undefined>> }>;
+  jobs: Record<string, { "runs-on": string; needs?: string | string[]; permissions?: Record<string, string>; steps: Array<Record<string, Record<string, string> | string | undefined>> }>;
 };
 
 const stepText = (step: Record<string, Record<string, string> | string | undefined>): string =>
@@ -20,7 +20,10 @@ describe("Windows beta package workflow", () => {
     expect(workflow.permissions).toEqual({ contents: "read" });
     expect(workflow.jobs.build!["runs-on"]).toBe("windows-latest");
     expect(workflow.jobs.publish!["runs-on"]).toBe("ubuntu-24.04");
-    expect(workflow.jobs.publish!.needs).toBe("build");
+    expect(workflow.jobs.publish!.needs).toEqual(["build", "gates"]);
+    expect(workflow.jobs.gates!["runs-on"]).toBe("ubuntu-24.04");
+    expect(workflow.jobs.gates!.steps.map(stepText).join("\n")).toContain("scripts/release-guards.ts --gates-at");
+    expect(workflow.jobs.gates!.steps.map(stepText).join("\n")).toContain("--artifact host");
     expect(workflow.jobs.publish!.permissions).toEqual({ contents: "write" });
 
     const build = workflow.jobs.build!.steps.map(stepText).join("\n");

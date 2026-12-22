@@ -14,6 +14,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  gates:
+    name: Check the release gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-ci
+        with:
+          cache: none
+
+      - name: Check the release gates on the commit being published
+        env:
+          SHA: ${{ github.sha }}
+        run: bun scripts/release-guards.ts --gates-at "$SHA" --artifact host
+
   build:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -87,7 +105,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build, gates]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

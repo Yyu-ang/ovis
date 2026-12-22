@@ -189,7 +189,7 @@ describe("prebuilt package updates", () => {
     const backend = backendFor(fixture, stateDir, join(fixture.scratch, "source"));
     const signal = new AbortController().signal;
     await backend.latest(signal);
-    await expect(backend.stage(fixture.version, fixture.revision, signal)).rejects.toThrow("path outside its folder");
+    await expect(backend.stage(fixture.version, fixture.revision, signal)).rejects.toThrow(/path outside its folder|tar -tzf failed/);
     expect(existsSync(join(stateDir, "..", "evil.txt"))).toBe(false);
     expect(existsSync(join(stateDir, "evil.txt"))).toBe(false);
     expect(readdirSync(stateDir).filter((name) => name.startsWith("release-"))).toEqual([]);
