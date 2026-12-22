@@ -7,7 +7,7 @@ const TASK_ACTION_PATHS: Readonly<Record<string, string>> = {
   "queue-cancel": "/api/team/tasks/:id/queue-cancel", "queue-up": "/api/team/tasks/:id/queue-up", delete: "/api/team/tasks/:id/delete",
 };
 
-/** Team Desk （团队需求中心）: teams, requirement cards, coordinator plans, confirm, dispatch, archive. */
+/** Team Desk (team requirement center): teams, requirement cards, coordinator plans, confirm, dispatch, archive. */
 export async function handleTeamRequest(request: Request, url: URL, pathname: string, store: TeamStore, readOnly: boolean): Promise<Response> {
   setRequestRoute(pathname);
   const mutation = request.method !== "GET" && request.method !== "HEAD";
