@@ -358,7 +358,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                   <span>{t("Target machine")}: {task.plan?.machine ?? executor?.machine ?? "—"}</span>
                   <span>{t("Workspace")}: {task.plan?.workspace ?? "—"}</span>
                 </div>
-                {task.note !== null && <p className="m-0 text-xs text-status-blocked">{task.note}</p>}
+                {task.note !== null && <p className="m-0 text-xs text-status-blocked">{task.note.replace(/Coordinator .* not reached: session \S+ is working\..*/, "协调员正忙，空闲后会自动继续完善，不用手动重试。").replace(/Coordinator .* not reached:.*/, "暂时联系不上协调员，恢复后会自动继续完善。")}</p>}
                 <div className="flex flex-wrap gap-[var(--space-1)] mt-auto">
                   {task.state === "awaiting_confirm" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
@@ -513,10 +513,21 @@ export function TeamDeskPanel({ open, onClose, machines }: {
 /** `?team=1`: standalone team desk page (also the desktop team window). */
 export function TeamDeskPage({ machines }: { readonly machines?: readonly Machine[] | undefined } = {}) {
   const t = useT();
+  const [fetched, setFetched] = useState<Machine[]>([]);
   useEffect(() => { document.title = `${t("Team desk")} · Ovis`; }, [t]);
+  useEffect(() => {
+    if (machines !== undefined) return;
+    let live = true;
+    const pull = (): void => { void getJson<Machine[]>("/api/machines").then((rows) => { if (live) setFetched(rows); }).catch(() => {}); };
+    pull();
+    const timer = setInterval(pull, 8000);
+    return () => { live = false; clearInterval(timer); };
+  }, [machines]);
   return (
-    <div className="flex flex-col h-[var(--app-height,100dvh)] w-full bg-panel text-text" data-testid="team-page">
-      <TeamBoard machines={machines} />
+    <div className="flex justify-center h-[var(--app-height,100dvh)] w-full bg-[var(--bg)] text-text" data-testid="team-page">
+      <div className="flex flex-col w-full max-w-[1120px] h-full bg-panel border-x [border-width:var(--hairline)] border-border shadow-drawer">
+        <TeamBoard machines={machines ?? fetched} />
+      </div>
     </div>
   );
 }

@@ -32,6 +32,7 @@ export class TeamStore {
   private readonly path: string;
   private doc: TeamDocument;
   private readonly sender: TeamDispatchSender | null;
+  private readonly prepareRetries = new Map<string, number>();
 
   constructor(stateDir: string, sender: TeamDispatchSender | null = null) {
     this.path = join(stateDir, "team-desk.json");
@@ -202,7 +203,16 @@ export class TeamStore {
       `If something material cannot be determined, say so in the plan summary instead of guessing. Then stop and wait for confirmation.`,
     ].join("\n");
     const sent = await this.sendToMember(coordinator, prompt, `prepare:${task.id}:${task.updated_at}`);
-    if (!sent.ok) return note(`Coordinator ${coordinator.name} not reached: ${sent.reason ?? "unavailable"}. Card stays refining; retry with Prepare.`);
+    if (!sent.ok) {
+      const attempts = (this.prepareRetries.get(id) ?? 0) + 1;
+      this.prepareRetries.set(id, attempts);
+      if (attempts <= 40) {
+        const timer = setTimeout(() => { void this.prepare(id).catch(() => {}); }, 30_000);
+        (timer as { unref?: () => void }).unref?.();
+      }
+      return note(`Coordinator ${coordinator.name} not reached: ${sent.reason ?? "unavailable"}. Retrying automatically.`);
+    }
+    this.prepareRetries.delete(id);
     const current = this.task(id) ?? task;
     if (current.state !== "refining" || current.plan !== null) return { ok: true, value: current };
     const next: TeamTask = { ...current, state: "refining", note: null, updated_at: new Date().toISOString() };

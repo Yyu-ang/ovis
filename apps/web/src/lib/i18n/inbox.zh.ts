@@ -1,4 +1,4 @@
-export const INBOX_ZH: Record<string, string> = {
+﻿export const INBOX_ZH: Record<string, string> = {
   "Unread": "未读",
   "Filters": "筛选",
   "Machine": "机器",
@@ -35,4 +35,6 @@ export const INBOX_ZH: Record<string, string> = {
   "Pin on top": "置顶",
   "Cannot locate the target machine or workspace on this PC.": "找不到目标机器或工作区，无法跳转。",
   "The original AI session has ended; opened its workspace instead.": "原始 AI 会话已结束，已打开其工作区。",
+  "Check you are signed in, then retry.": "请确认已登录后重试。",
+  "AI reports sent with ovis report will appear here.": "AI 用 ovis report 发送的汇报会出现在这里。",
 };

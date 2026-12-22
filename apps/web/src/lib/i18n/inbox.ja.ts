@@ -1,4 +1,4 @@
-export const INBOX_JA: Record<string, string> = {
+﻿export const INBOX_JA: Record<string, string> = {
   "Unread": "未読",
   "Filters": "絞り込み",
   "Machine": "マシン",
@@ -35,4 +35,6 @@ export const INBOX_JA: Record<string, string> = {
   "Pin on top": "最前面に固定",
   "Cannot locate the target machine or workspace on this PC.": "対象のマシンまたはワークスペースが見つかりません。",
   "The original AI session has ended; opened its workspace instead.": "元の AI セッションは終了しています。ワークスペースを開きました。",
+  "Check you are signed in, then retry.": "サインイン状態を確認して再試行してください。",
+  "AI reports sent with ovis report will appear here.": "ovis report で送信された AI 報告がここに表示されます。",
 };

@@ -1,4 +1,4 @@
-export const INBOX_KO: Record<string, string> = {
+﻿export const INBOX_KO: Record<string, string> = {
   "Unread": "읽지 않음",
   "Filters": "필터",
   "Machine": "PC",
@@ -35,4 +35,6 @@ export const INBOX_KO: Record<string, string> = {
   "Pin on top": "맨 위 고정",
   "Cannot locate the target machine or workspace on this PC.": "대상 PC 또는 작업 공간을 찾을 수 없습니다.",
   "The original AI session has ended; opened its workspace instead.": "원래 AI 세션이 종료되어 작업 공간을 열었습니다.",
+  "Check you are signed in, then retry.": "로그인 상태를 확인한 뒤 다시 시도하세요.",
+  "AI reports sent with ovis report will appear here.": "ovis report로 보낸 AI 보고가 여기에 표시됩니다.",
 };

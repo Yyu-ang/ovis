@@ -587,18 +587,18 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
       </details>
 
       {notice !== null && <p className="m-0 px-[var(--space-3)] pb-[var(--space-2)] text-xs text-status-blocked">{notice}</p>}
-      {loadError && <p className="m-0 px-[var(--space-3)] pb-[var(--space-2)] text-xs text-status-blocked">{t("Could not load reports.")}</p>}
+      {loadError && <div className="mx-[var(--space-3)] mb-[var(--space-2)] rounded-md border [border-width:var(--hairline)] border-status-blocked px-[var(--space-3)] py-[var(--space-2)] flex items-center gap-[var(--space-2)]"><span className="text-xs text-status-blocked">{t("Could not load reports.")} {t("Check you are signed in, then retry.")}</span><button type="button" className={BTN_CLS + " ml-auto"} onClick={() => void load()}>{t("Retry")}</button></div>}
 
       <div className="flex-1 min-h-0 overflow-y-auto px-[var(--space-3)] pb-[var(--space-3)] flex flex-col gap-[var(--space-2)]">
         {!loaded && <p className="m-0 text-xs text-text-dim">{t("Loading reports…")}</p>}
         {loaded && reports.length === 0 && (
-          <p className="m-0 text-xs text-text-dim">{view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived ? t("No reports yet.") : t("No reports match these filters.")}</p>
+          <div className="flex flex-col items-center gap-[var(--space-2)] py-12 text-center"><span className="text-2xl" aria-hidden="true">\U0001f4e5</span><p className="m-0 text-sm text-text-dim">{view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived ? t("No reports yet.") : t("No reports match these filters.")}</p><p className="m-0 text-xs text-text-dim">{t("AI reports sent with ovis report will appear here.")}</p></div>
         )}
         {reports.map((report) => (
           <article
             key={report.id}
             className={cn(
-              "rounded-sm border [border-width:var(--hairline)] p-[var(--space-2)] flex flex-col gap-[var(--space-1)] bg-panel",
+              "rounded-md border [border-width:var(--hairline)] px-[var(--space-3)] py-[var(--space-2)] flex flex-col gap-[var(--space-1)] bg-panel hover-fine:hover:border-accent transition-colors",
               report.state.needs_action ? "border-status-blocked" : "border-border",
               !report.state.read && "border-accent",
             )}
@@ -611,7 +611,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
               <span className="ml-auto text-meta text-text-dim whitespace-nowrap">{formatTime(report.created_at)}</span>
             </div>
             <div className="flex items-center gap-[var(--space-1)] text-xs text-text-dim truncate"><AgentMark agent={report.ai_id ?? report.ai} size={14} /><span className="truncate">{report.machine} · {report.ai}</span></div>
-            <div className="text-sm text-text break-words whitespace-pre-wrap">{report.body}</div>
+            <div className="text-sm leading-relaxed text-text break-words whitespace-pre-wrap">{report.body.replace(/^[\"\u201c](.*)[\"\u201d]$/s, "$1")}</div>
             <div className="flex flex-wrap items-center gap-[var(--space-1)] text-meta text-text-dim">
               {!report.state.read && <span className="text-accent">● {t("Unread")}</span>}
               {report.state.needs_action && <span className="text-status-blocked">{t("Needs action")}</span>}
@@ -619,7 +619,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
               {report.state.archived && <span>{t("Archived")}</span>}
             </div>
             <div className="flex flex-wrap gap-[var(--space-1)] pt-[var(--space-1)]">
-              <button type="button" className={BTN_CLS} onClick={() => void jump(report)}>{report.jump_label}</button>
+              <button type="button" className={BTN_CLS + " bg-accent text-on-accent border-transparent font-semibold"} onClick={() => void jump(report)}>\u2197 {report.jump_label}</button>
               <button type="button" className={BTN_CLS} onClick={() => void mark(report, { read: !report.state.read })}>
                 {report.state.read ? t("Mark unread") : t("Mark read")}
               </button>
@@ -674,8 +674,10 @@ export function InboxPage() {
   const inbox = useInbox({ enabled: true });
   useEffect(() => { document.title = `${t("AI reports")} · Ovis`; }, [t]);
   return (
-    <div className="flex flex-col h-[var(--app-height,100dvh)] w-full bg-panel text-text" data-testid="inbox-page">
-      <InboxBoard standalone summary={inbox.summary} onChanged={inbox.refresh} />
+    <div className="flex justify-center h-[var(--app-height,100dvh)] w-full bg-[var(--bg)] text-text" data-testid="inbox-page">
+      <div className="flex flex-col w-full max-w-[560px] h-full bg-panel border-x [border-width:var(--hairline)] border-border shadow-drawer">
+        <InboxBoard standalone summary={inbox.summary} onChanged={inbox.refresh} />
+      </div>
     </div>
   );
 }
