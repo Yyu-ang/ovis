@@ -70,6 +70,7 @@ function sortInboxReports(reports: readonly InboxReportView[], sort: InboxSort, 
     case "priority": return copy.sort((a, b) => inboxPriority(b) - inboxPriority(a) || newest(a, b));
     case "type": return copy.sort((a, b) => typeOf(a.type).localeCompare(typeOf(b.type)) || newest(a, b));
     case "machine": return copy.sort((a, b) => a.machine.localeCompare(b.machine) || newest(a, b));
+    case "newest": return copy.sort(newest);
     default: return copy.sort(newest);
   }
 }
@@ -320,7 +321,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
   readonly onJump?: ((target: InboxJumpTarget) => void) | undefined;
 }) {
   const t = useT();
-  const [view, setView] = useState<"all" | "unread" | "pending">("all");
+  const [view, setView] = useState<"all" | "unread" | "pending">("pending");
   const [filterMachine, setFilterMachine] = useState("");
   const [filterWorkspace, setFilterWorkspace] = useState("");
   const [filterAi, setFilterAi] = useState("");
@@ -663,7 +664,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
               <span className="inbox-time">{formatTime(report.created_at)}</span>
             </div>
             <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.ai}</span></div>
-            <div className="inbox-body">{report.body.replace(/^[\"\u201c](.*)[\"\u201d]$/s, "$1")}</div>
+            <div className="inbox-body">{report.body.replace(/^["\u201c](.*)["\u201d]$/s, "$1")}</div>
             {report.requirement_id !== undefined && (
               <button type="button" className="inbox-req-badge" title={t("Open requirement")}
                 onClick={() => {

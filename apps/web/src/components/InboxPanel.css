@@ -144,3 +144,11 @@
   .inbox-segmented { flex:1 1 auto; }
   .inbox-seg { flex:1 1 auto; justify-content:center; padding:0 9px; }
 }
+/* Remediation: touch targets and safe areas */
+@media (max-width: 768px) {
+  .inbox-icon-btn, .inbox-search-clear { min-width: 44px; min-height: 44px; }
+  .inbox-primary, .inbox-ghost, .inbox-link-btn { min-height: 44px; }
+  .inbox-seg { min-height: 44px; }
+  .inbox-root { padding-bottom: env(safe-area-inset-bottom); }
+  .inbox-list { -webkit-overflow-scrolling: touch; }
+}

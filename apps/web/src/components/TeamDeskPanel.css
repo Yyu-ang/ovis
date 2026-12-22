@@ -196,3 +196,10 @@ textarea.team-input { line-height:1.6; resize:vertical; }
   .team-card-actions .team-primary { flex:1 1 100%; }
   .team-card-actions .team-btn { flex:1 1 auto; justify-content:center; }
 }
+/* Remediation: touch targets and safe areas */
+@media (max-width: 768px) {
+  .team-btn, .team-primary, .team-ghost { min-height: 44px; }
+  .team-seg { min-height: 44px; }
+  .team-root { padding-bottom: env(safe-area-inset-bottom); }
+  .team-scroll { -webkit-overflow-scrolling: touch; }
+}
