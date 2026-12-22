@@ -42,7 +42,8 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const t = useT();
   const [state, setState] = useState<TeamState>({ teams: [], tasks: [] });
   const [teamId, setTeamId] = useState("");
-  const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(() =>
+    typeof location === "undefined" ? null : new URLSearchParams(location.search).get("detail"));
   const [notice, setNotice] = useState<string | null>(null);
   const [executorId, setExecutorId] = useState("");
   const [workspace, setWorkspace] = useState("");
@@ -51,7 +52,8 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const [creating, setCreating] = useState(false);
   const [requirement, setRequirement] = useState("");
   const [references, setReferences] = useState("");
-  const [configuring, setConfiguring] = useState(false);
+  const [configuring, setConfiguring] = useState(() =>
+    typeof location !== "undefined" && new URLSearchParams(location.search).get("config") === "1");
   const [draft, setDraft] = useState<TeamConfig | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -90,6 +92,11 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     ...state.teams.flatMap((team) => [team.coordinator, ...team.executors].flatMap((m) => m === null ? [] : [m.agent_id])),
   ].filter((item) => item !== ""))].sort(), [discovered, state.teams]);
 
+  useEffect(() => {
+    if (configuring && draft === null && state.teams.length > 0) {
+      setDraft(state.teams.find((item) => item.id === teamId) ?? state.teams[0]!);
+    }
+  }, [configuring, draft, state.teams, teamId]);
   const team = state.teams.find((item) => item.id === teamId);
   const detail = state.tasks.find((task) => task.id === detailId) ?? null;
   const detailTeam = detail === null ? team : state.teams.find((item) => item.id === detail.team_id);
