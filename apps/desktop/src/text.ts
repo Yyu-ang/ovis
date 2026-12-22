@@ -1,6 +1,7 @@
 const ENGLISH = [
   "Open Ovis",
   "AI Reports",
+  "Team Desk",
   "Open in Browser",
   "Keep Computer Awake",
   "While an Agent Is Working",
@@ -28,6 +29,7 @@ const TRANSLATIONS: Record<Exclude<DesktopLocale, "en">, Record<TextKey, string>
   ko: {
     "Open Ovis": "Ovis 열기",
     "AI Reports": "AI 리포트",
+    "Team Desk": "팀 데스크",
     "Open in Browser": "브라우저에서 열기",
     "Keep Computer Awake": "컴퓨터 깨어 있게 하기",
     "While an Agent Is Working": "에이전트가 일하는 동안",
@@ -50,6 +52,7 @@ const TRANSLATIONS: Record<Exclude<DesktopLocale, "en">, Record<TextKey, string>
   ja: {
     "Open Ovis": "Ovis を開く",
     "AI Reports": "AI レポート",
+    "Team Desk": "チームデスク",
     "Open in Browser": "ブラウザで開く",
     "Keep Computer Awake": "スリープさせない",
     "While an Agent Is Working": "エージェントの作業中",
@@ -72,6 +75,7 @@ const TRANSLATIONS: Record<Exclude<DesktopLocale, "en">, Record<TextKey, string>
   zh: {
     "Open Ovis": "打开 Ovis",
     "AI Reports": "AI 汇报中心",
+    "Team Desk": "需求中心",
     "Open in Browser": "在浏览器中打开",
     "Keep Computer Awake": "保持电脑唤醒",
     "While an Agent Is Working": "智能体工作时",

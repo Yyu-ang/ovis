@@ -1,5 +1,6 @@
 ---
 name: ovis-report
+version: 1
 description: Send a short proactive report to the Ovis AI report center (Agent Inbox) when a task is delivered, blocked, needs a decision, hits an error, or finds something the user should see without opening the session. Use from any agent session running under Ovis/herdr on any connected PC.
 ---
 

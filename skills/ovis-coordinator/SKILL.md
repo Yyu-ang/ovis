@@ -1,5 +1,6 @@
 ---
 name: ovis-coordinator
+version: 1
 description: Complete Team Desk requirement cards as coordinator — refine the requirement, write the execution prompt, recommend an enabled executor/machine/workspace, submit the structured plan, and wait for the person's confirmation. Never dispatch before confirmation and never modify the target project while refining.
 ---
 

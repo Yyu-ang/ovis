@@ -878,6 +878,7 @@ export async function runPlugin(): Promise<void> {
     case "mcp": process.exit(await (await import("./mcp-server.ts")).runMcpCommand(args));
     case "report": process.exit(await (await import("./report-cmd.ts")).runReportCommand(args));
     case "task": process.exit(await (await import("./task-cmd.ts")).runTaskCommand(args));
+    case "skill": process.exit(await (await import("./skill-cmd.ts")).runSkillCommand(args));
   }
 }
 

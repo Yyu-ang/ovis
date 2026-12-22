@@ -92,6 +92,7 @@ const refreshDesktopIcon = latestRefresh(readWindowsSystemLightTheme, (systemLig
 
 let window: BrowserWindow | null = null;
 let inboxWindow: BrowserWindow | null = null;
+let teamWindow: BrowserWindow | null = null;
 let inboxUnread = 0;
 const inboxNotifications = new Set<Notification>();
 let inboxBoundsTimer: ReturnType<typeof setTimeout> | null = null;
@@ -573,6 +574,42 @@ function showInboxWindow(): void {
   inboxWindow.showInactive();
 }
 
+function teamUrl(): string | null {
+  if (server === null) return null;
+  const url = new URL(server.url);
+  url.searchParams.set("team", "1");
+  return url.toString();
+}
+
+/** A standalone window for the Team Desk （需求中心）: cards grid, detail and team configuration. */
+function createTeamWindow(): void {
+  if (teamWindow !== null && !teamWindow.isDestroyed()) return;
+  const win = new BrowserWindow({
+    width: 1080, height: 760, minWidth: 560, minHeight: 480,
+    resizable: true, movable: true,
+    title: text("Team Desk"),
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#12100e" : "#faf8f3",
+    autoHideMenuBar: true, show: false,
+    ...(process.platform !== "darwin" ? { icon: appIconPath } : {}),
+    webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false },
+  });
+  teamWindow = win;
+  keepMenuBarHidden(win);
+  win.once("ready-to-show", () => { if (teamWindow === win && !win.isDestroyed()) win.showInactive(); });
+  win.on("closed", () => { if (teamWindow === win) teamWindow = null; });
+  guard(win.webContents);
+  const url = teamUrl();
+  if (url !== null) void win.loadURL(url).catch((error: unknown) => console.error(`Opening ${url} failed: ${message(error)}`));
+  else void win.loadFile(connectPage);
+}
+
+function showTeamWindow(): void {
+  if (server === null) { showWindow(); return; }
+  if (teamWindow === null || teamWindow.isDestroyed()) { createTeamWindow(); return; }
+  if (teamWindow.isMinimized()) teamWindow.restore();
+  teamWindow.showInactive();
+}
+
 const INBOX_JUMP_NAMES = ["machine", "ws", "pane", "view", "file", "settings", "section", "sidebar"] as const;
 
 /** Only the deep link's own names pass: no address, path, scheme or script reaches the main window. */
@@ -719,6 +756,7 @@ function rebuildTrayMenu(): void {
     ...(holding ? [{ label: holding, enabled: false }, { type: "separator" as const }] : []),
     { label: text("Open Ovis"), click: showWindow },
     { label: inboxUnread > 0 ? `${text("AI Reports")} (${inboxUnread})` : text("AI Reports"), enabled: url !== null, click: showInboxWindow },
+    { label: text("Team Desk"), enabled: url !== null, click: showTeamWindow },
     { label: text("Open in Browser"), enabled: url !== null, click: () => url && openOutside(url) },
     { type: "separator" },
     {
@@ -1114,6 +1152,7 @@ if (!app.requestSingleInstanceLock()) {
     if (!fromInboxWindows(event)) return false;
     return inboxWindow !== null && !inboxWindow.isDestroyed() ? inboxWindow.isAlwaysOnTop() : readInboxWindowState().pinned === true;
   });
+  ipcMain.on("ovis:team-open", (event) => { if (fromInboxWindows(event)) showTeamWindow(); });
   ipcMain.on("ovis:inbox-close", (event) => {
     if (!fromInboxWindows(event) || inboxWindow === null || inboxWindow.isDestroyed() || event.sender !== inboxWindow.webContents) return;
     inboxWindow.close();

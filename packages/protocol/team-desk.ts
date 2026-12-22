@@ -19,6 +19,19 @@ export interface TeamMember {
   readonly workspaces: readonly string[];
   readonly session_policy: "reuse_idle" | "create";
   readonly enabled: boolean;
+  /** The exact discovered session this member is bound to, when picked from discovery. */
+  readonly pane_id?: string;
+  readonly workspace_id?: string;
+  readonly workspace?: string;
+  /** Optional launch command for session_policy "create" (controlled, from team config). */
+  readonly start_command?: string;
+  readonly model?: string;
+}
+
+export interface TeamPreferences {
+  readonly reuse_idle_session: boolean;
+  readonly allow_new_session: boolean;
+  readonly allow_new_workspace: boolean;
 }
 
 export interface TeamConfig {
@@ -26,6 +39,7 @@ export interface TeamConfig {
   readonly name: string;
   readonly coordinator: TeamMember | null;
   readonly executors: readonly TeamMember[];
+  readonly preferences: TeamPreferences;
 }
 
 export interface TeamTaskPlan {
@@ -84,6 +98,10 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
   const agentId = str(value, "agent_id", 64); const machine = str(value, "machine", 256);
   const machineId = optStr(value, "machine_id", 128);
   const capabilities = strList(value, "capabilities"); const workspaces = strList(value, "workspaces");
+  const paneId = optStr(value, "pane_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
+  const workspace = optStr(value, "workspace", 256); const startCommand = optStr(value, "start_command", 2000);
+  const model = optStr(value, "model", 256);
+  if (paneId === null || workspaceId === null || workspace === null || startCommand === null || model === null) return null;
   if (id === null || name === null || agentId === null || machine === null || machineId === null
     || capabilities === null || workspaces === null) return null;
   if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
@@ -94,6 +112,11 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
     capabilities, workspaces,
     session_policy: value.session_policy === "create" ? "create" : "reuse_idle",
     enabled: value.enabled !== false,
+    ...(paneId === undefined ? {} : { pane_id: paneId }),
+    ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(startCommand === undefined ? {} : { start_command: startCommand }),
+    ...(model === undefined ? {} : { model }),
   };
 }
 
@@ -109,7 +132,13 @@ export function teamConfigFrom(value: unknown): TeamConfig | null {
   }
   const coordinator = value.coordinator === undefined || value.coordinator === null ? null : teamMemberFrom(value.coordinator);
   if (value.coordinator !== undefined && value.coordinator !== null && coordinator === null) return null;
-  return { id, name, coordinator, executors };
+  const rawPrefs = isObject(value.preferences) ? value.preferences : {};
+  const preferences: TeamPreferences = {
+    reuse_idle_session: rawPrefs.reuse_idle_session !== false,
+    allow_new_session: rawPrefs.allow_new_session !== false,
+    allow_new_workspace: rawPrefs.allow_new_workspace === true,
+  };
+  return { id, name, coordinator, executors, preferences };
 }
 
 export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | null {

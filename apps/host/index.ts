@@ -614,6 +614,32 @@ export function createServer(
         && item.agent_status !== "working" && item.agent_status !== "blocked");
       return pane?.pane_id ?? null;
     },
+    peers: () => (machines?.list() ?? []).flatMap((machine) => {
+      if (machine.id === LOCAL_MACHINE || !machine.enabled) return [];
+      const endpoint = machines!.endpoint(machine.id);
+      return endpoint ? [{ id: machine.id, name: machine.name, url: endpoint.url, token: endpoint.token }] : [];
+    }),
+    createSession: async (workspaceId, workspace, label, startCommand) => {
+      const snapshot = localSnapshot();
+      const ws = snapshot?.workspaces.find((item) => item.workspace_id === workspaceId || item.label.trim() === workspace);
+      if (ws === undefined) return null;
+      try {
+        const proc = Bun.spawn(
+          [process.env["OVIS_HERDR_BIN"] || "herdr", "tab", "create", "--workspace", ws.workspace_id, "--label", label, "--no-focus"],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+        if (code !== 0) return null;
+        const paneId = /"pane_id"\s*:\s*"([^"]+)"/.exec(out)?.[1]
+          ?? /\b(w[0-9A-Za-z]+:p[0-9A-Za-z]+)\b/.exec(out)?.[1] ?? null;
+        if (paneId !== null && startCommand !== undefined && startCommand.trim() !== "") {
+          const launch = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, startCommand], { stdout: "pipe", stderr: "pipe" });
+          await launch.exited;
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+        }
+        return paneId;
+      } catch { return null; }
+    },
     send: async (paneId, prompt) => {
       try {
         const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe" });

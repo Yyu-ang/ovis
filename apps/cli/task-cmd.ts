@@ -13,6 +13,7 @@ export const TASK_USAGE = `Usage: ovis task list
        ovis task confirm <REQ-id> [--executor <member_id>] [--workspace <name>] [--pane <pane_id>]
        ovis task dispatch <REQ-id>
        ovis task team --file <team.json>
+       ovis task return|archive <REQ-id>
 Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
 export const TASK_HELP = `${TASK_USAGE}\nTeam Desk requirement cards: refine, confirm, then dispatch.\n`;
@@ -68,7 +69,12 @@ export async function runTaskCommand(
         return done(await call("/api/team/tasks", { method: "POST", body: JSON.stringify({ team_id: team, requirement: words.join(" "), references: refs }) }));
       }
       case "prepare": {
+        // Hand the card to the coordinator session (host sends the refining prompt);
+        // --print only shows the requirement + team without contacting anyone.
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        if (!rest.includes("--print")) {
+          return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/prepare`, { method: "POST", body: "{}" }));
+        }
         const state = await call("/api/team/state");
         if (state.status !== 200) return done(state);
         const data = state.body as { teams: unknown[]; tasks: { id: string; team_id: string }[] };

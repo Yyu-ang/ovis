@@ -13,7 +13,21 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
   const answer = <T,>(outcome: { ok: true; value: T } | { ok: false; status: number; error: { code: string; message: string } }): Response =>
     outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: outcome.error }, outcome.status);
 
-  if (pathname === "/api/team/state" && request.method === "GET") return jsonResponse(store.state());
+  if (pathname === "/api/team/state" && request.method === "GET") {
+    return jsonResponse(store.state(url.searchParams.get("archived") === "1"));
+  }
+  if (pathname === "/api/team/remote-send" && request.method === "POST") {
+    const value = await body();
+    if (value === null) return badRequest("invalid_remote_send", "Expected { text, pane_id?, workspace?, agent_id?, idempotency_key? }");
+    const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
+    const result = await store.remoteSend({
+      pane_id: text("pane_id"), workspace_id: text("workspace_id"), workspace: text("workspace"),
+      agent_id: text("agent_id"), text: text("text"), idempotency_key: text("idempotency_key"),
+    });
+    return jsonResponse(result, result.ok ? 200 : 409);
+  }
+  const teamMatch = /^\/api\/team\/teams\/([^/]+)$/.exec(pathname);
+  if (teamMatch !== null && request.method === "DELETE") return answer(store.deleteTeam(decodeURIComponent(teamMatch[1]!)));
   if (pathname === "/api/team/teams" && request.method === "POST") {
     const value = await body();
     if (value === null) return badRequest("invalid_team", "Expected a team object");
@@ -27,7 +41,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const references = Array.isArray(value.references) ? value.references.filter((item): item is string => typeof item === "string") : [];
     return answer(store.createTask(value.team_id, value.requirement, references));
   }
-  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive))?$/.exec(pathname);
+  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive|prepare))?$/.exec(pathname);
   if (match !== null) {
     const id = decodeURIComponent(match[1]!);
     const action = match[2];
@@ -49,6 +63,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
         workspace_id: text("workspace_id"), pane_id: text("pane_id"),
       }));
     }
+    if (action === "prepare") return answer(await store.prepare(id));
     if (action === "dispatch") return answer(await store.dispatch(id));
     if (action === "return") return answer(store.returnToCoordinator(id));
     if (action === "archive") return answer(store.archive(id));

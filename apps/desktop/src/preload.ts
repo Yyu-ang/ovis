@@ -58,6 +58,9 @@ if (isConnectionScreen) {
     pinned: (): Promise<boolean> => ipcRenderer.invoke("ovis:inbox-pinned-state"),
     closeWindow: (): void => ipcRenderer.send("ovis:inbox-close"),
   });
+  contextBridge.exposeInMainWorld("ovisTeam", {
+    openTeam: (): void => ipcRenderer.send("ovis:team-open"),
+  });
   // Settings → Browser for links (apps/web/src/lib/externalLink.ts): a page names a browser main found by its id, never a program
   contextBridge.exposeInMainWorld("ovisBrowsers", {
     list: (): Promise<unknown> => ipcRenderer.invoke("ovis:browsers"),

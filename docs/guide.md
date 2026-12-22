@@ -332,6 +332,45 @@ sent when the host is back; the command answers `delivered`, `queued`, `duplicat
 `failed` so an agent never claims you saw something that only queued. The
 `skills/ovis-report` skill teaches agents when to report and when to stay quiet.
 
+### Team desk （需求中心）
+
+The team desk turns a plain-words requirement into a dispatched task without you
+copying prompts between sessions. Open it from the header, the standalone `?team=1`
+page, or the desktop tray's **Team Desk** window. Cards sit in a 1–4 column grid
+showing title, summary, executor, PC, workspace and one of five states: refining,
+awaiting confirmation, awaiting dispatch, dispatched, needs action. Dispatched is
+not completed, and no progress percentage is invented.
+
+In **Team configuration** you pick a coordinator and executors from the machines,
+workspaces and agent sessions Ovis already discovers — no hand-typed ids or SSH
+parameters — and set each member's capabilities, allowed workspaces, session policy
+(reuse an idle session or create one, with an optional start command) and whether
+they take part. Several teams can be saved; only the current one is shown, and the
+coordinator may only recommend enabled members inside their allowed workspaces.
+
+**New requirement** takes just the requirement (references optional). Creating the
+card hands it to the coordinator session automatically; the coordinator investigates
+read-only and submits a structured plan — refined requirement, complete execution
+prompt, constraints, acceptance, recommended executor/PC/workspace — with
+`ovis task submit-plan`. Nothing is dispatched and no project is modified before you
+confirm. In the card detail you can change the executor or workspace, send it back to
+the coordinator, or **Confirm and dispatch**: Ovis checks the approval and confirmed
+plan version, refuses busy sessions instead of typing over them, creates a session
+when the policy allows, dispatches across PCs over the existing machine connection,
+records where it landed, and is idempotent against double clicks and retries. If a
+PC is offline the card waits with the reason shown and can be retried after it
+returns. Executors report back through the independent report center; reports carry
+no requirement id and never change a card.
+
+From the terminal: `ovis task list|create|prepare|submit-plan|confirm|dispatch|return|archive`
+and `ovis task team --file team.json`. Install the agent skills into detected
+clients (Claude Code, Codex, Pi, Hermes, generic agents folders) with
+`ovis skill install ovis-report` / `ovis skill install ovis-coordinator`, check with
+`ovis skill status`, refresh with `ovis skill update`, remove with
+`ovis skill uninstall`; add `--ssh user@host` for another PC. Installs are
+idempotent, keep a single marked trigger line in the client's instruction file, and
+never touch other configuration.
+
 ### Send a follow-up
 
 While an agent works, type a message and press **Send**. By default, Ovis sends ordinary
