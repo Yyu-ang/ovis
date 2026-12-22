@@ -12,6 +12,8 @@ const EXPECTED_PASSIVE_READ_ONLY_TOOLS = [
   "agents.harnesses",
   "agents.list",
   "agents.read",
+  "browser.list",
+  "browser.state",
   "files.search_conversation",
   "inbox.list",
   "inbox.read",
@@ -37,6 +39,7 @@ import {
   createMcpHandler,
   isAllowedLoopbackHost,
   isLoopbackOrigin,
+  mcpCaller,
   parseMcpArgs,
   runMcpCommand,
   serveMcpStdio,
@@ -44,6 +47,7 @@ import {
   timingSafeBearerMatch,
   type JsonRpcErrorResponse,
   type JsonRpcSuccessResponse,
+  type McpCommandDeps,
   type McpHttpServer,
 } from "./mcp-server.ts";
 
@@ -181,9 +185,53 @@ describe("MCP security primitives & arg validation", () => {
     expect(roExit).toBe(0);
     expect(seenClientOpts?.fapMode).toBe("read");
   });
+
+  it("asks the command's own Ovis only where neither --url nor OVIS_URL names a host", async () => {
+    const urls: string[] = [];
+    let asked = 0;
+    async function* emptyStdin(): AsyncGenerator<string> {}
+    const run = (argv: string[], ownHost: NonNullable<McpCommandDeps["ownHost"]>, env: Record<string, string> = {}) => runMcpCommand(argv, {
+      env,
+      stdin: emptyStdin(),
+      ownHost,
+      createClient: (opts) => {
+        urls.push(opts.url);
+        return makeFakeClient(() => Response.json({}));
+      },
+    });
+    // a settings file that cannot be read
+    const unreadable = async () => { asked += 1; throw new Error("EACCES: permission denied"); };
+    expect(await run(["--url", "http://127.0.0.1:4190"], unreadable)).toBe(0);
+    expect(await run([], unreadable, { OVIS_URL: "http://127.0.0.1:4191" })).toBe(0);
+    expect(asked).toBe(0);
+    expect(await run([], async () => ({ origin: "http://127.0.0.1:4192", desktop: null }))).toBe(0);
+    expect(urls).toEqual(["http://127.0.0.1:4190", "http://127.0.0.1:4191", "http://127.0.0.1:4192"]);
+  });
 });
 
 describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
+  it("names its MCP client and the tool a call runs to the host, for its remote action log", async () => {
+    const caller = mcpCaller();
+    const sent: Headers[] = [];
+    const client = createOvisClient({
+      url: "http://127.0.0.1:17421", client: caller.current,
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        sent.push(new Headers(init?.headers));
+        return Response.json({ machines: [] });
+      }) as typeof fetch,
+    });
+    const handler = createMcpHandler({ client, caller });
+    await handler.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", clientInfo: { name: "claude-code", version: "2" } } });
+    await handler.handleMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "machines.list", arguments: {} } });
+    expect(sent.map((headers) => [headers.get("x-ovis-client"), headers.get("x-ovis-tool")])).toEqual([["mcp:claude-code", "machines.list"]]);
+    expect(caller.current()).toEqual({ name: "mcp:claude-code", tool: undefined });
+    caller.named("Visual Studio Code");
+    expect(caller.current().name).toBe("mcp:Visual-Studio-Code");
+    caller.named("evil\"name\n");
+    expect(caller.current().name).toBe("mcp:Visual-Studio-Code");
+    await client.close();
+  });
+
   it("handles initialize, notifications/initialized, ping, tools/list, and tools/call", async () => {
     const client = makeFakeClient((url) => {
       if (url.includes("/api/machines")) {

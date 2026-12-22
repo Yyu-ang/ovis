@@ -128,13 +128,15 @@ The glass and alias tokens are expressions over the palette above:
 | Tab strip background | `--tab-strip-bg` | `var(--surface-chrome)` | same |
 | Active tab background | `--tab-open-bg` | `color-mix(in srgb, var(--text-strong) 8%, var(--bg))` | `color-mix(in srgb, var(--bg-panel) 20%, #fff)` |
 | Active tab border | `--tab-open-border` | `color-mix(in srgb, var(--text-strong) 16%, transparent)` | `color-mix(in srgb, var(--text-strong) 18%, transparent)` |
-| Active tab shadow | `--tab-open-shadow` | `none` | `0 1px 2px rgba(40, 32, 22, 0.08)` |
+| Active tab shadow | `--tab-open-shadow` | `inset 0 1px 0 color-mix(in srgb, var(--text-strong) 8%, transparent), 0 1px 2px rgba(0, 0, 0, 0.28)` | `0 1px 2px rgba(40, 32, 22, 0.08), 0 1px 1px rgba(40, 32, 22, 0.04), inset 0 1px 0 color-mix(in srgb, var(--bg-input) 90%, transparent)` |
 | Tab hover background | `--tab-hover-bg` | `color-mix(in srgb, var(--text-strong) 7%, transparent)` | same expression |
 | Header tool pill background | `--header-tool-bg` | `var(--tab-strip-bg)` | `var(--tab-open-bg)` |
 | Header tool pill border | `--header-tool-border` | `var(--divider)` | `var(--tab-open-border)` |
 | Control background | `--control-bg` | `var(--bg-elevated)` | `var(--tab-open-bg)` |
 | Control border | `--control-border` | `var(--border)` | `var(--tab-open-border)` |
-| Control shadow | `--control-shadow` | `none` | `var(--tab-open-shadow)` |
+| Control shadow | `--control-shadow` | `inset 0 1px 0 color-mix(in srgb, var(--text-strong) 6%, transparent), 0 1px 2px rgba(0, 0, 0, 0.22)` | `var(--tab-open-shadow)` |
+| Surface top highlight | `--surface-highlight` | `inset 0 1px 0 color-mix(in srgb, var(--text-strong) 7%, transparent)` | `inset 0 1px 0 color-mix(in srgb, var(--bg-input) 85%, transparent)` |
+| Inset control shadow | `--shadow-inset` | `inset 0 1px 2px rgba(0, 0, 0, 0.24)` | `inset 0 1px 2px rgba(40, 32, 22, 0.06)` |
 | Sidebar hover | `--side-hover` | `color-mix(in srgb, var(--bg-hover) 50%, var(--bg-nav))` | `color-mix(in srgb, var(--text-strong) 6%, transparent)` |
 | Sidebar selected | `--side-selected` | `var(--bg-hover)` | `var(--tab-open-bg)` |
 | Segmented track | `--segmented-track-bg` | `var(--bg-elevated)` | `var(--surface-chrome)` |
@@ -149,8 +151,9 @@ The glass and alias tokens are expressions over the palette above:
 | Switch thumb on | `--switch-thumb-on` | `var(--accent)` | `var(--accent)` |
 | Switch track | `--switch-track-bg` | `color-mix(in srgb, var(--text) 9%, transparent)` | `color-mix(in srgb, var(--text) 6%, transparent)` |
 | Breathe min opacity | `--breathe-min-opacity` | `0.68` | same |
-| Menu shadow | `--shadow-menu` | `0 8px 24px rgba(0, 0, 0, 0.28)` | `0 8px 24px rgba(40, 32, 22, 0.08)` |
-| Switch thumb shadow | `--shadow-thumb` | `0 1px 2px rgba(0, 0, 0, 0.18), 0 0 0 var(--hairline) color-mix(in srgb, var(--text) 10%, transparent)` | same expression |
+| Menu shadow | `--shadow-menu` | `0 12px 32px -4px rgba(0, 0, 0, 0.45), 0 4px 12px -2px rgba(0, 0, 0, 0.28), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 7%, transparent)` | `0 12px 32px -4px rgba(40, 32, 22, 0.12), 0 4px 10px -2px rgba(40, 32, 22, 0.06), inset 0 1px 0 color-mix(in srgb, var(--bg-input) 90%, transparent)` |
+| Dialog shadow | `--shadow-dialog` | `0 24px 64px -12px rgba(0, 0, 0, 0.65), 0 8px 24px -6px rgba(0, 0, 0, 0.4), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 8%, transparent)` | `0 24px 64px -12px rgba(40, 32, 22, 0.2), 0 8px 20px -4px rgba(40, 32, 22, 0.09), inset 0 1px 0 color-mix(in srgb, var(--bg-input) 90%, transparent)` |
+| Switch thumb shadow | `--shadow-thumb` | `0 1px 3px rgba(0, 0, 0, 0.32), inset 0 1px 0 color-mix(in srgb, var(--text-strong) 9%, transparent), 0 0 0 var(--hairline) color-mix(in srgb, var(--text) 10%, transparent)` | `0 1px 2px rgba(40, 32, 22, 0.12), 0 0 0 var(--hairline) color-mix(in srgb, var(--text) 10%, transparent)` |
 | Selection background | `--selection-bg` | `color-mix(in srgb, var(--accent) 28%, transparent)` | same expression |
 | Selection text | `--selection-text` | `var(--text-strong)` | `var(--text-strong)` |
 | Caret | `--caret-color` | `var(--accent)` | `var(--accent)` |
@@ -282,15 +285,16 @@ Comfortable values are `:root`; the Compact column is the complete `[data-densit
 | `--header-h` | `52px` | `46px` | App header below `769px` |
 | `--header-h-wide` | `42px` | — | App header from `769px`, in either density (`--header-h` takes this value there) |
 | `--sidebar-w` | `320px` | `300px` | Sidebar/drawer; the default while the user has not dragged the sidebar's edge |
-| `--sidebar-rail-w` | `44px` | — | Collapsed desktop sidebar icon rail width |
+| `--sidebar-rail-w` | `44px` | — | Collapsed desktop sidebar icon rail width; on a coarse pointer the column its buttons' `--touch-target` hit boxes fill, with the divider's hairline beside it |
 | `--control-h` | `34px` | `32px` | Buttons and fields |
 | `--bar-control-h` | `28px` | — | Header pills, lens switch and tab overflow control |
 | `--tab-h` | `calc(var(--control-h) - 5px)` | — | Desktop header tab height |
 | `--tab-min-w` | `120px` | — | Minimum tab width in the header strip |
-| `--tab-max-w` | `220px` | — | Maximum tab width in the header strip |
+| `--tab-max-w` | `220px` | — | Maximum tab width in the header strip and in a pane's document panel |
+| `--tab-pinned-w` | `44px` | — | A pinned tab's width in every tab row: its icon and status alone, as wide as `--touch-target` so a finger reaches it |
 | `--tab-more-w` | `52px` | — | Tab overflow button width |
 | `--status-bar-h` | `28px` | — | Desktop status bar height |
-| `--pane-bar-h` | `28px` | — | Split pane header bar height |
+| `--pane-bar-h` | `28px` | — | Split pane header bar height, and the tab row of a pane's document panel |
 | `--split-hit-w` | `8px` | — | Split divider hit band |
 | `--segmented-inset` | `6px` | — | What the segmented track takes from `--control-h` above and below an option (its `2px` padding and the hairline, both sides): an option is `--control-h` less this, and on a coarse pointer so is the pill inside its `--touch-target` hit box |
 | `--touch-target` | `44px` | — | Coarse-pointer minimum: every control a finger can reach is at least this in both dimensions |
@@ -391,6 +395,7 @@ Component behaviour lives in `apps/web/src/components/` and its tests.
 These checks hold rules that read as design:
 - The selected sidebar row is its `--bg-hover` fill alone, with no stroke: `scripts/sidebar-selection-contrast-demo-regression.ts`.
 - The model's name in the composer is never cut: `scripts/composer-fit-demo-regression.ts`.
+- The row over a page an agent drives breaks between its parts in a narrow panel and squeezes none: its sentence is never cut, and its button stays whole inside the panel: `scripts/browser-control-status-layout-regression.ts`.
 - The connection map in Settings → PCs & devices is always drawn, and it and the account row above it take their place before the read: `apps/web/src/components/SettingsDevicesPage.map.test.tsx`.
 - A PC's state reads the same on every surface: `apps/web/src/components/pcVocabulary.parity.test.tsx`.
 

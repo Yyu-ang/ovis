@@ -206,6 +206,9 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *         OVIS_RUNTIME, no launcher, the OS), runtime_unavailable (this PC lacks it, or serves it already), runtime_switching
  *  GET    /api/herdr-ui                  -> HerdrUiConfig (this server PC's herdr [ui] copy_on_select and
  *         [keys] prefix bindings, for local and remote panes alike), no-store
+ *  GET    /api/ghostty-config[?path=]    -> GhosttyConfigRead (ghostty-config.ts: this server PC's Ghostty config at
+ *         path, absolute or ~/, else where Ghostty looks, with its includes and theme; the keys Ovis can take, the
+ *         others by name only), no-store; 404 ghostty_config_missing (+ paths), 400 invalid_path, 403 read_only (watch)
  *  GET    /api/access                    -> RemoteAccess (how a phone can reach this server: what
  *         Tailscale on this PC already serves, or the command to run), no-store
  *  POST   /api/access/tailscale/serve    -> RemoteAccess once Tailscale serves this server (runs `tailscale serve --bg
@@ -234,6 +237,9 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *         unreadable saved state or unverifiable cleanup fails closed with 500 internal_error.
  *  GET    /api/relay                     -> RelayStatus, no-store; also included in authenticated
  *         /api/health and /api/access answers.
+ *  GET    /api/relay/usage               -> RelayUsage, no-store: what this PC sent and received through the relay,
+ *         as the PC itself counted it. To the bridge token too, by GET alone, so another PC's app reads it as
+ *         /api/machines/:machine_id/relay/usage.
  *  POST   /api/relay/start               -> RelayStatus; closes an ungated tokenless device gate first
  *  POST   /api/relay/stop                -> RelayStatus; closes sessions with shutdown and WS 1001
  *  POST   /api/relay/offer               -> { url, expires_at }; an offer carrying the active one-time pairing code
@@ -316,11 +322,8 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *         both type nothing and close the tab, as any failure after the tab opened does;
  *         install_running (one install per agent per PC while its installer runs in its tab: until
  *         the tab is back at its shell, the tab closes, no installer was seen within 2 min, or 30
- *         min pass; finding the agent installed does not end it), platform_unsupported)
- *  POST   /api/agent-catalog/sign-in { agent } -> the same (a tab running the agent's own sign-in
- *         command, or the agent itself when it signs in inside; 400 unknown_field; 409 no_sign_in,
- *         not_installed, shell_unknown). Both
- *         are mutations: a watch device gets 403 read_only; another PC's go through the PC proxy
+ *         min pass; finding the agent installed does not end it), platform_unsupported).
+ *         Mutation: a watch device gets 403 read_only; another PC's goes through the PC proxy
  *  GET    /api/integrations              -> IntegrationsResponse (herdr's `integration.list`, in
  *         herdr's order; read only: nothing here installs or removes one, Settings shows the
  *         `herdr integration install` command instead)
@@ -513,20 +516,25 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *         against with the diff routes in the commit scope: its first parent, or the empty tree
  *         for a root commit). The three are reached on another PC under /api/machines/<id>/,
  *         as the diff routes are
- *  GET    /api/workspace/pr?pane_id=&directory= -> PullRequestView (packages/protocol/pull-request.ts: the
- *         pull request of the branch checked out in the pane's folder, or `directory`, read through
- *         that PC's own `gh` sign-in: title, state, checks failing first with their Actions job ids,
+ *  GET    /api/workspace/pr?pane_id=&directory=&pr_number=&pr_repo= -> PullRequestView
+ *         (packages/protocol/pull-request.ts: the pull request of the branch checked out in the
+ *         pane's folder or `directory`, or the specific PR selected by `pr_number` (positive
+ *         integer) and optional `pr_repo` (`owner/name` or `host/owner/name`), read through that
+ *         PC's own `gh` sign-in: title, state, checks failing first with their Actions job ids,
  *         the unresolved review threads, whether GitHub would merge now and with which default
- *         method. 409 gh_missing / gh_signed_out / no_github_remote / not_a_repository, 404
- *         no_pull_request, 502 gh_failed, 504 gh_timeout. A watching device is refused, as for diffs)
- *  GET    /api/workspace/pr/log?pane_id=&directory=&job_id=&host= -> PullRequestCheckLog (the last
- *         lines of that Actions job's log, timestamps and colour codes removed, asked of the pull
- *         request's host: github.com when absent; 400 invalid_job / invalid_host)
- *  POST   /api/workspace/pr/merge { pane_id?, directory?, number, head_oid, base_ref, method } -> { ok: true }
+ *         method. 400 invalid_pr_number / invalid_pr_repo, 409 gh_missing / gh_signed_out /
+ *         no_github_remote / not_a_repository, 404 no_pull_request, 502 gh_failed, 504 gh_timeout.
+ *         A watching device is refused, as for diffs)
+ *  GET    /api/workspace/pr/log?pane_id=&directory=&job_id=&host=&pr_repo= -> PullRequestCheckLog
+ *         (the last lines of that Actions job's log, timestamps and colour codes removed, asked of
+ *         the pull request's host: github.com when absent; optional `pr_repo` scopes the repository
+ *         for fork/explicit PRs; 400 invalid_job / invalid_host / invalid_pr_repo)
+ *  POST   /api/workspace/pr/merge { pane_id?, directory?, number, head_oid, base_ref, method, repo? } -> { ok: true }
  *         (`gh pr merge --<method> --match-head-commit <head_oid>`: only the head the view showed is
  *         merged, into the base it showed (read again first: 409 pull_request_changed), the branch
- *         is kept; 400 invalid_body, 409 merge_queue (a base merged through a merge queue, where gh
- *         would only queue it), 409 merge_refused with GitHub's reason)
+ *         is kept; optional `repo` targets the selected repository with `-R`; 400 invalid_body,
+ *         409 merge_queue (a base merged through a merge queue, where gh would only queue it),
+ *         409 merge_refused with GitHub's reason)
  *  GET    /api/pane/prompt?pane_id=     -> PanePromptResponse
  *         (the agent's TUI question/approval menu currently on screen, parsed from the visible pane
  *         text; with no menu, the next prompt Claude Code suggests, grey in its empty input box, and
@@ -752,6 +760,26 @@ export interface RelayStatus {
     /** false while the pass the relay holds this PC to says new client sessions to it are not allowed and the relay says it holds; absent otherwise */
     readonly new_sessions?: false;
   };
+}
+
+/** Bytes a PC sent to, and received from, the devices that reached it through the relay. */
+export interface RelayTraffic {
+  readonly sent: number;
+  readonly received: number;
+}
+
+/**
+ * GET /api/relay/usage: what this PC sent and received through the relay, counted by the PC on its own relay
+ * connections (apps/host/relay/usage.ts): the frames passed on between it and a device, as the relay counts them
+ * (apps/relay/README.md, "Usage counters"), so neither keepalives nor anything a device sent it directly (the same
+ * Wi-Fi, Tailscale). `session`: since this PC's server started, `seconds` ago (a time passed, not a clock: a device's
+ * need not match the PC's). `today`: the PC's own calendar day so far. `last_7_days`: that day and the six before it.
+ * All zero on a PC that has not used the relay in that time.
+ */
+export interface RelayUsage {
+  readonly session: RelayTraffic & { readonly seconds: number };
+  readonly today: RelayTraffic;
+  readonly last_7_days: RelayTraffic;
 }
 
 /**

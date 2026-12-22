@@ -98,6 +98,7 @@ run_script scripts/terminal-images-demo-regression.ts
 run_script scripts/terminal-ghostty-demo-regression.ts
 run_script scripts/terminal-webgl2-frame-demo-regression.ts
 run_script scripts/tab-switch-keeps-scroll-demo-regression.ts
+run_script scripts/tab-pins-regression.ts
 run_script scripts/terminal-selection-cell-bg-regression.ts
 run_script scripts/terminal-sync-output-regression.ts
 run_script scripts/chat-reading-position-demo-regression.ts
@@ -135,6 +136,7 @@ run_script scripts/device-security-part3-demo-regression.ts
 run_script scripts/device-security-part4-demo-regression.ts
 run_script scripts/device-security-part5-demo-regression.ts
 run_script scripts/relay-orbit-map-demo-regression.ts
+run_script scripts/relay-usage-demo-regression.ts
 run_script scripts/account-device-list-regression.ts
 run_script scripts/cliproxy-settings-regression.ts
 run_script scripts/usage-account-management-regression.ts
@@ -164,7 +166,10 @@ run_script scripts/file-viewer-part3-regression.ts
 run_script scripts/file-viewer-part4-regression.ts
 run_script scripts/file-viewer-part5-regression.ts
 run_script scripts/web-panel-mobile-regression.ts
+run_script scripts/doc-panel-regression.ts
 run_script scripts/palette-local-page-demo-regression.ts
+run_script scripts/web-panel-kept-regression.ts
+run_script scripts/web-panel-split-regression.ts
 run_script scripts/pwa-update-browser-qa.ts
 run_script scripts/install-state-demo-regression.ts
 run_script scripts/markdown-outline-browser-qa.ts
@@ -254,6 +259,7 @@ run_script scripts/recent-folders-part2-regression.ts
 run_script scripts/unconfirmed-pc-notice-regression.ts
 run_script scripts/notice-prompt-geometry-regression.ts
 run_script scripts/my-pcs-row-layout-regression.ts
+run_script scripts/browser-control-status-layout-regression.ts
 run_script scripts/relay-second-device-join-regression.ts
 run_script scripts/relay-new-pc-press-regression.ts
 run_script scripts/herdr-profiles-browser-qa.ts

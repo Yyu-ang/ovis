@@ -13,7 +13,7 @@ import type { StatusIndicators } from "./status.ts";
 import type { PredictiveEcho } from "./terminalInput/predict.ts";
 import type { RendererChoice } from "./ghostty/rendererPick.ts";
 import type { WebLinkTarget } from "./webPanel.ts";
-import type { FilePresentation } from "./filePresentation.ts";
+import type { FileOpenTarget } from "./filePresentation.ts";
 import type { CLAUDE_EFFORTS, CODEX_EFFORTS, AgentModels, AgentPermissions, ClaudeLaunchMode, CodexLaunchMode } from "./agentLaunchMode.ts";
 
 export type Density = "compact" | "comfortable";
@@ -105,6 +105,8 @@ export interface Settings {
   /** hc 0.1.23's restore_screen: a terminal hc brings back after a loss shows the screen it lost (apps/host/herdr-core/restore-screen.ts) */
   restoreLostScreen: boolean;
   lockedAgents: string[];
+  /** the tabs every browser of the server draws pinned, by key (lib/tabPins.ts) */
+  pinnedTabs: string[];
   agentNamedGroups: boolean;
   agentGroupNames: string[];
   agentGroupOf: Record<string, string>;
@@ -225,7 +227,7 @@ export interface Settings {
   editTextFiles: boolean;
   reopenFileOnReturn: boolean;
   diffStyle: DiffStyle;
-  fileOpen: FilePresentation;
+  fileOpen: FileOpenTarget;
   filesPanel: boolean;
   webLinks: WebLinkTarget;
   reuseExternalLinkTab: boolean;
@@ -285,6 +287,7 @@ export const DEFAULT_SETTINGS: Settings = {
   restoreReplacedServer: false,
   restoreLostScreen: false,
   lockedAgents: [],
+  pinnedTabs: [],
   agentNamedGroups: false,
   agentGroupNames: [],
   agentGroupOf: {},

@@ -34,8 +34,10 @@
   flex-direction: column;
   min-width: 0;
   background: var(--surface-raised);
+  background-clip: padding-box;
   border: var(--hairline) solid var(--border);
   border-radius: var(--radius-lg);
+  box-shadow: var(--surface-highlight);
 }
 
 .settings-card > .settings-row,
@@ -60,7 +62,13 @@
 }
 
 .settings-card > * + * {
-  border-top: var(--hairline) solid var(--border);
+  border-top: var(--hairline) solid var(--border-hairline);
+}
+
+@media (prefers-contrast: more) {
+  .settings-card > * + * {
+    border-top-color: var(--border);
+  }
 }
 
 .settings-item {
@@ -316,6 +324,15 @@
 
   .settings-row.is-wide.is-explained {
     flex-wrap: nowrap;
+  }
+
+  /* a column wraps a full-width condition into a second column beside the row: it goes under the controls instead */
+  .settings-row.is-wide:has(> .settings-row-condition) {
+    flex-wrap: nowrap;
+  }
+
+  .settings-row.is-wide > .settings-row-condition {
+    flex: 0 0 auto;
   }
 
   .settings-row.is-wide > .settings-stepper,

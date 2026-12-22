@@ -155,6 +155,7 @@ export function createOvisClient(options: OvisClientOptions): OvisClient {
     sessions: local.sessions,
     terminals: local.terminals,
     workspaces: local.workspaces,
+    browser: local.browser,
     files: local.files,
     usage: local.usage,
     events: options => local.events(options),
@@ -167,6 +168,7 @@ export function createOvisClient(options: OvisClientOptions): OvisClient {
 export { createNativeClient, type NativeClient, type NativeClientOptions } from "./core.ts";
 export type {
   LiveSession, ModelChangeOptions, SessionHandle, SessionReadOptions, SessionSendOptions, SessionsApi,
+  CancelDelegationOptions, DelegateOptions, Delegation, DelegationState, DelegationsOptions,
   SessionHistoryOptions, SessionResumeOptions, ConversationResponse, PaneModelChanged,
   PaneModelState, SessionHistoryAgent, SessionHistoryResponse, SessionResumeResponse, SlashCommand,
 } from "./core.ts";
@@ -196,6 +198,7 @@ export {
   transportFetch,
   wsEventsPath,
   type HttpTransportOptions,
+  type OvisCaller,
   type OvisEventSourceConstructor,
   type OvisEventSourceLike,
   type OvisSocketCloseEvent,
@@ -285,6 +288,18 @@ export {
 } from "./workspaces.ts";
 
 export {
+  createBrowserApi,
+  type BrowserApi,
+  type BrowserDriver,
+  type BrowserPanelOptions,
+  type BrowserPanelPlaced,
+  type BrowserPlace,
+  type CloseBrowserPanelOptions,
+  type ControlOptions,
+  type OpenBrowserPanelOptions,
+} from "./browser.ts";
+
+export {
   DEFAULT_MAX_FILE_READ_BYTES,
   createFilesApi,
   encodeBase64,
@@ -370,6 +385,8 @@ export type {
   UsageLine,
 } from "../fap-link/link.ts";
 export type { FapSocketPath, SocketHello } from "../fap-link/socket.ts";
+export type { BrowserPanel, BrowserPanelDisplay, BrowserPanelOwner, BrowserRefusal } from "../protocol/browser-panel.ts";
+export type { ActionResult, AgentAction, BrowserControl, ControlAction, ControlFrame, ControlState, PageElement, PageRead, PersonInput } from "../protocol/browser-control.ts";
 export type { ConversationSearchResponse } from "../protocol/conversation-search.ts";
 export type { EditableText, FileInfo } from "../protocol/files.ts";
 export { machinePath, type Machine, type MachineRoster } from "../protocol/machines.ts";

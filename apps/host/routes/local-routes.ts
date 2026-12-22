@@ -1,6 +1,9 @@
 import { badRequest, jsonResponse, setRequestRoute } from "../platform/http.ts";
+import { confirmedTargets, targetRefusals } from "../core/index.ts";
 import { errorResponse, wordedHeaders } from "../herdr/worded-errors.ts";
 import { readHerdrUi } from "../herdr-host/herdr-ui.ts";
+import { readGhosttyConfig } from "../services/ghostty-config.ts";
+import { scopeToPolicy, serverFileScope } from "../services/files/file-view.ts";
 import { TAILSCALE_CONTROLS } from "./dispatch-routes.ts";
 import { openTailscaleApp, remoteAccess, serveTailscale } from "../services/access/tailscale.ts";
 import { DEFAULT_PORT } from "../../../packages/protocol/protocol.ts";
@@ -19,6 +22,23 @@ export function localRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAns
   if (pathname === "/api/herdr-ui") {
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     return jsonResponse(readHerdrUi(options.herdrConfigPath), 200, { "cache-control": "no-store" });
+  }
+
+  // reads files of this PC under /api/fs/file's policy (readGhosttyConfig): a device that can only watch is refused it,
+  // as is a server that reads no files of this disk (OTHER_MACHINE_FILES); a typed path that is no readable config is
+  // answered alike whether it is missing, refused or no file, so the answer tells nothing more of that path
+  if (pathname === "/api/ghostty-config") {
+    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
+    if (route.readOnly) return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
+    if (options.localFiles === false) return jsonResponse({ error: { code: "unsupported", message: "This server reads no Ghostty config: the files are on another machine" } }, 501);
+    const asked = route.url.searchParams.get("path");
+    const read = readGhosttyConfig(asked, undefined, scopeToPolicy(serverFileScope(options)));
+    if ("refused" in read) return badRequest("invalid_path", read.refused);
+    if ("unreadable" in read) {
+      const paths = asked === null ? { paths: read.unreadable } : {};
+      return jsonResponse({ error: { code: "ghostty_config_unreadable", message: "Not a readable Ghostty config", ...paths } }, 404, { "cache-control": "no-store" });
+    }
+    return jsonResponse(read, 200, { "cache-control": "no-store" });
   }
 
   if (tailscaleControl) return (async () => {
@@ -57,7 +77,11 @@ export function localRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAns
       const passive = pathname === SESSION_PASSIVE_PATH || route.url.searchParams.get("passive") === "1" || route.readOnly;
       // another Ovis server reading this PC (its bridge token) applies its own rows; a browser gets this server's
       const snapshot = await (passive ? passiveSnapshot() : clientSnapshot());
-      return jsonResponse({ snapshot: bridgeAuthorized ? snapshot : browserSnapshot(snapshot) }, 200, wordedHeaders());
+      // An SDK's list asks for the send targets beside the roster (`targets=1`), and why a pane can have none: the
+      // roster's own rows stay as read.
+      const targets = pathname === SESSION_PASSIVE_PATH && route.url.searchParams.get("targets") === "1"
+        ? { targets: await confirmedTargets(snapshot), refusals: targetRefusals(snapshot) } : {};
+      return jsonResponse({ snapshot: bridgeAuthorized ? snapshot : browserSnapshot(snapshot), ...targets }, 200, wordedHeaders());
     } catch (error) {
       return options.profile === "machine" ? machineReadError(error, options.machineEngine ?? "herdr", engineRefusal) : errorResponse(error);
     }

@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { meetsMinVersion, parseVersion } from "../../../packages/protocol/agent-catalog.ts";
 import { terminalWire } from "../../../packages/protocol/agent-descriptions.ts";
 import { codexArgsAt } from "../agents/codex/codex-executable.ts";
+import type { HarnessTask } from "../agents/common/command-driver.ts";
 import { shellCommandLine } from "../platform/shell-quote.ts";
 import type { ApprovalDecision, ApprovalRequest, ApprovalSource } from "./hub.ts";
 
@@ -363,8 +364,19 @@ export interface ThreadBinding { readonly threadId: string }
  * A turn of the pane's own thread a chat message met (Connection.startTurn). `started`: Codex took the message as this
  * turn. `running`: nothing went, as the thread runs this turn. `over`: true once the server said the turn ended, however
  * it ended; false once the server can no longer tell (the connection ended, or the pane runs another thread).
+ * `task`: the started turn's id, and how it ended as its own turn/completed said.
  */
-export interface ServedTurn { readonly turn: "started" | "running"; readonly over: Promise<boolean> }
+export type ServedTurn = { readonly turn: "started"; readonly over: Promise<boolean>; readonly task?: HarnessTask }
+  | { readonly turn: "running"; readonly over: Promise<boolean> };
+
+/**
+ * What a new turn is beside a plain message (Connection.startTurn): a skill Codex lists, named with the message that
+ * calls it as its TUI names it (`UserInput::Skill`), or a review in place of a message (`review/start`'s target).
+ */
+export type TurnShape = { readonly skill: { readonly name: string; readonly path: string } } | { readonly review: Json };
+
+/** A review Codex answered with an error, which its review/start gives only before the review starts: `refused` is its message. */
+export type Refused = { readonly refused: string };
 
 /**
  * Whether a thread runs a turn, as its status says: null for one that says neither. A turn that failed leaves

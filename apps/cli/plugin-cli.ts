@@ -86,6 +86,16 @@ const SPECS: Readonly<Record<string, Spec>> = {
     usage: "ovis status [--json]",
     flags: [["--json", "One JSON object: version, running, server id, relay, account, waiting for Add"]],
   },
+  audit: {
+    command: "audit",
+    summary: "Show the log of what other devices, PCs and MCP or SDK clients did here",
+    usage: "ovis audit [--tail <n>] [--json]",
+    flags: [
+      ["--tail <n>", "Print the last n lines of the log (JSON, one action per line)"],
+      ["--json", "The log's status as one JSON object: path, size, last write, last write error"],
+    ],
+    more: "Kept on this PC only, readable by you alone, and never sent anywhere: when, who, what, its target and the\noutcome, never the text typed or sent, file contents or tokens. Your own actions at this PC's screen are not in it.",
+  },
   start: { command: "start", summary: "Start Ovis on this PC", usage: "ovis start" },
   // --if-down: Ovis for Windows' Start, which leaves alone a server that answers once the stop has its turn
   stop: { command: "stop", summary: "Stop Ovis on this PC", usage: "ovis stop", hidden: ["--if-down"] },
@@ -131,6 +141,13 @@ const SPECS: Readonly<Record<string, Spec>> = {
     command: "mcp", passThrough: true,
     summary: "Run the Ovis MCP server over stdio or loopback HTTP",
     usage: "ovis mcp [--stdio | --http --port <n> --token-env <ENV>] [options]",
+  },
+  skill: {
+    command: "skill", passThrough: true,
+    summary: "Show, install or remove the Ovis skills for coding agents",
+    usage: "ovis skill [status | install | remove] [--json]",
+    flags: [["--json", "One JSON object: this Ovis's version and each skill's copies"]],
+    more: "Ovis keeps its skills (ovis-workspace, ovis-setup) in ~/.agents/skills and Claude Code's skills folder,\ncurrent with this version from every start. A copy you edited or linked is yours: Ovis leaves it as it is.\nremove keeps them removed until you run install.",
   },
   // herdr's Phone setup pane runs this; it is not typed
   "phone-setup": { command: "phone-setup", summary: "", usage: "ovis phone-setup" },

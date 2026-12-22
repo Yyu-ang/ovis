@@ -6,7 +6,13 @@ an Ovis host and no separate agent service.
 
 ## Find a live agent
 
-Set `OVIS_URL` to your host and supply the usual `OVIS_TOKEN` or `OVIS_DEVICE_TOKEN`.
+In a terminal of the desktop app, `ovis sdk` reaches that app, on whatever port it picked; elsewhere
+it asks the address `ovis status` reports, and sends the environment's `OVIS_TOKEN` or
+`OVIS_DEVICE_TOKEN` there only after that address answers as an Ovis (`host_unverified` otherwise).
+For any other host (for example an Ovis whose port is set only in its own service environment), set
+`OVIS_URL`, with the usual `OVIS_TOKEN` or `OVIS_DEVICE_TOKEN`, or pass `--url`. `OVIS_URL` and
+`--url` always win. A `--url` on another origin than `OVIS_URL` takes no token from the environment:
+name it with `--token-env OVIS_TOKEN` or `--device-token-env OVIS_DEVICE_TOKEN`.
 Use the pane ID from the list in subsequent commands. Add `--machine-id` to target a connected PC.
 
 ```sh
@@ -56,8 +62,9 @@ pane before trying again.
 ## Keep a selection across a delay
 
 If a person chooses a pane before a send, pass the selected row's `target`. The SDK checks
-the machine and pane. The host checks the runtime, terminal and reported conversation again
-after waiting for input. A target is a check against a stale selection. It grants no access.
+the machine and pane. The host checks the runtime, terminal and verified conversation again
+after waiting for input. For an agent it cannot verify itself, that is the conversation the
+runtime reported. A target is a check against a stale selection. It grants no access.
 
 ```ts
 const row = (await pc.sessions.list()).find(item => item.paneId === "w1:p1")
@@ -67,9 +74,25 @@ await selected.send("Review the last commit", { target: row.target })
 ```
 
 A missing runtime identity or an unconfirmed session gives `target: null`. This includes
-terminals where the runtime only knows the last conversation it saw. A targeted send requires
+terminals where the runtime only knows the last conversation it saw. When the host knows why
+it can offer no target, the row's `targetRefusal` gives a `code` and a `message`; otherwise
+it is `null`. Show the message to the person choosing, and use Terminal for that pane. A targeted send requires
 the `session-target` feature and a driver that can address the selected conversation directly.
 Examples include a Codex turn on a verified thread and commands bound to a specific session.
+
+For Claude Code and Pi, the host decides the target itself. For Claude Code, it checks the
+foreground process against its current session record. For Pi, the running extension must
+confirm the selected branch of a saved session file. A hook report or a file path alone is
+not enough, so an older host gives these two agents no target. Neither does a pane on a
+herdr-core machine bridge, a machine this PC's core reaches (`hc machine add`): its
+processes run there, where this host cannot look. The row's `session` still
+shows only what the runtime reported, and it can be empty beside a target. Treat the binding
+as opaque. The host checks the selection again before the paste and before Enter. A switch
+the host sees invalidates the old target, even after a return to the same conversation in
+the same terminal and process. The terminal applies the bytes to the pane, so a switch in
+the moment between that last check and the write is not seen. Read the conversation to
+confirm where a message landed. If Enter was withheld, inspect Terminal for an unsent draft
+before doing anything else.
 
 If the host or driver cannot enforce the target, the SDK returns `session_target_unsupported`
 without typing into the pane. Do not automatically retry without the target. If the target
@@ -95,10 +118,24 @@ can still submit a model or effort without a binding.
 
 ## Identify a local Codex conversation
 
-On Linux or macOS, run `/statusline` in local Codex and enable `thread-id`. You can keep
-the other items in your footer. When two panes show the same answer, Chat can use the
-visible ID to find the matching conversation. With `/side` open, Chat checks which
-editor has focus. A new thread may have no saved history until the first message.
+On Linux and macOS, the first local Codex launch or resume through Ovis adds
+`thread-id` to the built-in status line in `$CODEX_HOME/config.toml`. The default
+folder is `~/.codex`. Ovis keeps your other items and skips an empty list or a
+custom provider. Anyone who sees that terminal can see the ID, including outside Ovis.
+
+To skip automatic setup, start the Ovis host with `OVIS_CODEX_THREAD_ID=0`.
+To change the footer yourself, run `/statusline` in Codex. Ovis records the first
+setup in `$CODEX_HOME/.ovis-thread-id-v1` so it won't undo your choice.
+If you save `config.toml` at the instant Ovis replaces it, Ovis keeps the displaced
+file as `$CODEX_HOME/.ovis-config-<uuid>.bak`. Compare it with `config.toml` to
+recover any settings you changed.
+
+On Windows, Ovis cannot confirm which conversation a local Codex terminal shows, so
+`sessions.list()` gives it no target. Its row has `targetRefusal.code` `platform_unsupported`.
+Run `/statusline` in local Codex and enable `thread-id` to show the ID.
+When two panes show the same answer, Chat can use the visible ID to find the matching
+conversation. With `/side` open, Chat checks which editor has focus. A new thread
+may have no saved history until the first message.
 
 If the full ID takes up too much space, Codex 0.178.0 supports a custom MCP status line.
 On the machine running Codex, register the optional provider once with
@@ -204,6 +241,78 @@ Pick a row with resume data. For Claude Code, pass the source pane to history an
 `--pane-id` and `--store-key` from that row's `resume.source` for resume. The SDK checks the
 listing again. It returns a matching open pane or requests a new tab using the listed launch
 arguments. On a new tab, check `agent_started` and `error`. Resume leaves the original pane open.
+
+## Open and drive a web page
+
+`browser.open` shows any http(s) address as a browser panel, beside the agent's pane by default. `place` puts it
+beside a new pane split off that pane (`"split"`), in a new tab of its workspace (`"tab"`), or beside a pane or the
+focused pane of a tab it names (`{ "paneId" }`, `{ "tabId" }`). The answer names the panel and the tab and pane it
+stands beside, in that pane's own panel. A page on a PC's `localhost` is framed by each window that shows it; any
+other site opens on this PC and is drawn by the agent browser while an agent drives it.
+
+`browser.control` starts driving the page for an agent in a pane of this PC, from this PC itself; the panel shows
+what the agent does, and the person's input there pauses it. The agent browser keeps one profile in Ovis's state
+folder, so sign-ins last from one control to the next; `fresh` gives a control an empty profile of its own.
+
+```sh
+ovis sdk call browser.open --input '{"paneId":"w1:p1","url":"https://example.com/","place":"split"}'
+ovis sdk call browser.control --input '{"panelId":"bp_...","paneId":"w1:p1"}'
+ovis sdk call browser.read --input '{"panelId":"bp_...","controlKey":"..."}'
+```
+
+The [ovis-workspace skill](../skills/ovis-workspace/SKILL.md#drive-a-page) walks an agent through it, refusals included.
+Ovis installs that skill for the agents on its PC and keeps it current with the running version
+([Keeping the skill at hand](agent-setup.md#keeping-the-skill-at-hand), `ovis skill status`).
+
+## Hand a task to another agent
+
+An agent in an Ovis pane can give a task to the agent in another open pane. Pass your own pane as `from`, the
+target pane as `to`, and a key of your own. The host both panes run on makes the task whole: it pins the target's
+conversation, sends the task once as a Chat send bound to that conversation, and answers once that send ended. A
+`target` from `sessions.list` is optional: with one, a pane that shows another conversation by now is refused
+(`pending_target_changed`). For a new agent, open its tab first (`tabs.create`) and delegate once
+`sessions.list` confirms its target.
+
+```ts
+const task = await pc.sessions.delegate({ from: "w1:p1", to: "w1:p2", message: "Add a test for parse()", key: crypto.randomUUID() })
+const [now] = await pc.sessions.delegations({ id: task.id, since: task.updated_at, waitMs: 60_000 })
+await pc.sessions.cancelDelegation(task.id, { by: "w1:p1", takeBack: true })
+```
+
+The host knows panes by their terminals, which herdr keeps when it moves a pane. The same key with the same request,
+from the same delegating terminal, answers that task and never sends again, also after a lost answer, a
+conversation switch or a move of either pane since. It remembers a key for 24 hours after its task ended (at most
+4096 keys, the oldest going first); another request under it is refused (`delegation_key_reused`). A task back to
+its delegator, directly or through other panes, is refused by terminal too (`delegation_loop`).
+
+The task's `state` follows that send's own task receipt: `sent`, `accepted`, `working`, then `done`, `failed`,
+`cancelled`, `released` or `unknown`. Codex names its turn, so its task ends as the turn does. Claude Code and Pi
+name none: their task follows the pane's status, and ends `unknown` when that turn is over. Read the target's
+conversation for the result. `waiting` means the target asks its person something. A task left without a change
+ends `unknown` after ten minutes (two hours while it runs); a target pane that closes or exits ends its tasks.
+
+Only Codex, Claude Code and Pi take a task: their plain Chat text can be bound to one conversation. Any other pane
+(OpenCode, agy, a shell), or one with no confirmed conversation, is refused before anything is sent
+(`delegation_target_required`): use its Terminal.
+
+The send carries the asker's own access: a device revoked, or no longer allowed to drive, before the paste or Enter
+types nothing. A delegator that closes before its task was typed takes the task along (`cancelled`).
+
+A cancel never touches the target. A task not typed yet is stopped where it is (`cancelled`: nothing was typed).
+A task already typed is `released`: the delegator stops waiting on it, while the target goes on; its person, or the
+target agent itself, ends that turn in its terminal. A cancel that lands between the paste and Enter may leave the
+text in the target's input box: the task then ends `unknown`.
+
+A delegated task restricts no input to either pane: a person, another agent or a script may still type, answer or
+send there. Only the delegator's pane (`by`) or a person's page may cancel a task (`delegation_not_delegator`); the
+SDK names itself to the host with the `x-ovis-client` header, and `from` and `by` are panes the caller names
+itself, so this check keeps honest agents apart and proves nothing. Both panes' Chat show the task as a card with
+Cancel until it is over. A task is made and cancelled only on the PC both panes run on: a machine-scoped client
+(`createNativeClient(..., machineId)`) reads another PC's tasks, and its delegate and cancel are refused
+(`delegation_remote_unsupported`), also when another PC passes them on. Right before a task is recorded or cancelled
+the host checks the caller's access again (a device revoked or made watch only meanwhile changes nothing:
+`delegation_access`) and that the delegating pane is still open (`delegation_closed`). The host keeps tasks in memory,
+and runs nothing while there is none.
 
 ## Connect another tool
 

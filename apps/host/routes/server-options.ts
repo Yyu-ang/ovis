@@ -56,6 +56,8 @@ export type ServerOptions = {
   /** the tailscale CLI the own window's Tailscale controls run; unset, the one this PC has (tailscaleBinary). Tests pass a fake. */
   tailscaleBinary?: string | null;
   codexHome?: string;
+  /** Only the local host opts into editing this home. A transcript store alone is read-only. */
+  codexStatuslineHome?: () => string;
   grokHome?: string;
   /** Muse Code's data directory; defaults to XDG_DATA_HOME/muse or ~/.local/share/muse. Tests use an isolated store. */
   museData?: string;
@@ -64,6 +66,8 @@ export type ServerOptions = {
   openCodeStateDir?: string;
   devinDbPath?: string;
   hermesHome?: string;
+  /** whose agent skill folders Settings → Agents shows and changes (agent-skills.ts); unset, this account's home and environment. Tests pass a throwaway one. */
+  agentSkillsUser?: { home: string; env: Readonly<Record<string, string | undefined>> };
   updates?: UpdateService | undefined;
   herdrUpdate?: HerdrUpdater | undefined;
   herdrCoreFacts?: (() => HerdrCoreFacts | undefined) | undefined;
@@ -115,6 +119,8 @@ export type ServerOptions = {
   pluginActionWaitMs?: number;
   submitDeadlineMs?: number;
   submitDelayMs?: number;
+  /** how a chat send waits out `submitDelayMs` between its paste and its own Enter (core/composer.ts); Bun.sleep unless a test holds it */
+  submitWait?: (ms: number) => Promise<void>;
   pendingStartTimeoutMs?: number;
   piReceiptLimit?: number;
   alertTiming?: Partial<AlertTiming>;

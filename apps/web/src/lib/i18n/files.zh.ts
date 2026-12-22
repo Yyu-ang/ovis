@@ -4,7 +4,7 @@
  * components/TextFileView.tsx, components/TextFileEditor.tsx, components/FilePathLink.tsx, components/FilePanelResizer.tsx,
  * components/HighlightedCode.tsx, components/RepoDiffViewer.tsx, components/RepoChanges.tsx,
  * components/RepoDiff.tsx, lib/repoDiff.ts, lib/diffLineNotes.ts, components/WebPanel.tsx,
- * components/PullRequestPanel.tsx, lib/pullRequest.ts, components/MarkdownOutline.tsx.
+ * components/PullRequestPanel.tsx, lib/pullRequest.ts, components/MarkdownOutline.tsx, components/DocPanel.tsx.
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const FILES_ZH: Record<string, string> = {
@@ -24,12 +24,15 @@ export const FILES_ZH: Record<string, string> = {
   "Show as a popup": "以弹窗显示",
   "Close files": "关闭文件",
   "Showing the first {shown} of {total}.": "显示 {total} 项中的前 {shown} 项。",
-  "Open in a new tab": "在新标签页中打开",
   "Open raw file": "打开原始文件",
   "Copy file": "复制文件",
   "File copied": "文件已复制",
   "Close file": "关闭文件",
   "No readable file at this path.": "此路径下没有可读取的文件。",
+  "No file at this path. It may have been moved or deleted.": "此路径下没有文件，可能已被移动或删除。",
+  "Close {name}": "关闭 {name}",
+  "Close documents": "关闭文档",
+  "Documents beside {name}": "{name} 旁的文档",
   "Scripts in this page are off.": "此页面的脚本已关闭。",
   "Run scripts": "运行脚本",
   "This page took the keyboard, so its scripts are off again.": "此页面抢占了键盘输入，脚本已再次关闭。",
@@ -150,7 +153,6 @@ export const FILES_ZH: Record<string, string> = {
   "Already merged.": "已合并。",
   "Checks": "检查",
   "Closed without merging": "未合并即关闭",
-  "Draft": "草稿",
   "GitHub CLI (gh) is not installed on this PC. Install it and sign in with gh auth login to see pull requests here.": "此电脑未安装 GitHub CLI (gh)。安装后用 gh auth login 登录，即可在此查看拉取请求。",
   "GitHub CLI (gh) on this PC is not signed in. Run gh auth login there to see pull requests here.": "此电脑上的 GitHub CLI (gh) 未登录。在那台电脑上运行 gh auth login 后即可在此查看拉取请求。",
   "GitHub is still working out whether it can merge; refresh in a moment.": "GitHub 仍在判断能否合并，请稍后刷新。",

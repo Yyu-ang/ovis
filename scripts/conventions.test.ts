@@ -1703,16 +1703,8 @@ describe("demo transport", () => {
     "/api/worktree/create-checked": "Only the terminal screen sends checkout mutations bound to a herdr-core identity.",
     "/api/worktree/remove-checked": "Only the terminal screen sends checkout mutations bound to a herdr-core identity.",
     "/api/session/passive": "another Ovis server's roster read for a device that only watches (machine-api.ts); a browser never asks it",
-    "/api/account/confirm": "a PC-local screen confirmation (the PC's own confirm page); a browser over the demo never answers one",
     "/api/account/confirm-page": "opens the PC's own confirm page for a key that waits: only with the release flag on, which the demo never is",
-    "/api/account/forget": "a PC-local recovery act (ovis recover / the PC's screen); the demo's browser never asks for it",
-    "/api/account/leave": "the PC leaving its account is a PC-local act; the app's own leave goes through the account service",
     "/api/account/pc-proof": "this PC's own proof for its listing: asked only by a signed-in window on this PC itself, which the demo never is",
-    "/api/runtime/move/install": "the demo reports runtime move unavailable (not_herdr), so the app never offers an install",
-    "/api/runtime/move/stop": "the demo reports runtime move unavailable (not_herdr), so the app never offers a stop",
-    "/api/runtime/move/stop-all": "the demo reports runtime move unavailable (not_herdr), so the app never offers a stop",
-    "/api/runtime/move/end-previous": "the demo reports runtime move unavailable (not_herdr), so the app never offers to end an earlier move's terminals",
-    "/api/runtime/move/reopen": "the demo reports runtime move unavailable (not_herdr), so the app never shows an interrupted move to reopen",
     "/api/account/enroll": "account linking: no screen of the app asks for it yet (the account screens come with their own demo answers)",
     "/api/updates/cancel": "a connection server asks a PC's own Ovis to stop its update; the demo's browser never does",
     "/api/account/introduce": "account linking: no screen of the app asks for it yet (the account screens come with their own demo answers)",
@@ -1721,8 +1713,6 @@ describe("demo transport", () => {
     "/api/account/records": "account linking: no screen of the app asks for it yet (the account screens come with their own demo answers)",
     "/api/devices/pending": "devices waiting for this PC's screen: only with the release flag on, which the demo never is",
     "/api/devices/pending/decline": "devices waiting for this PC's screen: only with the release flag on, which the demo never is",
-    "/api/devices/tailnet-nodes/block": "keeping a Tailscale device out: the demo lists none, so its removal dialog offers none to choose",
-    "/api/devices/tailnet-nodes/answer": "a removed Tailscale device asking to get back in: the demo lists none, so no card asks",
     "/api/account/lock": "strict mode: only with the release flag on, which the demo never is",
     "/api/account/unlock": "strict mode: only with the release flag on, which the demo never is",
     "/api/account/local-confirm": "refused to every caller (local_required): an act is confirmed on the PC's own screen, never through a route",
@@ -1753,6 +1743,7 @@ describe("demo transport", () => {
   const DEMO_IGNORES: Record<string, string> = {
     "pty-ack": "the demo has no output flow control to release; its switch's default branch drops it",
     "prompt-watch": "the demo does not advertise the prompt-watch feature, and the browser never sends it; its switch's default branch drops it",
+    "task-lookup": "the demo does not advertise the task-receipts feature, and the browser never sends it; its switch's default branch drops it",
   };
 
   it("answers every /api route the server handles", () => {
@@ -1785,7 +1776,7 @@ describe("demo transport", () => {
   });
 
   it("refuses a frame the demo does not handle unless DEMO_IGNORES excuses it, and takes out an entry the demo handles now", () => {
-    const frames = framesOf('export type ClientMessage =\n  | { type: "input"; data: string }\n  | { type: "resize"; cols: number }\n  | { type: "pty-ack" }\n  | { type: "prompt-watch" };\nexport type ServerFeature = "x";');
+    const frames = framesOf('export type ClientMessage =\n  | { type: "input"; data: string }\n  | { type: "resize"; cols: number }\n  | { type: "pty-ack" }\n  | { type: "prompt-watch" }\n  | { type: "task-lookup" };\nexport type ServerFeature = "x";');
     const cases = casesOf('switch (frame.type) { case "input": break; case "prompt-watch": break; }');
     expect(frameProblems(frames, cases)).toEqual({ unhandled: ["resize"], stale: ["prompt-watch"] });
   });

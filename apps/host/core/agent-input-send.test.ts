@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import * as codex from "../approvals/codex.ts";
 import * as agy from "../panes/agy-selection.ts";
+import * as commandSends from "../panes/command-sends.ts";
+import type { CommandAnswer } from "../agents/codex/codex-command.ts";
+import type { CodexCommand } from "../agents/common/command-driver.ts";
 import { HerdrError } from "../herdr/client.ts";
 import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import { createSubmitText } from "./composer.ts";
@@ -83,11 +86,11 @@ function shownBy(source: unknown): string {
   return source === "visible" ? shown.visible : shown.live ?? stripVTControlCharacters(shown.visible);
 }
 
-const submit = (target?: string, currentLifetime?: () => string, text = "hello") => createSubmitText({
+const submit = (target?: string, currentLifetime?: () => string, text = "hello", afterWriteFailure?: () => void) => createSubmitText({
   ...(currentLifetime && { currentLifetime }),
   options: { submitDelayMs: 0 }, lastTyped: new Map(), attachments: new Map(), terminalAttach: async () => false,
   SUBMIT_DEADLINE_MS: 20_000, TYPED_SETTLE_MS: 0, DRAFT_CLEAR_WAIT_MS: 0, DRAFT_CLEAR_POLL_MS: 0, SUBMIT_DELAY_MS: 0,
-})("w:p1", text, text, Date.now(), false, undefined, { agentOnly: target !== undefined, expectedTarget: target });
+})("w:p1", text, text, Date.now(), false, undefined, { agentOnly: target !== undefined, expectedTarget: target, afterWriteFailure });
 
 const prompted = (): boolean => calls.some((call) => call.method === "agent.prompt");
 
@@ -206,6 +209,52 @@ it.each(["hello", "/plan"])("checks the Codex selection when %s leaves for the s
     selected.mockRestore();
     turn.mockRestore();
     plan.mockRestore();
+  }
+});
+
+it("ends a Codex command on its own server's answer, has the queue wait for a turn it starts, and types only one the server never took", async () => {
+  const session = { agent: "codex", source: "ovis:codex", kind: "id", value: "thread", selection: "first" };
+  pane = { agent: "codex", argv: ["codex"], session };
+  screens.visible = recorded("codex-0.167.0/composer-ultra-empty-100.ansi");
+  const chosen = { threadId: "thread", selection: "first" };
+  const over = Promise.resolve(true);
+  const answers: CommandAnswer[] = [{ text: "State: idle" }, { over }, "unknown", { refused: "thread not found: thread" }, "changed", "unsent"];
+  const taken: string[] = [];
+  let uncertain = 0;
+  const send = (text: string) => submit(undefined, undefined, text, () => { uncertain++; });
+  const status = spyOn(codex, "servedStatus").mockReturnValue({ threadId: "thread", model: null, context: null });
+  const selected = spyOn(codex, "servedSelection").mockReturnValue(chosen);
+  const connection = spyOn(codex, "servedConnection").mockReturnValue({
+    selection: () => chosen, confirmsSelection: async () => true,
+    command: async (route: CodexCommand, mayWrite: () => boolean): Promise<CommandAnswer> => {
+      if (!mayWrite()) return "unsent";
+      taken.push(route.kind);
+      return answers.shift() ?? "unknown";
+    },
+  } as unknown as codex.Connection);
+  const evidence = spyOn(commandSends, "noteCommandEvidence");
+  try {
+    expect(await send("/status")).toBeUndefined();
+    expect(evidence.mock.calls.at(-1)?.[2]).toMatchObject({ kind: "native", resultText: "State: idle" });
+    // a bare /review has no bare form in the plain catalog: it still goes to the server, never to the TUI's picker
+    expect(await send("/review")).toEqual({ over });
+    await expect(send("/rename mine")).rejects.toMatchObject({ code: "timeout" });
+    expect(uncertain).toBe(1);
+    // Codex refused it: nothing ran, so it is neither typed nor left uncertain, and its reason is said
+    const refused = await send("/review").catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: "agent_refused" });
+    expect(String((refused as Error).message)).toContain("thread not found: thread");
+    expect(uncertain).toBe(1);
+    await expect(send("/goal clear")).rejects.toMatchObject({ code: "pending_target_changed" });
+    expect(prompted()).toBe(false);
+    await send("/rename mine");
+    expect(prompted()).toBe(true);
+    expect(taken).toEqual(["status", "review", "rename", "review", "goal", "rename"]);
+  } finally {
+    status.mockRestore();
+    selected.mockRestore();
+    connection.mockRestore();
+    evidence.mockRestore();
   }
 });
 

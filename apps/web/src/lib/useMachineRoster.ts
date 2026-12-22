@@ -25,6 +25,8 @@ import type { SelectionMark } from "./selectionMark.ts";
 import { otherTargets, type SplitState } from "./split.ts";
 import { deviceInUse, followsHerdrFocus, movingHerdrFocusOn } from "./followFocus.ts";
 import { pruneWaitingSends } from "./sentWaiting.ts";
+import { docPanels } from "./docPanels.ts";
+import { browserPanels } from "./browserPanels.ts";
 import { paneLifetimes } from "./paneLifetime.ts";
 import { displayPaneTitle } from "../components/SidebarParts.tsx";
 import { useHeaderConnection, type HeaderConnection } from "./headerConnection.ts";
@@ -209,6 +211,7 @@ export function useRosterLoader({ locked, healthFailing, rosterIn, setMachines, 
       // only the rows this read gave: a PC whose newer row is shown says nothing through it
       paneLifetimes.observe(answer.rows, displayPaneTitle);
       pruneWaitingSends(answer.rows);
+      docPanels.observe(answer.rows);
       observePaneSessions(answer.rows, readAfter);
       if (answer.taken.has("local") && stream.current.localConnected && !localConnectedIn(answer.rows)) {
         stream.current.localConnected = false;
@@ -440,6 +443,7 @@ export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRoster
       const payload: MachineEvent = event.type === "machines" ? { ...event, machines: pageRoster(event.machines) } : event;
       stateWatch.heard();
       if (payload.type === "preferences") { receivePreferencesRef.current(payload.preferences); return; }
+      if (payload.type === "browser-panels") { browserPanels.changedOnServer(); return; }
       if (payload.type === "herdr-sidebar") { setAgentRowTokens(payload.agents); return; }
       if (payload.type === "seen") { receiveSeen(payload.finishes); return; }
       if (payload.type === "device-paired") { setPairedNotices((list) => withPairedNotice(list, payload)); return; }
@@ -457,6 +461,7 @@ export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRoster
         if (kept.size === 0 || rows.length > 0) onRosterStream(listed);
         paneLifetimes.observe(rows, displayPaneTitle);
         pruneWaitingSends(rows);
+        docPanels.observe(rows);
         observePaneSessions(rows);
         onRoster(withOtherPcs(listed));
         reorderCoordinator.roster(withOtherPcs(listed), { kind: "event" });
@@ -512,6 +517,7 @@ export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRoster
       const readAfter = paneSessionEvents();
       paneLifetimes.observe([row], displayPaneTitle);
       pruneWaitingSends([row]);
+      docPanels.observe([row]);
       observePaneSessions([row], readAfter);
       optimisticRoster.reconcileMachines([row]);
       reorderCoordinator.roster(withOtherPcs(pageRoster(machinesRef.current)), { kind: "event" });

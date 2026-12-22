@@ -4,7 +4,7 @@
  * components/TextFileView.tsx, components/TextFileEditor.tsx, components/FilePathLink.tsx, components/FilePanelResizer.tsx,
  * components/HighlightedCode.tsx, components/RepoDiffViewer.tsx, components/RepoChanges.tsx,
  * components/RepoDiff.tsx, lib/repoDiff.ts, lib/diffLineNotes.ts, components/WebPanel.tsx,
- * components/PullRequestPanel.tsx, lib/pullRequest.ts, components/MarkdownOutline.tsx.
+ * components/PullRequestPanel.tsx, lib/pullRequest.ts, components/MarkdownOutline.tsx, components/DocPanel.tsx.
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const FILES_JA: Record<string, string> = {
@@ -24,12 +24,15 @@ export const FILES_JA: Record<string, string> = {
   "Show as a popup": "ポップアップで表示",
   "Close files": "ファイルを閉じる",
   "Showing the first {shown} of {total}.": "{total} 件中、最初の {shown} 件を表示しています。",
-  "Open in a new tab": "新しいタブで開く",
   "Open raw file": "元のファイルを開く",
   "Copy file": "ファイルをコピー",
   "File copied": "ファイルをコピーしました",
   "Close file": "ファイルを閉じる",
   "No readable file at this path.": "このパスに読み取り可能なファイルはありません。",
+  "No file at this path. It may have been moved or deleted.": "このパスにファイルがありません。移動または削除された可能性があります。",
+  "Close {name}": "{name} を閉じる",
+  "Close documents": "ドキュメントを閉じる",
+  "Documents beside {name}": "{name} の横のドキュメント",
   "Scripts in this page are off.": "このページのスクリプトはオフです。",
   "Run scripts": "スクリプトを実行",
   "This page took the keyboard, so its scripts are off again.": "このページがキーボード入力を奪ったため、スクリプトを再びオフにしました。",
@@ -150,7 +153,6 @@ export const FILES_JA: Record<string, string> = {
   "Already merged.": "マージ済みです。",
   "Checks": "チェック",
   "Closed without merging": "マージせずにクローズ",
-  "Draft": "ドラフト",
   "GitHub CLI (gh) is not installed on this PC. Install it and sign in with gh auth login to see pull requests here.": "この PC に GitHub CLI (gh) がインストールされていません。インストールして gh auth login でサインインすると、ここでプルリクエストを確認できます。",
   "GitHub CLI (gh) on this PC is not signed in. Run gh auth login there to see pull requests here.": "この PC の GitHub CLI (gh) はサインインしていません。その PC で gh auth login を実行すると、ここでプルリクエストを確認できます。",
   "GitHub is still working out whether it can merge; refresh in a moment.": "GitHub がまだマージできるか確認しています。少ししてから更新してください。",

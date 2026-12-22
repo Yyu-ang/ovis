@@ -10,6 +10,9 @@ import { type Client, connectionOf, presenceOf, relayClient, send, drainMachineE
 import { type AttachmentView, validGeometry } from "./terminals.ts";
 import type { TelemetryIngress, TelemetrySurface } from "../../../packages/protocol/telemetry.ts";
 import { knownMachineActions } from "../../../packages/protocol/machines.ts";
+import type { Delegation } from "../../../packages/protocol/delegation.ts";
+import { hostConnection } from "./connection-kinds.ts";
+import { connectionAudit } from "../services/access/audit-log.ts";
 
 const SERVER_FEATURES: ServerFeature[] = ["submit", "pending-input", "pending-hold", "secret-input", "input-ready", "take-over", "watch", "conversation-watch", "ping", "terminal-insert", "agent-only", "session-target", "pending-target", "input-receipt", "keys-receipt", "conversation-search", "conversation-watch-detached", "prompt-watch", "secret-prompts-2", "secret-prompts-3", "input-ledger"];
 
@@ -45,8 +48,10 @@ function watchablePane(paneId: unknown): paneId is string {
   return typeof paneId === "string" && paneId.length <= 256 && paneId.trim() !== "" && !paneId.trim().startsWith("-") && !/[\u0000-\u001f\u007f]/.test(paneId);
 }
 
-export function createSocket({ typingLease = () => false, clients, present, stopped, admit, setRole, watchable, terminalHistory, terminalModes, watchPane, unwatchPane, end, holdPending, attachments, clientSnapshot, herdrLifetime, browserSnapshot, countVisit, drainOutput, frames, herdrFailure, chatLeft, accountEnabled = accountOpensAll(process.env[OVIS_ACCOUNT_OPENS_ALL]), rosterNotify = () => process.env["OVIS_MACHINE_EVENTS_NOTIFY"] !== "0" }: {
+export function createSocket({ typingLease = () => false, clients, present, stopped, admit, setRole, watchable, terminalHistory, terminalModes, watchPane, unwatchPane, end, holdPending, attachments, clientSnapshot, herdrLifetime, browserSnapshot, countVisit, drainOutput, frames, herdrFailure, chatLeft, delegations = () => [], accountEnabled = accountOpensAll(process.env[OVIS_ACCOUNT_OPENS_ALL]), rosterNotify = () => process.env["OVIS_MACHINE_EVENTS_NOTIFY"] !== "0" }: {
   chatLeft?: (() => void) | undefined;
+  /** the delegated tasks a page is told when it connects, after its snapshot; none, nothing is sent */
+  delegations?: () => readonly Delegation[];
   /** whether this server grants typing leases (`typing-lease`): only while it is the one Ovis on its runtime (lease-frames.ts) */
   typingLease?: () => boolean;
   herdrFailure?: HerdrFailureView | undefined;
@@ -86,7 +91,9 @@ export function createSocket({ typingLease = () => false, clients, present, stop
         send(client, { type: "error", code: "invalid_subscription", message: "enabled must be a boolean" });
         return;
       }
-      setMachineEvents(client, message.enabled, { compact: message.compact_agents === true, actions: knownMachineActions(message.actions) }, message.notify === true && rosterNotify());
+      setMachineEvents(client, message.enabled, {
+        compact: message.compact_agents === true, actions: knownMachineActions(message.actions), browserPanels: message.browser_panels === true,
+      }, message.notify === true && rosterNotify());
     },
     ping(client: Client, message: Frame<"ping">): void {
       if (!Number.isSafeInteger(message.id)) {
@@ -147,6 +154,7 @@ export function createSocket({ typingLease = () => false, clients, present, stop
     if (terminalHistory()) features.push("terminal-history");
     if (terminalModes()) features.push("terminal-modes");
     if (typingLease()) features.push("typing-lease");
+    if (client.data.deviceId || client.data.bridge || client.data.managedReceipts) features.push("task-receipts");
     if (client.data.machineEvents) {
       features.push("machine-events");
       if (rosterNotify()) features.push("machine-events-notify");
@@ -179,10 +187,12 @@ export function createSocket({ typingLease = () => false, clients, present, stop
       clients.add(client);
       sendFeatures(client, featuresOf(client));
       const snapshot = clientSnapshot();
-      countVisit(snapshot, { surface: client.data.surface, ingress: client.data.ingress });
+      if (!hostConnection(client.data)) countVisit(snapshot, { surface: client.data.surface, ingress: client.data.ingress });
       try {
         const read = await snapshot;
         send(client, { type: "snapshot", snapshot: client.data.bridge ? read : browserSnapshot(read), features: featuresOf(client), connection: client.data.connectionId });
+        const tasks = delegations();
+        if (tasks.length > 0) send(client, { type: "delegations", delegations: tasks });
       } catch (error) {
         const fault = faultOf(error, "snapshot_failed", herdrFailure);
         send(client, { type: "error", operation: "session.snapshot", code: fault.code, message: fault.message });
@@ -221,14 +231,17 @@ export function createSocket({ typingLease = () => false, clients, present, stop
         try {
           const frame = typeof message.type === "string" && Object.hasOwn(handlers, message.type)
             ? handlers[message.type as keyof FrameHandlers] as (client: Client, message: ClientMessage) => void | Promise<void> : undefined;
+          const observing = connectionOf(client).mode === "observe";
           await frame?.(client, message);
+          connectionAudit(client.data)?.(message, false, observing);
           if (message.type === "conversation-watch" && !message.detached) {
             const attached = client.data.attached.get(message.pane_id);
             if (attached) attached.visibleCards = message.enabled && message.visible_cards === true;
           }
           if (message.type === "detach" || (message.type === "role" && message.mode === "observe")
-            || ((message.type === "conversation-watch" || message.type === "prompt-watch") && !message.enabled)) chatLeft?.();
+            || ((message.type === "conversation-watch" || message.type === "prompt-watch") && !message.enabled)) { if (!hostConnection(client.data)) chatLeft?.(); }
         } catch (error) {
+          connectionAudit(client.data)?.(message, true);
           const code = error instanceof HerdrError ? error.code : "command_failed";
           // an attach that could not start names its pane: the panes of a PC share this connection, and one
           // without a pane would end every terminal on it
@@ -248,7 +261,7 @@ export function createSocket({ typingLease = () => false, clients, present, stop
         websocketDiagnostics.failed(operation, "closed", { operation, close_code: code });
       }
       end(client, "closed");
-      chatLeft?.();
+      if (!hostConnection(client.data)) chatLeft?.();
     },
   };
 }

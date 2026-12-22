@@ -9,7 +9,7 @@ import { HerdrError, paneProcessInfo, paneRead, paneScrollInfo, type ProcessInfo
 import { claudeGeneration, claudeWriteTarget, localClaude, selectedPane as paneGet } from "../agents/claude/claude-selection.ts";
 import { ovisWriter, type Writer, admitted, inputController } from "../terminal/input-ledger.ts";
 import { mirrorInput } from "../terminal/mirror-input.ts";
-import { closeMention } from "../agents/common/command-driver.ts";
+import { closeMention, type HarnessTask } from "../agents/common/command-driver.ts";
 import { servedSelection, servesCommands } from "../approvals/codex.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import { agentDriver } from "../agents/agent-driver.ts";
@@ -553,7 +553,7 @@ interface Submission {
 
 export function createSubmitText({ currentLifetime, options, lastTyped, attachments, terminalAttach, SUBMIT_DEADLINE_MS, TYPED_SETTLE_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS, SUBMIT_DELAY_MS }: {
   currentLifetime?: () => string | undefined;
-  options: { submitDeadlineMs?: number; submitDelayMs?: number; ompReportPollMs?: number; ompStartupMs?: number; openCodeStateDir?: string };
+  options: { submitDeadlineMs?: number; submitDelayMs?: number; submitWait?: ((ms: number) => Promise<void>) | undefined; ompReportPollMs?: number; ompStartupMs?: number; openCodeStateDir?: string };
   lastTyped: Map<string, number>;
   attachments: ReadonlyMap<string, { cols: number }>;
   terminalAttach: () => Promise<boolean>;
@@ -565,8 +565,9 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
 }) {
   async function settlePaste<T>(delivery: Promise<T>): Promise<T> {
     const result = await delivery;
+    const gap = options.submitDelayMs ?? SUBMIT_DELAY_MS;
     // fixed wait: a TUI busy with the paste takes an Enter in the same chunk for a newline (SUBMIT_DELAY_MS)
-    await Bun.sleep(options.submitDelayMs ?? SUBMIT_DELAY_MS);
+    await (options.submitWait ? options.submitWait(gap) : Bun.sleep(gap));
     return result;
   }
 
@@ -596,11 +597,12 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
    * `sendAnyway`: the user saw the box a refusal naming no draft showed and chose to send: only into
    * the Claude terminal and session that refusal was for (`confirmation` with no draft), and only while
    * the box still shows what they saw or reads empty. Never typed instead of agent.prompt.
-   * Answers with the end of the turn the message became, where a Codex's own server took it as one (ServedTurn).
+   * Answers with the end of the turn the message became, and that turn (`task`), where a Codex's own server took it as
+   * one (ServedTurn).
    */
   async function submitText(paneId: string, text: string, payload: string, arrivedAt: number,
     fromTerminal = false, authorize: () => void = () => {}, submission: Submission = {},
-  ): Promise<{ readonly over: Promise<boolean> } | void> {
+  ): Promise<{ readonly over: Promise<boolean>; readonly task?: HarnessTask } | void> {
     const { clearDraft, confirmation, sendAnyway = false, agentOnly = false, sendNow = false,
       afterWriteFailure, writer = ovisWriter("composer"), expectedTarget } = submission;
     let activeWriter: Writer = writer;
@@ -911,13 +913,18 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
             refused ??= writerRefusal() ?? changedTarget();
             return false;
           } : undefined;
-          const viaData = await sendCommandAsData(pane, route, mayWrite, options.openCodeStateDir, confirmData);
+          const viaData = await sendCommandAsData(pane, route, mayWrite, options.openCodeStateDir, confirmData).catch((error: unknown) => {
+            // the agent refused the command in its answer: nothing ran, so the send is no uncertain one
+            if (error instanceof HerdrError && error.code === "agent_refused") writeStarted = false;
+            throw error;
+          });
           if (viaData) {
             sending.path = "live";
             noteSubmitted(paneId, text, recorded(command), viaData.at);
             // evidence counts only after the send it belongs to (outcome.ts)
-            if (viaData.ran) noteCommandEvidence(paneId, command.id, { kind: "native", at: Math.max(Date.now(), viaData.at + 1) });
-            return;
+            if (viaData.ran) noteCommandEvidence(paneId, command.id, { kind: "native", at: Math.max(Date.now(), viaData.at + 1), resultText: viaData.resultText });
+            // a command that started a turn: the pane's queue waits for that turn's own end, as behind a message
+            return viaData.over ? { over: viaData.over } : undefined;
           }
           if (refused !== undefined) throw refused;
           // nothing reached the agent: what follows types it as before
@@ -1000,7 +1007,7 @@ export function createSubmitText({ currentLifetime, options, lastTyped, attachme
           if (viaData?.turn === "started") {
             noteSubmitted(paneId, text, recorded(command), viaData.at);
             // the pane's queue waits for this turn's own end, as it does behind a queued message sent as a turn
-            return { over: viaData.over };
+            return viaData;
           }
           if (refused !== undefined) throw refused;
           writeStarted = false;

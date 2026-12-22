@@ -38,11 +38,11 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { DEFAULT_PORT } from "../../packages/protocol/protocol.ts";
 // No application package (node_modules) is loaded with this file: `stop` and `status` must work in a checkout whose
 // install was cut off, so a server that runs from it can be stopped.
-import { canServe, FALLBACK_PORTS, freePort, savedPort, settledPort } from "./plugin-port.ts";
+import { canServe, commandServer, FALLBACK_PORTS, freePort, savedPort, settledPort } from "./plugin-port.ts";
 import { activePluginScript, releaseCheckout } from "./plugin-runtime.ts";
 import { dispatchBareCommand, isBareTui, runTui } from "./plugin-tui.ts";
 import { parseCommand, shortAccount, unknownCommand, type CliContext } from "./plugin-cli.ts";
-import { desktopCommandRecord, ENV_FILES, fileSettings, LEGACY_PLUGIN_ID, ownDir, PLUGIN_ID, pluginConfigDir, readEnvFile, renameLegacySettings } from "./plugin-settings.ts";
+import { desktopCommandRecord, ENV_FILES, fileSettings, LEGACY_PLUGIN_ID, ownDir, PLUGIN_ID, pluginConfigDir, readEnvFile, readPluginSettings, renameLegacySettings } from "./plugin-settings.ts";
 import { adoptLegacyEnv, logRenamed } from "../host/platform/legacy-env.ts";
 import { accountServiceOrigin, DEFAULT_ACCOUNT_SERVICE } from "../host/routes/static.ts";
 import { herdrStateDir } from "./plugin-state.ts";
@@ -51,7 +51,7 @@ import { forgetServer, liveProcess, provedServer, recordedPid, recordedServer, t
 import { type AppHealth, appHealth, bridgeHealth, health, healthError, profileRecord, serverFetch, type ShownDevice, stateDirWayOut } from "./plugin-server.ts";
 import { stop, stopDependencies, stopSpawned } from "./plugin-stop.ts";
 import { pair, phone } from "./plugin-pair.ts";
-import { handOn, linkCommand, phoneSetup } from "./plugin-commands.ts";
+import { handOn, linkCommand, phoneSetup, skillCommand } from "./plugin-commands.ts";
 
 // a setting the shell still holds under its name from before the rename: this run reads it under its name now, and nothing it
 // starts (`ovis tui`'s terminals, the server) is handed the old one; renameLegacySettings below writes it to the settings files
@@ -67,8 +67,14 @@ if (early.kind === "help" && (words[0] === "tui" || words[1] === "tui" || words[
   process.exit(0);
 }
 if (early.kind === "run" && early.command === "tui") process.exit(await runTui(early.args));
-if (early.kind === "run" && early.command === "sdk") process.exit(await (await import("./sdk-cmd.ts")).runSdkCommand(early.args));
-if (early.kind === "run" && early.command === "mcp") process.exit(await (await import("./mcp-server.ts")).runMcpCommand(early.args));
+if (early.kind === "run" && (early.command === "sdk" || early.command === "mcp")) {
+  // the Ovis this command belongs to, as `ovis status` finds it (in a desktop app's terminal, that app), unless OVIS_URL or --url names another
+  // the settings read over the environment as started, as `ovis status` reads them: a file's old name gives way only to a new name set before this run adopted the shell's old ones
+  const ownHost = () => commandServer(process.env, () => readPluginSettings(startedWith, homedir()), homedir());
+  process.exit(early.command === "sdk"
+    ? await (await import("./sdk-cmd.ts")).runSdkCommand(early.args, { ownHost })
+    : await (await import("./mcp-server.ts")).runMcpCommand(early.args, { ownHost }));
+}
 if (import.meta.main) await dispatchBareCommand(words);
 
 let desktopPort: number | null = null;
@@ -790,6 +796,42 @@ async function status(args: readonly string[] = []): Promise<number> {
   return 0;
 }
 
+/**
+ * `ovis audit`: where the remote action log of this PC's state folder is (docs/remote-audit.md), how big, when it was
+ * last written and its last write error; `--tail <n>` prints its last lines as they are kept. It reads the files
+ * themselves, so it answers with Ovis down too.
+ */
+async function audit(args: readonly string[]): Promise<number> {
+  const { auditStatus, auditTail } = await import("../host/services/access/audit-log.ts");
+  // handed to the OS before the command exits, however slowly the pipe it goes to is read
+  const print = (text: string) => new Promise<void>((resolve) => { process.stdout.write(text, () => resolve()); });
+  const stateDir = runningStateDir(APP_STATE_DIR);
+  const tailAt = args.findIndex((arg) => arg === "--tail" || arg.startsWith("--tail="));
+  if (tailAt >= 0) {
+    const raw = args[tailAt]!.includes("=") ? args[tailAt]!.slice("--tail=".length) : args[tailAt + 1] ?? "";
+    const count = Number(raw);
+    if (!Number.isSafeInteger(count) || count < 1 || count > 100_000) {
+      process.stderr.write(`ovis audit: --tail takes a number of lines from 1 to 100000, not ${raw}\n`);
+      return 2;
+    }
+    await print(auditTail(stateDir, count).map((line) => `${line}\n`).join(""));
+    return 0;
+  }
+  const status = auditStatus(stateDir);
+  if (args.includes("--json")) {
+    await print(`${JSON.stringify(status)}\n`);
+    return 0;
+  }
+  const size = (bytes: number) => bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
+  await print([
+    `remote action log: ${status.path}`,
+    `size: ${size(status.bytes)} in ${status.files} file${status.files === 1 ? "" : "s"} (kept up to ${size(status.limit_bytes)})`,
+    `last write: ${status.last_write_at ?? "none yet"}`,
+    `last write error: ${status.last_error === null ? "none" : `${status.last_error.code} at ${status.last_error.at}`}`,
+  ].join("\n") + "\n");
+  return 0;
+}
+
 /** `ovis logout` (apps/cli/plugin-logout.ts runLogout): Revoke all over the local socket, after a typed yes. */
 async function logout(): Promise<number> {
   const { leaveAccountListing, parseAccountStatusReply, runLogout } = await import("./plugin-logout.ts");
@@ -868,6 +910,7 @@ export async function runPlugin(): Promise<void> {
     case "start": process.exit(await start());
     case "stop": process.exit(await stop(stopDependencies, { ifDown: args.includes("--if-down") }));
     case "status": process.exit(await status(args));
+    case "audit": process.exit(await audit(args));
     case "pair": process.exit(await pair(args));
     case "link": process.exit(await linkCommand(args));
     case "logout": process.exit(await logout());

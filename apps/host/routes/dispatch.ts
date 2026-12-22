@@ -1,5 +1,5 @@
 import { machineFailure, machineLayoutReason } from "../services/machines/machine-profile.ts";
-import type { createCore, SocketData } from "../core/index.ts";
+import type { createCore, SocketData, StoppedSessions } from "../core/index.ts";
 import { isSecureRequest } from "../services/access/auth.ts";
 import type { TailnetNodes } from "../services/access/tailnet-nodes.ts";
 import type { AgentInstaller } from "../panes/agent-catalog-install.ts";
@@ -9,6 +9,7 @@ import { admitRequest } from "./request-admission.ts";
 import { pcRoutes } from "./machine-routes.ts";
 import type { ClientConnectionLog } from "./client-connection-log.ts";
 import type { RequestLog } from "./request-log.ts";
+import type { AuditLog } from "../services/access/audit-log.ts";
 import type { OrderSequence } from "../platform/order-sequence.ts";
 import { DEFAULT_PORT, type SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { type DeviceMatch, type DeviceStore, newStreamKey, streamCookie, streamKeys } from "../services/access/devices.ts";
@@ -17,13 +18,15 @@ import type { SeenStore } from "../services/notify/seen.ts";
 import type { InboxStore } from "../services/inbox/inbox.ts";
 import type { TeamStore } from "../services/team/team.ts";
 import type { TailnetIdentity, TailnetNode } from "../services/access/tailscale.ts";
-import { jsonResponse, setRequestRoute } from "../platform/http.ts";
+import { jsonResponse, requestIdContext, setRequestRoute } from "../platform/http.ts";
 import { errorResponse, wordHerdrFailures } from "../herdr/worded-errors.ts";
 import { requestOrigin, serveStatic, staticSite } from "./static.ts";
 import { compressResponse } from "./compress.ts";
 import type { ShellAgentLocator } from "../agents/shell-agents.ts";
 import type { AgentDetector } from "../panes/agent-catalog-detect.ts";
 import type { MoveService } from "../services/machines/runtime-move-service.ts";
+import type { BrowserControls } from "../services/browser/browser-control.ts";
+import type { BrowserPanels } from "../services/browser/browser-panels.ts";
 import type { OpenCodePromptState } from "../agents/opencode/opencode-prompt.ts";
 import type { ApprovalHub } from "../approvals/hub.ts";
 import type { LocalConfirms } from "../account/local-confirm.ts";
@@ -52,6 +55,8 @@ import { serviceRoutes, usageRoutes } from "./service-routes.ts";
 import { healthRoutes } from "./health-routes.ts";
 import { localRoutes } from "./local-routes.ts";
 import { askedRoutes } from "./asked-routes.ts";
+import { browserRoutes } from "./browser-routes.ts";
+import { delegationRoutes } from "./delegation-routes.ts";
 import { handlePortalRequest } from "../services/access/portal.ts";
 import { handleAccountRequest } from "../account/routes.ts";
 import { handleRelayRequest } from "../relay/routes.ts";
@@ -62,6 +67,8 @@ type PortalStartup = { ok: true } | { ok: false; error: unknown };
 
 export interface RequestServices {
   readonly runtimeMove: MoveService | null;
+  /** the agents a restart of this PC's runtime stopped; null where the server keeps no record of them */
+  readonly stoppedSessions: StoppedSessions | null;
   readonly relay: RelayService;
   readonly relayReceiptIds: RelayReceiptIds;
   /** this server's route table (handleRequest), which a relay session hands each request it does not refuse itself */
@@ -123,6 +130,8 @@ export interface RequestServices {
   readonly orderSequence: OrderSequence;
   readonly clientConnectionLog: ClientConnectionLog;
   readonly requestLog: RequestLog;
+  /** the remote action log (apps/host/services/access/audit-log.ts) */
+  readonly auditLog: AuditLog;
   /** acts waiting for this PC's screen (apps/host/account/local-confirm.ts); only with the Step 2 release flag */
   readonly localConfirms?: LocalConfirms | undefined;
   /** releases `ovis recover` made since this start (apps/host/account/recovery.ts); only with the release flag */
@@ -172,7 +181,7 @@ export interface ServerContext {
 /** the route groups in the order handleRequest asks them */
 const ROUTE_GROUPS: readonly ((route: RouteRequest) => RouteAnswer | Promise<RouteAnswer>)[] = [
   pcRoutes, deviceRoutes, updateRoutes, accountRoutes, serviceRoutes, usageRoutes, notifyRoutes, healthRoutes, runtimeRoutes, moveSuggestionRoutes,
-  localRoutes, askedRoutes,
+  browserRoutes, auditRoutes, delegationRoutes, localRoutes, askedRoutes,
 ];
 
 export async function handleRequest(request: Request, ctx: ServerContext): Promise<Response | undefined> {
@@ -185,8 +194,28 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       return compressResponse(request, errorResponse(startup.error));
     }
     const admitted = await admitRequest(request, headers, ctx);
-    return compressResponse(request, admitted instanceof Response ? admitted : await dispatch(admitted));
+    if (admitted instanceof Response) return compressResponse(request, admitted);
+    // every admitted request another party makes passes here once: the remote action log's one HTTP hook, which writes
+    // its line after the answer and never holds it up
+    const audited = ctx.services.auditLog.beginRequest(admitted.actor, request, admitted.url);
+    let response: Response | undefined;
+    try {
+      response = await dispatch(admitted);
+    } catch (error) {
+      response = errorResponse(error);
+    }
+    void audited?.end(requestIdContext.getStore()?.route ?? "unmatched", response?.status ?? 101);
+    return compressResponse(request, response);
   });
+}
+
+/** GET /api/audit: where the remote action log is and how it stands, for this PC's own window and CLI alone. */
+function auditRoutes(route: RouteRequest): RouteAnswer {
+  if (route.pathname !== "/api/audit") return NO_ROUTE;
+  setRequestRoute(route.pathname);
+  if (route.request.method !== "GET") return jsonResponse({ error: { code: "method_not_allowed", message: "use GET" } }, 405);
+  if (!route.ownWindow) return jsonResponse({ error: { code: "local_required", message: "Read the remote action log on this PC: run ovis audit there." } }, 403, { "cache-control": "no-store" });
+  return jsonResponse(route.ctx.services.auditLog.status(), 200, { "cache-control": "no-store" });
 }
 
 async function dispatch(route: RouteRequest): Promise<Response | undefined> {

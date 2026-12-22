@@ -4,7 +4,7 @@
  * components/TextFileView.tsx, components/TextFileEditor.tsx, components/FilePathLink.tsx, components/FilePanelResizer.tsx,
  * components/HighlightedCode.tsx, components/RepoDiffViewer.tsx, components/RepoChanges.tsx,
  * components/RepoDiff.tsx, lib/repoDiff.ts, lib/diffLineNotes.ts, components/WebPanel.tsx,
- * components/PullRequestPanel.tsx, lib/pullRequest.ts, components/MarkdownOutline.tsx.
+ * components/PullRequestPanel.tsx, lib/pullRequest.ts, components/MarkdownOutline.tsx, components/DocPanel.tsx.
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const FILES_KO: Record<string, string> = {
@@ -24,12 +24,15 @@ export const FILES_KO: Record<string, string> = {
   "Show as a popup": "팝업으로 표시",
   "Close files": "파일 닫기",
   "Showing the first {shown} of {total}.": "전체 {total} 중 처음 {shown}만 보입니다.",
-  "Open in a new tab": "새 탭에서 열기",
   "Open raw file": "원본 파일 열기",
   "Copy file": "파일 복사",
   "File copied": "파일 복사됨",
   "Close file": "파일 닫기",
   "No readable file at this path.": "이 경로에 읽을 수 있는 파일이 없습니다.",
+  "No file at this path. It may have been moved or deleted.": "이 경로에 파일이 없습니다. 옮겨졌거나 삭제됐을 수 있습니다.",
+  "Close {name}": "{name} 닫기",
+  "Close documents": "문서 닫기",
+  "Documents beside {name}": "{name} 옆 문서",
   "Scripts in this page are off.": "이 페이지의 스크립트는 꺼져 있습니다.",
   "Run scripts": "스크립트 실행",
   "This page took the keyboard, so its scripts are off again.": "이 페이지가 키보드 입력을 가져가서 스크립트를 다시 껐습니다.",
@@ -150,7 +153,6 @@ export const FILES_KO: Record<string, string> = {
   "Already merged.": "이미 머지되었습니다.",
   "Checks": "검사",
   "Closed without merging": "머지 없이 닫힘",
-  "Draft": "초안",
   "GitHub CLI (gh) is not installed on this PC. Install it and sign in with gh auth login to see pull requests here.": "이 PC에 GitHub CLI(gh)가 설치되어 있지 않습니다. 설치한 뒤 gh auth login으로 로그인하면 여기에서 풀 리퀘스트를 볼 수 있습니다.",
   "GitHub CLI (gh) on this PC is not signed in. Run gh auth login there to see pull requests here.": "이 PC의 GitHub CLI(gh)가 로그인되어 있지 않습니다. 그 PC에서 gh auth login을 실행하면 여기에서 풀 리퀘스트를 볼 수 있습니다.",
   "GitHub is still working out whether it can merge; refresh in a moment.": "GitHub가 아직 머지 가능 여부를 확인하고 있습니다. 잠시 후 새로고침하세요.",

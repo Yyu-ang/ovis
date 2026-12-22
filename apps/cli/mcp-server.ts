@@ -3,22 +3,22 @@
  * Supports `--stdio` (default) and loopback-only `--http` with mandatory env-backed Bearer auth
  * and strict loopback `Origin` enforcement. Never spawns host processes.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   createSurface,
   type SurfaceFilter,
   OvisError,
-  createOvisClient,
   isSurfaceEntryReadOnly,
   toOvisError,
   toSafeErrorPayload,
   type JsonSchemaObject,
+  type OvisCaller,
   type OvisClient,
-  type OvisClientHttpOptions,
   type OvisSurfaceClient,
   type OvisSurfaceEntry,
 } from "../../packages/sdk/index.ts";
-import { DEFAULT_OVIS_URL, resolveOvisConnection, type CliEnv } from "./sdk-cmd.ts";
+import { commandClient, DEFAULT_OVIS_URL, resolveOvisConnection, type CliEnv, type ConnectionFlagInput, type SdkCommandDeps } from "./sdk-cmd.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 export const MCP_SERVER_NAME = "ovis-mcp";
@@ -73,6 +73,32 @@ export interface McpHandler {
 export interface McpHandlerOptions extends SurfaceFilter {
   readonly client: OvisSurfaceClient;
   readonly serverVersion?: string;
+  /** told the MCP client's name and each tool call, so the client's requests name them (mcpCaller) */
+  readonly caller?: McpCaller;
+}
+
+/**
+ * Who `ovis mcp` says it is to the host it drives, for the host's remote action log (docs/remote-audit.md):
+ * `mcp:<the client's name from initialize>`, and the tool a request runs for.
+ */
+export interface McpCaller {
+  readonly current: () => OvisCaller;
+  named(name: unknown): void;
+  during<T>(tool: string, call: () => Promise<T>): Promise<T>;
+}
+
+export function mcpCaller(): McpCaller {
+  let client = "unknown";
+  const tool = new AsyncLocalStorage<string>();
+  return {
+    current: () => ({ name: `mcp:${client}`, tool: tool.getStore() }),
+    named(name) {
+      // "Visual Studio Code" is sent as Visual-Studio-Code: the host keeps only a plain name
+      const plain = typeof name === "string" ? name.trim().replace(/\s+/g, "-") : "";
+      if (/^[A-Za-z0-9._@+-]{1,48}$/.test(plain)) client = plain;
+    },
+    during: (name, call) => tool.run(name, call),
+  };
 }
 
 export interface McpHttpServerOptions {
@@ -113,16 +139,13 @@ export interface ParsedMcpArgs {
     readonly token?: string;
     readonly deviceToken?: string;
   };
+  /** the flags `connection` was resolved from, for runMcpCommand to resolve again for its own Ovis (commandClient) */
+  readonly connectionFlags: ConnectionFlagInput;
   readonly filter: SurfaceFilter;
 }
 
-export interface McpCommandDeps {
-  readonly env?: CliEnv;
-  readonly stdout?: (text: string) => void;
-  readonly stderr?: (text: string) => void;
+export interface McpCommandDeps extends SdkCommandDeps {
   readonly stdin?: AsyncIterable<Uint8Array | string>;
-  readonly createClient?: (options: OvisClientHttpOptions) => OvisClient;
-  readonly signal?: AbortSignal;
   readonly onHttpReady?: (server: McpHttpServer) => void;
 }
 
@@ -144,7 +167,7 @@ export function mcpHelp(): string {
     "  --token-env <ENV>             Env var holding Bearer auth token (required with --http)",
     "",
     "Ovis Target:",
-    `  --url <ovis-url>              Target Ovis host URL (default: $OVIS_URL or ${DEFAULT_OVIS_URL})`,
+    `  --url <ovis-url>              Target Ovis host URL (default: $OVIS_URL, else the Ovis the ovis command belongs to, else ${DEFAULT_OVIS_URL})`,
     "  --ovis-token-env <ENV>        Env var holding Ovis host Bearer token (default: $OVIS_TOKEN)",
     "  --ovis-device-token-env <ENV> Env var holding Ovis host Device token (default: $OVIS_DEVICE_TOKEN)",
     "",
@@ -259,17 +282,17 @@ function isValidRpcId(id: unknown): id is JsonRpcId {
 }
 
 /** Creates a transport-independent JSON-RPC 2.0 MCP handler driven strictly by `OVIS_SDK_SURFACE`. */
-export function createMcpHandler(options: McpHandlerOptions): McpHandler {
+export function createMcpHandler({ caller, ...options }: McpHandlerOptions): McpHandler {
   const readOnly = options.readOnly === true;
   // Existing MCP grants (including sessions.*) must not gain access to approval cards on upgrade.
   const named = new Set(options.only?.map(pattern => pattern.trim()));
   const implicit = ["sessions.prompt", "sessions.answer"].filter(name => !named.has(name));
   const surface = createSurface(options.client, { ...options, exclude: [...(options.exclude ?? []), ...implicit] });
-  return rpcHandler({ kind: "sdk", surface, readOnly, serverVersion: options.serverVersion ?? MCP_SERVER_VERSION });
+  return rpcHandler({ kind: "sdk", surface, readOnly, serverVersion: options.serverVersion ?? MCP_SERVER_VERSION, caller });
 }
 
 type Provider =
-  | { kind: "sdk"; surface: ReturnType<typeof createSurface>; readOnly: boolean; serverVersion: string }
+  | { kind: "sdk"; surface: ReturnType<typeof createSurface>; readOnly: boolean; serverVersion: string; caller: McpCaller | undefined }
   | { kind: "codex-statusline"; footer: typeof import("./codex-statusline.ts") };
 
 function rpcHandler(provider: Provider): McpHandler {
@@ -306,6 +329,7 @@ function rpcHandler(provider: Provider): McpHandler {
 
     switch (method) {
       case "initialize": {
+        if (provider.kind === "sdk" && isPlainObject(params) && isPlainObject(params["clientInfo"])) provider.caller?.named(params["clientInfo"]["name"]);
         const clientVersion =
           isPlainObject(params) && typeof params["protocolVersion"] === "string" && params["protocolVersion"].length > 0
             ? params["protocolVersion"]
@@ -363,7 +387,8 @@ function rpcHandler(provider: Provider): McpHandler {
         }
 
         try {
-          const result = await provider.surface.call(toolName, toolArgs ?? {}, signal);
+          const call = () => provider.surface.call(toolName, toolArgs ?? {}, signal);
+          const result = await (provider.caller === undefined ? call() : provider.caller.during(toolName, call));
           return rpcSuccess(id, {
             content: [{ type: "text", text: JSON.stringify(result === undefined ? null : result) }],
           });
@@ -982,14 +1007,12 @@ export function parseMcpArgs(argv: readonly string[], env: CliEnv = process.env)
     httpToken = secret;
   }
 
-  const connection = resolveOvisConnection(
-    {
-      ...(url !== undefined ? { url } : {}),
-      ...(ovisTokenEnv !== undefined ? { tokenEnv: ovisTokenEnv } : {}),
-      ...(ovisDeviceTokenEnv !== undefined ? { deviceTokenEnv: ovisDeviceTokenEnv } : {}),
-    },
-    env,
-  );
+  const connectionFlags: ConnectionFlagInput = {
+    ...(url !== undefined ? { url } : {}),
+    ...(ovisTokenEnv !== undefined ? { tokenEnv: ovisTokenEnv } : {}),
+    ...(ovisDeviceTokenEnv !== undefined ? { deviceTokenEnv: ovisDeviceTokenEnv } : {}),
+  };
+  const connection = resolveOvisConnection(connectionFlags, env);
 
   const filter: SurfaceFilter = {
     readOnly,
@@ -1003,6 +1026,7 @@ export function parseMcpArgs(argv: readonly string[], env: CliEnv = process.env)
     ...(port !== undefined ? { port } : {}),
     ...(httpToken !== undefined ? { httpToken } : {}),
     connection,
+    connectionFlags,
     filter,
   };
 }
@@ -1046,6 +1070,7 @@ export async function runMcpCommand(
   };
   let parsed: ParsedMcpArgs;
   let client: OvisClient;
+  const caller = mcpCaller();
   // parsing and building the client (a malformed URL among its errors) answer only through the safe output
   try {
     if (argv.includes("--codex-statusline")) {
@@ -1056,18 +1081,14 @@ export async function runMcpCommand(
       const footer = await import("./codex-statusline.ts");
       return runStdio(rpcHandler({ kind: "codex-statusline", footer }), stdio);
     }
-    parsed = parseMcpArgs(argv, deps.env ?? process.env);
-    const clientFactory = deps.createClient ?? createOvisClient;
-    client = clientFactory({
-      ...parsed.connection,
-      ...(parsed.filter.readOnly ? { fapMode: "read" as const } : {}),
-    });
+    parsed = parseMcpArgs(argv, deps.env);
+    client = await commandClient(parsed.connectionFlags, deps, parsed.filter.readOnly, caller.current);
   } catch (error) {
     const ovisError = toOvisError(error);
     stderr(`${JSON.stringify({ error: toSafeErrorPayload(ovisError) }, null, 2)}\n`);
     return ovisError.kind === "usage" ? 2 : 1;
   }
-  const handler = createMcpHandler({ client, ...parsed.filter });
+  const handler = createMcpHandler({ client, ...parsed.filter, caller });
 
   if (parsed.mode === "stdio") {
     return runStdio(handler, { ...stdio, onClose: () => client.close() });

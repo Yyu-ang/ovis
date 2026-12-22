@@ -1,5 +1,6 @@
 import { forwardKind, machineRoute, nonCanonicalPath, type MachineRoute } from "../services/machines/machine-routing.ts";
 import { forwardMachineRequest } from "../services/machines/machine-proxy.ts";
+import { DELEGATION_REFUSALS } from "../../../packages/protocol/delegation.ts";
 import { ACCOUNT_OWNER_ONLY, ACCOUNT_PC_OWNER_ONLY, mutatingMethod, proxyReadNeedsDrive } from "../services/access/permission-manager.ts";
 import { machineVisibility, shownPairings, subscribeMachineEvents, type MachineEventDocument } from "../services/machines/machine-events.ts";
 import { postedWire, rosterWire, wireMachine, wireMachineEvent, type WireMachine } from "../../../packages/protocol/compact-agents.ts";
@@ -154,7 +155,7 @@ export const machineEventsQueuedBytes = (): number => {
   return total;
 };
 
-interface MachineRequestOptions extends Pick<MachineEventDocument, "preferences" | "herdrSidebar" | "seen" | "pairings"> {
+interface MachineRequestOptions extends Pick<MachineEventDocument, "preferences" | "herdrSidebar" | "seen" | "browserPanels" | "pairings"> {
   readonly onRevoke?: ((close: () => void) => () => void) | undefined;
   readonly relayBudget?: EventStreamBudget | undefined;
   readonly readOnly?: boolean;
@@ -167,7 +168,7 @@ interface MachineRequestOptions extends Pick<MachineEventDocument, "preferences"
 }
 
 export async function handleMachineRequest(request: Request, manager: MachineManager, options: MachineRequestOptions = {}): Promise<Response> {
-  const { onRevoke, preferences, herdrSidebar, seen, pairings, relayBudget, readOnly = false, owner = false,
+  const { onRevoke, preferences, herdrSidebar, seen, browserPanels, pairings, relayBudget, readOnly = false, owner = false,
     accountOpensAll = false, source, ovisPort, ownWindow = false } = options;
   const url = new URL(request.url);
   const route = options.target?.pathname === url.pathname ? options.target : machineRoute(url.pathname);
@@ -192,6 +193,10 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
   // routes (its panes, workspaces and files, MACHINE_PROXY_PATH) are driven as this PC's are, and keep their rules
   const visibility = machineVisibility(manager, ownWindow);
   const forwarding = forwardKind(route, request.method, manager, accountOpensAll, ownWindow);
+  // a task is made and cancelled on the PC both panes run on: through this one, the asker's device would not go along
+  if (!route.localAlias && (route.path === "delegations/create" || route.path === "delegations/cancel")) {
+    return fail("delegation_remote_unsupported", DELEGATION_REFUSALS.remote_unsupported, 409);
+  }
   if (forwarding === "account-records" && !owner) return fail("owner_only", ACCOUNT_OWNER_ONLY, 403);
   if (forwarding === "account-pc" && !owner) return fail("owner_only", ACCOUNT_PC_OWNER_ONLY, 403);
   const managing = mutatingMethod(request.method) && (forwarding === null || forwarding === "move");
@@ -309,7 +314,8 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
             retell();
           };
           const wire = rosterWire(url.searchParams);
-          stop = subscribeMachineEvents({ manager, preferences, herdrSidebar, seen, pairings, ...visibility },
+          // `browser-panels` only to a stream that asked for it (browser_panels=1): an older client would not know it
+          stop = subscribeMachineEvents({ manager, preferences, herdrSidebar, seen, browserPanels: wire.browserPanels ? browserPanels : undefined, pairings, ...visibility },
             (event) => send(`data: ${JSON.stringify(wireMachineEvent(event, wire))}\n\n`));
           if (closed) { stop(); return; }
           // Named SSE event so EventSource clients can observe liveness via addEventListener("heartbeat")
@@ -514,7 +520,7 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
         return jsonResponse({ url: `http://${bind}:${port}` } satisfies MachineForwardResponse);
       } catch (error) {
         if (!(error instanceof MachineForwardError)) throw error;
-        const status = { machine_not_found: 404, forward_failed: 502, machine_offline: 503, forward_not_ssh: 409, forward_busy: 409, forward_cancelled: 499 }[error.code];
+        const status = { machine_not_found: 404, forward_failed: 502, machine_offline: 503, forward_not_ssh: 409, forward_busy: 409, forward_full: 409, forward_cancelled: 499 }[error.code];
         return fail(error.code, error.message, status);
       } finally { unwatch?.(); }
     }

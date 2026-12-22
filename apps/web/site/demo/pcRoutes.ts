@@ -4,9 +4,11 @@
  */
 import { pcLinks } from "../../../../packages/protocol/pc-links.ts";
 import { resolveHerdrKeys } from "../../../../packages/protocol/herdr-keys.ts";
-import type { DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, OmoActivity, PairedDevice, PairingCode, PluginActionsResponse, PortalStatus, RelayStatus, UsageReport, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../../../packages/protocol/protocol.ts";
+import type { DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, OmoActivity, PairedDevice, PairingCode, PluginActionsResponse, PortalStatus, RelayStatus, RelayUsage, UsageReport, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../../../packages/protocol/protocol.ts";
 import type { PushSubscriptionStatus, SessionHistoryAgent, SessionHistoryResponse, SessionResumeResponse } from "../../../../packages/protocol/protocol.ts";
+import type { GitResolveResponse, PullRequestsOverviewResponse, WorkspaceCloneResponse } from "../../../../packages/protocol/pull-request.ts";
 import type { SystemReport } from "../../../../packages/protocol/system.ts";
+import type { AgentSkillsResponse } from "../../../../packages/protocol/agent-skills.ts";
 import { VOICE_DEFAULTS, type VoiceStatus } from "../../../../packages/protocol/voice.ts";
 import { ALERT_WEBHOOK_PRESETS, type AlertWebhookSave, type AlertWebhookView } from "../../../../packages/protocol/alert-webhook.ts";
 import { DEFAULT_ALERTS } from "../../../../packages/protocol/notify-policy.ts";
@@ -184,6 +186,20 @@ const demoRelayStatus = (): RelayStatus => {
     ...(pass ? { pass } : {}),
   };
 };
+/** Whether the demo PC used the relay before this page opened: its switch changes nothing of what was counted by then. */
+const DEMO_RELAY_USED = demoRelayOnline;
+/** What the demo PC counted of its relay traffic: nothing for one whose relay was never on. */
+function demoRelayUsage(): RelayUsage {
+  const mib = 1024 ** 2;
+  const seconds = 3 * 3600 + 5 * 60;
+  const none = { sent: 0, received: 0 };
+  if (!DEMO_RELAY_USED) return { session: { seconds, ...none }, today: none, last_7_days: none };
+  return {
+    session: { seconds, sent: 18 * mib, received: 640 * 1024 },
+    today: { sent: 212 * mib, received: 5 * mib },
+    last_7_days: { sent: 1331 * mib, received: 38 * mib },
+  };
+}
 function demoRelayOffer(): Response {
   if (!demoRelayOnline) return error("relay_off", "Start the relay before pairing.", 409);
   const pairing = activeDemoPairing() ?? startDemoPairing();
@@ -221,8 +237,10 @@ const STATIC_ROUTES: Record<string, (paneId: string) => Response> = {
   "/api/runtime/move-suggestion": () => noStore({ answered: true, tried: false }),
   "/api/session": () => json({ snapshot: readSnapshot(local) }),
   "/api/agents": () => json(agentsFixture),
+  // Settings → Devices and access → Remote action log: a fictional path, as this PC's own window is told it
+  "/api/audit": () => noStore({ path: "/home/demo/.local/state/ovis/remote-actions.jsonl", files: 1, bytes: 2048, limit_bytes: 3 * 1024 * 1024, last_write_at: null, last_error: null }),
   "/api/agent-catalog": () => noStore(demoAgentCatalog()),
-  ...sameRoutes(["/api/agent-catalog/install", "/api/agent-catalog/sign-in"], () => error("demo", "The demo installs nothing. Install agents on your own PC.", 409)),
+  "/api/agent-catalog/install": () => error("demo", "The demo installs nothing. Install agents on your own PC.", 409),
   "/api/integrations": () => json({ integrations: integrationsFixture } satisfies IntegrationsResponse),
   "/api/updates": () => noStore({ managed: false, auto_update: false, phase: "idle", current_revision: null, latest_revision: null, current_version: __APP_VERSION__, latest_version: null, available: false, checked_at: null, blocked_reason: null, error: null }),
   "/api/updates/notes": () => noStore({ revision: null, releases: [], omitted: 0 }),
@@ -230,14 +248,20 @@ const STATIC_ROUTES: Record<string, (paneId: string) => Response> = {
   // Connection breadcrumbs stay inside the fictional demo; never send them to a real endpoint.
   ...sameRoutes(["/api/connection-diagnostics", "/api/access/tailscale/open"], noContent),
   "/api/telemetry": () => noStore({ error: { code: "not_found", message: "This server sends no telemetry" } }, 404),
+  // the demo keeps no browser panels, as a server that manages no PCs: a page opened here is this window's own
+  "/api/browser-panels": () => noStore({ error: { code: "not_found", message: "The demo keeps no browser panels" } }, 404),
+  // the demo's PCs never restart: nothing was stopped, and a restore has nothing to start
+  "/api/sessions/stopped": () => noStore({ restart: null, sessions: [] }),
   "/api/herdr/update": () => noStore({ supported: false, phase: "idle", server_version: null, binary_version: null, stale: false, output: null, finished_at: null }),
   "/api/portal": () => noStore(demoPortal()),
   "/api/relay": () => noStore(demoRelayStatus()),
+  "/api/relay/usage": () => noStore(demoRelayUsage()),
   // the demo is this PC's own window, with no account join waiting or Tailscale device kept out, nor one asking to get back in (apps/host/services/access/tailnet-nodes.ts)
   "/api/relay/joins": () => noStore({ joins: [] }),
   "/api/devices/tailnet-nodes": () => noStore({ pending: null, nodes: [] }),
   ...sameRoutes(["/api/portal/start", "/api/portal/stop", "/api/portal/invite"], () => error("portal_unsupported", "The demo opens no public address.", 409)),
   "/api/herdr-ui": () => noStore({ copy_on_select: true, keys: resolveHerdrKeys(undefined) }),
+  "/api/ghostty-config": () => demoAuth.role === "watch" ? readOnly() : noStore({ error: { code: "ghostty_config_unreadable", message: "Not a readable Ghostty config", paths: ["~/.config/ghostty/config.ghostty"] } }, 404),
   // the own window's Tailscale controls: the demo serves at once, and has the app "opened" (its /api/access then says what it says)
   "/api/access/tailscale/serve": () => json({ port: 7317, platform: "darwin", relay: demoRelayStatus(), tailscale: { state: "running", dns_name: "workstation.example.ts.net", serving_url: "https://workstation.example.ts.net", serve_command: null, serve_url: null } }),
   "/api/system": () => noStore(systemReport()),
@@ -339,6 +363,14 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
     return json({ machines: roster });
   }
   if (path === "/api/seen") return method === "POST" ? noContent() : noStore({ finishes: [] });
+  // the demo's skills are current, and it writes none to the visitor's PC
+  if (path === "/api/agent-skills") {
+    if (method === "POST") return error("demo", "The demo installs nothing. Ovis keeps its skills on your own PC.", 409);
+    return noStore({ app_version: __APP_VERSION__, removed: false, outdated: false, skills: ["ovis-workspace", "ovis-setup"].map((name) => ({ name, copies: [
+      { place: "agents" as const, path: `~/.agents/skills/${name}/SKILL.md`, state: "installed" as const, version: __APP_VERSION__ },
+      { place: "claude" as const, path: `~/.claude/skills/${name}/SKILL.md`, state: "installed" as const, version: __APP_VERSION__ },
+    ] })) } satisfies AgentSkillsResponse);
+  }
   if (path === "/api/preferences") {
     if (method === "GET") return noStore(preferences);
     if (method !== "PUT") return error("method_not_allowed", "Use GET or PUT /api/preferences", 405);
@@ -580,6 +612,59 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
     const made = createDemoWorkspace(checkout.path, label ?? checkout.label, typeof agent?.kind === "string" ? agent.kind : null, worktreeMetadata(repo, checkout.path));
     structureChanged();
     return json({ workspace_id: made.workspace_id, pane_id: made.pane_id, already_open: false, path: checkout.path, branch: checkout.branch, ...(agent ? { agent_started: made.agent_started } : {}) } satisfies WorktreeOpened);
+  }
+  if (path === "/api/workspace/prs" && method === "GET") {
+    const firstWorkspace = snapshot().workspaces[0];
+    const firstPane = firstWorkspace && snapshot().panes.find((pane) => pane.workspace_id === firstWorkspace.workspace_id);
+    const response: PullRequestsOverviewResponse = {
+      items: firstWorkspace ? [{
+        repo: "ovis-sh/ovis",
+        repo_name: "ovis",
+        host: "github",
+        number: 585,
+        title: "feat(workspace): start workspaces from Git/Issue/PR URLs",
+        url: "https://github.com/ovis-sh/ovis/pull/585",
+        head_ref: "feat/github-585-clone-pr",
+        base_ref: "main",
+        draft: false,
+        author: "demo",
+        checks_state: "pass",
+        checks_label: "1/1 passed",
+        review_decision: "APPROVED",
+        workspace_id: firstWorkspace.workspace_id,
+        pane_id: firstPane?.pane_id ?? null,
+        repo_workspace_id: firstWorkspace.workspace_id,
+      }] : [],
+      repos_checked: firstWorkspace ? 1 : 0,
+      cli_warning: null,
+    };
+    return json(response);
+  }
+  if (path === "/api/workspace/git-resolve" && method === "POST") {
+    const body = await bodyOf(init, input);
+    const raw = typeof body["input"] === "string" ? body["input"].trim() : "";
+    if (!raw || !raw.includes("/")) return error("invalid_git_target", "Enter owner/repo or a valid GitHub, GitLab, or Git URL.", 400);
+    const firstWorkspace = snapshot().workspaces[0];
+    const firstPane = firstWorkspace && snapshot().panes.find((pane) => pane.workspace_id === firstWorkspace.workspace_id);
+    const response: GitResolveResponse = {
+      kind: "repo",
+      host: "github",
+      host_name: "GitHub",
+      repo: "ovis-sh/ovis",
+      repo_name: "ovis",
+      clone_url: "https://github.com/ovis-sh/ovis.git",
+      ssh_url: "git@github.com:ovis-sh/ovis.git",
+      suggested_dir: "~/workspace/ovis",
+      existing: firstWorkspace ? { workspace_id: firstWorkspace.workspace_id, label: firstWorkspace.label, cwd: firstPane?.cwd ?? "/home/demo/ovis" } : null,
+      cli_warning: null,
+    };
+    return json(response);
+  }
+  if (path === "/api/workspace/clone" && method === "POST") {
+    const body = await bodyOf(init, input);
+    const targetDir = typeof body["target_dir"] === "string" && body["target_dir"].trim() ? body["target_dir"].trim() : "/home/demo/workspace/ovis";
+    const response: WorkspaceCloneResponse = { path: targetDir, cloned_via: "https", already_existed: false };
+    return json(response);
   }
   return paneRoute(url, method, init, input);
 }

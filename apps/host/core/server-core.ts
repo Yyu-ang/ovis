@@ -31,6 +31,8 @@ import { createStatusHub } from "./status.ts";
 import { ATTACH_HELD_RETRY_MS, ATTACH_HOLD_MS, ATTACH_RELOOKUP_FOR_MS, ATTACH_RETRY_FOR_MS } from "./terminal-process.ts";
 import { createTerminalRegistry } from "./terminals.ts";
 import { onConversationDelta } from "../agents/common/conversation-delta.ts";
+import { DelegationBook } from "./delegations.ts";
+import { sendDelegatedTask } from "./delegation-send.ts";
 
 type CoreOptions = Parameters<typeof createTerminalRegistry>[0]["options"] & ConstructorParameters<typeof AgentController>[0] & Parameters<typeof createStatusHub>[0]["options"] & {
     herdrIdentity?: () => string | null;
@@ -107,9 +109,10 @@ export function createCore({ options, shellAgents, devices, preferences, usage, 
     },
     sessions, devices, preferences, clients, present, pending, drainPending, holdPendingPane, usage, usageLogin,
     // the messages first: the old ID's terminal closing holds what it still leases
-    paneMoved: (from, to) => { movePendingPane(from, to); paneMoved(from, to); } });
+    paneMoved: (from, to) => { movePendingPane(from, to); paneMoved(from, to); },
+    observed: (message) => delegations.observe(message), paneGone: (paneId) => delegations.paneGone(paneId) });
   // the hub's one herdr lifetime: a pane ID the herdr before used names no pane of the next one
-  sessions.lifetime.onReplace(() => { watchedOpenCode = new OpenCodePromptState(); watchedOmp = new Map(); promptWatch.replaced(); });
+  sessions.lifetime.onReplace(() => { watchedOpenCode = new OpenCodePromptState(); watchedOmp = new Map(); promptWatch.replaced(); delegations.runtimeReplaced(); });
   const { push, alertWebhook, currentHerdrLifetime, countVisit, machines, broadcastAll, logPushError, collector, waitTimer, hookTurn, contextChanged } = status;
   function batchUntilReadStarts(read: () => Promise<SessionSnapshot>) {
     let queued: Promise<SessionSnapshot> | undefined;
@@ -123,6 +126,7 @@ export function createCore({ options, shellAgents, devices, preferences, usage, 
   const passiveSnapshot = batchUntilReadStarts(status.passiveSnapshot);
   const socketHandlers = createSocket({
     chatLeft: options.chatLeft,
+    delegations: () => delegations.list(),
     typingLease: leaseAuthority,
     herdrFailure: options.herdrFailure,
     accountEnabled: options.accountOpensAll,
@@ -149,6 +153,7 @@ export function createCore({ options, shellAgents, devices, preferences, usage, 
       secret: inputFrames.secret,
       insert: inputFrames.insert,
       submit: pendingFrames.submit,
+      "task-lookup": pendingFrames["task-lookup"],
       "pending-action": pendingFrames["pending-action"],
       "lease-request": leaseFrames["lease-request"],
       "lease-ack": leaseFrames["lease-ack"],
@@ -167,7 +172,7 @@ export function createCore({ options, shellAgents, devices, preferences, usage, 
 
   return {
     readPaneServices: () => { sessions.lifetime.observe(); return status; },
-    sessions, agents, sidecar, serialize, settleAfterTyping, personTyped, push, alertWebhook, logPushError, clientSnapshot, passiveSnapshot, machines, broadcastAll, collector, websocket, queueFirstMessage, askFirstMessage, hookTurn,
+    sessions, agents, delegations, sidecar, serialize, settleAfterTyping, personTyped, push, alertWebhook, logPushError, clientSnapshot, passiveSnapshot, machines, broadcastAll, collector, websocket, queueFirstMessage, askFirstMessage, hookTurn,
     chatConnected,
     /**
      * Readies an agent's input box before typing a command (such as Claude Code's `/model` switch).

@@ -1,7 +1,5 @@
 /**
- * The method/path surface dispatched for an account session. A path prefix is not a
- * registration: in particular, a new control under a known prefix gets no authority.
- * Relay controls use the same registrations to select their handler.
+ * Named route tables shared between request admission and the relay / local handlers.
  */
 export const RELAY_CONTROLS = {
   code: "/api/relay/code", cancelCode: "/api/relay/code/cancel",

@@ -5,9 +5,10 @@ import { claimServerState, machineEngine, machineFailure, machineHerdrBinary, ma
 import { ProfileFolderError, profileFolderRefusal } from "./platform/profile-marker.ts";
 import { holdForLife, OwnerGuardBusy } from "./platform/owner-guard.ts";
 import { fleetPreview } from "./platform/preview.ts";
-import { createCore, type SocketData } from "./core/index.ts";
+import { createCore, serverPorts, StoppedSessions, type SocketData } from "./core/index.ts";
 import { ClientConnectionLog } from "./routes/client-connection-log.ts";
 import { RequestLog } from "./routes/request-log.ts";
+import { AuditLog } from "./services/access/audit-log.ts";
 import { RelayReceiptIds } from "./services/machines/machine-relay.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { OrderSequence } from "./platform/order-sequence.ts";
@@ -50,6 +51,7 @@ import { processEnvironment } from "./agents/letta/letta-store.ts";
 import { capabilities } from "./runtime/capabilities.ts";
 import { chooseRuntime, runtimeService, type RuntimeChoice, type RuntimeService } from "./herdr-core/runtime-choice.ts";
 import { startChosenRuntime } from "./herdr-core/runtime-start.ts";
+import { answeredTerminalEnv } from "./herdr-core/terminal-env.ts";
 import { moveService, type HcInstaller } from "./services/machines/runtime-move-service.ts";
 import { herdrImportSocket } from "./services/machines/runtime-move.ts";
 import { moveLockPath } from "./services/machines/runtime-move-lock.ts";
@@ -94,7 +96,8 @@ import { UsageLoginService } from "./services/usage/usage-login.ts";
 import { UsageAccountList } from "./services/usage/usage-account-list.ts";
 import { PeerUsageSync } from "./services/usage/usage-peer.ts";
 import { VoiceService } from "./services/voice.ts";
-import { hostname as hostName } from "node:os";
+import { homedir, hostname as hostName } from "node:os";
+import { installAgentSkills } from "./services/agent-skills.ts";
 import { loopbackRelay, registerBridge, relayTarget } from "./services/machines/bridge.ts";
 import { cameThroughChannel, newBridgeKey, serveBridgeChannel } from "./services/machines/bridge-channel.ts";
 import { exportPublicKey, type KeyPair } from "../../packages/crypto/vendor/paseo-e2ee/e2ee.ts";
@@ -102,6 +105,7 @@ import { PiSessionReader } from "./agents/pi/pi-session-metadata.ts";
 import { herdrConfigPath } from "../../packages/hc/config-file.ts";
 import { HerdrSidebarConfig, snapshotWithoutHiddenTokens } from "./herdr-host/herdr-sidebar.ts";
 import { closeCodexDaemonSources } from "./agents/codex/codex-daemon.ts";
+import { defaultCodexHome } from "./agents/codex/codex-home.ts";
 import { holdOpenCodeNative } from "./panes/opencode-native.ts";
 import { holdCommandHistory } from "./agents/claude/claude-command-history.ts";
 import { holdFilePool } from "./platform/file-pool.ts";
@@ -568,7 +572,7 @@ export function createServer(
     if (kind in SHELL_AGENTS) return shellKinds.has(kind, checkProfile);
     return herdrKinds.has(entry?.detect.binaries[0] ?? kind, checkProfile);
   };
-  const agentInstaller = new AgentInstaller(agentDetector);
+  const agentInstaller = new AgentInstaller();
   const openCodeState = new OpenCodePromptState();
   const draftTimer = setInterval(() => openCodeState.prune(), 60_000);
   draftTimer.unref();
@@ -775,6 +779,7 @@ export function createServer(
   options.runtimeService?.up?.();
 
   const requestLog = new RequestLog(stateDir);
+  const auditLog = new AuditLog(stateDir);
   // a port file an earlier run left names a port anyone may have taken since
   try { rmSync(join(stateDir, LOCAL_CONFIRM_FILE), { force: true }); }
   catch (error) { console.error(`${LOCAL_CONFIRM_FILE} could not be removed: ${error instanceof Error ? error.message : String(error)}`); }
@@ -820,7 +825,26 @@ export function createServer(
       accountRows?.store()?.commitList(snapshot);
     },
   });
+  // a panel goes with its tab: each roster this server reads says which tabs are left (BrowserPanels.observe)
+  const browserPanels = machines ? new BrowserPanels({
+    stateDir, machines: () => machines.list(), localSnapshot: core.passiveSnapshot,
+    forward: (id, remotePort, bind, signal) => machines.forwardWebPort(id, remotePort, bind, server.port ?? DEFAULT_PORT, signal, "panel"),
+    release: (id, remotePort, bind) => machines.releaseWebPort(id, remotePort, bind),
+  }) : null;
+  // an agent's control of a panel's page goes with its pane and the panel (BrowserControls.observe); its page is a tab
+  // of the agent's browser, on the agent profile kept in this server's state folder
+  const browserControls = browserPanels && machines
+    ? new BrowserControls({ panels: browserPanels, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR)).openPage }) : null;
+  if (browserPanels) machines?.subscribe((event) => {
+    if (event.type !== "machines") return;
+    browserPanels.observe(event.machines);
+    browserControls?.observe();
+  }, { internal: true });
+  // what a restart of the runtime stops is recorded from the first roster on, so it can be offered after the next one
+  const stoppedSessions = new StoppedSessions(serverPorts(stateDir, core));
+  stoppedSessions.start();
   const services: RequestServices = {
+    stoppedSessions,
     runtimeMove: options.runtimeService ? moveService({
       stateDir, port: server.port ?? DEFAULT_PORT, serving: runtime, facts: () => options.runtimeService?.facts(),
       lock: { path: moveLockPath(herdrSocketPath()) },
@@ -839,6 +863,8 @@ export function createServer(
     }) : null,
     options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), dispatch: handleRequest, hostname, token, windowSecret, bridgeToken, bootId, devices, joins, accountMailbox, accountHolds, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, cliProxyRoutes, usageLogin, usage, usageAccounts, peerUsageSync, systemSampler, fontsDir: join(stateDir, "fonts"), voice, browserSnapshot, core, seen, inbox, team, piReader, orderSequence, clientConnectionLog, requestLog, portalStartup,
     accountMove,
+    browserPanels,
+    browserControls,
     bridgeChannel: channelKey !== undefined,
     get localConfirms() { return devices.accountPolicyActive() ? localConfirms : undefined; },
     get pendingRedemptions() { return devices.accountPolicyActive() ? pendingRedemptions : undefined; },
@@ -960,6 +986,10 @@ export function createServer(
     },
     stop() {
       services.runtimeMove?.stop();
+      stoppedSessions.stop();
+      // here, not in stopHost: a failed listen stops the host before the panels exist
+      browserPanels?.stop();
+      browserControls?.stop();
       const stopped = stopHost(() => {
         void options.portal?.shutdown();
         registration?.close();
@@ -979,6 +1009,7 @@ export function createServer(
       releaseFilePool();
       releaseCommandHistory();
       requestLog.close();
+      auditLog.close();
       return stopped;
     },
   };
@@ -1123,6 +1154,12 @@ async function startServing(): Promise<void> {
   }
   // named after any fallback above, so the line says what this server serves
   if (!profile) console.log(`Runtime: ${choice.runtime} (${choice.reason})`);
+  // the skills an agent in this PC's terminals drives Ovis with, current with this version from every start, an update's
+  // included, unless the person removed them; here, not in createServer, so tests never write to the home folder
+  if (!profile) {
+    try { installAgentSkills({ home: homedir(), env: process.env, version: appBuild.version() }, { automatic: true }); }
+    catch (error) { console.error(`Agent skills: ${error instanceof Error ? error.message : String(error)}`); }
+  }
   const updates = connectUpdater(LAUNCHED_BY_RUST ? launcherUpdates() : undefined);
   const telemetry = new Telemetry({ stateDir, stateFolderHold, version: appBuild.version(), env: process.env, fetch, previousVersion: () => updates.installed().previous_version, runtime: herdrCore === null ? "herdr" : "herdr-core" });
   const portal = profile ? undefined : new PortalService({ stateDir });
@@ -1141,6 +1178,9 @@ async function startServing(): Promise<void> {
       launchAccepted: () => launchAccepted,
       ...(serverRuntime ? { runtimeService: serverRuntime } : {}) }),
       portal, relay: createRelay, tailnet, telemetry, registerBridge: true, herdrProfiles: readHerdrProfiles, shellAgents: new ShellAgentLocator(), agentDetector: new AgentDetector({ locate: catalogLocator({ probe: defaultLoginProbe() }) }), stateDir, stateFolderClaimed: true, ...(stateFolderHold ? { stateFolderHold } : {}), siblingStateDir: siblingStateDir(stateDir),
+      ...(startEnv["OVIS_CODEX_THREAD_ID"] === "0" ? {} : {
+        codexStatuslineHome: () => defaultCodexHome(capabilities().spawner === "core" ? answeredTerminalEnv(startEnv) : null),
+      }),
       desktopActivity: process.env["OVIS_DESKTOP_APP"] === "1",
       ...(desktopOwnerFd !== null ? { desktopOwner: desktopOwnerFdChannel(desktopOwnerFd) } : {}),
       ...(lanConfig !== null && !("error" in lanConfig) ? { lanHttps: lanConfig } : {}) });

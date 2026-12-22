@@ -9,6 +9,7 @@ import type { MachineRelay } from "../services/machines/machine-relay.ts";
 import { badRequest, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { sameOrigin } from "../services/access/machine-security.ts";
 import { FAP_SOCKET_PATH, handleFapSocket } from "./fap-routes.ts";
+import { auditConnection } from "../services/access/audit-log.ts";
 import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.ts";
 import { paneContext } from "../agents/common/pane-context.ts";
 import { handleMachineFileRequest } from "../services/files/machine-files.ts";
@@ -94,7 +95,7 @@ export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer
       ctx.timeout(request, target.timeoutSeconds);
       const { issuedKey, pairings } = eventSubscription(route, pathname === "/api/machines/events");
       const response = await handleMachineRequest(request, machines, {
-        target, preferences, herdrSidebar, seen, pairings, relayBudget: ctx.relayBodyBudget,
+        target, preferences, herdrSidebar, seen, browserPanels: ctx.services.browserPanels ?? undefined, pairings, relayBudget: ctx.relayBodyBudget,
         readOnly: permissions.readOnly, owner: permissions.owner, ownWindow: windowCredential,
         onRevoke: permissions.streamLifetime(devices), accountOpensAll: devices.opensAll(), source: devices, ovisPort: ctx.port,
       });
@@ -114,6 +115,7 @@ export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer
       {
         ...(options.fapDisabled !== undefined ? { fapDisabled: options.fapDisabled } : {}),
         ...(options.localFiles !== undefined ? { localFiles: options.localFiles } : {}),
+        ...(route.actor === null ? {} : { audit: { log: ctx.services.auditLog, actor: route.actor } }),
       },
     );
   }
@@ -167,17 +169,17 @@ async function terminalSocket(route: RouteRequest, machineId: string | null): Pr
   const events = useMachineEvents ? eventSubscription(route, true) : undefined;
   if (events?.issuedKey) headers.append("set-cookie", streamCookie(events.issuedKey, isSecureRequest(request)));
   const machineEvents = machines && events ? {
-    manager: machines, preferences, herdrSidebar, seen, pairings: events.pairings,
+    manager: machines, preferences, herdrSidebar, seen, browserPanels: ctx.services.browserPanels ?? undefined, pairings: events.pairings,
     ...machineVisibility(machines, windowCredential),
   } : undefined;
   const managedReceipts = options.bridgeOnly === true && ctx.peer.kind !== "relay" && bearerMatches(request, token);
-  const upgraded = ctx.upgrade(request, { headers, data: connectionData({
+  const upgraded = ctx.upgrade(request, { headers, data: auditConnection(connectionData({
     ...permissions.terminalGrant(bridgeAuthorized), bridge: bridgeAuthorized, managedReceipts,
     ...(machineEvents === undefined ? {} : { machineEvents }),
     ...(commandBrowser === undefined ? {} : { commandBrowser }),
     ...(ctx.peer.kind === "relay" && ctx.peer.device.id === deviceId && ctx.peer.key ? { provedKey: ctx.peer.key } : {}),
     ...(surface ? { surface } : {}), ...(ingress === undefined ? {} : { ingress }),
-  }) });
+  }), ctx.services.auditLog, route.actor) });
   if (upgraded) return undefined;
   return new Response("websocket upgrade required", { status: 426 });
 }

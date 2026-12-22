@@ -4,6 +4,7 @@ import { SETTINGS_AGENTS_JA } from "./i18n/settings-agents.ja.ts";
 import { SETTINGS_COMPOSER_JA } from "./i18n/settings-composer.ja.ts";
 import { SETTINGS_HELP_JA } from "./i18n/settings-help.ja.ts";
 import { SETTINGS_LAYOUT_JA } from "./i18n/settings-layout.ja.ts";
+import { SETTINGS_GHOSTTY_JA } from "./i18n/settings-ghostty.ja.ts";
 import { TERMINAL_JA } from "./i18n/terminal.ja.ts";
 import { COMPOSER_JA } from "./i18n/composer.ja.ts";
 import { CHAT_JA } from "./i18n/chat.ja.ts";
@@ -21,6 +22,8 @@ import { RELAY_JA } from "./i18n/relay.ja.ts";
 import { DASHBOARD_JA } from "./i18n/dashboard.ja.ts";
 import { RUNTIME_MOVE_JA } from "./i18n/runtime-move.ja.ts";
 import { MOVE_SUGGESTION_JA } from "./i18n/move-suggestion.ja.ts";
+import { STOPPED_SESSIONS_JA } from "./i18n/stopped-sessions.ja.ts";
+import { BROWSER_JA } from "./i18n/browser.ja.ts";
 import { APP_NAMES_JA } from "./i18n/app-names.ts";
 import { INBOX_JA } from "./i18n/inbox.ja.ts";
 import { TEAM_JA } from "./i18n/team.ja.ts";
@@ -151,6 +154,7 @@ const BASE: Record<string, string> = {
   "{current} of {total}": "{total}件中{current}件目",
   "Recent folders": "最近のフォルダー",
   "Dismiss": "閉じる",
+  "Restore": "復元",
   "OK": "OK",
   "Input line": "入力欄",
   "Settings": "設定",
@@ -399,6 +403,8 @@ const BASE: Record<string, string> = {
   "It changed on the PC while you were acting. Check it and try again.": "操作中に PC 側で変更されました。確認してからもう一度お試しください。",
   "The move's details did not come in time. Try again.": "移行の情報が時間内に届きませんでした。もう一度お試しください。",
   "The PC took too long to answer. Try again.": "PC の応答に時間がかかりすぎました。もう一度お試しください。",
+  "The PC couldn't read it just now. Try again in a moment.": "PC は今は読み取れませんでした。少し待ってからもう一度お試しください。",
+  "Try again in a moment.": "少し待ってからもう一度お試しください。",
   "OpenCode did not confirm the answer. Check the question before sending again.": "OpenCode から回答の受信確認が届きませんでした。再送する前に質問を確認してください。",
   "The PC could not do that. Try again; if it keeps failing, restart Ovis on the PC.": "PC でその操作を実行できませんでした。もう一度お試しください。失敗が続く場合は PC で Ovis を再起動してください。",
   "Can't reach the PC. Check your connection, then try again.": "PC に接続できません。接続を確認してからもう一度お試しください。",
@@ -492,6 +498,9 @@ const BASE: Record<string, string> = {
   "Zoom or unzoom pane": "ペインのズームまたは解除",
   "Close pane": "ペインを閉じる",
   "Close tab": "タブを閉じる",
+  "Close other tabs": "ほかのタブを閉じる",
+  "Close tabs to the right": "右側のタブを閉じる",
+  "Pinned": "固定済み",
   "Plan: {done} of {total} done": "計画: {total} 件中 {done} 件完了",
   "Plan": "計画",
   "Something went wrong": "問題が発生しました",
@@ -776,7 +785,7 @@ const BASE: Record<string, string> = {
 
 export const JA_PARTS: Record<string, Record<string, string>> = {
   base: BASE,
-  settings: { ...SETTINGS_JA, ...SETTINGS_ACCESS_JA, ...SETTINGS_COMPOSER_JA, ...SETTINGS_LAYOUT_JA, ...SETTINGS_AGENTS_JA, ...SETTINGS_HELP_JA },
+  settings: { ...SETTINGS_JA, ...SETTINGS_ACCESS_JA, ...SETTINGS_COMPOSER_JA, ...SETTINGS_LAYOUT_JA, ...SETTINGS_GHOSTTY_JA, ...SETTINGS_AGENTS_JA, ...SETTINGS_HELP_JA },
   terminal: TERMINAL_JA,
   composer: COMPOSER_JA,
   chat: CHAT_JA,
