@@ -1,8 +1,8 @@
 /** `ovis inbox ...` — read/mark the AI report inbox (issue #2). One JSON line out. */
 export const INBOX_USAGE = `Usage: ovis inbox summary
-       ovis inbox list [--view all|unread|pending] [--type <t>] [--q <keyword>] [--requirement <REQ-id>] [--archived]
+       ovis inbox list [--view all|unread|pending] [--type <t>] [--machine <m>] [--workspace <w>] [--ai <a>] [--q <keyword>] [--requirement <REQ-id>] [--archived] [--order newest|oldest] [--limit <n>] [--offset <n>]
        ovis inbox read <report-id>
-       ovis inbox mark <report-id> [--read|--unread] [--handled] [--archived]
+       ovis inbox mark <report-id> [--read|--unread] [--handled|--unhandled] [--archived|--unarchived]
        ovis inbox mark-all-read
 Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
@@ -29,7 +29,7 @@ export async function runInboxCommand(args: readonly string[], deps: { transport
     if (command === "mark-all-read") return done(await call("/api/inbox/mark-all-read", { method: "POST", body: "{}" }));
     if (command === "list") {
       const q = new URLSearchParams();
-      for (const [f, k] of [["--view", "view"], ["--type", "type"], ["--q", "q"], ["--requirement", "requirement_id"]] as const) { const v = flag(f); if (v) q.set(k, v); }
+      for (const [f, k] of [["--view", "view"], ["--type", "type"], ["--machine", "machine"], ["--workspace", "workspace"], ["--ai", "ai"], ["--q", "q"], ["--requirement", "requirement_id"], ["--order", "order"], ["--limit", "limit"], ["--offset", "offset"]] as const) { const v = flag(f); if (v) q.set(k, v); }
       if (rest.includes("--archived")) q.set("archived", "1");
       return done(await call(`/api/inbox/reports${q.size ? `?${q}` : ""}`));
     }
@@ -41,7 +41,7 @@ export async function runInboxCommand(args: readonly string[], deps: { transport
     }
     if (command === "mark") {
       if (!rest[0]) { stderr(INBOX_USAGE); return 2; }
-      return done(await call("/api/inbox/mark", { method: "POST", body: JSON.stringify({ id: rest[0], read: rest.includes("--unread") ? false : rest.includes("--read") ? true : undefined, handled: rest.includes("--handled") ? true : undefined, archived: rest.includes("--archived") ? true : undefined }) }));
+      return done(await call("/api/inbox/mark", { method: "POST", body: JSON.stringify({ id: rest[0], read: rest.includes("--unread") ? false : rest.includes("--read") ? true : undefined, handled: rest.includes("--handled") ? true : rest.includes("--unhandled") ? false : undefined, archived: rest.includes("--archived") ? true : rest.includes("--unarchived") ? false : undefined }) }));
     }
     stderr(INBOX_USAGE); return 2;
   } catch (e) { stdout(`${JSON.stringify({ error: { code: "failed", message: String(e) } })}\n`); return 1; }

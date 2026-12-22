@@ -5,8 +5,9 @@
  * before confirm is refused by the host, and repeat dispatch is idempotent).
  */
 import { readFileSync } from "node:fs";
+import { REPORT_DETAIL_MAX_CHARS, isReportType } from "../../packages/protocol/inbox.ts";
 
-export const TASK_USAGE = `Usage: ovis task list
+export const TASK_USAGE = `Usage: ovis task list [--team <team_id>] [--state <state>] [--executor <member_id>] [--machine <m>] [--workspace <w>] [--q <keyword>] [--archived] [--limit <n>] [--offset <n>]
        ovis task create --team <team_id> "需求" [--ref <link>]...
        ovis task prepare <REQ-id>
        ovis task submit-plan <REQ-id> --file <plan.json>
@@ -16,7 +17,7 @@ export const TASK_USAGE = `Usage: ovis task list
        ovis task return <REQ-id> [--note "返工意见"]
        ovis task archive|queue-cancel|queue-up|delete <REQ-id>
        ovis task read <REQ-id>
-       ovis task report <REQ-id> "汇报内容" [--type delivery|progress|finding|decision|blocked|error]
+       ovis task report <REQ-id> "简短摘要" [--type delivery|progress|finding|decision|blocked|error] [--action] [--detail <text> | --detail-file <path> | --body-file <path>] [--machine <m>] [--workspace <w>] [--ai <a>]
 Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
 export const TASK_HELP = `${TASK_USAGE}\nTeam Desk requirement cards: refine, confirm, then dispatch.\n`;
@@ -41,10 +42,10 @@ export async function runTaskCommand(
   }
   const token = (env["OVIS_TOKEN"] ?? "").trim() || undefined;
   const call = async (path: string, init: RequestInit = {}): Promise<{ status: number; body: unknown }> => {
-    const response = await transport!(path, {
-      ...init,
-      headers: { "content-type": "application/json", ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...(init.headers ?? {}) },
-    });
+    const headers = new Headers(init.headers);
+    if (!headers.has("content-type")) headers.set("content-type", "application/json");
+    if (token !== undefined && !headers.has("authorization")) headers.set("authorization", `Bearer ${token}`);
+    const response = await transport!(path, { ...init, headers });
     return { status: response.status, body: await response.json().catch(() => null) };
   };
   const flag = (name: string): string | undefined => {
@@ -57,8 +58,12 @@ export async function runTaskCommand(
   };
   try {
     switch (command) {
-      case "list":
-        return done(await call("/api/team/state"));
+      case "list": {
+        const q = new URLSearchParams();
+        for (const [f, k] of [["--team", "team_id"], ["--state", "state"], ["--executor", "executor_id"], ["--machine", "machine"], ["--workspace", "workspace"], ["--q", "q"], ["--limit", "limit"], ["--offset", "offset"]] as const) { const v = flag(f); if (v) q.set(k, v); }
+        if (rest.includes("--archived")) q.set("archived", "1");
+        return done(await call(`/api/team/state${q.size ? `?${q}` : ""}`));
+      }
       case "read": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         const task = await call(`/api/team/tasks/${encodeURIComponent(rest[0])}`);
@@ -67,9 +72,9 @@ export async function runTaskCommand(
         return done({ status: 200, body: { task: task.body, linked_reports: (linked.body as any)?.reports ?? [] } });
       }
       case "report": {
-        const words = rest.slice(1).filter((w, i, a) => w !== "--type" && a[i - 1] !== "--type");
-        if (rest[0] === undefined || words.join(" ").trim() === "") { stderr(TASK_USAGE); return 2; }
-        return done(await call("/api/inbox/reports", { method: "POST", body: JSON.stringify({ machine: "local", workspace: "team", ai: "pi", type: flag("--type") ?? "progress", body: words.join(" "), action: false, requirement_id: rest[0] }) }));
+        const result = await runTaskReport(rest, call);
+        if ("parseError" in result) { stderr(`${result.parseError}\n${TASK_USAGE}`); return 2; }
+        return done(result);
       }
       case "create": {
         const team = flag("--team");
@@ -140,4 +145,46 @@ export async function runTaskCommand(
     stdout(`${JSON.stringify({ error: { code: "failed", message: error instanceof Error ? error.message : String(error) } })}\n`);
     return 1;
   }
+}
+
+type TaskCall = (path: string, init?: RequestInit) => Promise<{ status: number; body: unknown }>;
+
+async function runTaskReport(rest: readonly string[], call: TaskCall): Promise<{ parseError: string } | { status: number; body: unknown }> {
+  const id = rest[0];
+  if (id === undefined || id.startsWith("--")) return { parseError: "ovis task report needs a requirement id" };
+  const values: Record<string, string> = {};
+  const valueFlags = new Set(["--type", "--detail", "--detail-file", "--body-file", "--machine", "--workspace", "--ai"]);
+  const words: string[] = [];
+  let action = false;
+  for (let i = 1; i < rest.length; i++) {
+    const arg = rest[i]!;
+    if (arg === "--action") { action = true; continue; }
+    if (!arg.startsWith("-")) { words.push(arg); continue; }
+    const eq = arg.indexOf("=");
+    const name = eq > 0 ? arg.slice(0, eq) : arg;
+    if (!valueFlags.has(name)) return { parseError: `ovis task report: unknown flag ${name}` };
+    const value = eq > 0 ? arg.slice(eq + 1) : rest[i + 1];
+    if (value === undefined || value === "" || (eq < 0 && value.startsWith("-") && name !== "--detail")) return { parseError: `ovis task report: ${name} needs a value` };
+    if (eq < 0) i++;
+    if (values[name] !== undefined) return { parseError: `ovis task report: ${name} was repeated` };
+    values[name] = value;
+  }
+  const body = words.join(" ").trim();
+  if (body === "") return { parseError: "ovis task report needs a short summary" };
+  const type = values["--type"] ?? "progress";
+  if (!isReportType(type)) return { parseError: `ovis task report: unknown type ${type}` };
+  const detailInline = values["--detail"];
+  if (values["--detail-file"] !== undefined && values["--body-file"] !== undefined) return { parseError: "ovis task report: use only one of --detail, --detail-file or --body-file" };
+  const detailFile = values["--detail-file"] ?? values["--body-file"];
+  if (detailInline !== undefined && (values["--detail-file"] !== undefined || values["--body-file"] !== undefined)) return { parseError: "ovis task report: use only one of --detail, --detail-file or --body-file" };
+  let detail = detailInline;
+  if (detailFile !== undefined) {
+    try { detail = readFileSync(detailFile, "utf8"); } catch (error) {
+      return { status: 400, body: { error: { code: "detail_file_unreadable", message: error instanceof Error ? error.message : String(error) } } };
+    }
+  }
+  if (detail !== undefined && detail.trim() === "") return { status: 400, body: { error: { code: "detail_empty", message: "report detail is empty" } } };
+  if (detail !== undefined && detail.length > REPORT_DETAIL_MAX_CHARS) return { status: 400, body: { error: { code: "report_detail_too_long", message: `detail exceeds ${REPORT_DETAIL_MAX_CHARS} characters` } } };
+  const result = await call("/api/inbox/reports", { method: "POST", body: JSON.stringify({ machine: values["--machine"] ?? "local", workspace: values["--workspace"] ?? "team", ai: values["--ai"] ?? "pi", type, body, action: action || type === "decision" || type === "blocked" || type === "error", requirement_id: id, ...(detail === undefined ? {} : { detail }) }) });
+  return { status: result.status, body: result.body };
 }

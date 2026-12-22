@@ -1,12 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildReportInput, enqueueReport, parseReportArgs, queueFilePath, resolveReportContext, runReportCommand,
   type MachineLike, type ReportTransport,
 } from "./report-cmd.ts";
-import { REPORT_MAX_CHARS } from "../../packages/protocol/inbox.ts";
+import { REPORT_DETAIL_MAX_CHARS, REPORT_MAX_CHARS } from "../../packages/protocol/inbox.ts";
 
 const MACHINES: readonly MachineLike[] = [
   {
@@ -140,7 +140,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     const transport: ReportTransport = async (path, init) => {
       if (path === "/api/machines") return Response.json({ machines: MACHINES });
       if (path === "/api/inbox/reports") {
-        posted.push(JSON.parse(String(init?.body)));
+        posted.push(JSON.parse(init?.body as string));
         return Response.json({ outcome: "delivered", report: { id: "r-1" } }, { status: 201 });
       }
       return new Response("not found", { status: 404 });
@@ -205,7 +205,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     const posted: Record<string, unknown>[] = [];
     const online: ReportTransport = async (path, init) => {
       if (path === "/api/machines") return Response.json({ machines: MACHINES });
-      posted.push(JSON.parse(String(init?.body)));
+      posted.push(JSON.parse(init?.body as string));
       return Response.json({ outcome: "delivered", report: { id: "new" } }, { status: 201 });
     };
     const second = io();
@@ -258,5 +258,65 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     });
     expect(code).toBe(2);
     expect(stream.err[0]).toContain("unknown type");
+  });
+});
+
+describe("report detail and long body", () => {
+  const env = { HERDR_PANE_ID: "w1:p1" };
+  const io = () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    return { out, err, stdout: (text: string) => out.push(text), stderr: (text: string) => err.push(text), last: () => JSON.parse(out.at(-1) ?? "{}") };
+  };
+  const transportFor = (posted: unknown[]): ReportTransport => async (path, init) => {
+    if (path === "/api/machines") return Response.json({ machines: MACHINES });
+    if (path === "/api/inbox/reports") { posted.push(JSON.parse(init?.body as string)); return Response.json({ outcome: "delivered", report: { id: "r-1" } }, { status: 201 }); }
+    return new Response("not found", { status: 404 });
+  };
+  it("keeps summary under 100 chars while accepting long detail and hashing it", async () => {
+    const context = { machine: "xyp", workspace: "ovis", workspace_id: "w1", ai: "Claude Code", ai_id: "claude", time: "2026-12-21T10:00:00.000Z", sources: { machine: "local" as const, workspace: "env" as const, ai: "pane" as const, pane: "env" as const, session: "none" as const } };
+    const one = buildReportInput(context, { body: "same", type: "progress", action: false, detail: "one" });
+    const two = buildReportInput(context, { body: "same", type: "progress", action: false, detail: "two" });
+    expect(one.detail).toBe("one");
+    expect(one.dedupe_key).not.toBe(two.dedupe_key);
+    const posted: Record<string, unknown>[] = [];
+    const stream = io();
+    const code = await runReportCommand(["短报", "--detail", "长".repeat(500)], { env, transport: transportFor(posted), stateDir: mkdtempSync(join(tmpdir(), "ovis-report-")), hostname: "xyp", stdout: stream.stdout, stderr: stream.stderr, machines: MACHINES });
+    expect(code).toBe(0);
+    expect(posted[0]).toMatchObject({ body: "短报", detail: "长".repeat(500) });
+  });
+  it("reads detail from --detail-file and --body-file and refuses conflicting flags", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-report-"));
+    const file = join(dir, "detail.md");
+    writeFileSync(file, "完整长报告\n第二行", "utf8");
+    const posted: Record<string, unknown>[] = [];
+    const first = io();
+    expect(await runReportCommand(["短报", "--detail-file", file], { env, transport: transportFor(posted), stateDir: dir, hostname: "xyp", stdout: first.stdout, stderr: first.stderr, machines: MACHINES })).toBe(0);
+    const second = io();
+    expect(await runReportCommand(["短报", "--body-file", file], { env, transport: transportFor(posted), stateDir: dir, hostname: "xyp", stdout: second.stdout, stderr: second.stderr, machines: MACHINES })).toBe(0);
+    expect(posted.map((item) => item["detail"])).toEqual(["完整长报告\n第二行", "完整长报告\n第二行"]);
+    const bad = io();
+    const badCode = await runReportCommand(["短报", "--detail", "x", "--detail-file", file], { env, transport: async () => { throw new Error("should not be called"); }, stateDir: dir, hostname: "xyp", stdout: bad.stdout, stderr: bad.stderr, machines: MACHINES });
+    expect(badCode).toBe(2);
+  });
+  it("fails cleanly on empty, unreadable or over-long detail before posting", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-report-"));
+    const empty = join(dir, "empty.md");
+    writeFileSync(empty, "  \n", "utf8");
+    const tooLong = join(dir, "long.md");
+    writeFileSync(tooLong, "x".repeat(REPORT_DETAIL_MAX_CHARS + 1), "utf8");
+    let posts = 0;
+    const transport: ReportTransport = async (path) => {
+      if (path === "/api/inbox/reports") { posts++; return Response.json({ outcome: "delivered", report: { id: "r" } }, { status: 201 }); }
+      return Response.json({ machines: MACHINES });
+    };
+    const cases = [["--detail-file", empty, "detail_empty"], ["--detail-file", join(dir, "missing.md"), "detail_file_unreadable"], ["--detail-file", tooLong, "report_detail_too_long"], ["--detail", "x".repeat(REPORT_DETAIL_MAX_CHARS + 1), "report_detail_too_long"]] as const;
+    for (const [flag, value, code] of cases) {
+      const stream = io();
+      const exit = await runReportCommand(["短报", flag, value], { env, transport, stateDir: dir, hostname: "xyp", stdout: stream.stdout, stderr: stream.stderr, machines: MACHINES });
+      expect(exit).toBe(1);
+      expect(stream.last()).toMatchObject({ outcome: "failed", error: { code } });
+    }
+    expect(posts).toBe(0);
   });
 });

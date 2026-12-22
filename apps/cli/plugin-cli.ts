@@ -103,19 +103,21 @@ const SPECS: Readonly<Record<string, Spec>> = {
   },
   report: {
     command: "report", passThrough: true,
-    summary: "Send a short AI report to the Ovis report center",
-    usage: "ovis report \"内容\" [--type delivery|progress|finding|decision|blocked|error] [--action]",
+    summary: "Send a short AI report and optional long detail to the Ovis report center",
+    usage: "ovis report \"内容\" [--type delivery|progress|finding|decision|blocked|error] [--action] [--detail <text> | --detail-file <path>]",
     flags: [
       ["--type <type>", "delivery (default), progress, finding, decision, blocked or error"],
       ["--action", "Mark the report as needing a person's action"],
+      ["--detail <text>", "Optional long report body (not counted toward the 100-character summary limit)"],
+      ["--detail-file <path>", "Read the optional long report body from a UTF-8 file (alias: --body-file)"],
       ["--context", "Print the detected machine, workspace, AI, pane and session"],
     ],
-    more: "Reports are at most 100 visible characters (machine + workspace + AI + body + jump label).\nPrints one JSON line: delivered, queued, duplicate or failed.",
+    more: "The visible summary (machine + workspace + AI + body + jump label) is at most 100 characters; optional\ndetail may be up to 20000 characters. Prints one JSON line: delivered, queued, duplicate or failed.",
   },
   task: {
     command: "task", passThrough: true,
     summary: "Team Desk requirement cards: create, refine, dispatch",
-    usage: "ovis task <list|create|prepare|submit-plan|confirm|dispatch> [arguments]",
+    usage: "ovis task <list|read|report|create|prepare|submit-plan|confirm|dispatch> [arguments]",
   },
   inbox: {
     command: "inbox", passThrough: true,
