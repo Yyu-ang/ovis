@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 
 export const HC_VERSION = "0.1.23";
-export const BUN_VERSION = "1.4.4";
+export const BUN_VERSION = "1.5.0";
 
 export type Target = "linux-x64" | "linux-arm64" | "darwin-x64" | "darwin-arm64" | "win32-x64";
 export const TARGETS: readonly Target[] = ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64"];
@@ -27,19 +27,11 @@ export const HC: Record<Target, Pinned> = {
   "win32-x64": { url: hcFile("windows-x86_64", "zip"), sha256: "453e31fdb4827b087ae0e8e596e73882fe66be0d6c9e9d27afe4a90f8b31d723" },
 };
 
-// oven-sh/bun bun-v1.4.4 SHASUMS256.txt; the same Bun as CI (.github/actions/setup-ci) and the remote bundles
-const bunFile = (name: string) => `https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${name}.zip`;
-export const BUN: Record<Target, Pinned & { folder: string }> = {
-  "linux-x64": { url: bunFile("bun-linux-x64"), folder: "bun-linux-x64", sha256: "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c" },
-  "linux-arm64": { url: bunFile("bun-linux-aarch64"), folder: "bun-linux-aarch64", sha256: "baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e" },
-  "darwin-x64": { url: bunFile("bun-darwin-x64"), folder: "bun-darwin-x64", sha256: "50a3491f73abc2fe81673171a85762d3bc2cc1680ccecadd983de99adf77977e" },
-  "darwin-arm64": { url: bunFile("bun-darwin-aarch64"), folder: "bun-darwin-aarch64", sha256: "c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510" },
-  "win32-x64": { url: bunFile("bun-windows-x64"), folder: "bun-windows-x64", sha256: "cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5" },
-};
+// oven-sh/bun license for the Bun runtime embedded in the compiled ovis-server binary
 /** Bun's license, which its release archives do not carry */
 export const BUN_LICENSE: Pinned = {
   url: `https://raw.githubusercontent.com/oven-sh/bun/bun-v${BUN_VERSION}/LICENSE.md`,
-  sha256: "362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4dd",
+  sha256: "16f24303cf09bbea532339982d76693e126fc8baa86238279419fa86926eb1ff",
 };
 
 export function hostTarget(platform: string = process.platform, arch: string = process.arch): Target {

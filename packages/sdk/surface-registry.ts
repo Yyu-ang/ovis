@@ -1,7 +1,11 @@
+import { z } from "zod";
+import { JOB_WAIT_MS } from "../protocol/machine-jobs.ts";
+import { EXEC_MAX_SECONDS } from "../protocol/machine-exec.ts";
+import { TASK_AGENTS, TASK_ARTIFACT_MAX, TASK_REPORT_MAX, TASK_WAIT_MS } from "../protocol/native-task.ts";
 import { SESSION_HISTORY_AGENTS } from "../protocol/session-history.ts";
 import { DEFAULT_MAX_FILE_READ_BYTES } from "./files.ts";
 
-export type SurfaceCategory = "machines" | "sessions" | "agents" | "terminals" | "workspaces" | "files" | "usage" | "browser" | "inbox" | "team";
+export type SurfaceCategory = "machines" | "jobs" | "tasks" | "sessions" | "terminals" | "workspaces" | "files" | "usage" | "browser" | "inbox" | "team";
 export type SurfaceAccess = "read" | "write";
 
 export interface JsonSchemaObject {
@@ -21,50 +25,153 @@ export interface OvisSurfaceEntry {
   readonly inputSchema: JsonSchemaObject;
 }
 
+interface SurfaceEntrySpec {
+  readonly name: string;
+  readonly category: SurfaceCategory;
+  readonly access: SurfaceAccess;
+  readonly readOnly?: boolean;
+  readonly description: string;
+  readonly schema: z.ZodType;
+}
+
+function normalizeJsonSchemaNode(node: Record<string, unknown>): void {
+  // Zod v4 attaches MAX_SAFE_INTEGER / MIN_SAFE_INTEGER to integer schemas without explicit bounds.
+  if (node["type"] === "integer") {
+    if (node["maximum"] === Number.MAX_SAFE_INTEGER) delete node["maximum"];
+    if (node["minimum"] === Number.MIN_SAFE_INTEGER) delete node["minimum"];
+  }
+  // Zod v4 collapses primitive unions into `type: ["string", ...]`; preserve explicit `anyOf`.
+  if (Array.isArray(node["type"])) {
+    node["anyOf"] = (node["type"] as readonly string[]).map((t) => ({ type: t }));
+    delete node["type"];
+  }
+  if (typeof node["properties"] === "object" && node["properties"] !== null) {
+    for (const prop of Object.values(node["properties"] as Record<string, unknown>)) {
+      if (typeof prop === "object" && prop !== null && !Array.isArray(prop)) {
+        normalizeJsonSchemaNode(prop as Record<string, unknown>);
+      }
+    }
+  }
+  if (typeof node["items"] === "object" && node["items"] !== null && !Array.isArray(node["items"])) {
+    normalizeJsonSchemaNode(node["items"] as Record<string, unknown>);
+  }
+  if (Array.isArray(node["anyOf"])) {
+    for (const branch of node["anyOf"]) {
+      if (typeof branch === "object" && branch !== null && !Array.isArray(branch)) {
+        normalizeJsonSchemaNode(branch as Record<string, unknown>);
+      }
+    }
+  }
+  if (typeof node["additionalProperties"] === "object" && node["additionalProperties"] !== null && !Array.isArray(node["additionalProperties"])) {
+    normalizeJsonSchemaNode(node["additionalProperties"] as Record<string, unknown>);
+  }
+}
+
+function toSurfaceJsonSchema(schema: z.ZodType): JsonSchemaObject {
+  const raw = z.toJSONSchema(schema, { unrepresentable: "any" }) as Record<string, unknown>;
+  delete raw["$schema"];
+  normalizeJsonSchemaNode(raw);
+  return raw as unknown as JsonSchemaObject;
+}
+
+const NON_EMPTY = z.string().min(1);
+// z.record drops an own "__proto__" key. Validate the cleaned record without rebuilding it.
+const ENV = z.custom<Record<string, string>>(
+  (value) => value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.values(value).every((item) => typeof item === "string"),
+)
+  .meta({ type: "object", additionalProperties: { type: "string" } });
+
+// Unlike z.int(), unbounded SDK fields accept all integral JSON numbers.
+const NON_NEGATIVE_INTEGER = z.number().min(0).refine(Number.isInteger).meta({ type: "integer" });
+
 const MACHINE_ID_PROP = {
-  machineId: { type: "string", description: "Target machine id (defaults to local)." },
-} as const;
+  machineId: z.string().optional().meta({ description: "Target machine id (defaults to local)." }),
+};
 
-const SESSION_PANE_SCHEMA = {
-  type: "object",
-  properties: {
-    ...MACHINE_ID_PROP,
-    paneId: { type: "string", minLength: 1, description: "Agent pane id from sessions.list." },
-  },
-  required: ["paneId"],
-  additionalProperties: false,
-} as const;
+const MACHINE_ONLY_SCHEMA = z.strictObject({ ...MACHINE_ID_PROP });
 
-const MODEL_BINDING = { type: "string", minLength: 1, description: "Binding returned by sessions.model for the displayed choices." };
+const JOB_ID = NON_EMPTY.meta({ description: "The job ID returned on this PC." });
+const JOB_READ = { category: "jobs", access: "read", readOnly: false } as const;
+const JOB_BY_ID_FIELDS = { ...MACHINE_ID_PROP, id: JOB_ID };
+const JOB_BY_ID = z.strictObject(JOB_BY_ID_FIELDS);
 
-const SESSION_HISTORY_SCHEMA = {
-  type: "object",
-  properties: {
-    ...MACHINE_ID_PROP,
-    workspaceId: { type: "string", minLength: 1 },
-    agent: { type: "string", enum: SESSION_HISTORY_AGENTS },
-    paneId: { type: "string", minLength: 1, description: "Source pane for the agent's session store." },
-  },
-  required: ["workspaceId", "agent"],
-  additionalProperties: false,
-} as const;
+const TASK_ID = NON_EMPTY.meta({ description: "Task ID from tasks.start or tasks.assign." });
+const TASK_PANE = NON_EMPTY.meta({ description: "Your own pane ID on this PC." });
+const TASK_READ = { category: "tasks", access: "read", readOnly: false } as const;
+const TASK_WRITE = { category: "tasks", access: "write" } as const;
+const TASK_FIELDS = {
+  from: TASK_PANE,
+  agent: z.enum(TASK_AGENTS),
+  key: z.string().min(1).max(128),
+  prompt: z.string().min(1).max(19000),
+  parentId: z.string().min(36).max(36).optional().meta({
+    description: "Optional parent task UUID for grouping in this workspace. Grants no additional access.",
+  }),
+};
+const TASK_LABEL = z.string().min(1).max(80).optional();
+const TASK_CANCEL = z.strictObject({ id: TASK_ID, by: TASK_PANE });
 
-const AGENT_LAUNCH_SCHEMA = {
-  type: "object",
-  properties: {
-    kind: { type: "string" },
-    name: { type: "string" },
-    args: { type: "array", items: { type: "string" } },
-  },
-  required: ["kind"],
-  additionalProperties: false,
-} as const;
+const SESSION_TARGET_FIELDS = {
+  machineId: z.string(),
+  paneId: z.string(),
+  binding: NON_EMPTY,
+};
+const DELEGATE_TARGET = z.strictObject(SESSION_TARGET_FIELDS).meta({
+  description: "The target row's target from sessions.list.",
+});
 
-/**
- * Single declarative registry of Ovis SDK operations exposed to `ovis sdk` and `ovis mcp`.
- * Every entry defines its access class (`read` vs `write`), description, and strict JSON Schema.
- */
-export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
+const SESSION_PANE_FIELDS = {
+  ...MACHINE_ID_PROP,
+  paneId: NON_EMPTY.meta({ description: "Agent pane id from sessions.list." }),
+};
+const SESSION_PANE_SCHEMA = z.strictObject(SESSION_PANE_FIELDS);
+
+const MODEL_BINDING = NON_EMPTY.optional().meta({
+  description: "Binding returned by sessions.model for the displayed choices.",
+});
+
+const SESSION_HISTORY_FIELDS = {
+  ...MACHINE_ID_PROP,
+  workspaceId: NON_EMPTY,
+  agent: z.enum(SESSION_HISTORY_AGENTS),
+  paneId: NON_EMPTY.optional().meta({ description: "Source pane for the agent's session store." }),
+};
+const SESSION_HISTORY_SCHEMA = z.strictObject(SESSION_HISTORY_FIELDS);
+
+const AGENT_LAUNCH_SCHEMA = z.strictObject({
+  kind: z.string(),
+  name: z.string().optional(),
+  args: z.array(z.string()).optional(),
+});
+
+const TERMINAL_PANE_FIELDS = {
+  ...MACHINE_ID_PROP,
+  paneId: z.string(),
+};
+
+const WORKSPACE_ID_FIELDS = {
+  ...MACHINE_ID_PROP,
+  workspaceId: z.string(),
+};
+
+const USAGE_SCHEMA = z.strictObject({
+  ...MACHINE_ID_PROP,
+  refresh: z.boolean().optional(),
+  providers: z.array(z.string()).optional(),
+});
+
+const PANEL_ID = NON_EMPTY.meta({ description: "Browser panel id from browser.list or browser.open." });
+const CONTROL_KEY = NON_EMPTY.meta({
+  description: "The key browser.control returned. Keep it to this task: never in a file or a log.",
+});
+const BROWSER_DRIVER_FIELDS = {
+  panelId: PANEL_ID,
+  controlKey: CONTROL_KEY,
+};
+const BROWSER_DRIVER_SCHEMA = z.strictObject(BROWSER_DRIVER_FIELDS);
+
+const SURFACE_SPECS = [
   // machines.*
   {
     name: "machines.list",
@@ -72,23 +179,178 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "List machines known to the Ovis host.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        verifySourceBoot: { type: "string", description: "Optional machine id whose live boot id should be verified." },
-        compact: { type: "boolean", description: "Request compact agent fields in the machine roster." },
-      },
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      verifySourceBoot: z.string().optional().meta({ description: "Optional machine id whose live boot id should be verified." }),
+      compact: z.boolean().optional().meta({ description: "Request compact agent fields in the machine roster." }),
+    }),
+  },
+  {
+    name: "machines.exec",
+    category: "machines",
+    access: "write",
+    description: "Run argv directly on a selected herdr-core PC, with an absolute cwd and no implicit shell. Check code, timedOut and truncated. Never retry an unconfirmed command.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      argv: z.array(z.string()).min(1).max(256),
+      cwd: NON_EMPTY,
+      timeoutSeconds: z.int().min(1).max(EXEC_MAX_SECONDS).optional(),
+    }),
   },
 
+  // jobs.*
+  {
+    name: "jobs.start",
+    category: "jobs",
+    access: "write",
+    description: "Run a long command in its own terminal on the selected PC. Keep the unique request key and job ID. Repeat the same key only for the same command.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      key: z.string().min(1).max(128),
+      argv: z.array(z.string()).min(1).max(256),
+      cwd: NON_EMPTY,
+    }),
+  },
+  {
+    ...JOB_READ,
+    name: "jobs.list",
+    description: "List the selected PC's last known job states. Refresh a job with jobs.read.",
+    schema: MACHINE_ONLY_SCHEMA,
+  },
+  {
+    ...JOB_READ,
+    name: "jobs.read",
+    description: "Read a job's current state, exit status and bounded terminal output.",
+    schema: JOB_BY_ID,
+  },
+  {
+    ...JOB_READ,
+    name: "jobs.wait",
+    description: "Wait for a job to finish. A timeout returns its current status and leaves it running.",
+    schema: z.strictObject({
+      ...JOB_BY_ID_FIELDS,
+      waitMs: z.int().min(0).max(JOB_WAIT_MS).optional(),
+    }),
+  },
+  {
+    name: "jobs.cancel",
+    category: "jobs",
+    access: "write",
+    description: "Stop only the original job terminal on the selected PC. Check the returned state.",
+    schema: JOB_BY_ID,
+  },
+
+  // tasks.*
+  {
+    ...TASK_WRITE,
+    name: "tasks.start",
+    description: "Open a new tab in the mode the person saved for that agent and delegate once its conversation is verified. To keep an existing tab's permissions, use tasks.assign. Reuse the same key on a lost response. Follow the ID with tasks.wait.",
+    schema: z.strictObject({
+      ...TASK_FIELDS,
+      label: TASK_LABEL,
+    }),
+  },
+  {
+    ...TASK_WRITE,
+    name: "tasks.assign",
+    description: "Reuse an idle agent the person chose, or your own worker, with its current permissions. For each new assignment verify the workspace, terminal and intended conversation using sessions.list. A first agy turn can change the binding. If unsure, stop. Use the verified row's paneId as to and copy its full target. Follow the ID with tasks.wait.",
+    schema: z.strictObject({
+      ...TASK_FIELDS,
+      to: NON_EMPTY.meta({ description: "The selected worker pane ID." }),
+      target: DELEGATE_TARGET,
+    }),
+  },
+  {
+    ...TASK_READ,
+    name: "tasks.list",
+    description: "List recent native tasks and their worker reports on this PC, newest first.",
+    schema: z.strictObject({}),
+  },
+  {
+    ...TASK_READ,
+    name: "tasks.read",
+    description: "Read a task by ID, including its worker report and artifact paths when provided.",
+    schema: z.strictObject({ id: TASK_ID }),
+  },
+  {
+    ...TASK_READ,
+    name: "tasks.wait",
+    description: "Wait for a worker report, a request for help or an end state. Returns current state on timeout.",
+    schema: z.strictObject({
+      id: TASK_ID,
+      waitMs: z.int().min(0).max(TASK_WAIT_MS).optional(),
+    }),
+  },
+  {
+    ...TASK_WRITE,
+    name: "tasks.cancel",
+    description: "Stop a pending native handoff or release a task already delivered. Leaves the worker and its tab running.",
+    schema: TASK_CANCEL,
+  },
+  {
+    ...TASK_WRITE,
+    name: "tasks.report",
+    description: "Report your result once, from the assigned worker pane. Artifact paths are relative to the checkout.",
+    schema: z.strictObject({
+      id: TASK_ID,
+      by: TASK_PANE,
+      outcome: z.enum(["completed", "blocked", "failed"]),
+      summary: z.string().min(1).max(TASK_REPORT_MAX),
+      artifacts: z.array(z.string().min(1).max(512)).max(TASK_ARTIFACT_MAX).optional(),
+      uploads: z.array(
+        z.strictObject({
+          path: z.string().min(1).max(512),
+          base64: z.string(),
+        }),
+      ).max(TASK_ARTIFACT_MAX).optional().meta({
+        description: "Optional base64 file data, at most 512 KiB total. List each path in artifacts.",
+      }),
+    }),
+  },
+  {
+    ...TASK_READ,
+    name: "tasks.artifact",
+    description: "Fetch one worker upload by task ID and exact relative path on the selected PC. Returns base64, never opens a filesystem path.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      id: TASK_ID,
+      path: z.string().min(1).max(512),
+    }),
+  },
+
+  // sessions.*
+  {
+    name: "sessions.spawn",
+    category: "sessions",
+    access: "write",
+    description: "Open a visible agent in a workspace on the named PC. Send the optional prompt only to its verified conversation. Check receipt and reason before following the returned pane. Never automatically retry a launch.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      workspaceId: NON_EMPTY,
+      agent: z.enum(TASK_AGENTS),
+      label: TASK_LABEL,
+      prompt: z.string().min(1).max(19000).optional(),
+    }),
+  },
+  {
+    name: "sessions.self",
+    category: "sessions",
+    access: "read",
+    readOnly: true,
+    description: "Find your own local pane from HC_TERMINAL_ID or HERDR_PANE_ID and the exact working directory. Never guesses from focus.",
+    schema: z.strictObject({
+      terminalId: NON_EMPTY.optional(),
+      paneId: NON_EMPTY.optional(),
+      cwd: NON_EMPTY,
+      physicalCwd: NON_EMPTY.optional(),
+    }),
+  },
   {
     name: "sessions.list",
     category: "sessions",
     access: "read",
     readOnly: true,
     description: "List native agent sessions in Ovis panes.",
-    inputSchema: { type: "object", properties: MACHINE_ID_PROP, additionalProperties: false },
+    schema: MACHINE_ONLY_SCHEMA,
   },
   {
     name: "sessions.read",
@@ -96,16 +358,13 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "Read a page of conversation turns from an agent pane.",
-    inputSchema: {
-      ...SESSION_PANE_SCHEMA,
-      properties: {
-        ...SESSION_PANE_SCHEMA.properties,
-        prompts: { type: "integer", minimum: 1, maximum: 50 },
-        before: { type: "string", description: "Read the page before this cursor." },
-        since: { type: "string", description: "Stop at this cursor when reading older turns." },
-        from: { type: "string", description: "Poll for turns starting at this cursor." },
-      },
-    },
+    schema: z.strictObject({
+      ...SESSION_PANE_FIELDS,
+      prompts: z.int().min(1).max(50).optional(),
+      before: z.string().optional().meta({ description: "Read the page before this cursor." }),
+      since: z.string().optional().meta({ description: "Stop at this cursor when reading older turns." }),
+      from: z.string().optional().meta({ description: "Poll for turns starting at this cursor." }),
+    }),
   },
   {
     name: "sessions.prompt",
@@ -113,38 +372,29 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "Read the current question or approval card, including its prompt id.",
-    inputSchema: SESSION_PANE_SCHEMA,
+    schema: SESSION_PANE_SCHEMA,
   },
   {
     name: "sessions.answer",
     category: "sessions",
     access: "write",
     description: "Submit one answer to the displayed prompt. The host refuses a changed prompt.",
-    inputSchema: {
-      ...SESSION_PANE_SCHEMA,
-      required: ["paneId", "answer"],
-      properties: {
-        ...SESSION_PANE_SCHEMA.properties,
-        answer: {
-          type: "object",
-          required: ["prompt_id"],
-          additionalProperties: false,
-          properties: {
-            prompt_id: { type: "string", minLength: 1 },
-            option_index: { type: "integer", minimum: 0 },
-            option_indices: { type: "array", items: { type: "integer", minimum: 0 } },
-            custom_text: { type: "string" },
-            step_back: { type: "boolean" },
-            step_next: { type: "boolean" },
-            step_index: { type: "integer", minimum: 0 },
-            draft: {
-              type: "object", required: ["option_indices", "custom_text"], additionalProperties: false,
-              properties: { option_indices: { type: "array", items: { type: "integer", minimum: 0 } }, custom_text: { type: "string" } },
-            },
-          },
-        },
-      },
-    },
+    schema: z.strictObject({
+      ...SESSION_PANE_FIELDS,
+      answer: z.strictObject({
+        prompt_id: NON_EMPTY,
+        option_index: NON_NEGATIVE_INTEGER.optional(),
+        option_indices: z.array(NON_NEGATIVE_INTEGER).optional(),
+        custom_text: z.string().optional(),
+        step_back: z.boolean().optional(),
+        step_next: z.boolean().optional(),
+        step_index: NON_NEGATIVE_INTEGER.optional(),
+        draft: z.strictObject({
+          option_indices: z.array(NON_NEGATIVE_INTEGER),
+          custom_text: z.string(),
+        }).optional(),
+      }),
+    }),
   },
   {
     name: "sessions.commands",
@@ -152,7 +402,7 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "List the agent's slash commands, including project and user commands.",
-    inputSchema: SESSION_PANE_SCHEMA,
+    schema: SESSION_PANE_SCHEMA,
   },
   {
     name: "sessions.model",
@@ -160,48 +410,42 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "Get the pane's current model, reasoning effort and available choices. This can start a model query process.",
-    inputSchema: SESSION_PANE_SCHEMA,
+    schema: SESSION_PANE_SCHEMA,
   },
   {
     name: "sessions.set_model",
     category: "sessions",
     access: "write",
-    description: "Select a model offered by sessions.model.",
-    inputSchema: {
-      ...SESSION_PANE_SCHEMA,
-      properties: { ...SESSION_PANE_SCHEMA.properties, binding: MODEL_BINDING, model: { type: "string", minLength: 1 } },
-      required: ["paneId", "model"],
-    },
+    description: "Select a model offered by sessions.model. Claude Code and Antigravity also save it as the default for new sessions; to avoid that, pass --model in the agent args at launch. outcome_unknown: the change went out unconfirmed, so read sessions.model before trying again.",
+    schema: z.strictObject({
+      ...SESSION_PANE_FIELDS,
+      binding: MODEL_BINDING,
+      model: NON_EMPTY,
+    }),
   },
   {
     name: "sessions.set_reasoning",
     category: "sessions",
     access: "write",
-    description: "Select a reasoning effort offered by sessions.model.",
-    inputSchema: {
-      ...SESSION_PANE_SCHEMA,
-      properties: { ...SESSION_PANE_SCHEMA.properties, binding: MODEL_BINDING, effort: { type: "string", minLength: 1 } },
-      required: ["paneId", "effort"],
-    },
+    description: "Select a reasoning effort offered by sessions.model. Claude Code and Antigravity can also save it as the default for new sessions. outcome_unknown: read sessions.model before trying again.",
+    schema: z.strictObject({
+      ...SESSION_PANE_FIELDS,
+      binding: MODEL_BINDING,
+      effort: NON_EMPTY,
+    }),
   },
   {
     name: "sessions.send",
     category: "sessions",
     access: "write",
     description: "Submit a message immediately to the agent in an Ovis pane.",
-    inputSchema: {
-      ...SESSION_PANE_SCHEMA,
-      properties: {
-        ...SESSION_PANE_SCHEMA.properties,
-        message: { type: "string", minLength: 1 },
-        target: {
-          type: "object", description: "Target from sessions.list. Refuse if the pane has changed.",
-          properties: { machineId: { type: "string" }, paneId: { type: "string" }, binding: { type: "string", minLength: 1 } },
-          required: ["machineId", "paneId", "binding"], additionalProperties: false,
-        },
-      },
-      required: ["paneId", "message"],
-    },
+    schema: z.strictObject({
+      ...SESSION_PANE_FIELDS,
+      message: NON_EMPTY,
+      target: z.strictObject(SESSION_TARGET_FIELDS).optional().meta({
+        description: "Target from sessions.list. Refuse if the pane has changed.",
+      }),
+    }),
   },
   {
     name: "sessions.delegate",
@@ -209,22 +453,13 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "write",
     description: "Hand a task to the agent in another open pane of this PC (to + its target from sessions.list). "
       + "A pane with no target is refused before anything is sent: offer its Terminal. The same key never sends a task twice (kept 24 hours after the task ends).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        from: { type: "string", minLength: 1, description: "Your own pane id: the delegator." },
-        message: { type: "string", minLength: 1, description: "The task, as the target agent should read it." },
-        key: { type: "string", minLength: 1, maxLength: 128, description: "A key of your own for this task (a UUID). Retry with the same key." },
-        to: { type: "string", minLength: 1, description: "The target pane id, from sessions.list." },
-        target: {
-          type: "object", description: "The target row's target from sessions.list.",
-          properties: { machineId: { type: "string" }, paneId: { type: "string" }, binding: { type: "string", minLength: 1 } },
-          required: ["machineId", "paneId", "binding"], additionalProperties: false,
-        },
-      },
-      required: ["from", "to", "message", "key"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      from: NON_EMPTY.meta({ description: "Your own pane id: the delegator." }),
+      to: NON_EMPTY.meta({ description: "The target pane id, from sessions.list." }),
+      message: NON_EMPTY.meta({ description: "The task, as the target agent should read it." }),
+      key: z.string().min(1).max(128).meta({ description: "A key of your own for this task (a UUID). Retry with the same key." }),
+      target: DELEGATE_TARGET.optional(),
+    }),
   },
   {
     name: "sessions.delegations",
@@ -232,33 +467,24 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "List the delegated tasks of this PC, of one pane (paneId) or one task (id). With since and waitMs, wait until one changed.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string", minLength: 1 },
-        id: { type: "string", minLength: 1 },
-        since: { type: "number", description: "The updated_at you last saw." },
-        waitMs: { type: "integer", minimum: 0, maximum: 60_000 },
-      },
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      paneId: NON_EMPTY.optional(),
+      id: NON_EMPTY.optional(),
+      since: z.number().optional().meta({ description: "The updated_at you last saw." }),
+      waitMs: z.int().min(0).max(60_000).optional(),
+    }),
   },
   {
     name: "sessions.cancel_delegation",
     category: "sessions",
     access: "write",
     description: "Cancel a task you delegated (by: your pane id). Not typed yet: it is stopped (cancelled). Already typed: it is released, you stop waiting and the target is not touched. takeBack: you take the task over again.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "string", minLength: 1 },
-        by: { type: "string", minLength: 1, description: "Your own pane id: the delegator." },
-        takeBack: { type: "boolean" },
-      },
-      required: ["id", "by"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      id: NON_EMPTY,
+      by: NON_EMPTY.meta({ description: "Your own pane id: the delegator." }),
+      takeBack: z.boolean().optional(),
+    }),
   },
   {
     name: "sessions.history",
@@ -266,373 +492,18 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "List earlier sessions for an agent in a workspace's folder.",
-    inputSchema: SESSION_HISTORY_SCHEMA,
+    schema: SESSION_HISTORY_SCHEMA,
   },
   {
     name: "sessions.resume",
     category: "sessions",
     access: "write",
     description: "Resume an earlier session from sessions.history. For Claude, also pass its source paneId and storeKey.",
-    inputSchema: {
-      ...SESSION_HISTORY_SCHEMA,
-      properties: {
-        ...SESSION_HISTORY_SCHEMA.properties,
-        sessionId: { type: "string", minLength: 1, description: "The session id from sessions.history." },
-        storeKey: { type: "string", minLength: 1, description: "The store_key from the listed session's resume.source." },
-      },
-      required: ["workspaceId", "agent", "sessionId"],
-    },
-  },
-
-  // agents.*
-  {
-    name: "agents.harnesses",
-    category: "agents",
-    access: "read",
-    readOnly: true,
-    description: "List available FAP agent harnesses.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        account: { type: "boolean", description: "Include each harness's sign-in state." },
-        harness: { type: "string", description: "Optional harness id filter." },
-        refresh: { type: "boolean", description: "Re-query the harness past cached results." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.models",
-    category: "agents",
-    access: "read",
-    readOnly: false,
-    description: "List available models for a FAP agent harness.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        harness: { type: "string", description: "Harness id (as listed by agents.harnesses)." },
-        refresh: { type: "boolean", description: "Re-query the harness past cached results." },
-      },
-      required: ["harness"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.list",
-    category: "agents",
-    access: "read",
-    readOnly: true,
-    description: "List FAP agent threads.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        all_scope: { type: "boolean", description: "Reach every workspace's threads." },
-        state: {
-          type: "array",
-          items: { type: "string", enum: ["running", "idle", "archived"] },
-          description: "Filter by thread states (default: running and idle).",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.create",
-    category: "agents",
-    access: "write",
-    description: "Create a new FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        harness: { type: "string" },
-        prompt: { type: "string" },
-        content: { type: "array", items: { type: "object" } },
-        name: { type: "string" },
-        alias: { type: "string" },
-        cwd: { type: "string" },
-        model: { type: "string" },
-        idempotency_key: { type: "string" },
-        fork_from: { type: "string" },
-        surface: { type: "string" },
-        reasoning: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
-        permission_preset: { type: "string", enum: ["full-access", "auto", "accept-edits", "read-only"] },
-        skills: { type: "array", items: { type: "string" } },
-        add_dirs: { type: "array", items: { type: "string" } },
-        extra_args: { type: "array", items: { type: "string" } },
-        handover: { anyOf: [{ type: "string", enum: ["all", "none"] }, { type: "object" }] },
-        memory: { anyOf: [{ type: "string", enum: ["auto"] }, { type: "object" }] },
-        parent: { anyOf: [{ type: "string", enum: ["auto", "none"] }, { type: "object" }] },
-        origin: { type: "object" },
-        json_schema: { type: "object" },
-        writes: { type: "array", items: { type: "string" } },
-        checks: { type: "array", items: { type: "object" } },
-        requests: { anyOf: [{ type: "string", enum: ["preset", "wait"] }, { type: "object" }] },
-        config: { type: "object" },
-        session: { type: "string" },
-        client: { type: "object" },
-        mcp_servers: { type: "array", items: { type: "object" } },
-        system_prompt: { anyOf: [{ type: "string" }, { type: "object" }] },
-        sender: { type: "string" },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.read",
-    category: "agents",
-    access: "read",
-    readOnly: true,
-    description: "Read a FAP agent thread's state and history.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        all_scope: { type: "boolean" },
-        cursor: { type: "string" },
-        max_bytes: { type: "integer", minimum: 1 },
-        wait_ms: { type: "integer", minimum: 1 },
-        limit: { type: "integer", minimum: 1, maximum: 200 },
-        view: { type: "string", enum: ["messages", "full"] },
-      },
-      required: ["threadId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.send",
-    category: "agents",
-    access: "write",
-    description: "Send a prompt or content blocks to a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        all_scope: { type: "boolean" },
-        message: { type: "string" },
-        content: { type: "array", items: { type: "object" } },
-        delivery: { type: "string", enum: ["auto", "steer", "follow_up"] },
-        expected_turn_id: { type: "string" },
-        summary: { type: "string" },
-        sender: { type: "string" },
-        idempotency_key: { type: "string" },
-        mcp_values: { type: "array", items: { type: "object" } },
-      },
-      required: ["threadId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.interrupt",
-    category: "agents",
-    access: "write",
-    description: "Interrupt the active turn on a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        all_scope: { type: "boolean" },
-        turn_id: { type: "string" },
-      },
-      required: ["threadId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.retract",
-    category: "agents",
-    access: "write",
-    description: "Withdraw a queued turn on a FAP agent thread before it starts.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        turn_id: { type: "string" },
-        all_scope: { type: "boolean" },
-        idempotency_key: { type: "string" },
-      },
-      required: ["threadId", "turn_id"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.set_model",
-    category: "agents",
-    access: "write",
-    description: "Set the model (and optional provider) for a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        model: { type: "string" },
-        provider: { type: "string" },
-        all_scope: { type: "boolean" },
-        idempotency_key: { type: "string" },
-      },
-      required: ["threadId", "model"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.set_reasoning",
-    category: "agents",
-    access: "write",
-    description: "Set the reasoning effort level for a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        level: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
-        scope: { type: "string", enum: ["session", "turn"] },
-        all_scope: { type: "boolean" },
-        idempotency_key: { type: "string" },
-      },
-      required: ["threadId", "level"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.config_get",
-    category: "agents",
-    access: "read",
-    readOnly: false,
-    description: "Get configuration options for a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        all_scope: { type: "boolean" },
-      },
-      required: ["threadId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.config_set",
-    category: "agents",
-    access: "write",
-    description: "Set or release (value: null) a configuration option for a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        config_id: { type: "string" },
-        value: {
-          anyOf: [{ type: "string" }, { type: "boolean" }, { type: "null" }],
-          description: "A select option value id, boolean, or null to release a held value.",
-        },
-        all_scope: { type: "boolean" },
-      },
-      required: ["threadId", "config_id", "value"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.rename",
-    category: "agents",
-    access: "write",
-    description: "Rename or set an alias on a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        name: { type: "string" },
-        alias: { type: "string" },
-        all_scope: { type: "boolean" },
-        idempotency_key: { type: "string" },
-      },
-      required: ["threadId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.close",
-    category: "agents",
-    access: "write",
-    description: "Close a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        all_scope: { type: "boolean" },
-        force: { type: "boolean" },
-        graceful: { type: "boolean" },
-        wait_ms: { type: "integer", minimum: 1 },
-      },
-      required: ["threadId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.answer_request",
-    category: "agents",
-    access: "write",
-    description: "Answer a pending approval or question request on a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        requestId: { type: "string" },
-        option_id: { type: "string" },
-        answer: {},
-        comment: { type: "string" },
-        digest: { type: "string" },
-        all_scope: { type: "boolean" },
-      },
-      required: ["threadId", "requestId"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.cancel_entity",
-    category: "agents",
-    access: "write",
-    description: "Cancel a running entity (tool_call, terminal, or subagent) on a FAP agent thread.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        threadId: { type: "string" },
-        entityId: { type: "string" },
-        entity: { type: "string", enum: ["tool_call", "terminal", "subagent"] },
-        all_scope: { type: "boolean" },
-      },
-      required: ["threadId", "entityId", "entity"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "agents.sessions",
-    category: "agents",
-    access: "read",
-    readOnly: false,
-    description: "List recorded sessions for a FAP agent harness.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        harness: { type: "string" },
-        cwd: { type: "string" },
-        cursor: { type: "string" },
-        surface: { type: "string" },
-      },
-      required: ["harness"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...SESSION_HISTORY_FIELDS,
+      sessionId: NON_EMPTY.meta({ description: "The session id from sessions.history." }),
+      storeKey: NON_EMPTY.optional().meta({ description: "The store_key from the listed session's resume.source." }),
+    }),
   },
 
   // terminals.*
@@ -642,11 +513,7 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "List terminal panes in the current session.",
-    inputSchema: {
-      type: "object",
-      properties: { ...MACHINE_ID_PROP },
-      additionalProperties: false,
-    },
+    schema: MACHINE_ONLY_SCHEMA,
   },
   {
     name: "terminals.read",
@@ -654,117 +521,71 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "Read visible screen or scrollback output from a terminal pane.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        source: { type: "string", enum: ["visible", "recent", "recent_unwrapped", "detection"] },
-        format: { type: "string", enum: ["text", "ansi"] },
-        lines: { type: "integer", minimum: 0 },
-      },
-      required: ["paneId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      source: z.enum(["visible", "recent", "recent_unwrapped", "detection"]).optional(),
+      format: z.enum(["text", "ansi"]).optional(),
+      lines: NON_NEGATIVE_INTEGER.optional(),
+    }),
   },
   {
     name: "terminals.send",
     category: "terminals",
     access: "write",
     description: "Send text (and optional trailing key) to a terminal pane with optional screen expectation guard.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        text: { type: "string" },
-        expect: { type: "string" },
-        key: { type: "string" },
-        delivery: { type: "string", enum: ["immediate", "queue", "hold"] },
-        force: { type: "boolean" },
-      },
-      required: ["paneId", "text"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      text: z.string(),
+      expect: z.string().optional(),
+      key: z.string().optional(),
+      delivery: z.enum(["immediate", "queue", "hold"]).optional(),
+      force: z.boolean().optional(),
+    }),
   },
   {
     name: "terminals.keys",
     category: "terminals",
     access: "write",
     description: "Send named keys (such as enter, esc, ctrl+c) to a terminal pane.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        keys: { type: "array", items: { type: "string" } },
-      },
-      required: ["paneId", "keys"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      keys: z.array(z.string()),
+    }),
   },
   {
     name: "terminals.interrupt",
     category: "terminals",
     access: "write",
     description: "Send Ctrl+C to interrupt the foreground process in a terminal pane.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-      },
-      required: ["paneId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject(TERMINAL_PANE_FIELDS),
   },
   {
     name: "terminals.resize",
     category: "terminals",
     access: "write",
     description: "Resize a terminal pane border in a given direction.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        direction: { type: "string", enum: ["left", "right", "up", "down"] },
-        amount: { type: "number", exclusiveMinimum: 0, maximum: 0.5 },
-      },
-      required: ["paneId", "direction"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      direction: z.enum(["left", "right", "up", "down"]),
+      amount: z.number().gt(0).max(0.5).optional(),
+    }),
   },
   {
     name: "terminals.rename",
     category: "terminals",
     access: "write",
     description: "Rename a terminal pane.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        label: { type: "string" },
-      },
-      required: ["paneId", "label"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      label: z.string(),
+    }),
   },
   {
     name: "terminals.close",
     category: "terminals",
     access: "write",
     description: "Close a terminal pane.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-      },
-      required: ["paneId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject(TERMINAL_PANE_FIELDS),
   },
 
   // workspaces.*
@@ -774,100 +595,68 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "List workspaces in the current session.",
-    inputSchema: {
-      type: "object",
-      properties: { ...MACHINE_ID_PROP },
-      additionalProperties: false,
-    },
+    schema: MACHINE_ONLY_SCHEMA,
   },
   {
     name: "workspaces.create",
     category: "workspaces",
     access: "write",
     description: "Create a new workspace (optionally launching an agent).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        cwd: { type: "string" },
-        label: { type: "string" },
-        agent: AGENT_LAUNCH_SCHEMA,
-        first_message: { type: "string" },
-        first_message_connection: { type: "string" },
-        env: { type: "object", additionalProperties: { type: "string" } },
-      },
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      cwd: z.string().optional(),
+      label: z.string().optional(),
+      agent: AGENT_LAUNCH_SCHEMA.optional(),
+      first_message: z.string().optional(),
+      first_message_connection: z.string().optional(),
+      env: ENV.optional(),
+    }),
   },
   {
     name: "workspaces.rename",
     category: "workspaces",
     access: "write",
     description: "Rename a workspace.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        workspaceId: { type: "string" },
-        label: { type: "string" },
-      },
-      required: ["workspaceId", "label"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...WORKSPACE_ID_FIELDS,
+      label: z.string(),
+    }),
   },
   {
     name: "workspaces.close",
     category: "workspaces",
     access: "write",
     description: "Close a workspace.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        workspaceId: { type: "string" },
-        closeGroup: { type: "boolean" },
-      },
-      required: ["workspaceId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...WORKSPACE_ID_FIELDS,
+      closeGroup: z.boolean().optional(),
+    }),
   },
   {
     name: "workspaces.create_tab",
     category: "workspaces",
     access: "write",
     description: "Create a new tab inside an existing workspace.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        workspaceId: { type: "string" },
-        cwd: { type: "string" },
-        label: { type: "string" },
-        agent: AGENT_LAUNCH_SCHEMA,
-        first_message: { type: "string" },
-        first_message_connection: { type: "string" },
-        env: { type: "object", additionalProperties: { type: "string" } },
-      },
-      required: ["workspaceId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...WORKSPACE_ID_FIELDS,
+      cwd: z.string().optional(),
+      label: z.string().optional(),
+      agent: AGENT_LAUNCH_SCHEMA.optional(),
+      first_message: z.string().optional(),
+      first_message_connection: z.string().optional(),
+      env: ENV.optional(),
+    }),
   },
   {
     name: "workspaces.split",
     category: "workspaces",
     access: "write",
     description: "Split a pane right or down.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        direction: { type: "string", enum: ["right", "down"] },
-        focus: { type: "boolean" },
-      },
-      required: ["paneId", "direction"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      direction: z.enum(["right", "down"]),
+      focus: z.boolean().optional(),
+    }),
   },
   {
     name: "workspaces.worktrees_list",
@@ -875,53 +664,33 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "List git worktrees for a workspace's repository.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        workspaceId: { type: "string" },
-      },
-      required: ["workspaceId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject(WORKSPACE_ID_FIELDS),
   },
   {
     name: "workspaces.worktrees_create",
     category: "workspaces",
     access: "write",
     description: "Create and open a new git worktree workspace.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        workspaceId: { type: "string" },
-        branch: { type: "string" },
-        base: { type: "string" },
-        label: { type: "string" },
-        path: { type: "string" },
-        agent: AGENT_LAUNCH_SCHEMA,
-      },
-      required: ["workspaceId", "branch"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...WORKSPACE_ID_FIELDS,
+      branch: z.string(),
+      base: z.string().optional(),
+      label: z.string().optional(),
+      path: z.string().optional(),
+      agent: AGENT_LAUNCH_SCHEMA.optional(),
+    }),
   },
   {
     name: "workspaces.worktrees_remove",
     category: "workspaces",
     access: "write",
     description: "Remove a git worktree checkout.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        workspaceId: { type: "string" },
-        force: { type: "boolean" },
-        expectedCheckout: { type: "string" },
-        expectedGitId: { type: "string" },
-      },
-      required: ["workspaceId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...WORKSPACE_ID_FIELDS,
+      force: z.boolean().optional(),
+      expectedCheckout: z.string().optional(),
+      expectedGitId: z.string().optional(),
+    }),
   },
 
   // files.*
@@ -931,16 +700,11 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "Inspect metadata for a host file via /api/fs/stat.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        path: { type: "string", description: "Absolute path or pane-relative file path." },
-        paneId: { type: "string", description: "Optional pane id used to resolve relative paths." },
-      },
-      required: ["path"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      path: z.string().meta({ description: "Absolute path or pane-relative file path." }),
+      paneId: z.string().optional().meta({ description: "Optional pane id used to resolve relative paths." }),
+    }),
   },
   {
     name: "files.read",
@@ -948,22 +712,14 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "Read a host file via /api/fs/file with bounded size and UTF-8 or base64 encoding.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        path: { type: "string", description: "Absolute path or pane-relative file path." },
-        paneId: { type: "string", description: "Optional pane id used to resolve relative paths." },
-        maxBytes: {
-          type: "integer",
-          minimum: 1,
-          maximum: DEFAULT_MAX_FILE_READ_BYTES,
-          description: `Maximum bytes to read (default and ceiling: ${DEFAULT_MAX_FILE_READ_BYTES}).`,
-        },
-      },
-      required: ["path"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      path: z.string().meta({ description: "Absolute path or pane-relative file path." }),
+      paneId: z.string().optional().meta({ description: "Optional pane id used to resolve relative paths." }),
+      maxBytes: z.int().min(1).max(DEFAULT_MAX_FILE_READ_BYTES).optional().meta({
+        description: `Maximum bytes to read (default and ceiling: ${DEFAULT_MAX_FILE_READ_BYTES}).`,
+      }),
+    }),
   },
   {
     name: "files.text",
@@ -971,16 +727,11 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "Read an editable UTF-8 text file within a pane folder via /api/fs/text.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string", description: "Pane id whose folder bounds editable text reads." },
-        path: { type: "string", description: "File path inside the pane folder." },
-      },
-      required: ["paneId", "path"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      paneId: z.string().meta({ description: "Pane id whose folder bounds editable text reads." }),
+      path: z.string().meta({ description: "File path inside the pane folder." }),
+    }),
   },
   {
     name: "files.search_conversation",
@@ -988,36 +739,24 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "Search a pane's agent conversation history.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        query: { type: "string" },
-        before: { type: "string" },
-        historyId: { type: "string" },
-      },
-      required: ["paneId", "query"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      query: z.string(),
+      before: z.string().optional(),
+      historyId: z.string().optional(),
+    }),
   },
   {
     name: "files.upload_image",
     category: "files",
     access: "write",
     description: "Upload a base64-encoded image for a pane.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string" },
-        contentType: { type: "string" },
-        dataBase64: { type: "string" },
-        name: { type: "string" },
-      },
-      required: ["paneId", "contentType", "dataBase64"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...TERMINAL_PANE_FIELDS,
+      contentType: z.string(),
+      dataBase64: z.string(),
+      name: z.string().optional(),
+    }),
   },
 
   // usage.*
@@ -1027,15 +766,7 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "Read Ovis subscription quota windows and status across signed-in providers.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        refresh: { type: "boolean" },
-        providers: { type: "array", items: { type: "string" } },
-      },
-      additionalProperties: false,
-    },
+    schema: USAGE_SCHEMA,
   },
   {
     name: "usage.accounts",
@@ -1043,15 +774,7 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: false,
     description: "List active and removed subscription accounts tracked by Ovis.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        refresh: { type: "boolean" },
-        providers: { type: "array", items: { type: "string" } },
-      },
-      additionalProperties: false,
-    },
+    schema: USAGE_SCHEMA,
   },
 
   // browser.*
@@ -1061,67 +784,44 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "List the browser panels the host keeps: web pages, each held by tabs, a PC's localhost pages and sites alike.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-      },
-      additionalProperties: false,
-    },
+    schema: MACHINE_ONLY_SCHEMA,
   },
   {
     name: "browser.open",
     category: "browser",
     access: "write",
     description: "Open any web page (http or https) as a browser panel standing beside a pane: beside paneId (place beside, the default), beside a new pane split off it (split), in a new tab of its workspace (tab), or beside { paneId } or the focused pane of { tabId }. Returns the panel, its tabId and paneId.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        ...MACHINE_ID_PROP,
-        paneId: { type: "string", minLength: 1 },
-        url: { type: "string", minLength: 1 },
-        place: {
-          anyOf: [
-            { type: "string", enum: ["beside", "split", "tab"] },
-            { type: "object", properties: { paneId: { type: "string", minLength: 1 } }, required: ["paneId"], additionalProperties: false },
-            { type: "object", properties: { tabId: { type: "string", minLength: 1 } }, required: ["tabId"], additionalProperties: false },
-          ],
-        },
-      },
-      required: ["paneId", "url"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      paneId: NON_EMPTY,
+      url: NON_EMPTY,
+      place: z.union([
+        z.enum(["beside", "split", "tab"]),
+        z.strictObject({ paneId: NON_EMPTY }),
+        z.strictObject({ tabId: NON_EMPTY }),
+      ]).optional(),
+    }),
   },
   {
     name: "browser.close",
     category: "browser",
     access: "write",
     description: "Let go of a browser panel for one tab, or close it for every tab.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        tabId: { type: "string", minLength: 1 },
-      },
-      required: ["panelId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      panelId: PANEL_ID,
+      tabId: NON_EMPTY.optional(),
+    }),
   },
   {
     name: "browser.control",
     category: "browser",
     access: "write",
-    description: "Start driving a browser panel's page as the agent in paneId (a pane of this PC), from this PC, in the agent browser's own profile (sign-ins kept) or, with fresh, an empty one gone with the control. Returns the control and its key.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        paneId: { type: "string", minLength: 1 },
-        fresh: { type: "boolean" },
-      },
-      required: ["panelId", "paneId"],
-      additionalProperties: false,
-    },
+    description: "Start driving a browser panel's page as the agent in paneId (a pane of this PC), from this PC, in the agent browser's own profile (sign-ins kept) or, with fresh, an empty one gone with the control. Returns the control, its key and cdp: the page's DevTools Protocol address on this PC's loopback, for Playwright's connectOverCDP with the key in the header cdp.header.",
+    schema: z.strictObject({
+      panelId: PANEL_ID,
+      paneId: NON_EMPTY,
+      fresh: z.boolean().optional(),
+    }),
   },
   {
     name: "browser.state",
@@ -1129,160 +829,249 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
     access: "read",
     readOnly: true,
     description: "Read a browser panel's control: who holds the page (agent or person), its address and title, and the last action. No image: use browser.screenshot.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-      },
-      required: ["panelId"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({ panelId: PANEL_ID }),
   },
   {
     name: "browser.navigate",
     category: "browser",
     access: "write",
     description: "Open another web page (any http or https address) in the controlled page; any other scheme is refused (browser_not_web).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-        url: { type: "string", minLength: 1 },
-      },
-      required: ["panelId", "controlKey", "url"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...BROWSER_DRIVER_FIELDS,
+      url: NON_EMPTY,
+    }),
   },
   {
     name: "browser.read",
     category: "browser",
     access: "write",
     description: "Read the controlled page: its text and the elements that can be clicked or typed into, each with a selector.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-        selector: { type: "string", minLength: 1, description: "Read only this part of the page." },
-      },
-      required: ["panelId", "controlKey"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...BROWSER_DRIVER_FIELDS,
+      selector: NON_EMPTY.optional().meta({ description: "Read only this part of the page." }),
+    }),
   },
   {
     name: "browser.click",
     category: "browser",
     access: "write",
     description: "Click an element of the controlled page by selector, or a point { x, y } of its 1280x800 view.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-        selector: { type: "string", minLength: 1 },
-        x: { type: "number" },
-        y: { type: "number" },
-      },
-      required: ["panelId", "controlKey"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...BROWSER_DRIVER_FIELDS,
+      selector: NON_EMPTY.optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+    }),
   },
   {
     name: "browser.type",
     category: "browser",
     access: "write",
     description: "Type text into the focused element of the controlled page, or into the element selector names after clicking it.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-        text: { type: "string", minLength: 1 },
-        selector: { type: "string", minLength: 1 },
-        submit: { type: "boolean", description: "Press Enter after the text." },
-      },
-      required: ["panelId", "controlKey", "text"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...BROWSER_DRIVER_FIELDS,
+      text: NON_EMPTY,
+      selector: NON_EMPTY.optional(),
+      submit: z.boolean().optional().meta({ description: "Press Enter after the text." }),
+    }),
   },
   {
     name: "browser.press",
     category: "browser",
     access: "write",
     description: "Press a key in the controlled page: Enter, Tab, Escape, an arrow key, ... or one character.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-        key: { type: "string", minLength: 1 },
-      },
-      required: ["panelId", "controlKey", "key"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...BROWSER_DRIVER_FIELDS,
+      key: NON_EMPTY,
+    }),
   },
   {
     name: "browser.scroll",
     category: "browser",
     access: "write",
     description: "Scroll the controlled page by dy (down when positive) and dx pixels.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-        dy: { type: "number" },
-        dx: { type: "number" },
-      },
-      required: ["panelId", "controlKey", "dy"],
-      additionalProperties: false,
-    },
+    schema: z.strictObject({
+      ...BROWSER_DRIVER_FIELDS,
+      dy: z.number(),
+      dx: z.number().optional(),
+    }),
   },
   {
     name: "browser.screenshot",
     category: "browser",
     access: "write",
     description: "Take a PNG of the controlled page's view (base64 in data).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-      },
-      required: ["panelId", "controlKey"],
-      additionalProperties: false,
-    },
+    schema: BROWSER_DRIVER_SCHEMA,
   },
   {
     name: "browser.end",
     category: "browser",
     access: "write",
     description: "End the control of the page. The panel stays open.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        panelId: { type: "string", minLength: 1, description: "Browser panel id from browser.list or browser.open." },
-        controlKey: { type: "string", minLength: 1, description: "The key browser.control returned. Keep it to this task: never in a file or a log." },
-      },
-      required: ["panelId", "controlKey"],
-      additionalProperties: false,
-    },
+    schema: BROWSER_DRIVER_SCHEMA,
+  },
+  // inbox.* — AI report center (issue #2). Read entries are readOnly; writes need operate access.
+  {
+    name: "inbox.summary",
+    category: "inbox",
+    access: "read",
+    readOnly: true,
+    description: "Unread / pending / needs-action counts of the AI report inbox.",
+    schema: MACHINE_ONLY_SCHEMA,
+  },
+  {
+    name: "inbox.list",
+    category: "inbox",
+    access: "read",
+    readOnly: true,
+    description: "List inbox reports; filter by view/type/machine/workspace/ai/requirement_id, keyword q, archived.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      view: z.enum(["all", "unread", "pending"]).optional(),
+      type: z.string().optional(),
+      machine: z.string().optional(),
+      workspace: z.string().optional(),
+      ai: z.string().optional(),
+      requirement_id: z.string().optional(),
+      q: z.string().optional(),
+      archived: z.boolean().optional(),
+      limit: z.int().min(1).max(500).optional(),
+    }),
+  },
+  {
+    name: "inbox.read",
+    category: "inbox",
+    access: "read",
+    readOnly: true,
+    description: "Read one inbox report by id.",
+    schema: z.strictObject({ ...MACHINE_ID_PROP, id: NON_EMPTY }),
+  },
+  {
+    name: "inbox.mark",
+    category: "inbox",
+    access: "write",
+    description: "Mark a report read/unread, handled, or archived.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      id: NON_EMPTY,
+      read: z.boolean().optional(),
+      handled: z.boolean().optional(),
+      archived: z.boolean().optional(),
+    }),
+  },
+  {
+    name: "inbox.mark_all_read",
+    category: "inbox",
+    access: "write",
+    description: "Mark every inbox report read.",
+    schema: MACHINE_ONLY_SCHEMA,
+  },
+  {
+    name: "inbox.delete",
+    category: "inbox",
+    access: "write",
+    description: "Delete an inbox report by id.",
+    schema: z.strictObject({ ...MACHINE_ID_PROP, id: NON_EMPTY }),
   },
 
-  // inbox.* — AI report center (issue #2). Read entries are readOnly; writes need operate access.
-  { name: "inbox.summary", category: "inbox", access: "read", readOnly: true, description: "Unread / pending / needs-action counts of the AI report inbox.", inputSchema: { type: "object", properties: MACHINE_ID_PROP, additionalProperties: false } },
-  { name: "inbox.list", category: "inbox", access: "read", readOnly: true, description: "List inbox reports; filter by view/type/machine/workspace/ai/requirement_id, keyword q, archived.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, view: { type: "string", enum: ["all", "unread", "pending"] }, type: { type: "string" }, machine: { type: "string" }, workspace: { type: "string" }, ai: { type: "string" }, requirement_id: { type: "string" }, q: { type: "string" }, archived: { type: "boolean" }, limit: { type: "integer", minimum: 1, maximum: 500 } }, additionalProperties: false } },
-  { name: "inbox.read", category: "inbox", access: "read", readOnly: true, description: "Read one inbox report by id.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false } },
-  { name: "inbox.mark", category: "inbox", access: "write", description: "Mark a report read/unread, handled, or archived.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 }, read: { type: "boolean" }, handled: { type: "boolean" }, archived: { type: "boolean" } }, required: ["id"], additionalProperties: false } },
-  { name: "inbox.mark_all_read", category: "inbox", access: "write", description: "Mark every inbox report read.", inputSchema: { type: "object", properties: MACHINE_ID_PROP, additionalProperties: false } },
-  { name: "inbox.delete", category: "inbox", access: "write", description: "Delete an inbox report by id.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false } },
-
   // team.* — Team Desk requirement cards (issue #2).
-  { name: "team.teams_list", category: "team", access: "read", readOnly: true, description: "List Team Desk teams with coordinator/executors.", inputSchema: { type: "object", properties: MACHINE_ID_PROP, additionalProperties: false } },
-  { name: "team.tasks_list", category: "team", access: "read", readOnly: true, description: "List requirement cards; filter by team_id/state/q, archived.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, team_id: { type: "string" }, state: { type: "string" }, q: { type: "string" }, archived: { type: "boolean" } }, additionalProperties: false } },
-  { name: "team.task_read", category: "team", access: "read", readOnly: true, description: "Read one requirement card (stable contract: requirement, references, plan, state, version, queue_position, dispatch_target, note) plus its linked reports.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false } },
-  { name: "team.task_create", category: "team", access: "write", description: "Create a requirement card; the coordinator queue refines it.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, team_id: { type: "string", minLength: 1 }, requirement: { type: "string", minLength: 1 }, references: { type: "array", items: { type: "string" } } }, required: ["team_id", "requirement"], additionalProperties: false } },
-  { name: "team.plan_submit", category: "team", access: "write", description: "Coordinator submits a structured plan; must echo requirement_id and requirement_version.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 }, plan: { type: "object" } }, required: ["id", "plan"], additionalProperties: false } },
-  { name: "team.task_report", category: "team", access: "write", description: "Post a report linked to a requirement card (display only; never changes card state).", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 }, body: { type: "string", minLength: 1 }, type: { type: "string" }, workspace: { type: "string" }, ai: { type: "string" }, machine: { type: "string" }, action: { type: "boolean" } }, required: ["id", "body"], additionalProperties: false } },
-];
+  {
+    name: "team.teams_list",
+    category: "team",
+    access: "read",
+    readOnly: true,
+    description: "List Team Desk teams with coordinator/executors.",
+    schema: MACHINE_ONLY_SCHEMA,
+  },
+  {
+    name: "team.tasks_list",
+    category: "team",
+    access: "read",
+    readOnly: true,
+    description: "List requirement cards; filter by team_id/state/q, archived.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      team_id: z.string().optional(),
+      state: z.string().optional(),
+      q: z.string().optional(),
+      archived: z.boolean().optional(),
+    }),
+  },
+  {
+    name: "team.task_read",
+    category: "team",
+    access: "read",
+    readOnly: true,
+    description: "Read one requirement card (stable contract: requirement, references, plan, state, version, queue_position, dispatch_target, note) plus its linked reports.",
+    schema: z.strictObject({ ...MACHINE_ID_PROP, id: NON_EMPTY }),
+  },
+  {
+    name: "team.task_create",
+    category: "team",
+    access: "write",
+    description: "Create a requirement card; the coordinator queue refines it.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      team_id: NON_EMPTY,
+      requirement: NON_EMPTY,
+      references: z.array(z.string()).optional(),
+    }),
+  },
+  {
+    name: "team.plan_submit",
+    category: "team",
+    access: "write",
+    description: "Coordinator submits a structured plan; must echo requirement_id and requirement_version.",
+    schema: z.strictObject({ ...MACHINE_ID_PROP, id: NON_EMPTY, plan: z.record(z.string(), z.unknown()) }),
+  },
+  {
+    name: "team.task_report",
+    category: "team",
+    access: "write",
+    description: "Post a report linked to a requirement card (display only; never changes card state).",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      id: NON_EMPTY,
+      body: NON_EMPTY,
+      type: z.string().optional(),
+      workspace: z.string().optional(),
+      ai: z.string().optional(),
+      machine: z.string().optional(),
+      action: z.boolean().optional(),
+    }),
+  },
+] as const satisfies readonly SurfaceEntrySpec[];
+
+type SurfaceSpec = (typeof SURFACE_SPECS)[number];
+export type SurfaceToolName = SurfaceSpec["name"];
+export type SurfaceInputFor<Name extends SurfaceToolName> = z.output<
+  Extract<SurfaceSpec, { readonly name: Name }>["schema"]
+>;
+
+/**
+ * Single declarative registry of Ovis SDK operations exposed to `ovis sdk` and `ovis mcp`.
+ * Every entry defines its access class (`read` vs `write`), description, and strict JSON Schema
+ * generated from its Zod schema.
+ */
+export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = SURFACE_SPECS.map((spec: SurfaceEntrySpec) => ({
+  name: spec.name,
+  category: spec.category,
+  access: spec.access,
+  ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
+  description: spec.description,
+  inputSchema: toSurfaceJsonSchema(spec.schema),
+}));
+
+const SURFACE_SCHEMA_BY_NAME: ReadonlyMap<string, z.ZodType> = new Map(
+  SURFACE_SPECS.map((spec) => [spec.name, spec.schema]),
+);
+
+/** Returns the runtime Zod validation schema for a registered surface tool. */
+export function getSurfaceSchema<Name extends SurfaceToolName>(toolName: Name): Extract<
+  SurfaceSpec,
+  { readonly name: Name }
+>["schema"];
+export function getSurfaceSchema(toolName: string): z.ZodType | undefined;
+export function getSurfaceSchema(toolName: string): z.ZodType | undefined {
+  return SURFACE_SCHEMA_BY_NAME.get(toolName);
+}

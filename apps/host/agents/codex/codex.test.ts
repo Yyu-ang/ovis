@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { appendFileSync, chmodSync, readFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import * as fsp from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { Database } from "bun:sqlite";
@@ -436,16 +438,43 @@ describe("Codex queued questions (request_user_input_async)", () => {
     expect(turns[1]!.parts[0]).toMatchObject({ kind: "tool", name: "request_user_input_async", summary: "Which dataset? · Any notes?" });
   });
 
-  it("scans a rollout once however many ask at the same time", async () => {
+  it.each([
+    ["shares a scan of an unchanged rollout", false],
+    ["reads again for a reply appended before the next caller starts", true],
+  ] as const)("concurrent question readers: %s", async (_, replyArrives) => {
     dir = mkdtempSync(join(tmpdir(), "ovis-codex-questions-"));
     const path = join(dir, "rollout.jsonl");
     writeFileSync(path, `${jsonl(message("user", "go"), ask("call_x", [{ title: "First?", options: ["a"] }]))}\n`);
-    await unansweredCodexQuestions(path);
-    appendFileSync(path, `${jsonl(ask("call_y", [{ title: "Second?", options: ["b"] }]))}\n`);
-    const [one, two] = await Promise.all([unansweredCodexQuestions(path), unansweredCodexQuestions(path)]);
-    expect(one.map((question) => question.title)).toEqual(["First?", "Second?"]);
-    expect(two).toEqual(one);
-    expect((await unansweredCodexQuestions(path)).map((question) => question.title)).toEqual(["First?", "Second?"]);
+    if (!replyArrives) {
+      await unansweredCodexQuestions(path);
+      appendFileSync(path, `${jsonl(ask("call_y", [{ title: "Second?", options: ["b"] }]))}\n`);
+    }
+
+    // Each caller stats its target. The scan takes its own size snapshot before reading.
+    // Hold that snapshot until the second caller has seen its target, even on a fast filesystem.
+    const snapshot = Promise.withResolvers<void>();
+    const nextTarget = Promise.withResolvers<void>();
+    const stat = fsp.stat;
+    let stats = 0;
+    using _stat = spyOn(fsp, "stat").mockImplementation((async (...args: Parameters<typeof stat>) => {
+      const found = await stat(...args);
+      if (args[0] === path) {
+        stats++;
+        if (stats === 2) { snapshot.resolve(); await nextTarget.promise; }
+        if (stats === 3) nextTarget.resolve();
+      }
+      return found;
+    }) as typeof stat);
+    using reads = spyOn(Bun, "file");
+    const first = unansweredCodexQuestions(path);
+    await snapshot.promise;
+    if (replyArrives) appendFileSync(path, `${jsonl(reply({ callId: "call_x", index: 0, question: "First?", answer: "a" }))}\n`);
+    const [one, two] = await Promise.all([first, unansweredCodexQuestions(path)]);
+    expect(one.map(question => question.title)).toEqual(replyArrives ? ["First?"] : ["First?", "Second?"]);
+    expect(one[0]?.key).toBe("call_x:0");
+    expect(two).toEqual(replyArrives ? [] : one);
+    expect(await unansweredCodexQuestions(path)).toEqual(two);
+    expect(reads.mock.calls.filter(([file]) => (file as unknown) === path)).toHaveLength(replyArrives ? 2 : 1);
   });
 
   it("lists the questions still unanswered, reading only what the rollout appends", async () => {
@@ -549,15 +578,9 @@ describe("Codex rollout resolution", () => {
     expect(codexRolloutPath(path, home)).toBeNull();
   });
 
-  it("the live reader takes each fixture rollout header as the shared table says", () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-codex-eligible-"))); roots.push(root);
-    const home = join(root, "codex"); const day = join(home, "sessions", "2026", "10", "20");
-    mkdirSync(day, { recursive: true });
+  it("applies the shared live and history eligibility table to each Codex header", () => {
     for (const fixture of rolloutHeaders.cases) {
-      const path = join(day, fixture.file);
-      writeFileSync(path, `${JSON.stringify({ type: "session_meta", payload: fixture.payload }).replaceAll('"{{CWD}}"', JSON.stringify(root))}\n`);
       expect([fixture.name, interactiveCodexRollout(fixture.payload, fixture.file)]).toEqual([fixture.name, fixture.interactive]);
-      expect([fixture.name, codexRolloutPath(path, home)]).toEqual([fixture.name, fixture.interactive ? path : null]);
     }
   });
 
@@ -641,9 +664,13 @@ describe("Codex rollout resolution", () => {
     for (const path of ["D:\\work\\app", "\\\\host\\share\\app", "/home/user/app", "relative\\\\?\\app", "", "\\\\?\\Volume{0a1b}\\codex", "\\\\?\\GLOBALROOT\\Device\\x", "\\\\?\\out.jsonl"]) {
       expect(withoutVerbatimPrefix(path)).toBe(path);
     }
-    expect(storedCwds("D:\\work\\app")).toEqual(["D:\\work\\app", "\\\\?\\D:\\work\\app"]);
-    expect(storedCwds("\\\\?\\D:\\work\\app")).toEqual(["D:\\work\\app", "\\\\?\\D:\\work\\app"]);
-    expect(storedCwds("\\\\host\\share\\app")).toEqual(["\\\\host\\share\\app", "\\\\?\\UNC\\host\\share\\app"]);
+    for (const [plain, prefixed] of [
+      ["D:\\work\\app", "\\\\?\\D:\\work\\app"],
+      ["\\\\host\\share\\문서-é", "\\\\?\\UNC\\host\\share\\문서-é"],
+    ] as const) {
+      expect(storedCwds(plain)).toEqual([plain, prefixed]);
+      expect(storedCwds(prefixed)).toEqual([plain, prefixed]);
+    }
     expect(storedCwds("/home/user/app")).toEqual(["/home/user/app", "/home/user/app"]);
     expect(storedCwds("\\\\.\\pipe\\x")).toEqual(["\\\\.\\pipe\\x", "\\\\.\\pipe\\x"]);
   });
@@ -684,6 +711,9 @@ describe("Codex rollout resolution", () => {
   it("finds the threads of a Windows cwd stored with another drive-letter case, never another directory's (#587)", () => {
     const db = threadsDb();
     try {
+      const folder = ":\\Site-한\\Café";
+      const variants = ["D", "d", "\\\\?\\D", "\\\\?\\d"].map((drive) => drive + folder);
+      for (const cwd of variants) expect([...storedCwdCondition(cwd).params].sort()).toEqual([...variants].sort());
       const ids = (cwd: string) => {
         const { where, params } = storedCwdCondition(cwd);
         return db.query<{ id: string }, string[]>(`SELECT id FROM threads WHERE ${where} ORDER BY updated_at_ms DESC, id LIMIT 32`).all(...params).map((row) => row.id).sort();
@@ -1080,6 +1110,12 @@ describe("Codex rollout resolution", () => {
       expect(matchCodexTranscript(screen, [...candidates, { ...candidates[0]!, path: "copy" }])).toBeNull();
       expect(matchCodexTranscript("• Daily report (Daily notes/report.md)", candidates)).toBeNull();
     }
+    // The event-only variant can shorten both plain and bracketed paths with non-ASCII components (#2417).
+    const file = "한é-7 notes/report.md";
+    for (const target of [`/work/Z한 project/${file}`, `</work/Z한 project/${file}>`]) {
+      const text = jsonl(event({ type: "agent_message", message: `${answer} [Daily report](${target})` }));
+      expect(matchCodexTranscript(`• ${answer} Daily report (${file})`, [{ path: "own", text }])).toBe("own");
+    }
   });
 
   it("does not select a conversation from only an angle-wrapped file link containing parentheses", () => {
@@ -1289,15 +1325,17 @@ describe("Codex rollout resolution", () => {
 
   it("reads short answers in bounded time however many links a large answer has", () => {
     const screen = Array.from({ length: 400 }, () => "q".repeat(120)).join("\n");
-    // 40,000 links against an answer as long with one: about 4 times the CPU time as written, over
-    // 200 when the work per link grows with the links before it (an unshift)
+    // 40,000 links against an answer as long with one: about 5 times the CPU time as written on
+    // Bun 1.4 and about 11 on Bun 1.5, which runs the one-link answer twice as fast and the other
+    // as before (one PC, 2026-12-20); CI runners on Bun 1.5 read 20 to 27. Over 200 when the work
+    // per link grows with the links before it (an unshift)
     const { result, ratio } = cpuRatio((links: boolean) => {
       const huge = answered(links ? "[abcdefghijklmnop](/a)".repeat(40_000) : `${"[abcdefghijklmnop] /a)".repeat(39_999)}[abcdefghijklmnop](/a)`);
       const candidates = Array.from({ length: 8 }, (_, index) => ({ path: `large-${index}`, text: huge }));
       return () => matchShortCodexAnswers(screen, candidates);
     }, false, true);
     expect(result).toBeNull();
-    expect(ratio).toBeLessThan(20);
+    expect(ratio).toBeLessThan(60);
   }, 30_000);
 
   it("does not bind using user context, tool output or a previous session above the welcome card", () => {
@@ -1566,59 +1604,50 @@ describe("Codex's store, read whether or not a Codex holds it (#2444)", () => {
     }
   });
 
-  it("refuses what it read once a Codex opened the store or wrote it meanwhile", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
+  it("refuses what it read once a Codex opened the store or wrote it meanwhile", () => withTempDir("ovis-codex-store-", (home) => {
+    made(home).close();
+    const opened = openCodexStore(home);
     try {
-      made(home).close();
-      const opened = openCodexStore(home);
+      expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
+      // a Codex opens the store and writes a thread: its -wal appears beside it
+      const writer = new Database(join(home, "state_5.sqlite"));
       try {
-        expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
-        // a Codex opens the store and writes a thread: its -wal appears beside it
-        const writer = new Database(join(home, "state_5.sqlite"));
-        try {
-          writer.exec("INSERT INTO threads (id) VALUES ('t2')");
-          expect(opened.settled).toThrow(CodexStoreChanged);
-        } finally { writer.close(); }
-      } finally { opened.db.close(); }
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  });
-
-  it("tells a read the store still holds from one a write has spoiled since", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
-    try {
-      made(home).close();
-      expect(storeUnchanged(undefined)).toBe(true);
-      const opened = openCodexStore(home);
-      try {
-        expect(opened.immutable).toBe(true);
-        expect(storeUnchanged(opened)).toBe(true);
-        const writer = new Database(join(home, "state_5.sqlite"));
-        try {
-          writer.exec("INSERT INTO threads (id) VALUES ('t2')");
-          expect(storeUnchanged(opened)).toBe(false);
-        } finally { writer.close(); }
-      } finally { opened.db.close(); }
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  });
-
-  it("refuses what it read once a Codex wrote the store and closed it again meanwhile", () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
-    try {
-      made(home).close();
-      const opened = openCodexStore(home);
-      try {
-        expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
-        // Codex opens the store, writes, checkpoints and closes it: no side file is left, the file itself moved
-        const writer = new Database(join(home, "state_5.sqlite"));
-        // a row larger than a page, so the file surely grows: timestamps alone may not move within one tick
-        writer.query("INSERT INTO threads VALUES ('t2', ?)").run("x".repeat(64 * 1024));
-        writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        writer.close();
-        expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
+        writer.exec("INSERT INTO threads (id) VALUES ('t2')");
         expect(opened.settled).toThrow(CodexStoreChanged);
-      } finally { opened.db.close(); }
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  });
+      } finally { writer.close(); }
+    } finally { opened.db.close(); }
+  }));
+
+  it("tells a read the store still holds from one a write has spoiled since", () => withTempDir("ovis-codex-store-", (home) => {
+    made(home).close();
+    expect(storeUnchanged(undefined)).toBe(true);
+    const opened = openCodexStore(home);
+    try {
+      expect(opened.immutable).toBe(true);
+      expect(storeUnchanged(opened)).toBe(true);
+      const writer = new Database(join(home, "state_5.sqlite"));
+      try {
+        writer.exec("INSERT INTO threads (id) VALUES ('t2')");
+        expect(storeUnchanged(opened)).toBe(false);
+      } finally { writer.close(); }
+    } finally { opened.db.close(); }
+  }));
+
+  it("refuses what it read once a Codex wrote the store and closed it again meanwhile", () => withTempDir("ovis-codex-store-", (home) => {
+    made(home).close();
+    const opened = openCodexStore(home);
+    try {
+      expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
+      // Codex opens the store, writes, checkpoints and closes it: no side file is left, the file itself moved
+      const writer = new Database(join(home, "state_5.sqlite"));
+      // a row larger than a page, so the file surely grows: timestamps alone may not move within one tick
+      writer.query("INSERT INTO threads VALUES ('t2', ?)").run("x".repeat(64 * 1024));
+      writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      writer.close();
+      expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
+      expect(opened.settled).toThrow(CodexStoreChanged);
+    } finally { opened.db.close(); }
+  }));
 
   it.skipIf(process.platform === "win32")("reads a store behind a link as the store a Codex holds, rows not yet checkpointed included", () => {
     const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));

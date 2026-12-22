@@ -1,4 +1,5 @@
 import { afterEach, expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -87,7 +88,7 @@ const waits = [...quiet, "server error later"];
 // enter, or another socket than the one the server reports; or in a folder another account could swap: outside the
 // account's own roots, or below a folder others may write or another account owns
 const confinement = ["socket link", "not a socket", "open folder", "other socket id", "outside home", "writable parent", "foreign parent", "foreign root parent", "runtime dir"];
-it.each(["connect", "default bridge", "default herdr", "default herdr chosen", "default herdr installed", "default herdr older peer", "unbridged herdr", "herdr stopped, no bundle", "older peer, no bundle", "older peer, no bundle, bridged", "unanswered, no bundle", "newer bundle", "birthless", "unanswered", "server error", "server error later", "server error after proof", "older peer", "gone", "symlink", "reused pid", "changed port", "stopped after proof", "wrong token", "wrong pid", "managed", "wrong runtime", "redirect", "unanswered other name", ...confinement])("chooses the PC's own core server: %s", async (outcome) => {
+it.each(["connect", "default bridge", "default herdr", "default herdr chosen", "default herdr installed", "default herdr older peer", "unbridged herdr", "herdr stopped, no bundle", "older peer, no bundle", "older peer, no bundle, bridged", "unanswered, no bundle", "newer bundle", "birthless", "unanswered", "server error", "server error later", "server error after proof", "older peer", "gone", "symlink", "reused pid", "changed port", "stopped after proof", "wrong token", "wrong pid", "managed", "wrong runtime", "outdated core", "redirect", "unanswered other name", ...confinement])("chooses the PC's own core server: %s", async (outcome) => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "machine-core-choice-")));
   afterwards(() => rmSync(dir, { recursive: true, force: true }));
   const id = "12345678-1234-1234-1234-123456789abc";
@@ -156,7 +157,7 @@ it.each(["connect", "default bridge", "default herdr", "default herdr chosen", "
     if (code !== 0) throw new Error(err);
     return out;
   }));
-  installed(spyOn(posixHost, "herdrVersion").mockResolvedValue("herdr 0.9.0"));
+  installed(spyOn(posixHost, "herdrVersion").mockResolvedValue("herdr 0.9.3"));
   installed(spyOn(posixHost, "legacyDescriptors").mockResolvedValue([]));
   installed(spyOn(posixHost, "inspect").mockImplementation(async (_ssh, session, chosen) => {
     const own = session ? join(dir, ".config/herdr/sessions", session, "herdr.sock") : bridge.socket_path;
@@ -179,7 +180,7 @@ it.each(["connect", "default bridge", "default herdr", "default herdr chosen", "
       if (authorization?.startsWith("Bearer ") && retired.has(authorization.slice("Bearer ".length))) return new Response(null, { status: 401 });
       expect(authorization).toBe(`Bearer ${served.token}`);
       const path = new URL(request.url).pathname;
-      if (path === "/api/bridge" && served !== descriptor) return Response.json({ ...served, socket_id: "fixture:tui", herdr: { protocol: 22, version: "0.9.0", runtime: "herdr" } });
+      if (path === "/api/bridge" && served !== descriptor) return Response.json({ ...served, socket_id: "fixture:tui", herdr: { protocol: 22, version: "0.9.3", runtime: "herdr" } });
       if (path === "/api/bridge") {
         const discovering = new URL(request.url).searchParams.get("discover") === "herdr";
         if ((!answering && outcome === "server error") || (selected && outcome === "server error later") || (selected && outcome === "server error after proof" && !discovering)) {
@@ -187,7 +188,10 @@ it.each(["connect", "default bridge", "default herdr", "default herdr chosen", "
         }
         if (selected && outcome === "wrong token") return new Response(null, { status: 401 });
         if (selected && outcome === "redirect") return Response.redirect("http://127.0.0.1:1/");
-        return Response.json({ ...descriptor, pid: selected && outcome === "wrong pid" ? process.pid + 1 : process.pid, managed_remote: selected && outcome === "managed", socket_id: selected && outcome === "other socket id" ? "1:2" : socketId(), herdr: { protocol: 22, version: "0.1.17", runtime: selected && outcome === "wrong runtime" ? "herdr" : "herdr-core" }, ...(older ? {} : { found_herdr_sessions: sessions }),
+        // An older herdr at the chosen address still rules out the core. It must lead back to the choice.
+        const runtime = selected && outcome === "wrong runtime" ? "herdr" : "herdr-core";
+        const version = runtime === "herdr" ? "0.9.2" : selected && outcome === "outdated core" ? "0.1.22" : "0.1.23";
+        return Response.json({ ...descriptor, pid: selected && outcome === "wrong pid" ? process.pid + 1 : process.pid, managed_remote: selected && outcome === "managed", socket_id: selected && outcome === "other socket id" ? "1:2" : socketId(), herdr: { protocol: 22, version, runtime }, ...(older ? {} : { found_herdr_sessions: sessions }),
           ...(selected && outcome === "newer bundle" && !discovering ? { bundle_version: String(Number(REMOTE_BUNDLE_VERSION) + 1) } : {}) });
       }
       if (path === "/api/session") return Response.json({ snapshot: { panes: [], agents: [], workspaces: [{ id: "core-work", name: "Existing core work" }] } });
@@ -396,6 +400,10 @@ it.each(["connect", "default bridge", "default herdr", "default herdr chosen", "
     expect(manager.list().find((pc) => pc.id === chosen.machine_id)).toMatchObject({ runtime: "herdr-core", target: { own_ovis: socket }, snapshot: { workspaces: [{ id: "core-work" }] } });
     manager.patch(chosen.machine_id!, { enabled: false });
     expect(manager.list().find((pc) => pc.id === chosen.machine_id)?.runtime).toBeUndefined();
+  } else if (outcome === "outdated core") {
+    expect(chosen).toMatchObject({ phase: "failed", action_required: "setup", error: expect.stringContaining("herdr-core 0.1.23 or newer") });
+    expect(manager.endpoint(chosen.machine_id!)).toBeUndefined();
+    expect(retries).not.toHaveBeenCalled();
   } else if (outcome === "newer bundle") {
     expect(chosen).toMatchObject({ phase: "failed", action_required: "setup" });
     expect(chosen.error).not.toBe("Start Ovis on that PC, or start a new herdr here");
@@ -548,8 +556,8 @@ it("starts with none of the doubles the setup before it left", () => {
   expect("mock" in SshConnection.prototype.start).toBe(false);
 });
 
-it("spells the session's own socket beside the one chosen", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "machine-core-inspect-")));
+it("spells the session's own socket beside the one chosen", () => withTempDir("machine-core-inspect-", async (rawFolder) => {
+  const dir = realpathSync(rawFolder);
   mkdirSync(join(dir, ".config/herdr/sessions/work"), { recursive: true });
   symlinkSync(dir, join(dir, "link"));
   const ssh = { run: async (command: string) => {
@@ -558,16 +566,12 @@ it("spells the session's own socket beside the one chosen", async () => {
     if (code !== 0) throw new Error(err);
     return out;
   } } as unknown as SshConnection;
-  try {
-    const own = join(dir, ".config/herdr/herdr.sock"), work = join(dir, ".config/herdr/sessions/work/herdr.sock");
-    expect(await posixHost.inspect(ssh)).toMatchObject({ expectedSocket: own, defaultSocket: own });
-    expect(await posixHost.inspect(ssh, undefined, join(dir, "link/.config/herdr/herdr.sock"))).toMatchObject({ expectedSocket: own, defaultSocket: own });
-    expect(await posixHost.inspect(ssh, undefined, work)).toMatchObject({ expectedSocket: work, defaultSocket: own });
-    expect(await posixHost.inspect(ssh, "work", work)).toMatchObject({ expectedSocket: work, defaultSocket: work });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  const own = join(dir, ".config/herdr/herdr.sock"), work = join(dir, ".config/herdr/sessions/work/herdr.sock");
+  expect(await posixHost.inspect(ssh)).toMatchObject({ expectedSocket: own, defaultSocket: own });
+  expect(await posixHost.inspect(ssh, undefined, join(dir, "link/.config/herdr/herdr.sock"))).toMatchObject({ expectedSocket: own, defaultSocket: own });
+  expect(await posixHost.inspect(ssh, undefined, work)).toMatchObject({ expectedSocket: work, defaultSocket: own });
+  expect(await posixHost.inspect(ssh, "work", work)).toMatchObject({ expectedSocket: work, defaultSocket: work });
+}));
 
 // a registration's port and token go into an SSH forward and a request header: one that is no port or no bridge token
 // of this app's opens no tunnel

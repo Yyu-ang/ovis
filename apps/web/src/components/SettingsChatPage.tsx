@@ -22,8 +22,8 @@ function WrapPreview({ wrap }: { wrap: boolean }) {
     <span
       className={
         wrap
-          ? "settings-wrap-preview is-wrapped relative block w-[88px] h-[30px] py-[2px] px-1 overflow-hidden border border-border rounded-sm bg-bg text-[9px] leading-[12px] whitespace-pre-wrap [overflow-wrap:anywhere]"
-          : "settings-wrap-preview relative block w-[88px] h-[30px] py-[2px] px-1 overflow-hidden border border-border rounded-sm bg-bg text-[9px] leading-[12px] whitespace-pre after:content-[''] after:absolute after:inset-y-0 after:right-0 after:w-[18px] after:bg-[linear-gradient(to_right,transparent,var(--bg))]"
+          ? "settings-wrap-preview is-wrapped relative block w-[88px] h-[30px] py-[var(--space-half)] px-1 overflow-hidden border border-border-hairline rounded-sm bg-surface-well text-2xs leading-[var(--lh-tight)] whitespace-pre-wrap [overflow-wrap:anywhere]"
+          : "settings-wrap-preview relative block w-[88px] h-[30px] py-[var(--space-half)] px-1 overflow-hidden border border-border-hairline rounded-sm bg-surface-well text-2xs leading-[var(--lh-tight)] whitespace-pre after:content-[''] after:absolute after:inset-y-0 after:right-0 after:w-[18px] after:bg-[linear-gradient(to_right,transparent,var(--surface-well))]"
       }
     >
       <code>{WRAP_PREVIEW_CODE}</code>
@@ -56,8 +56,14 @@ export function ChatPage() {
         {!phone && <SettingsRow icon={MoveHorizontal} label={t("Chat width")} description={t("How wide the conversation and the message box may run on a large screen. A pane narrower than that is not affected.")} wide reset={["chatWidth"]}>
           <Segmented label={t("Chat width")} value={settings.chatWidth} onChange={(chatWidth) => update({ chatWidth })} options={CHAT_WIDTHS.map((chatWidth) => ({ value: chatWidth, label: t(chatWidth === "narrow" ? "Narrow" : chatWidth === "wide" ? "Wide" : chatWidth === "full" ? "Full" : "Default") }))} />
         </SettingsRow>}
-        <SettingsRow icon={ListCollapse} label={t("Collapse work")} description={t("On this device, the work an agent does in a reply (commands, file reads and edits) starts folded to one line, also while it is still running. Work that waits for your answer stays open.")} reset={["foldWork"]}>
-          <Toggle label={t("Collapse work")} checked={settings.foldWork} onChange={(foldWork) => update({ foldWork })} />
+        <SettingsRow icon={ListCollapse} label={t("Collapse work")} description={t("Group commands, file reads and edits on this device. You can include progress updates. Replies stay visible.")} wide reset={["foldWork", "foldUpdates"]}>
+          <Segmented label={t("Collapse work")} value={!settings.foldWork ? "off" : settings.foldUpdates ? "updates" : "commands"}
+            onChange={(mode) => update(() => ({ foldWork: mode !== "off", foldUpdates: mode === "updates" }))}
+            options={[
+              { value: "off", label: t("Off") },
+              { value: "commands", label: phone ? t("Commands") : t("Commands only"), name: t("Commands only") },
+              { value: "updates", label: phone ? t("+ Updates") : t("Commands & updates"), name: t("Commands & updates") },
+            ] as const} />
         </SettingsRow>
       </SettingsGroup>
 
@@ -114,7 +120,7 @@ export function ChatPage() {
       </SettingsGroup>
 
       <SettingsGroup title={t("Files")} section="file-viewer">
-        {filePanelAvailable && <SettingsRow icon={PanelRight} label={t("Open files")} description={t("Where a file opens when you press its name in the chat, the terminal or Files; the viewer's header button then moves an open file. Beside the pane and In a split are for text and code on a wide window: pictures, PDFs and folders always open in a popup. In a split keeps the file in the pane's own tab until you close it, and changes opened from Files go there too.")} wide reset={["fileOpen"]}>
+        {filePanelAvailable && <SettingsRow icon={PanelRight} label={t("Open files")} description={t("Where a file opens when you press its name in the chat, the terminal or Files; the viewer's header button then moves an open file. Beside the pane and In a split are for text and code on a wide window: pictures, PDFs and folders always open in a popup. In a split keeps each file you open as a tab beside the pane until you close it; changes opened from Files go there too, and the folder button at the top right opens the list of files there.")} wide reset={["fileOpen"]}>
           <Segmented label={t("Open files")} value={settings.fileOpen} onChange={(fileOpen) => update({ fileOpen })} options={FILE_OPEN_TARGETS.map((fileOpen) => ({ value: fileOpen, label: fileOpen === "panel" ? t("Beside the pane") : fileOpen === "split" ? t("In a split") : t("In a popup") }))} />
         </SettingsRow>}
         <SettingsRow icon={Globe} label={t("Web links")} description={t(filePanelAvailable ? "Where a web address opens when you click it; Shift-click opens it the other way. Only a page the pane's PC serves on its own localhost, such as a dev server, opens beside the pane: any other site opens in a new tab. The page is kept for its pane's tab until you close it; with Open files set to In a split it stands in that tab, beside its pane. A page of an SSH PC shows only in a window on the PC that runs Ovis, through a port Ovis forwards: the port closes once no tab keeps a page on it." : "Where a web address opens when you press it; Shift-click opens it the other way. Only a page the pane's PC serves on its own localhost, such as a dev server, opens in the app: any other site opens in a new tab. The page is kept for its pane's tab until you close it. A page of an SSH PC shows only in a window on the PC that runs Ovis, through a port Ovis forwards: the port closes once no tab keeps a page on it.")} wide reset={["webLinks"]}>

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // ci.yml's CI verdict: the one required check. Its decision step runs here with each needed job's result planted.
-type Step = { id?: string; name?: string; if?: string; uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, string> };
+type Step = { id?: string; name?: string; if?: string; uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, string>; "continue-on-error"?: boolean; "timeout-minutes"?: number };
 type Job = { name?: string; needs?: string[]; if?: string; uses?: string; permissions?: Record<string, string>; outputs?: Record<string, string>; strategy?: { matrix?: { shard?: string[] } }; steps?: Step[] };
 const root = fileURLToPath(new URL("../", import.meta.url));
 const ci = Bun.YAML.parse(readFileSync(`${root}.github/workflows/ci.yml`, "utf8")) as { jobs: Record<string, Job> };
@@ -38,10 +38,8 @@ describe.skipIf(process.platform === "win32")("CI verdict", () => {
       HOOK_RESULT: "${{ needs.hook-kill-tests.result }}",
       COVERED: "${{ needs.changes.outputs.covered }}",
     });
-    // the hook kill tests run in ci.yml itself under the check's old name: on a CI-only VM the route found free, or
-    // GitHub-hosted, and always hosted for a fork (scripts/light-runner-workflow.test.ts)
-    expect([ci.jobs["hook-kill-tests"]!.name, (ci.jobs["hook-kill-tests"] as { "runs-on"?: string })["runs-on"]]).toEqual(["Hook kill tests (container)",
-      "${{ inputs.hosted_only && 'ubuntu-24.04' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.hook || '\"ubuntu-24.04\"') }}"]);
+    // the hook kill tests run in ci.yml itself under the check's old name, always GitHub-hosted
+    expect([ci.jobs["hook-kill-tests"]!.name, (ci.jobs["hook-kill-tests"] as { "runs-on"?: string })["runs-on"]]).toEqual(["Hook kill tests (container)", "ubuntu-24.04"]);
     expect(ci.jobs["windows-install"]!.if).toBe("needs.changes.outputs.code == 'true'");
   });
 
@@ -105,7 +103,10 @@ describe.skipIf(process.platform === "win32")("CI verdict", () => {
   });
 
   it("runs ci-queue-covered.ts only in ci.yml's own run of a push to main, decided before it", () => {
-    const step = ci.jobs["changes"]!.steps!.find((candidate) => candidate.id === "covered")!;
+    const steps = ci.jobs["changes"]!.steps!;
+    const step = steps.find((candidate) => candidate.id === "covered")!;
+    // GitHub's image has no Bun, and without one the step covers nothing: every push to main would run all of CI again
+    expect(steps[steps.indexOf(step) - 1]).toEqual({ if: "steps.ratchet.outputs.base != ''", "continue-on-error": true, "timeout-minutes": 1, uses: "./.github/actions/setup-ci", with: { cache: "none" } });
     const dir = mkdtempSync(join(tmpdir(), "ci-covered-"));
     try {
       // a bun that records each start and always answers a run: only the step's own gate keeps it from counting
@@ -131,21 +132,6 @@ describe.skipIf(process.platform === "win32")("CI verdict", () => {
     }
   });
 
-  it("builds the hook test image only on GitHub's runner, and needs the launcher's Docker API on a self-hosted one", () => {
-    const hook = ci.jobs["hook-kill-tests"]!;
-    const build = hook.steps!.find((step) => step.name === "Build the hook test image (not the runner image)")!;
-    // runner.environment, not env.HOOK_*: a step's condition sees only the workflow's env, never the runner's own
-    expect(build.if).toBe("runner.environment == 'github-hosted'");
-    const runStep = hook.steps!.find((step) => step.name === "Run the hook kill tests in a confined container, its confinement shown first")!;
-    const ran = (env: Record<string, string>) => spawnSync("bash", ["-e", "-c", runStep.run!], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", GITHUB_ENV: "/dev/null", GITHUB_WORKSPACE: "/nonexistent", RUNNER_TEMP: "/nonexistent", ...env } });
-    for (const missing of ["HOOK_DOCKER_HOST", "HOOK_JOB_DIR", "HOOK_IMAGE"]) {
-      const env: Record<string, string> = { RUNNER_ENVIRONMENT: "self-hosted", HOOK_DOCKER_HOST: "unix:///run/x.sock", HOOK_JOB_DIR: "/nonexistent", HOOK_IMAGE: "ovis-hook-test:vm" };
-      delete env[missing];
-      const result = ran(env);
-      expect([missing, result.status, result.stdout.includes("gives no Docker API")]).toEqual([missing, 1, true]);
-    }
-  });
-
   it("builds the public hook image with an empty Docker config on GitHub's runner", () => {
     const build = ci.jobs["hook-kill-tests"]!.steps!.find((step) => step.name === "Build the hook test image (not the runner image)")!;
     const dir = mkdtempSync(join(tmpdir(), "ci-hook-build-"));
@@ -165,7 +151,7 @@ describe.skipIf(process.platform === "win32")("CI verdict", () => {
     }
   });
 
-  it("checks the title whenever the run has a pull request: a pull request's from its payload, the merge queue's from the API", () => {
+  it("checks the title whenever the run has a pull request: a pull request's from its payload, a rerun's and the merge queue's from the API", () => {
     expect(titleStep.if).toBe("needs.changes.outputs.pull != ''");
     expect(titleStep.run).toBe('node scripts/pr-title-check.mjs --pull "$PULL"');
     expect(titleStep.env).toEqual({ PULL: "${{ needs.changes.outputs.pull }}", GH_TOKEN: "${{ github.token }}" });
@@ -204,8 +190,8 @@ describe.skipIf(process.platform === "win32")("CI verdict", () => {
       if (variables.owner !== "ovis-sh" || variables.name !== "ovis") return new Response("wrong repository", { status: 400 });
       return answers[Math.min(calls++, answers.length - 1)]!();
     } });
-    const run = (number = "7") => Bun.spawn(["node", `${root}scripts/pr-title-check.mjs`, "--pull", number], {
-      env: { PATH: process.env.PATH ?? "", GITHUB_GRAPHQL_URL: `http://127.0.0.1:${server.port}/graphql`, GITHUB_REPOSITORY: "ovis-sh/ovis", PR_TITLE_RETRY_MS: "1" },
+    const run = (number = "7", env: Record<string, string> = {}) => Bun.spawn(["node", `${root}scripts/pr-title-check.mjs`, "--pull", number], {
+      env: { PATH: process.env.PATH ?? "", GITHUB_GRAPHQL_URL: `http://127.0.0.1:${server.port}/graphql`, GITHUB_REPOSITORY: "ovis-sh/ovis", PR_TITLE_RETRY_MS: "1", ...env },
       stdout: "pipe", stderr: "pipe",
     });
     return { server, run, calls: () => calls };
@@ -263,16 +249,26 @@ describe.skipIf(process.platform === "win32")("CI verdict", () => {
       await never.server.stop(true);
     }
     // a server that sends its headers and part of a body, then nothing: each try ends at its bound and is asked again, then the check fails
+    // The test ends each bound itself, once that try has its headers. The clock's 200 ms also ran while node started and
+    // this process was busy, and could end a try before the server saw it
+    const bound = `data:text/javascript,${encodeURIComponent(`
+      let end;
+      AbortSignal.timeout = (ms) => { console.log("bound " + ms); const control = new AbortController(); end = () => control.abort(new DOMException("timed out", "TimeoutError")); return control.signal; };
+      const ask = globalThis.fetch;
+      globalThis.fetch = async (...request) => { const answer = await ask(...request); setImmediate(end); return answer; };
+    `)}`;
     let hung = 0;
     const silent = Bun.serve({ port: 0, fetch: () => { hung++; return new Response(new ReadableStream({ start: (stream) => stream.enqueue(new TextEncoder().encode('{"data":')) }), { headers: { "content-type": "application/json" } }); } });
     try {
-      const child = Bun.spawn(["node", `${root}scripts/pr-title-check.mjs`, "--pull", "7"], {
+      const child = Bun.spawn(["node", "--import", bound, `${root}scripts/pr-title-check.mjs`, "--pull", "7"], {
         env: { PATH: process.env.PATH ?? "", GITHUB_GRAPHQL_URL: `http://127.0.0.1:${silent.port}/graphql`, GITHUB_REPOSITORY: "ovis-sh/ovis", PR_TITLE_RETRY_MS: "1", PR_TITLE_TRY_MS: "200" },
         stdout: "pipe", stderr: "pipe",
       });
       expect(await child.exited).toBe(1);
       expect(hung).toBe(4);
-      expect(await new Response(child.stdout).text()).toContain("could not be read (no whole answer)");
+      const out = await new Response(child.stdout).text();
+      expect(out.match(/^bound 200$/gm)).toHaveLength(4);
+      expect(out).toContain("could not be read (no whole answer)");
     } finally {
       await silent.stop(true);
     }
@@ -307,5 +303,27 @@ describe.skipIf(process.platform === "win32")("CI verdict", () => {
     }
   });
 
-
+  it("reads a rerun's title from the API, since its event payload keeps the title of the first attempt", async () => {
+    const good = "fix(chat): keep the finished turn finished after Send";
+    const dir = mkdtempSync(`${process.env.TMPDIR ?? "/tmp"}/verdict-rerun-`);
+    const event = `${dir}/event.json`;
+    const check = async (attempt: string, inPayload: string, now: string) => {
+      writeFileSync(event, JSON.stringify({ pull_request: { number: 7, title: inPayload, body: "" } }));
+      const { server, run, calls } = graphql([pull(now)]);
+      try {
+        const status = await run("7", { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: event, GITHUB_RUN_ATTEMPT: attempt }).exited;
+        return { status, calls: calls() };
+      } finally {
+        await server.stop(true);
+      }
+    };
+    try {
+      expect(await check("2", "Fix the chat", good)).toEqual({ status: 0, calls: 1 });
+      expect(await check("3", good, "Fix the chat")).toEqual({ status: 1, calls: 1 });
+      // the first attempt still reads its payload alone
+      expect(await check("1", good, "Fix the chat")).toEqual({ status: 0, calls: 0 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

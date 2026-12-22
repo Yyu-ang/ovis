@@ -5,9 +5,9 @@
  * command could not tell its answer apart. Claude Code (claude-model.ts) and Antigravity (agy-model.ts) change so.
  */
 import { homedir } from "node:os";
-import type { PaneModelChoice, PaneModelSelection, PaneModelState, PaneModelVia } from "../../../packages/protocol/pane-model.ts";
+import type { ModelChange, PaneModelChoice, PaneModelSelection, PaneModelState, PaneModelVia } from "../../../packages/protocol/pane-model.ts";
 import { coreConnection } from "../herdr-core/runtime.ts";
-import { ModelChangeFailed, type CommandRefusal, type ModelChange, type ModelControl } from "../agents/common/model-control.ts";
+import { ModelChangeFailed, ModelChangeUnconfirmed, selectableModels, type CommandRefusal, type ModelControl } from "../agents/common/model-control.ts";
 
 /** how long the agent has to report a change back before the picker says it is not confirmed */
 const CONFIRM_MS = 8_000;
@@ -57,7 +57,7 @@ export interface TypedModelSources {
   /** the agent's own list by each choice's id, or null where it gave none */
   offered(): Promise<ReadonlyMap<string, TypedChoice> | null>;
   /** the model and effort the agent reports now, by the choices' ids; rejects where that cannot be read */
-  reported(): Promise<PaneModelSelection>;
+  reported(choices?: ReadonlyMap<string, TypedChoice> | null): Promise<PaneModelSelection>;
   /** types one line of the agent's own into the pane, or the refusal where it is not at rest at an empty prompt */
   type(text: string, change: ModelChange): Promise<CommandRefusal | null>;
   /**
@@ -65,6 +65,8 @@ export interface TypedModelSources {
    * null): the card answered and whether that answer was final, or null where no such dialog shows.
    */
   confirm?(label: string, card: string | null): Promise<{ card: string; answered: boolean } | null>;
+  /** the agent's latest refusal of a change as of the last `reported`, by an id of its own, or null: only a new one answers this change */
+  refusal?(): { readonly id: string; readonly text: string } | null;
   readonly confirmMs?: number;
   /** what a pick is answered with where nothing could be read to confirm it against */
   readonly unread: string;
@@ -87,31 +89,45 @@ export function typedModelControl(sources: TypedModelSources): ModelControl {
   // a read that is not ready yet (ConversationReadPending) says nothing of the change, nor takes back what the last
   // read that answered gave (a change it confirmed, read again right after)
   let last: PaneModelSelection | null = null;
-  const reported = () => sources.reported().then((now) => (last = now), () => null);
-  return {
+  const reported = (choices: ReadonlyMap<string, TypedChoice> | null) =>
+    sources.reported(choices).then((now) => (last = now), () => null);
+  return selectableModels({
     read: async (): Promise<PaneModelState | null> => {
       const offered = await sources.offered();
       // a list the agent did not give (it did not start, or did not answer in time) leaves its terminal the place to
       // pick: it is asked again once MISSED_MS passed, and the pill reads again as the pane moves
       if (offered === null) return null;
-      const read = await reported() ?? last;
+      const read = await reported(offered) ?? last;
       if (read === null && sources.reportsAtOnce) return null;
       // a report not read yet names no model in force: the list stands without one
       const now = read ?? { model: null, effort: null };
       const levels = now.model === null ? [] : offered.get(now.model)?.levels ?? [];
-      if (offered.size < 2 && levels.length === 0) return null;
-      return { via: sources.via, models: [...offered.values()].map(({ choice }) => choice), efforts: levels.map((level) => ({ id: level, label: level })), current: now };
+      const models = [...offered.values()].map(({ choice }) => choice);
+      return { via: sources.via, models, efforts: levels.map((level) => ({ id: level, label: level })), current: now };
     },
     change: async (change: ModelChange): Promise<void> => {
-      const choice = "model" in change ? (await sources.offered())?.get(change.model) : undefined;
+      const offered = await sources.offered();
+      const choice = "model" in change ? offered?.get(change.model) : undefined;
       if ("model" in change && choice === undefined) throw new ModelChangeFailed(`${agent} does not offer that model now`);
       const asked = "model" in change ? change.model : change.effort;
       const says = (now: PaneModelSelection | null) => now !== null && ("model" in change ? now.model : now.effort) === asked;
       // a value read after the command can confirm it only against one read before it
-      const before = await reported();
+      const before = await reported(offered);
       if (before === null) throw new ModelChangeFailed(sources.unread);
       if (says(before)) return;
       const refused = await sources.type("model" in change ? `/model ${change.model}` : `/effort ${change.effort}`, change);
+      // the report `type` read last, right before the line went: a refusal the agent wrote until then is none of this change
+      const refusedBefore = sources.refusal?.()?.id;
+      const throwRefusal = () => {
+        const refusal = sources.refusal?.();
+        if (refusal && refusal.id !== refusedBefore) throw new ModelChangeFailed(`${agent} refused the change: ${refusal.text}`);
+      };
+      // the line may have gone: one look for the agent's answer to it, and it is never typed again
+      if (refused?.code === "unconfirmed") {
+        if (says(await reported(offered))) return;
+        throwRefusal();
+        throw new ModelChangeUnconfirmed(`${agent} may have taken the change; check its terminal`);
+      }
       if (refused) throw new ModelChangeFailed(notTyped[refused.code] ?? refused.message);
       const deadline = Date.now() + (sources.confirmMs ?? CONFIRM_MS);
       // the confirmation dialog this pick saw first, and whether it is settled: answered, or gone unanswered (the
@@ -121,7 +137,8 @@ export function typedModelControl(sources: TypedModelSources): ModelControl {
       // the last look found the dialog still open, unanswered: only then does the terminal still ask
       let asking = false;
       for (;;) {
-        if (says(await reported())) return;
+        if (says(await reported(offered))) return;
+        throwRefusal();
         if (!settled && choice && sources.confirm) {
           const seen = await sources.confirm(choice.choice.label, card);
           settled = seen === null ? card !== null : seen.answered;
@@ -129,11 +146,11 @@ export function typedModelControl(sources: TypedModelSources): ModelControl {
           if (seen !== null) card = seen.card;
           if (seen?.answered) continue; // delivery is not proof that the agent applied the change
         }
-        if (Date.now() >= deadline) throw new ModelChangeFailed(asking
+        if (Date.now() >= deadline) throw new ModelChangeUnconfirmed(asking
           ? `${agent} asks you to confirm the model switch in its terminal`
           : `${agent} did not confirm the change; check its terminal`);
         await Bun.sleep(POLL_MS);
       }
     },
-  };
+  });
 }

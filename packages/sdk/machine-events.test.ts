@@ -1,23 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import { wsEventsPath as webSocketPath } from "../protocol/machines.ts";
 import { createNativeClient } from "./core.ts";
-import { createOvisClient, machinePath, openOvisEvents, wsEventsPath, type OvisTransport, type OvisWebSocketLike } from "./index.ts";
+import { createOvisClient, machinePath, openOvisEvents, wsEventsPath, type OvisTransport } from "./index.ts";
+import { FakeSocket } from "./socket.fixture.ts";
 
-class Socket implements OvisWebSocketLike {
-  readonly CONNECTING = 0;
-  readonly OPEN = 1;
-  readonly CLOSING = 2;
-  readonly CLOSED = 3;
-  readyState: number = this.OPEN;
-  onopen: OvisWebSocketLike["onopen"] = null;
-  onmessage: OvisWebSocketLike["onmessage"] = null;
-  onclose: OvisWebSocketLike["onclose"] = null;
-  onerror: OvisWebSocketLike["onerror"] = null;
-  readonly sent: unknown[] = [];
-  constructor(readonly path: string) {}
-  send(data: string) { this.sent.push(JSON.parse(data)); }
-  receive(frame: object) { this.onmessage?.({ data: JSON.stringify(frame) }); }
-  close() { this.readyState = this.CLOSED; }
+class Socket extends FakeSocket {
+  constructor(readonly path: string) {
+    super();
+    this.readyState = this.OPEN;
+  }
+  override close() { this.readyState = this.CLOSED; }
 }
 
 function host() {
@@ -73,7 +65,7 @@ describe("machine routing", () => {
     for (const scoped of [path, "/api/machines", "/api/machines?compact=1", "/ws", "/assets/x"]) {
       expect(machinePath("pc", scoped)).toBe(scoped);
     }
-    for (const suffix of ["machines/relay/account/check", "machines/relay/account/check?account=a+b", "machines/other/action"]) {
+    for (const suffix of ["machines/ssh-candidates", "machines/setup?account=a+b", "machines/other/action"]) {
       expect(machinePath("pc", suffix)).toBe(`/api/machines/pc/${suffix}`);
       expect(machinePath("local", suffix)).toBe(`/api/${suffix}`);
     }
@@ -155,6 +147,25 @@ describe("pane events", () => {
     await expect(iter.next()).rejects.toMatchObject({ kind: "conflict", code: "prompt_watch_ended" });
     expect((await iter.next()).done).toBe(true);
     expect(socket.readyState).toBe(socket.CLOSED);
+  });
+
+  it("filters malformed and superseded live status frames without dropping work after a finish", async () => {
+    const { transport, sockets } = host();
+    await using events = createNativeClient({ transport }).sessions.get("p").events();
+    const iter = events[Symbol.asyncIterator]();
+    const socket = sockets[0]!;
+    socket.receive({ type: "snapshot", snapshot: { panes: [{ pane_id: "p", finish_id: 1 }], finish_epoch: "a" } });
+    expect((await iter.next()).value.kind).toBe("snapshot");
+    const frame = { type: "pane-status", pane_id: "p", agent_status: "done", finish_epoch: "a", finish_id: 2 };
+    socket.receive({ ...frame, finish_id: 0 });
+    socket.receive({ ...frame, background_wait: "yes" });
+    socket.receive(frame);
+    socket.receive({ ...frame, agent_status: "blocked", finish_id: 1 });
+    socket.receive({ ...frame, agent_status: "working" });
+    socket.receive({ ...frame, finish_epoch: "b", finish_id: 1 });
+    expect((await iter.next()).value).toEqual({ kind: "frame", frame });
+    expect((await iter.next()).value).toMatchObject({ frame: { agent_status: "working", finish_id: 2 } });
+    expect((await iter.next()).value).toMatchObject({ frame: { finish_epoch: "b", finish_id: 1 } });
   });
 
   it("orders deferred statuses against the refreshed snapshot and reports missing or tied timestamps", async () => {
@@ -332,4 +343,25 @@ describe("pane events", () => {
     expect((await iter.next()).done).toBe(true);
     expect(socket.readyState).toBe(socket.CLOSED);
   });
+});
+
+it.each(["runtime", "terminal", "conversation"])("does not replay an unbound old pane frame across a %s change", async kind => {
+  const { transport, sockets, requests } = host();
+  await using events = createNativeClient({ transport }).sessions.get("p").events();
+  const iter = events[Symbol.asyncIterator]();
+  const socket = sockets[0]!;
+  const reading = (visit: string) => ({
+    type: "snapshot",
+    snapshot: { herdr_lifetime: kind === "runtime" ? visit : "runtime", panes: [{
+      pane_id: "p", terminal_id: kind === "terminal" ? visit : "t", agent: "codex",
+      agent_session: { agent: "codex", source: "herdr:codex", kind: "id", value: kind === "conversation" ? visit : "id" },
+    }] },
+  });
+  socket.receive(reading("before"));
+  expect((await iter.next()).value).toMatchObject({ kind: "snapshot" });
+  socket.receive({ type: "session-changed" });
+  socket.receive(delta("previous selection"));
+  requests[0]!.reply(Response.json(reading("after")));
+  expect((await iter.next()).value).toEqual({ kind: "missed", dropped: 1 });
+  expect((await iter.next()).value).toEqual({ kind: "snapshot", pane: reading("after").snapshot.panes[0] });
 });

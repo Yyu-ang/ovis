@@ -6,6 +6,7 @@ import type { SessionError } from "../../../packages/mux/relay-mux.ts";
 export type ClearReason = "revoke_all" | "identity_reset" | "unlisted";
 
 type AccessEvent =
+  | { event: "relay.account_pc.failed"; code: `account_pc_${string}` | "internal_error"; request_id: string | undefined }
   | { event: "relay.session.accepted"; origin: "local-pairing" | "account"; role: DeviceRole; device_no: number | null }
   /** `carrier_lost`: nothing ended the session, its channel went away (the device's side closed, or the relay link dropped). */
   | { event: "relay.session.closed"; reason: SessionError | "carrier_lost" }
@@ -19,6 +20,25 @@ type AccessEvent =
 export function logAccess(event: AccessEvent): void {
   try { console.info(JSON.stringify({ time: new Date().toISOString(), ...event })); }
   catch { /* Diagnostics must not affect admission or revocation. */ }
+}
+
+const CODE_NAME = /^[a-z][a-z0-9_]{0,47}$/;
+const CHECK_NAME = /^[a-z][a-z0-9-]{0,63}$/;
+
+/**
+ * One line for a Chat send the host refused: the refusal's code, the code-owned name of the check that refused it
+ * (HerdrError.check, "untagged" when no site named itself), the agent kind and the delivery. Never the message, draft,
+ * box, pane, target, session or host wording. Logging must not affect delivery.
+ */
+export function logSubmitRefused(code: string, check: string | undefined, agent: string | undefined, delivery: string): void {
+  try {
+    console.info(JSON.stringify({
+      time: new Date().toISOString(), event: "submit.refused",
+      code: CODE_NAME.test(code) ? code : "other",
+      check: check !== undefined && CHECK_NAME.test(check) ? check : "untagged",
+      ...(agent !== undefined ? { agent } : {}), delivery,
+    }));
+  } catch { /* Diagnostics must not affect delivery. */ }
 }
 
 const REPEAT_MS = 30_000;

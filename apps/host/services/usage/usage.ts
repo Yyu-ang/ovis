@@ -505,13 +505,18 @@ export class UsageService {
         id: provider.id, ...identity(reading.account), plan: reading.plan ?? signIn.plan ?? null, windows, ...extras(reading), problem: null, checked_at: new Date(now).toISOString(),
       }, wait);
     } catch (error) {
+      const settledAt = this.ctx.now();
       const wait = Math.max(RETRY_MS, error instanceof UsageHttpError ? error.retryAfterMs ?? FRESH_MS : 0);
-      if (error instanceof UsageHttpError && error.status === 429) this.backoffs.set(backoff, now + wait);
-      const refused = error instanceof UsageHttpError && error.status === 403 && (signIn.expiresAt === null || signIn.expiresAt > now);
-      if (refused && fallback) this.refusals.set(backoff, now + STALE_MS);
+      if (error instanceof UsageHttpError && error.status === 429) this.backoffs.set(backoff, settledAt + wait);
+      const refused = error instanceof UsageHttpError && error.status === 403 && (signIn.expiresAt === null || signIn.expiresAt > settledAt);
+      if (refused && fallback) this.refusals.set(backoff, settledAt + STALE_MS);
       if (fallback) return fromLocal(fallback);
       if (error instanceof UsageHttpError && (error.status === 401 || error.status === 403)) {
         // a 403 for a token that has not expired is a refusal, not an expiry: the status line can stand in
+        if (refused && provider.id === "claude") {
+          const retryWait = signIn.expiresAt === null ? RETRY_MS : Math.min(RETRY_MS, Math.max(0, signIn.expiresAt - now));
+          return keep("failed", signIn.plan ?? null, retryWait, offer());
+        }
         return keep("expired", signIn.plan ?? null, RETRY_MS, refused ? offer() : {});
       }
       if (error instanceof UsageHttpError && error.status === 429) return keep("rate_limited", signIn.plan ?? null, Math.min(wait, FRESH_MS), offer());
@@ -714,13 +719,11 @@ export interface UsageRequestPeerOptions {
       report: UsageReport,
       options?: {
         readonly refresh?: boolean;
-        readonly includeWindowPcs?: boolean | undefined;
         readonly isEnabled?: (() => boolean) | undefined;
         readonly excludedKeys?: (() => ReadonlySet<string> | null) | undefined;
       },
     ): Promise<UsageReport>;
   } | undefined;
-  readonly includeWindowPcs?: boolean;
   readonly isEnabled?: () => boolean;
   readonly excludedKeys?: () => ReadonlySet<string> | null;
   readonly onReport?: (report: UsageReport) => void;
@@ -743,7 +746,6 @@ export async function handleUsageRequest(
   const merged = peer?.peerSync && fetched.removedReadable && enabledNow
     ? await peer.peerSync.merge(fetched.report, {
       refresh,
-      includeWindowPcs: peer.includeWindowPcs,
       isEnabled: peer.isEnabled,
       excludedKeys: peer.excludedKeys,
     })
@@ -754,6 +756,77 @@ export async function handleUsageRequest(
     ...report,
     providers: providers.filter(({ id }) => known.has(id)),
     ...(visibleRemoved?.length ? { removed: visibleRemoved } : {}),
+  } satisfies UsageReport, 200, { "cache-control": "no-store" });
+}
+
+export interface SharedUsageRequestOptions extends UsageRequestPeerOptions {
+  readonly isEnabled: () => boolean;
+  readonly excludedKeys: () => ReadonlySet<string> | null;
+  readonly order?: () => readonly string[];
+}
+
+/**
+ * GET /api/usage/shared: read-only, consent-gated snapshot of this PC's visible plan limits for
+ * another connected PC that chose this PC as its usage source. Never reads credentials when Plan
+ * limits (`showUsage`) is off or when `usage-removed.json` cannot be read reliably; excludes hidden
+ * and removed accounts, applies this PC's saved account order, and strips local-only management fields.
+ */
+export async function handleSharedUsageRequest(
+  request: Request,
+  url: URL,
+  service: Pick<UsageService, "report"> & { reportWithStatus?(refresh?: boolean): Promise<{ readonly report: UsageReport; readonly removedReadable: boolean }> },
+  options: SharedUsageRequestOptions,
+): Promise<Response> {
+  if (request.method !== "GET") return jsonResponse({ error: { code: "method_not_allowed", message: "Use GET /api/usage/shared" } }, 405, { allow: "GET" });
+  if (!options.isEnabled()) {
+    return jsonResponse({ error: { code: "usage_disabled", message: "Plan limits are turned off on this PC." } }, 403, { "cache-control": "no-store" });
+  }
+  const excludedBefore = options.excludedKeys();
+  if (excludedBefore === null) {
+    return jsonResponse({ error: { code: "usage_unavailable", message: "Plan limits could not be read reliably on this PC." } }, 503, { "cache-control": "no-store" });
+  }
+  const known = knownUsageProviders(url.searchParams);
+  const refresh = url.searchParams.get("refresh") === "1";
+  const fetched = service.reportWithStatus
+    ? await service.reportWithStatus(refresh)
+    : { report: await service.report(refresh), removedReadable: true };
+  if (!options.isEnabled()) {
+    return jsonResponse({ error: { code: "usage_disabled", message: "Plan limits are turned off on this PC." } }, 403, { "cache-control": "no-store" });
+  }
+  const excludedAfter = options.excludedKeys();
+  if (!fetched.removedReadable || excludedAfter === null) {
+    return jsonResponse({ error: { code: "usage_unavailable", message: "Plan limits could not be read reliably on this PC." } }, 503, { "cache-control": "no-store" });
+  }
+  options.onReport?.(fetched.report);
+  const merged = options.peerSync
+    ? await options.peerSync.merge(fetched.report, {
+      refresh,
+      isEnabled: options.isEnabled,
+      excludedKeys: options.excludedKeys,
+    })
+    : fetched.report;
+  if (!options.isEnabled()) {
+    return jsonResponse({ error: { code: "usage_disabled", message: "Plan limits are turned off on this PC." } }, 403, { "cache-control": "no-store" });
+  }
+  const excludedFinal = options.excludedKeys();
+  if (excludedFinal === null) {
+    return jsonResponse({ error: { code: "usage_unavailable", message: "Plan limits could not be read reliably on this PC." } }, 503, { "cache-control": "no-store" });
+  }
+  const order = options.order?.() ?? [];
+  const rank = new Map(order.map((key, index) => [key, index]));
+  const providers = merged.providers
+    .filter((account) => known.has(account.id) && !excludedFinal.has(account.key))
+    .map(({ statusline_offer: _offer, ...account }): ProviderUsage => account)
+    .sort((a, b) => {
+      const left = rank.get(a.key);
+      const right = rank.get(b.key);
+      if (left !== undefined && right !== undefined) return left - right;
+      if (left !== undefined || right !== undefined) return left !== undefined ? -1 : 1;
+      return 0;
+    });
+  return jsonResponse({
+    ...(merged.server_time !== undefined ? { server_time: merged.server_time } : {}),
+    providers,
   } satisfies UsageReport, 200, { "cache-control": "no-store" });
 }
 

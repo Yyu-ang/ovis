@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fsSync from "node:fs";
 import * as fsPromises from "node:fs/promises";
@@ -8,10 +9,12 @@ import { darwinProcess, procArgsEnvironment } from "../../platform/darwin-proces
 import { claudeRestoredPaste, claudeSessionTempDir, claudeStoreOf, claudeProjectDir, claudeTranscriptFile, claudeRecordOnlyIn, forgetClaudeSessions, herdrLaunchSource, hintedClaudeSource, paneClaudeSource, processClaudeSource, processLaunchSource, windowsShellClaude } from "./claude-store.ts";
 import * as claudeStore from "./claude-store.ts";
 import { claudeAttachArgs } from "./claude-argv.ts";
-import { AmbiguousClaudeStore, claudeAttachedJob, claudeAttachSession, claudeForegroundSession, claudeJobSession, claudeProcessSession, claudeStoreKey, configDirInPsLine, isClaudeProcess, processClaudeConfigDir } from "./claude-sessions.ts";
+import { AmbiguousClaudeStore, claudeAttachedJob, claudeAttachSession, claudeForegroundSession, claudeJobSession, claudeProcessSession, claudeStoreKey, configDirInPsLine, isClaudeProcess, processClaudeConfigDir, runningProcess } from "./claude-sessions.ts";
+import { WallClock } from "./claude-shown-job.ts";
 import * as claudeSessions from "./claude-sessions.ts";
 import { ConversationReadPending } from "../common/conversation-shared.ts";
 import { procStartTime } from "../../platform/darwin-process.ts";
+import { ODD_NAME, procFiles, statLine } from "../../platform/linux-process.fake.ts";
 import type { ProcessRow } from "../../platform/windows-processes.ts";
 
 const NATIVE = process.platform === "linux" || process.platform === "darwin";
@@ -146,6 +149,49 @@ describe("claudeProcessSession", () => {
     expect(await claudeProcessSession(home, -1)).toBeNull();
   });
 
+  // Claude writes its record in place: it empties the file, then writes it
+  describe.skipIf(!NATIVE)("with a record that Claude is just writing", () => {
+    /** The first `length` characters are there; `write` makes it whole, each time of another size. `opened`: before what was opened is read. */
+    function writing(length: number) {
+      const home = nativeRecord();
+      const path = join(home, ".claude", "sessions", `${process.pid}.json`);
+      const whole = readFileSync(path, "utf8");
+      writeFileSync(path, whole.slice(0, length));
+      const guards: (() => boolean)[] = [];
+      return {
+        write: () => writeFileSync(path, whole + " ".repeat(guards.length)),
+        read: (opened?: (reads: number) => void) => claudeSessions.claudeProcessRecord(home, process.pid, undefined, undefined, undefined, undefined, undefined,
+          (unchanged) => {
+            const reads = guards.push(unchanged);
+            opened?.(reads);
+          }),
+        vouched: () => guards.map((unchanged) => unchanged()),
+      };
+    }
+
+    it.each([["empty", 0], ["cut off", 40]] as const)("reads it again when it was %s, and vouches for the last read alone", async (_what, length) => {
+      const { read, write, vouched } = writing(length);
+      using _pause = spyOn(Bun, "sleep").mockImplementationOnce(async () => write());
+      expect((await read())?.sessionId).toBe(SESSION);
+      expect(vouched()).toEqual([false, true]);
+    });
+
+    it("reads it again when it was empty as it was opened and whole as it was read", async () => {
+      const { read, write, vouched } = writing(0);
+      expect((await read((reads) => { if (reads === 1) write(); }))?.sessionId).toBe(SESSION);
+      expect(vouched()).toEqual([false, true]);
+    });
+
+    it("reads it three times at most: cut off each time it names nobody, and written each time nothing vouches for it", async () => {
+      const torn = writing(40);
+      expect(await torn.read()).toBeNull();
+      expect(torn.vouched()).toHaveLength(3);
+      const busy = writing(0);
+      expect((await busy.read(busy.write))?.sessionId).toBe(SESSION);
+      expect(busy.vouched()).toEqual([false, false, false]);
+    });
+  });
+
   it.skipIf(!NATIVE)("does not wait on a FIFO or follow a link in the record's place", async () => {
     const home = nativeRecord();
     const path = join(home, ".claude", "sessions", `${process.pid}.json`);
@@ -158,6 +204,21 @@ describe("claudeProcessSession", () => {
     const started = Date.now();
     expect(await claudeProcessSession(home, process.pid)).toBeNull();
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it.skipIf(process.platform !== "linux")("compares the start after the last ') ' of the name, and refuses a process that is gone or cannot be read", async () => {
+    const home = nativeRecord({ procStart: "4242" });
+    const session = async (stat: string | { code: string }) => {
+      using _files = procFiles({ [`/proc/${process.pid}/stat`]: stat });
+      return await claudeProcessSession(home, process.pid).catch((error: { code: string }) => error.code);
+    };
+    for (const name of ["claude", ODD_NAME]) {
+      expect(await session(statLine({ name })), name).toBe(SESSION);
+      expect(await session(statLine({ name, start: "4243" })), name).toBeNull();
+    }
+    for (const stat of [{ code: "ENOENT" }, { code: "ESRCH" }, { code: "EACCES" }, "", "7 (claude) S 1 7\n"]) expect(await session(stat)).toBeNull();
+    // a failure of the server itself says nothing about the process
+    expect(await session({ code: "EMFILE" })).toBe("EMFILE");
   });
 });
 
@@ -195,7 +256,10 @@ describe("a claude attach pane's job (#1645)", () => {
     for (const after of [["--verbose"], ["--setting-sources"], ["-d", "api,hooks"], ["--debug", "api"], ["--debug", "api", "notes"], ["-d", "--verbose"], ["--model", "opus"]]) {
       expect(claudeAttachArgs(["claude", "attach", "release", ...after])).toEqual(first("release", false));
     }
-    expect(claudeAttachArgs(["claude", "--model", "opus", "attach", JOB])).toEqual(behind);
+    for (const model of ["opus", "sonnet", "haiku"]) {
+      expect(claudeAttachArgs(["claude", "--model", model, "attach", JOB])).toEqual(behind);
+      expect(claudeAttachArgs(["claude", `--model=${model}`, "attach", "00000001"])?.ref).toBe("00000001");
+    }
     expect(claudeAttachArgs(["claude", "--model=opus", "--dangerously-skip-permissions", "attach", JOB])).toEqual(behind);
     expect(claudeAttachArgs(["claude", "--add-dir", "a", "b", "--verbose", "attach", JOB])).toEqual(behind);
     expect(claudeAttachArgs(["claude", "--debug", "--verbose", "attach", JOB])).toEqual(behind);
@@ -494,11 +558,9 @@ describe("a claude attach pane's job (#1645)", () => {
   it("names no session when the state cannot be read off the disk", async () => {
     const dir = store();
     writeFileSync(statePath(dir), JSON.stringify({ sessionId: SESSION }));
-    const opened = spyOn(fsPromises, "open").mockImplementation(async () => { throw Object.assign(new Error("EIO: i/o error, open"), { code: "EIO" }); });
-    try {
-      expect(await claudeJobSession(dir, JOB)).toBeNull();
-      expect(opened).toHaveBeenCalled();
-    } finally { opened.mockRestore(); }
+    using opened = spyOn(fsPromises, "open").mockImplementation(async () => { throw Object.assign(new Error("EIO: i/o error, open"), { code: "EIO" }); });
+    expect(await claudeJobSession(dir, JOB)).toBeNull();
+    expect(opened).toHaveBeenCalled();
   });
 
   it.skipIf(!NATIVE)("reads no link, directory or FIFO in the state's place, without blocking", async () => {
@@ -591,9 +653,9 @@ describe("claudeTranscriptFile", () => {
     const { home: dir, projects } = home();
     const started = transcript(projects, claudeProjectDir("/w/started-here"));
     expect(await claudeTranscriptFile(dir, SESSION, ["/w/moved-on", null, "/w/started-here"])).toBe(started);
-    renameSync(join(projects, claudeProjectDir("/w/started-here")), join(projects, "-some-other-name"));
-    expect(await claudeTranscriptFile(dir, SESSION, ["/w/moved-on"])).toBe(join(projects, "-some-other-name", `${SESSION}.jsonl`));
-    rmSync(join(projects, "-some-other-name"), { recursive: true });
+    renameSync(join(projects, claudeProjectDir("/w/started-here")), join(projects, "-Some-다른-이름-é"));
+    expect(await claudeTranscriptFile(dir, SESSION, ["/w/moved-on"])).toBe(join(projects, "-Some-다른-이름-é", `${SESSION}.jsonl`));
+    rmSync(join(projects, "-Some-다른-이름-é"), { recursive: true });
     expect(await claudeTranscriptFile(dir, SESSION, ["/w/moved-on"])).toBeNull();
   });
 
@@ -1300,21 +1362,19 @@ describe("CLAUDE_CONFIG_DIR", () => {
       const noProc = (target: unknown) => typeof target === "string" && target.startsWith("/proc/self/fd/");
       const gone = () => Object.assign(new Error("no procfs"), { code: "ENOENT" });
       const [readlink, open] = [fsSync.readlinkSync, fsSync.openSync];
-      const links = spyOn(fsSync, "readlinkSync").mockImplementation(((...args: Parameters<typeof readlink>) => {
+      using _links = spyOn(fsSync, "readlinkSync").mockImplementation(((...args: Parameters<typeof readlink>) => {
         if (noProc(args[0])) throw gone();
         return Reflect.apply(readlink, fsSync, args);
       }) as typeof readlink);
-      const opens = spyOn(fsSync, "openSync").mockImplementation(((...args: Parameters<typeof open>) => {
+      using _opens = spyOn(fsSync, "openSync").mockImplementation(((...args: Parameters<typeof open>) => {
         if (noProc(args[0])) throw gone();
         return Reflect.apply(open, fsSync, args);
       }) as typeof open);
       // Bun answers realpath through /proc/self/fd too
-      const real = spyOn(fsPromises, "realpath").mockRejectedValue(gone());
-      try {
-        const proofs = new Map<string, string>();
-        expect(await claudeTranscriptFile(home, SESSION, [cwd], store, null, proofs)).toBe(path);
-        expect(proofs.get(path)).toBe(`${dev}:${ino}`);
-      } finally { links.mockRestore(); opens.mockRestore(); real.mockRestore(); }
+      using _real = spyOn(fsPromises, "realpath").mockRejectedValue(gone());
+      const proofs = new Map<string, string>();
+      expect(await claudeTranscriptFile(home, SESSION, [cwd], store, null, proofs)).toBe(path);
+      expect(proofs.get(path)).toBe(`${dev}:${ino}`);
     });
   });
 });
@@ -1346,17 +1406,15 @@ describe("a Claude process's store source", () => {
     symlinkSync(target, ancestor, "dir");
     const lstat = fsPromises.lstat;
     let foreign = false;
-    const ownership = spyOn(fsPromises, "lstat").mockImplementation((async (path: string, options?: unknown) => {
+    using _ownership = spyOn(fsPromises, "lstat").mockImplementation((async (path: string, options?: unknown) => {
       const info = await Reflect.apply(lstat, fsPromises, [path, options]);
       if (foreign && path === ancestor) info.uid = typeof info.uid === "bigint" ? info.uid + 1n : info.uid + 1;
       return info;
     }) as typeof lstat);
-    try {
-      const pid = await standIn({ HOME: paneHome });
-      expect(await processClaudeConfigDir(pid, [], home)).toBe(join(paneHome, ".claude"));
-      foreign = true;
-      expect(await processClaudeConfigDir(pid, [], home)).not.toBe(join(paneHome, ".claude"));
-    } finally { ownership.mockRestore(); }
+    const pid = await standIn({ HOME: paneHome });
+    expect(await processClaudeConfigDir(pid, [], home)).toBe(join(paneHome, ".claude"));
+    foreign = true;
+    expect(await processClaudeConfigDir(pid, [], home)).not.toBe(join(paneHome, ".claude"));
   });
 
   it.skipIf(!NATIVE)("uses the server's override when the pane HOME store cannot be used", async () => {
@@ -1411,16 +1469,14 @@ describe("a Claude process's store source", () => {
     const store = tempDir();
     const home = tempDir();
     const environments: (string | null)[] = [];
-    const environment = spyOn(darwinProcess, "environment").mockImplementation(() => environments.shift() ?? null);
-    const spawned = spyOn(Bun, "spawn").mockImplementation((() => ({ stdout: new Response("").body, exited: Promise.resolve(0), kill: () => {} })) as unknown as typeof Bun.spawn);
-    try {
-      const read = async (environ: string | null) => { forgetClaudeSessions(); environments.push(environ); return processClaudeSource(4242, ["claude"], home, "darwin"); };
-      expect(await read(`PATH=/usr/bin\0CLAUDE_CONFIG_DIR=${store}\0HOME=${home}`)).toEqual({ state: "override", dir: store });
-      expect(await read(`PATH=/usr/bin\0CLAUDE_CONFIG_DIR=\0HOME=${home}`)).toEqual({ state: "override", dir: "" });
-      // NOTE="example CLAUDE_CONFIG_DIR=<store>", which `ps -E` prints as if it were an export: nothing exported
-      expect(await read(`PATH=/usr/bin\0NOTE=example CLAUDE_CONFIG_DIR=${store}\0HOME=${home}`)).toEqual({ state: "absent" });
-      expect(await read(null)).toEqual({ state: "unreadable" });
-    } finally { environment.mockRestore(); spawned.mockRestore(); }
+    using _environment = spyOn(darwinProcess, "environment").mockImplementation(() => environments.shift() ?? null);
+    using _spawned = spyOn(Bun, "spawn").mockImplementation((() => ({ stdout: new Response("").body, exited: Promise.resolve(0), kill: () => {} })) as unknown as typeof Bun.spawn);
+    const read = async (environ: string | null) => { forgetClaudeSessions(); environments.push(environ); return processClaudeSource(4242, ["claude"], home, "darwin"); };
+    expect(await read(`PATH=/usr/bin\0CLAUDE_CONFIG_DIR=${store}\0HOME=${home}`)).toEqual({ state: "override", dir: store });
+    expect(await read(`PATH=/usr/bin\0CLAUDE_CONFIG_DIR=\0HOME=${home}`)).toEqual({ state: "override", dir: "" });
+    // NOTE="example CLAUDE_CONFIG_DIR=<store>", which `ps -E` prints as if it were an export: nothing exported
+    expect(await read(`PATH=/usr/bin\0NOTE=example CLAUDE_CONFIG_DIR=${store}\0HOME=${home}`)).toEqual({ state: "absent" });
+    expect(await read(null)).toEqual({ state: "unreadable" });
   });
 
   it.skipIf(process.platform !== "linux")("herdr's launch source is the environment of the server on its socket", async () => {
@@ -1449,11 +1505,9 @@ describe("a Claude process's store source", () => {
     expect(await processLaunchSource(41, "linux", proc, {})).toEqual({ state: "override", dir: store });
     expect(await processLaunchSource(42, "linux", proc, { CLAUDE_CONFIG_DIR: store })).toEqual({ state: "absent" });
     expect(await processLaunchSource(43, "linux", proc, {})).toEqual({ state: "unreadable" });
-    const environment = spyOn(darwinProcess, "environment").mockImplementation((pid: number) => pid === 41 ? `CLAUDE_CONFIG_DIR=${store}\0` : null);
-    try {
-      expect(await processLaunchSource(41, "darwin", proc, {})).toEqual({ state: "override", dir: store });
-      expect(await processLaunchSource(43, "darwin", proc, { CLAUDE_CONFIG_DIR: store })).toEqual({ state: "unreadable" });
-    } finally { environment.mockRestore(); }
+    using _environment = spyOn(darwinProcess, "environment").mockImplementation((pid: number) => pid === 41 ? `CLAUDE_CONFIG_DIR=${store}\0` : null);
+    expect(await processLaunchSource(41, "darwin", proc, {})).toEqual({ state: "override", dir: store });
+    expect(await processLaunchSource(43, "darwin", proc, { CLAUDE_CONFIG_DIR: store })).toEqual({ state: "unreadable" });
   });
 
   it("macOS and Windows take the bridge server's own environment for the one a new tab inherits", async () => {
@@ -1851,13 +1905,9 @@ describe("the Claude under a Windows pane's shell", () => {
     const table = async () => { reads += 1; return [...chain]; };
     expect((await windowsShellClaude(SHELL, table, dir))?.map((entry) => entry.pid)).toEqual([INNER]);
     expect(reads).toBe(1);
-    const stores = spyOn(fsPromises, "readdir");
-    try {
-      expect(await pids(dir, chain.filter((entry) => entry.pid !== INNER))).toEqual([LAUNCHER]);
-      expect(stores).not.toHaveBeenCalled();
-    } finally {
-      stores.mockRestore();
-    }
+    using stores = spyOn(fsPromises, "readdir");
+    expect(await pids(dir, chain.filter((entry) => entry.pid !== INNER))).toEqual([LAUNCHER]);
+    expect(stores).not.toHaveBeenCalled();
   });
 
   it("keeps the nearest Claude and any other not started by it while none below it has a record file", async () => {
@@ -1955,24 +2005,21 @@ describe("claudeSessionTempDir", () => {
 
 // a sandbox wrapper's hint names the store of the Claude it runs outside the pane's job (#3931)
 describe.skipIf(process.platform !== "linux")("hintedClaudeSource", () => {
-  it("takes the store the hinted processes name, and none while a live process's environment cannot be read", async () => {
-    const root = mkdtempSync(join(tmpdir(), "claude-hint-"));
-    try {
-      const store = join(root, "store");
-      mkdirSync(store);
-      const gone = Bun.spawn(["true"]);
-      await gone.exited;
-      const hinted = 4_000_000;
-      mkdirSync(join(root, "proc", String(hinted)), { recursive: true });
-      writeFileSync(join(root, "proc", String(hinted), "environ"), `PATH=/usr/bin\0HERDR_AGENT=claude\0CLAUDE_CONFIG_DIR=${store}\0`);
-      const proc = join(root, "proc");
-      expect((await hintedClaudeSource([{ pid: hinted }, { pid: gone.pid }], { proc }))?.legacy).toBe(store);
-      // this test's own process is alive and has no environ in the fake /proc: it may carry another store
-      await expect(hintedClaudeSource([{ pid: hinted }, { pid: process.pid }], { proc })).rejects.toBeInstanceOf(AmbiguousClaudeStore);
-      await expect(hintedClaudeSource([{ pid: process.pid }], { proc })).rejects.toBeInstanceOf(AmbiguousClaudeStore);
-      expect(await hintedClaudeSource([{ pid: gone.pid }], { proc })).toBeNull();
-    } finally { rmSync(root, { recursive: true, force: true }); }
-  });
+  it("takes the store the hinted processes name, and none while a live process's environment cannot be read", () => withTempDir("claude-hint-", async (root) => {
+    const store = join(root, "store");
+    mkdirSync(store);
+    const gone = Bun.spawn(["true"]);
+    await gone.exited;
+    const hinted = 4_000_000;
+    mkdirSync(join(root, "proc", String(hinted)), { recursive: true });
+    writeFileSync(join(root, "proc", String(hinted), "environ"), `PATH=/usr/bin\0HERDR_AGENT=claude\0CLAUDE_CONFIG_DIR=${store}\0`);
+    const proc = join(root, "proc");
+    expect((await hintedClaudeSource([{ pid: hinted }, { pid: gone.pid }], { proc }))?.legacy).toBe(store);
+    // this test's own process is alive and has no environ in the fake /proc: it may carry another store
+    await expect(hintedClaudeSource([{ pid: hinted }, { pid: process.pid }], { proc })).rejects.toBeInstanceOf(AmbiguousClaudeStore);
+    await expect(hintedClaudeSource([{ pid: process.pid }], { proc })).rejects.toBeInstanceOf(AmbiguousClaudeStore);
+    expect(await hintedClaudeSource([{ pid: gone.pid }], { proc })).toBeNull();
+  }));
 
   it("passes over a same-UID unreadable child of a hinted process, regardless of process order (#5103)", async () => {
     const uid = process.getuid!();
@@ -2170,7 +2217,66 @@ describe("claudeRestoredPaste (#3563)", () => {
     const home = store(sentPrompt);
     expect(await claudeRestoredPaste([{ ...claude[0]!, name: "bash" }], "❯ [Pasted text #2 +2 lines]", SENT, home)).toBe(false);
     expect(await claudeRestoredPaste([...claude, ...claude], "❯ [Pasted text #2 +2 lines]", SENT, home)).toBe(false);
+    // one whose conversation moved to a background job shows that job's input box, not this session's (#6943)
+    const record = join(home, ".claude", "sessions", `${claude[0]!.pid}.json`);
+    writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")) as object, parkedJobId: "aaaa1111" }));
+    expect(await claudeRestoredPaste(claude, "❯ [Pasted text #2 +2 lines]", SENT, home)).toBe(false);
     rmSync(join(home, ".claude", "sessions"), { recursive: true });
     expect(await claudeRestoredPaste(claude, "❯ [Pasted text #2 +2 lines]", SENT, home)).toBe(false);
   });
+});
+
+describe("the process of an attached terminal or a job's worker", () => {
+  it("is the one of the recorded start on Windows, asked anew for the write, and not known where Windows does not tell", async () => {
+    const started = 1_700_000_000_000;
+    const fileTime = String(BigInt(started + 11_644_473_600_000) * 10_000n);
+    let told: number | undefined = started;
+    const runs = await runningProcess(process.pid, fileTime, "win32", () => told);
+    expect(runs?.()).toBe(true);
+    told = undefined;
+    expect(runs?.()).toBe(false);
+    await expect(runningProcess(process.pid, fileTime, "win32", () => told)).rejects.toThrow("does not tell");
+    told = started + 5000;
+    expect(runs?.()).toBe(false);
+    expect(await runningProcess(process.pid, fileTime, "win32", () => told)).toBeNull();
+    expect(await runningProcess(5_999_999, fileTime, "win32", () => started)).toBeNull();
+  });
+
+  it.skipIf(process.platform !== "linux")("is gone once it ended, although its parent has not taken notice", async () => {
+    const parent = Bun.spawn(["bash", "-c", "sleep 0.3 & echo $!; exec sleep 30"], { stdout: "pipe" });
+    try {
+      const pid = Number(new TextDecoder().decode((await parent.stdout.getReader().read()).value));
+      const stat = () => { const text = readFileSync(`/proc/${pid}/stat`, "utf8"); return text.slice(text.lastIndexOf(") ") + 2).split(" "); };
+      const start = stat()[19]!;
+      const runs = (await runningProcess(pid, start))!;
+      expect(runs()).toBe(true);
+      const deadline = Date.now() + 4000;
+      while (stat()[0] !== "Z" && Date.now() < deadline) await Bun.sleep(10);
+      expect(stat()[0]).toBe("Z");
+      expect(runs()).toBe(false);
+      expect(await runningProcess(pid, start)).toBeNull();
+    } finally { parent.kill(); await parent.exited; }
+  });
+});
+
+it("tells how long ago a moment was no further back than the wall clock was last set", () => {
+  let wall = 1_000_000, steady = 5;
+  const clock = new WallClock(() => wall, () => steady);
+  const pass = (ms: number) => { wall += ms; steady += ms; };
+  expect(clock.since(wall - 60_000)).toBe(60_000);
+  const changed = wall;
+  pass(10);
+  wall += 3_600_000;
+  expect(clock.since(changed)).toBe(0);
+  pass(400);
+  expect(clock.since(changed)).toBe(400);
+  // two clocks that only drift apart
+  wall += 40;
+  pass(700);
+  expect(clock.since(changed)).toBe(1100);
+  pass(36_000_000);
+  wall += 20_000;
+  expect(clock.since(changed)).toBe(36_001_100);
+  wall -= 7_200_000;
+  expect(clock.since(changed)).toBe(0);
 });

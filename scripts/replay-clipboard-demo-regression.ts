@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { devices, type Browser, type BrowserContext, type Page } from "playwright-core";
 import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
+import { gotoFirstLoad } from "./browser-page.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 interface Step { data: string; replay?: true }
@@ -182,10 +183,28 @@ const CASES: Case[] = [
   { name: "malformed payload, then a permitted live copy", group: "split-origin", steps: [L(`${ESC}]52;c;%%%${BEL}`), L(`${ESC}]52${BEL}`), L(LIVE_COPY)], copies: ["live"], copiesAfter: [0, 0, 1] },
 ];
 
+function assertCumulativeAcks(next: { pushed: Array<{ offset: number }>; acks: Ack[] }, label: string): void {
+  const pushedOffsets = new Set(next.pushed.map((step) => step.offset));
+  const ackOffsets = next.acks.map((ack) => ack.offset);
+  assert.ok(ackOffsets.length > 0, `${label}: at least one ACK`);
+  assert.equal(new Set(ackOffsets).size, ackOffsets.length, `${label}: no duplicate ACK`);
+  for (let i = 0; i < ackOffsets.length; i++) {
+    assert.ok(pushedOffsets.has(ackOffsets[i]!), `${label}: ACK matches a pushed offset`);
+    if (i > 0) assert.ok(ackOffsets[i]! > ackOffsets[i - 1]!, `${label}: ACKs strictly advance`);
+  }
+  assert.equal(ackOffsets.at(-1), next.pushed.at(-1)?.offset, `${label}: final offset acknowledged`);
+}
+
 async function runCase(page: Page, test: Case): Promise<Record<string, unknown>> {
   await resetCase(page);
   const before = await probeOf(page);
-  const { pushed, acks } = await frames(page, test.steps);
+  const pushed: Array<Step & { offset: number }> = [];
+  const acks: Ack[] = [];
+  for (const step of test.steps) {
+    const one = await frames(page, [step]);
+    pushed.push(...one.pushed);
+    acks.push(...one.acks);
+  }
   const after = await probeOf(page);
   const copies = await fixture(page, (state) => [...state.copies]);
   const expected = test.steps.map((step) => step.data).join("");
@@ -220,8 +239,7 @@ async function openPage(context: BrowserContext, url: string, pane = panes.shell
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   Object.assign(page, { errors });
-  await page.goto(`${url}?pane=${encodeURIComponent(pane)}&view=terminal`);
-  await page.locator(".conn-live").waitFor({ state: "attached" });
+  await gotoFirstLoad(page, `${url}?pane=${encodeURIComponent(pane)}&view=terminal`, { waitFor: ".conn-live", state: "attached" });
   await page.waitForFunction((paneId) => window.replayFixture.sent.some((frame) => frame.type === "attach" && frame.pane_id === paneId), pane);
   await page.waitForFunction(() => typeof (document.querySelector(".pane-frame.is-current .pane-terminal") as unknown as { outputProbe?: unknown } | null)?.outputProbe === "function");
   return page;
@@ -282,11 +300,11 @@ await withDemoBrowser({ tempPrefix: "herdr-replay-clipboard-demo-", afterTranspo
       assert.deepEqual(on, ["live"], "permission on again: the next live copy, and not the replayed one");
       await fixture(page, (state) => { state.copies.length = 0; state.deny = true; });
       await frames(page, [L(LIVE_COPY)]);
-      await page.locator(".terminal-banner", { hasText: "clipboard write blocked by the browser" }).waitFor();
+      await page.locator(".terminal-banner", { hasText: "Copy terminal text to this device?" }).waitFor();
       await frames(page, [R(`${ESC}]52;c;${HISTORY}${BEL}`)]);
       const denied = await fixture(page, (state) => [...state.copies]);
       assert.deepEqual(denied, ["live"], "a denied live copy is tried once; the replayed one never");
-      report["reconnect-replay"]!.push({ name: "permission off, then on", off, on }, { name: "browser denies the write", copies: denied, banner: "clipboard write blocked by the browser" });
+      report["reconnect-replay"]!.push({ name: "permission off, then on", off, on }, { name: "browser denies the write", copies: denied, banner: "Copy terminal text to this device?" });
       assert.deepEqual(pageErrors(page), []);
       await fixture(page, (state) => state.restore());
       console.log("PASS permission off/on, denied write, older-bridge limit");
@@ -308,7 +326,7 @@ await withDemoBrowser({ tempPrefix: "herdr-replay-clipboard-demo-", afterTranspo
       const reconnect = await fixture(page, (state) => ({ copies: [...state.copies], acks: state.acks.map((ack) => `${ack.socket}:${ack.offset}`) }));
       assert.deepEqual(reconnect.copies, ["live"], "reconnect: no historical copy, the live one once");
       assert.equal(new Set(reconnect.acks).size, reconnect.acks.length, "no duplicate ACK across the reconnect");
-      assert.equal(acks[0]!.probe!.replayOscOpen, false, "the replayed OSC is gone after the new replay");
+      assert.equal(acks.at(-1)!.probe!.replayOscOpen, false, "the replayed OSC is gone after the new replay");
       report["reconnect-replay"]!.push({ name: "reconnect", replayOscOpenAfterDisconnect: reopened.replayOscOpen, oscOpenAfterDisconnect: reopened.open, copies: reconnect.copies, acks: reconnect.acks, afterReplay: acks.map((ack) => ack.probe && { open: ack.probe.open, replayOscOpen: ack.probe.replayOscOpen }) });
       console.log("PASS reconnect");
 
@@ -446,7 +464,7 @@ await withDemoBrowser({ tempPrefix: "herdr-replay-clipboard-demo-", afterTranspo
         const next = await frames(page, test.next ?? [R(`${ESC}\\${ESC}[2J${ESC}[Hrestored after reconnect${ESC}]52;c;${HISTORY}${BEL}`), L(LIVE_COPY)]);
         const nextCopies = await fixture(page, (state) => [...state.copies]);
         assert.deepEqual(nextCopies, ["live"], `${test.name}: the new output's live copy works`);
-        assert.deepEqual(next.acks.map((ack) => ack.offset), next.pushed.map((step) => step.offset), `${test.name}: one ACK per new frame`);
+        assertCumulativeAcks(next, `${test.name}: cumulative ACK covers new frames`);
         assert.equal(await ready(), 1, `${test.name}: the new output marks itself ready`);
         const settledNext = (await probeOf(page)).frameSettled;
         assert.equal(settledNext, true, `${test.name}: the new output's frames settle, whatever the dropped frames opened`);
@@ -467,7 +485,7 @@ await withDemoBrowser({ tempPrefix: "herdr-replay-clipboard-demo-", afterTranspo
         const next = await frames(page, [L(`${BEL}${LIVE_COPY}`)]);
         const copies = await fixture(page, (state) => [...state.copies]);
         assert.deepEqual(copies, ["live"], "the old output's OSC 52 copies nothing; the new live copy once");
-        assert.deepEqual(next.acks.map((ack) => ack.offset), next.pushed.map((step) => step.offset));
+        assertCumulativeAcks(next, "open live OSC at reconnect");
         report["reconnect-replay"]!.push({ name: "live OSC 52 left open at reconnect, nothing pending", beforeDisconnect: { open: open.open, id: open.id }, replayOscOpenAfterReconnect: retired.replayOscOpen, copies });
         console.log("PASS open live OSC at reconnect, nothing pending");
       }
@@ -550,7 +568,7 @@ await withDemoBrowser({ tempPrefix: "herdr-replay-clipboard-demo-", afterTranspo
         const next = await frames(page, [R(RESTORED), L(LIVE_COPY)], panes.web);
         const nextCopies = await fixture(page, (state) => [...state.copies]);
         assert.deepEqual(nextCopies, ["live"], "pane switch: the next pane's live copy works");
-        assert.deepEqual(next.acks.map((ack) => ack.offset), next.pushed.map((step) => step.offset), "pane switch: one ACK per new frame");
+        assertCumulativeAcks(next, "pane switch: cumulative ACK covers new frames");
         report["reconnect-replay"]!.push({ name: "pending write at a pane switch to a cached tab", pending: { inFlight: held.inFlight, queued: held.queued }, afterDetach: { mounted: cached.mounted, current: cached.current, queued: cached.probe.queued, inFlight: cached.probe.inFlight, retired: cached.probe.retired }, copies, acksAfterDetach: acks.length - before.length, writesAfterRelease: after.writes - held.writes, replayOscOpen: after.replayOscOpen, nextCopies });
         const reattaches = await count("attach", panes.shell);
         await page.locator(`.workspace-select[data-pane="${panes.shell}"]`).click();
@@ -606,7 +624,7 @@ await withDemoBrowser({ tempPrefix: "herdr-replay-clipboard-demo-", afterTranspo
         if (combo.language === "en") {
           await fixture(page, (state) => { state.deny = true; });
           await frames(page, [L(`${ESC}]52;c;${LIVE}${BEL}`)]);
-          await page.locator(".terminal-banner", { hasText: "clipboard write blocked by the browser" }).waitFor();
+          await page.locator(".terminal-banner", { hasText: "Copy terminal text to this device?" }).waitFor();
           await shot(page, name("denied"));
           await page.evaluate(() => localStorage.setItem("ovis:settings", JSON.stringify({ ...JSON.parse(localStorage.getItem("ovis:settings")!), paneClipboard: false })));
           await page.reload();

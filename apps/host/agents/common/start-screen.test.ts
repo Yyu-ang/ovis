@@ -133,6 +133,34 @@ describe("startScreenMetadata", () => {
     expect(codexStartScreenUnused(CODEX.replace(header, "\u2502 >_ OpenAI Codex (v0.163.0) \u2502"))).toBeTrue();
   });
 
+  it("recognizes a first Agy 1.6 draft without the shortcut row only for the paste that made it", () => {
+    const rule = "─".repeat(40);
+    const screen = ["▄▀▀▄ Antigravity CLI 1.6.1", " /tmp/project", rule, "> Read the", "  file", "", "  Send the re", "  port.", rule, ""].join("\n");
+    const paste = "Read the file\n\nSend the report.";
+    expect(agyStartScreenUnused(screen, paste)).toBeTrue();
+    expect(agyStartScreenUnused(screen)).toBeFalse();
+    expect(agyStartScreenUnused(screen, paste + " More")).toBeFalse();
+    expect(agyStartScreenUnused(screen + " Switch Model", paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen.replace("1.6.1", "1.4.4"), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen.replace("  file", "  changed"), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen.replace(rule, "✦ Answer\n" + rule), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen.replace("  port.", "> port."), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen.replace("  port.", "  port.\n  more"), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen.replace("  port.", "  port.\n"), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen + "? for shortcuts", "some other message")).toBeFalse();
+    const mention = ["Antigravity CLI 1.6.1", rule, "> Read @README.md", rule].join("\n");
+    expect(agyStartScreenUnused(mention, "Read @README.md ")).toBeTrue();
+    expect(agyStartScreenUnused(mention, "Read @README.md extra")).toBeFalse();
+    expect(agyStartScreenUnused(mention, "Read @README.md\n")).toBeFalse();
+    const status = "auto · Gemini Neon · high".padStart(40);
+    expect(agyStartScreenUnused(screen + status, paste)).toBeTrue();
+    expect(agyStartScreenUnused(screen + status)).toBeFalse();
+    expect(agyStartScreenUnused(screen + status.trim(), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen + "esc to cancel    Gemini Neon · high".padStart(40), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen + "Switch Model".padStart(40), paste)).toBeFalse();
+    expect(agyStartScreenUnused(screen + status + "\n  Menu", paste)).toBeFalse();
+  });
+
   it("tells an Agy start screen with nothing said yet from one with a conversation or an open panel", () => {
     expect(agyStartScreenUnused(AGY)).toBeTrue();
     // narrow layout with logo rows above the title and a multi-line draft in the composer
@@ -313,6 +341,7 @@ describe("Agy's status row", () => {
 describe("Agy's input box, as the move reads it", () => {
   const rule = "─".repeat(60);
   const screen = (row: string) => ["● answer", "", rule, row, rule, "? for shortcuts                       auto · Gemini 4 Neon · high", ""].join("\n");
+  const paint = (row: string, color = "38;5;8") => screen(row).replace("? for shortcuts", `\x1b[${color}m? for shortcuts\x1b[0m`);
 
   it("reads empty only when the prompt mark stands alone in it", () => {
     expect(promptBoxEmpty(screen(">"), ">")).toBe(true);
@@ -334,23 +363,34 @@ describe("Agy's input box, as the move reads it", () => {
   it("takes a fresh Agy's grey hint for an empty box, and typed text for a draft", () => {
     const hint = screen("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)");
     expect(promptBoxEmpty(hint, ">")).toBe(false);
-    expect(promptBoxHintOnly(hint, screen("\x1b[0m\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m\r"), ">")).toBe(true);
-    expect(promptBoxHintOnly(screen("> typed draft"), screen("\x1b[0m\x1b[38;5;12m> \x1b[0mtyped draft\r"), ">")).toBe(false);
-    expect(promptBoxHintOnly(screen("> hint typed"), screen("\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mhint\x1b[0m typed"), ">")).toBe(false);
+    expect(promptBoxHintOnly(hint, paint("\x1b[0m\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m\r"), ">")).toBe(true);
+    expect(promptBoxHintOnly(screen("> typed draft"), paint("\x1b[0m\x1b[38;5;12m> \x1b[0mtyped draft\r"), ">")).toBe(false);
+    expect(promptBoxHintOnly(screen("> hint typed"), paint("\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mhint\x1b[0m typed"), ">")).toBe(false);
     // the colors dropped (herdr's detection read): no grey seen, so not taken for empty
     expect(promptBoxHintOnly(hint, hint, ">")).toBe(false);
   });
 
+  it("requires the muted shortcut text on the same screen, even for palette grey", () => {
+    const hint = screen("> hint"), row = "> \x1b[38;5;8mhint";
+    expect(promptBoxHintOnly(hint, screen(row), ">")).toBe(false);
+    expect(promptBoxHintOnly(hint, paint(row, "38;2;95;99;104"), ">")).toBe(false);
+    expect(promptBoxHintOnly(hint, paint(row).replace("shortcuts", "choices"), ">")).toBe(false);
+    expect(promptBoxHintOnly(hint, paint(row).replace("shortcuts", "\x1b[39mshortcuts"), ">")).toBe(false);
+    expect(promptBoxHintOnly(hint, paint(row) + screen("> hint"), ">")).toBe(false);
+    expect(promptBoxHintOnly(hint, paint("> \x1b[38;2;86;93;101mhint", "38;2;86;93;101"), ">")).toBe(true);
+  });
+
   it("ends the grey at the default foreground or another color, and reads an extended color whole", () => {
     // text typed after the hint whose grey a default-foreground reset (39) ended, not a full reset
-    expect(promptBoxHintOnly(screen("> hint typed"), screen("\x1b[38;5;12m> \x1b[38;5;8mhint\x1b[39m typed"), ">")).toBe(false);
+    expect(promptBoxHintOnly(screen("> hint typed"), paint("\x1b[38;5;12m> \x1b[38;5;8mhint\x1b[39m typed"), ">")).toBe(false);
     // green from the 256-color palette (38;5;2): its 2 is no dim code
-    expect(promptBoxHintOnly(screen("> green"), screen("\x1b[38;5;12m> \x1b[38;5;2mgreen\x1b[0m"), ">")).toBe(false);
-    expect(promptBoxHintOnly(screen("> green"), screen("\x1b[38;5;12m> \x1b[38;2;0;200;0mgreen\x1b[0m"), ">")).toBe(false);
+    expect(promptBoxHintOnly(screen("> green"), paint("\x1b[38;5;12m> \x1b[38;5;2mgreen\x1b[0m"), ">")).toBe(false);
+    expect(promptBoxHintOnly(screen("> green"), paint("\x1b[38;5;12m> \x1b[38;2;0;200;0mgreen\x1b[0m"), ">")).toBe(false);
     // bright black, dim, and grey set together with a background, stay grey
-    expect(promptBoxHintOnly(screen("> hint"), screen("\x1b[38;5;12m> \x1b[90mhint\x1b[0m"), ">")).toBe(true);
-    expect(promptBoxHintOnly(screen("> hint"), screen("\x1b[38;5;12m> \x1b[2mhint\x1b[0m"), ">")).toBe(true);
-    expect(promptBoxHintOnly(screen("> hint"), screen("\x1b[38;5;12m> \x1b[48;5;2;38;5;8mhint\x1b[0m"), ">")).toBe(true);
+    expect(promptBoxHintOnly(screen("> hint"), paint("\x1b[38;5;12m> \x1b[90mhint\x1b[0m", "90"), ">")).toBe(true);
+    expect(promptBoxHintOnly(screen("> hint"), paint("\x1b[38;5;12m> \x1b[0;2mhint\x1b[0m", "2"), ">")).toBe(true);
+    expect(promptBoxHintOnly(screen("> hint"), paint("\x1b[38;5;12m> \x1b[2mhint\x1b[0m", "2"), ">")).toBe(false);
+    expect(promptBoxHintOnly(screen("> hint"), paint("\x1b[38;5;12m> \x1b[48;5;2;38;5;8mhint\x1b[0m"), ">")).toBe(true);
   });
 });
 

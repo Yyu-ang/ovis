@@ -54,19 +54,25 @@ describe("useTerminalRefits", () => {
   });
 
   const ref = <T,>(current: T): RefObject<T> => ({ current });
-  function Probe({ chatView = false }: { chatView?: boolean }) {
+  let reattaches = 0;
+  let fits = 0;
+  function Probe({ chatView = false, keepWidth = false, terminalLineHeight = 1.1 }: { chatView?: boolean; keepWidth?: boolean; terminalLineHeight?: number }) {
+    const keepWidthRef = ref(keepWidth);
     const deps: TerminalRefitsDeps = {
       activeRef: ref(false), autoSelected: false, baseFontRef: ref(13), pinchingRef: ref(false), fontSettledRef: ref(fontSettled()),
-      chatView, chatViewRef: ref(chatView), coarseRef: ref(false), findOpenRef: ref(false), fitRef: ref(null), fittedRef: ref(() => {}),
-      fixedGridRef: ref(false), follow: false, followCursorRef: ref(() => {}), keyboardHoldsRef: ref(() => false),
+      chatView, chatViewRef: ref(chatView), coarseRef: ref(false), findOpenRef: ref(false),
+      fitRef: ref({ fit: () => { fits += 1; }, proposeDimensions: () => undefined } as unknown as NonNullable<TerminalRefitsDeps["fitRef"]["current"]>),
+      fittedRef: ref(() => {}),
+      fixedGridRef: ref(false), follow: false, keepWidth, keepWidthRef, reattachRef: ref(() => { reattaches += 1; }), retireOutputRef: ref(() => {}),
+      followCursorRef: ref(() => {}), keyboardHoldsRef: ref(() => false),
       observeRef: ref(false), colors: COLORS, paneRef: ref(PANE), peekRef: ref(null),
-      sharedGridRef: ref(null), shown: true, sizesPty: () => true, socketRef: ref(client), termRef, terminalFontFamily: "", terminalFontSize: 13,
+      sharedGridRef: ref(null), shown: true, sizesPty: () => !keepWidthRef.current, socketRef: ref(client), termRef, terminalFontFamily: "", terminalFontSize: 13, terminalLineHeight,
     };
     useTerminalRefits(deps);
     return null;
   }
-  const draw = async (chatView = false): Promise<void> => {
-    await page.render(createElement(Probe, { chatView }));
+  const draw = async (chatView = false, keepWidth = false, terminalLineHeight = 1.1): Promise<void> => {
+    await page.render(createElement(Probe, { chatView, keepWidth, terminalLineHeight }));
   };
 
   it("takes the history the browser keeps to its newest rows once as the chat stops covering the grid, and not under a selection", async () => {
@@ -83,5 +89,50 @@ describe("useTerminalRefits", () => {
     await draw(true);
     await draw(false);
     expect(bottoms).toBe(1);
+  });
+
+  it("releases size and reattaches when switching to original width, then refits and resizes when returning to fit", async () => {
+    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
+    Object.defineProperty(page.window.document, "hasFocus", { configurable: true, value: () => true });
+    reattaches = 0;
+    fits = 0;
+    termRef.current = { cols: 45, rows: 30, options: {}, hasSelection: () => false, scrollToBottom: () => {} } as unknown as GhosttyTerminal;
+    await draw(false, false);
+    const from = FakeSocket.last.sent.length;
+    await draw(false, true);
+    expect(reattaches).toBe(1);
+    expect(FakeSocket.last.sent.slice(from).map((frame) => frame.type)).toEqual(["release-size", "detach"]);
+    client.attach(PANE, 120, 30, true, true);
+    const fitsBeforeReturn = fits;
+    const beforeFit = FakeSocket.last.sent.length;
+    await draw(false, false);
+    expect(fits - fitsBeforeReturn).toBe(1);
+    expect(FakeSocket.last.sent.slice(beforeFit)).toEqual([{ type: "resize", pane_id: PANE, cols: 45, rows: 30 }]);
+  });
+
+  it("refits and resizes the terminal live when terminalLineHeight changes without refitting when unchanged", async () => {
+    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
+    Object.defineProperty(page.window.document, "hasFocus", { configurable: true, value: () => true });
+    fits = 0;
+    const options = { fontSize: 13, fontFamily: "monospace", lineHeight: 1.1 };
+    termRef.current = { cols: 80, rows: 24, options, hasSelection: () => false, scrollToBottom: () => {} } as unknown as GhosttyTerminal;
+    await draw(false, false, 1.1);
+    // Initial font family settled to stack, now stabilize and check subsequent line-height changes
+    const fitsAt11 = fits;
+    const sentAt11 = FakeSocket.last.sent.length;
+    await draw(false, false, 1.1);
+    expect(fits).toBe(fitsAt11);
+    expect(FakeSocket.last.sent.length).toBe(sentAt11);
+
+    await draw(false, false, 1.3);
+    expect(options.lineHeight).toBe(1.3);
+    expect(fits).toBe(fitsAt11 + 1);
+    expect(FakeSocket.last.sent.slice(sentAt11)).toEqual([{ type: "resize", pane_id: PANE, cols: 80, rows: 24 }]);
+
+    const sentAt13 = FakeSocket.last.sent.length;
+    await draw(false, false, 1.0);
+    expect(options.lineHeight).toBe(1);
+    expect(fits).toBe(fitsAt11 + 2);
+    expect(FakeSocket.last.sent.slice(sentAt13)).toEqual([{ type: "resize", pane_id: PANE, cols: 80, rows: 24 }]);
   });
 });

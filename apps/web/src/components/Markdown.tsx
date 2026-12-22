@@ -1,4 +1,6 @@
 import { Visualization } from "./Visualization.tsx";
+import { badgeClasses } from "./ui/Badge.tsx";
+import { cn } from "./ui/cn.ts";
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { BookOpen, Check, CircleDot, Copy, GitBranch, GitCommitHorizontal, GitMerge, GitPullRequest, Globe, ImageOff, Info, Lightbulb, Maximize2, MessageSquareWarning, OctagonAlert, TriangleAlert, WrapText } from "lucide-react";
 
@@ -17,6 +19,8 @@ import { shouldOpenWebPage, WebPanelContext } from "../lib/webPanel.ts";
 import { MachineContext } from "../lib/machineContext.tsx";
 import { CHAT_HIGHLIGHT_LIMIT, languageForFence } from "../lib/highlight.ts";
 import { HighlightedCode } from "./HighlightedCode.tsx";
+import { DIAGRAM_CODE_CLS, DiagramCode } from "./DiagramCode.tsx";
+import { isDiagram, showsWhole } from "../lib/diagramGrid.ts";
 import { showFoldedBlock, useFindableTail } from "../lib/textFold.ts";
 import { useT } from "../lib/i18n.ts";
 import { useResourceUrlState } from "../lib/useResourceUrl.ts";
@@ -25,6 +29,8 @@ import { imageSlotStyle, standaloneImage } from "../lib/imageBox.ts";
 import { formatBytes } from "../lib/bridgeProgress.ts";
 import { MermaidLightbox } from "./MermaidLightbox.tsx";
 import { drawnMermaid } from "../lib/mermaidCache.ts";
+import { mermaidThemeVariables, narrowFlowchart, type MermaidThemeVariables } from "../lib/mermaidTheme.ts";
+import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { useDarkTheme, useThemeKey } from "../lib/documentTheme.ts";
 import { svgFigurePalette, svgFigureUrl } from "../lib/svgFigure.ts";
 import { copyText } from "../lib/clipboard.ts";
@@ -45,8 +51,10 @@ const SkillMatcherContext = createContext<SkillMatcher | null>(null);
 export interface InlineImages extends ImageTokens { text: string; open: (mention: ImageMention) => void }
 export const InlineImagesContext = createContext<InlineImages | null>(null);
 
-const IMAGE_CHIP_CLS =
-  "markdown-image-chip inline-block px-[var(--space-2)] border border-solid border-border rounded-pill bg-accent-tint text-text-strong font-mono text-[0.9em] leading-[1.5] whitespace-nowrap";
+const IMAGE_CHIP_CLS = cn(
+  "markdown-image-chip",
+  badgeClasses("[&.markdown-image-chip]:font-mono [&.markdown-image-chip]:text-text-strong align-baseline", { tone: "accent", radius: "pill" }),
+);
 
 /** An image a message names, labelled in its place as Claude Code labels a pasted one. */
 export function ImageChip({ mention, onOpen }: { mention: ImageMention; onOpen?: ((mention: ImageMention) => void) | undefined }) {
@@ -54,7 +62,7 @@ export function ImageChip({ mention, onOpen }: { mention: ImageMention; onOpen?:
   const label = t("[Image #{n}]", { n: mention.n });
   if (onOpen === undefined) return <span className={IMAGE_CHIP_CLS}>{label}</span>;
   // focused first, so the viewer gives the focus back here on close, as a thumbnail does (ChatWork.tsx)
-  return <button type="button" className={`${IMAGE_CHIP_CLS} m-0 [font-weight:inherit] cursor-zoom-in hover:border-accent [@media(pointer:coarse)]:touch-manipulation`} title={t("Open image")} onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); onOpen(mention); }}>{label}</button>;
+  return <button type="button" className={`${IMAGE_CHIP_CLS} m-0 [font-weight:inherit] cursor-zoom-in hover-fine:hover:border-border-hairline-active [@media(pointer:coarse)]:touch-manipulation`} title={t("Open image")} onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); onOpen(mention); }}>{label}</button>;
 }
 
 type Katex = typeof import("katex").default;
@@ -108,40 +116,73 @@ type MermaidRender = typeof import("../lib/mermaid.ts").renderMermaid;
 
 const loadMermaid: () => Promise<MermaidRender> = lazyChunk(() => import("../lib/mermaid.ts").then((module) => module.renderMermaid));
 
-function MermaidDiagram({ value }: { value: string }) {
-  const t = useT();
+/** A phone held upright, where a flowchart drawn across is drawn top-down (narrowFlowchart). */
+const NARROW_DIAGRAM = "(max-width: 600px)";
+
+/** The app's palette as Mermaid's theme (lib/mermaidTheme.ts), the same object until a value in it changes. */
+function useMermaidTheme(): { variables: MermaidThemeVariables; key: string } {
   const dark = useDarkTheme();
+  const themeKey = useThemeKey();
+  const next = useMemo(() => {
+    const style = getComputedStyle(document.documentElement);
+    const variables = mermaidThemeVariables((property) => style.getPropertyValue(property), dark);
+    return { variables, key: JSON.stringify(variables) };
+  }, [themeKey, dark]);
+  const stable = useRef(next);
+  if (stable.current.key !== next.key) stable.current = next;
+  return stable.current;
+}
+
+/** Where in a chart it was tapped, as parts of its width and height: an SVG is centered in a box of another shape. */
+function tappedSpot(event: MouseEvent<HTMLElement>): { x: number; y: number } | true {
+  const svg = event.currentTarget.querySelector("svg");
+  const [, , width = 0, height = 0] = svg?.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number) ?? [];
+  const box = svg?.getBoundingClientRect();
+  if (box === undefined || !(box.width > 0 && box.height > 0 && width > 0 && height > 0)) return true;
+  const scale = Math.min(box.width / width, box.height / height);
+  const part = (from: number, size: number, drawn: number): number => Math.min(1, Math.max(0, (from - (size - drawn) / 2) / drawn));
+  return { x: part(event.clientX - box.left, box.width, width * scale), y: part(event.clientY - box.top, box.height, height * scale) };
+}
+
+/** Whether the block is the end of a reply still being written: a chart half written does not draw, and is no failure yet. */
+const ArrivingContext = createContext(false);
+
+function MermaidDiagram({ value: written }: { value: string }) {
+  const t = useT();
+  const { variables, key: theme } = useMermaidTheme();
+  const narrow = useMediaQuery(NARROW_DIAGRAM);
+  const value = narrow ? narrowFlowchart(written) : written;
   // a diagram drawn before is drawn at once, so the chat list mounting it again keeps its height
-  const [shown, setShown] = useState<{ value: string; dark: boolean; svg: string | null; failed?: true }>(() => ({ value, dark, svg: drawnMermaid(value, dark) }));
-  const [zoomed, setZoomed] = useState(false);
+  const [shown, setShown] = useState<{ value: string; theme: string; svg: string | null; failed?: true }>(() => ({ value, theme, svg: drawnMermaid(value, theme) }));
+  const [zoomed, setZoomed] = useState<{ x: number; y: number } | true | null>(null);
   useEffect(() => {
     // runs again when what is shown changes too: a render for another source that lands late is replaced
-    if (shown.value === value && shown.dark === dark && (shown.svg !== null || shown.failed)) return;
-    const drawn = drawnMermaid(value, dark);
+    if (shown.value === value && shown.theme === theme && (shown.svg !== null || shown.failed)) return;
+    const drawn = drawnMermaid(value, theme);
     if (drawn !== null) {
-      setShown({ value, dark, svg: drawn });
+      setShown({ value, theme, svg: drawn });
       return;
     }
     let live = true;
     const timer = window.setTimeout(() => {
-      loadMermaid().then((render) => render(value, dark)).then(
-        (markup) => { if (live) setShown({ value, dark, svg: markup }); },
-        () => { if (live) setShown({ value, dark, svg: null, failed: true }); },
+      loadMermaid().then((render) => render(value, variables, theme)).then(
+        (markup) => { if (live) setShown({ value, theme, svg: markup }); },
+        () => { if (live) setShown({ value, theme, svg: null, failed: true }); },
       );
     }, 300);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [value, dark, shown]);
+  }, [value, theme, variables, shown]);
   const { svg } = shown;
   // a diagram shown as its code says whether a render is still to come or failed for this source
-  const failed = shown.failed === true && shown.value === value && shown.dark === dark;
-  if (svg === null) return <CodeBlock language="mermaid" value={value} state={failed ? "failed" : "loading"} />;
+  const failed = shown.failed === true && shown.value === value && shown.theme === theme;
+  if (svg === null) return <CodeBlock language="mermaid" value={written} state={failed ? "failed" : "loading"} />;
   return (
     <div className="markdown-mermaid-frame relative mb-[var(--space-3)]">
-      <div className="markdown-mermaid flex justify-center overflow-clip cursor-zoom-in [&_svg]:max-w-full [&_svg]:max-h-[var(--chat-image-max-h,24rem)] [&_svg]:h-auto [&_img]:max-w-full [&_img]:max-h-[var(--chat-image-max-h,24rem)] [&_img]:h-auto" onClick={() => setZoomed(true)} dangerouslySetInnerHTML={{ __html: svg }} />
+      <div className="markdown-mermaid flex justify-center overflow-clip cursor-zoom-in [&_svg]:max-w-full [&_svg]:max-h-[var(--chat-image-max-h,24rem)] [&_svg]:h-auto [&_img]:max-w-full [&_img]:max-h-[var(--chat-image-max-h,24rem)] [&_img]:h-auto" onClick={(event) => setZoomed(tappedSpot(event))} dangerouslySetInnerHTML={{ __html: svg }} />
       <button type="button" className="icon-button markdown-mermaid-zoom absolute top-[var(--space-1)] right-[var(--space-1)]" onClick={() => setZoomed(true)} aria-label={t("Enlarge diagram")} title={t("Enlarge diagram")}>
         <Maximize2 aria-hidden="true" />
       </button>
-      {zoomed && <MermaidLightbox svg={svg} onClose={() => setZoomed(false)} />}
+      {zoomed !== null && <MermaidLightbox svg={svg} at={zoomed === true ? undefined : zoomed} onClose={() => setZoomed(null)} />}
     </div>
   );
 }
@@ -354,7 +395,14 @@ function Inline({ nodes, interactive = true, standalone = false }: { nodes: Inli
       case "link": {
         const meta = linkHasVisibleText(node.children) ? classifyExternalLink(node.href) : null;
         const compact = meta !== null && meta.shortLabel !== null && isBareUrlLink(node.children, node.href);
-        const className = meta === null ? undefined : `markdown-ext-link is-${meta.kind}${compact ? " is-chip inline-flex items-center gap-0 px-[var(--space-2)] border-[length:var(--hairline)] border-solid border-border rounded-sm bg-[color-mix(in_srgb,var(--bg-elevated)_72%,transparent)] text-text-strong font-mono text-[0.87em] no-underline align-baseline transition-[background-color,border-color] duration-[var(--dur-fast)] ease-out hover:bg-hover hover:border-border-strong" : ""}`;
+        const className = meta === null
+          ? undefined
+          : compact
+            ? cn(
+                `markdown-ext-link is-${meta.kind} is-chip`,
+                badgeClasses("[&.is-chip]:gap-0 [&.is-chip]:font-mono [&.is-chip]:text-text-strong no-underline align-baseline transition-colors duration-[var(--dur-fast)] ease-out hover-fine:hover:bg-hover", { tone: "neutral", radius: "sm" }),
+              )
+            : `markdown-ext-link is-${meta.kind}`;
         const title = node.title ?? (compact ? node.href : undefined);
         return <ExternalLink kind="link" key={key} className={className} href={node.href} title={title} onClick={webClick(node.href)}>
           {meta === null ? <Inline nodes={node.children} interactive={false} standalone={standalone} />
@@ -428,11 +476,13 @@ function CodeBlock({ language, value, state }: { language: string; value: string
   const { lang: parsedLang, title: fenceTitle } = parseFenceInfo(language);
   const grammar = languageForFence(parsedLang);
   const plain = PLAIN_FENCE.test(parsedLang);
+  const arriving = useContext(ArrivingContext);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const block = useRef<HTMLDivElement>(null);
-  const fold = useMemo(() => foldCode(value), [value]);
+  const diagramFence = plain || grammar === null;
+  const fold = useMemo(() => diagramFence && showsWhole(value) ? null : foldCode(value), [value, diagramFence]);
   const folded = fold !== null && !expanded;
   const tail = useFindableTail<HTMLSpanElement>(folded, setExpanded);
   // a user message's image named here is its chip, and the block plain text around it (InlineImages)
@@ -459,9 +509,11 @@ function CodeBlock({ language, value, state }: { language: string; value: string
   const [wrapped, setWrapped] = useState(false);
   const fenceLang = parsedLang || "text";
   const lineCount = value.length === 0 ? 0 : value.replace(/\n$/, "").split("\n").length;
+  // a picture an agent drew in a plain block keeps the terminal's grid it was drawn on (lib/diagramGrid.ts)
+  const diagram = diagramFence && isDiagram(shown);
   return (
-    <div className={`markdown-code${wrapped ? " is-wrapped [&_.hl-code]:whitespace-pre-wrap [&_.hl-code]:wrap-anywhere [&_.hl-code_code]:whitespace-pre-wrap [&_.hl-code_code]:wrap-anywhere" : ""} w-full mb-[var(--space-3)] overflow-hidden border-[length:var(--hairline)] border-solid border-border-hairline-active rounded-xl bg-[color-mix(in_srgb,var(--bg-panel)_60%,var(--bg))] bg-clip-padding shadow-[var(--surface-highlight)] [.chat-bubble_&]:bg-panel text-text [&_.hl-note]:select-none [&_.hl-code]:px-[var(--space-4)] [&_.hl-code]:py-[var(--space-3)] [&_.hl-code]:text-sm [&_.hl-code]:leading-[var(--lh-code)] [.chat-compact-text_&_.hl-code]:text-xs [.chat-compact-text_&_.hl-code]:leading-[var(--lh-base)]`} ref={block} data-state={state}>
-      <div className="markdown-code-header min-h-[calc(var(--control-h)-var(--space-1))] py-[var(--space-1)] pr-[var(--space-2)] pl-[var(--space-3)] flex items-center justify-between gap-[var(--space-2)] border-b-[length:var(--hairline)] border-b-border-hairline bg-[color-mix(in_srgb,var(--bg-elevated)_60%,var(--bg-panel))] text-text-dim font-mono text-2xs select-none motion-reduce:transition-none">
+    <div className={`markdown-code${wrapped ? " is-wrapped [&_.hl-code]:whitespace-pre-wrap [&_.hl-code]:wrap-anywhere [&_.hl-code_code]:whitespace-pre-wrap [&_.hl-code_code]:wrap-anywhere" : ""} w-full mb-[var(--space-3)] overflow-hidden border-[length:var(--hairline)] border-solid border-border-hairline-active rounded-xl bg-[color-mix(in_srgb,var(--bg-panel)_60%,var(--bg))] bg-clip-padding shadow-[var(--surface-highlight)] [.chat-bubble_&]:bg-panel text-text [&_.hl-note]:select-none [&_.hl-code]:px-[var(--space-4)] [&_.hl-code]:py-[var(--space-3)] [&_.hl-code]:text-sm ${diagram ? DIAGRAM_CODE_CLS : "[&_.hl-code]:leading-[var(--lh-code)] [.chat-compact-text_&_.hl-code]:leading-[var(--lh-base)]"} [.chat-compact-text_&_.hl-code]:text-xs`} ref={block} data-state={state}>
+      <div className="markdown-code-header min-h-[calc(var(--control-h)-var(--space-1))] py-[var(--space-1)] pr-[var(--space-2)] pl-[var(--space-3)] flex items-center justify-between gap-[var(--space-2)] border-b-[length:var(--hairline)] border-b-border-hairline bg-[color-mix(in_srgb,var(--bg-elevated)_60%,var(--bg-panel))] text-text-dim font-mono text-meta select-none motion-reduce:transition-none">
         <span className="markdown-code-meta inline-flex items-center gap-[var(--space-2)] min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
           <span>{fenceTitle ?? fenceLang}</span>
           {fenceTitle !== null && parsedLang !== "" && parsedLang !== "text" && <span className="markdown-code-lang text-text-dim opacity-75">{parsedLang}</span>}
@@ -471,16 +523,17 @@ function CodeBlock({ language, value, state }: { language: string; value: string
           <button type="button" className={`icon-button markdown-code-wrap${wrapped ? " is-active bg-accent-tint text-accent" : " text-text-dim"} w-[var(--pointer-target)] h-[var(--pointer-target)] min-w-[var(--pointer-target)] rounded-sm [&_svg]:w-[var(--fs-sm)] [&_svg]:h-[var(--fs-sm)]`} aria-pressed={wrapped} onClick={() => setWrapped(!wrapped)} aria-label={t(wrapped ? "Disable line wrap" : "Wrap lines")} title={t(wrapped ? "Disable line wrap" : "Wrap lines")}>
             <WrapText aria-hidden="true" />
           </button>
-          <button type="button" className={`icon-button markdown-code-copy${copied ? " is-copied text-status-done" : " text-text-dim"} w-auto h-[var(--pointer-target)] min-w-[var(--pointer-target)] px-[var(--space-2)] gap-[var(--space-1)] rounded-sm font-ui text-2xs font-medium [&_svg]:w-[var(--fs-sm)] [&_svg]:h-[var(--fs-sm)] [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:w-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation`} onClick={() => void copy()} aria-label={t(copied ? "Code copied" : "Copy code")} title={t(copied ? "Code copied" : "Copy code")}>
+          <button type="button" className={`icon-button markdown-code-copy${copied ? " is-copied text-status-done" : " text-text-dim"} w-auto h-[var(--pointer-target)] min-w-[var(--pointer-target)] px-[var(--space-2)] gap-[var(--space-1)] rounded-sm font-ui text-meta font-medium [&_svg]:w-[var(--fs-sm)] [&_svg]:h-[var(--fs-sm)] [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:w-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation`} onClick={() => void copy()} aria-label={t(copied ? "Code copied" : "Copy code")} title={t(copied ? "Code copied" : "Copy code")}>
             {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
             <span className="markdown-code-copy-label inline [@media(pointer:coarse)]:hidden" aria-hidden="true">{t(copied ? "Copied" : "Copy")}</span>
           </button>
         </div>
       </div>
       {copyFailed && <p className="markdown-code-error m-0 pt-[var(--space-2)] px-[var(--space-3)] text-danger-text text-xs select-none" role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
+      {state === "failed" && !arriving && <p className="markdown-code-failed select-none m-0 pt-[var(--space-2)] px-[var(--space-4)] text-text-dim text-xs">{t("This diagram could not be drawn, so its source is shown.")}</p>}
       {images !== null && named.some((piece) => typeof piece !== "string")
         ? <pre className="hl-code"><code>{named.map((piece, index) => typeof piece === "string" ? <Fragment key={index}>{linkFilePaths(piece, plain ? open : null)}</Fragment> : <ImageChip key={index} mention={piece} onOpen={images.open} />)}</code></pre>
-        : <HighlightedCode code={shown} language={grammar} limit={CHAT_HIGHLIGHT_LIMIT} open={plain ? open : null} />}
+        : diagram ? <DiagramCode code={shown} open={plain ? open : null} /> : <HighlightedCode code={shown} language={grammar} limit={CHAT_HIGHLIGHT_LIMIT} open={plain ? open : null} />}
       {folded && tail.findable && <span ref={tail.ref} className="markdown-code-tail block">{typed(value.slice(fold.head.length))}</span>}
       {fold !== null && (
         <button type="button" className={CHAT_CODE_MORE_CLS} aria-expanded={expanded} onClick={toggle}>
@@ -512,20 +565,20 @@ function TableBlock({ block }: { block: Extract<MarkdownBlock, { type: "table" }
     setCopied(format);
     window.setTimeout(() => setCopied((current) => current === format ? null : current), 1500);
   };
-  const copyBtnBase = "markdown-table-copy inline-flex items-center gap-[var(--space-1)] min-h-[var(--pointer-target)] px-[var(--space-2)] border-[length:var(--hairline)] border-solid rounded-sm bg-panel font-ui text-2xs font-medium cursor-pointer [&_svg]:w-[var(--fs-xs)] [&_svg]:h-[var(--fs-xs)] hover:border-border-strong hover:bg-hover hover:text-text-strong";
+  const copyBtnBase = "icon-button markdown-table-copy w-auto h-[var(--pointer-target)] min-w-[var(--pointer-target)] px-[var(--space-2)] gap-[var(--space-1)] border-0 bg-transparent rounded-sm font-ui text-meta font-medium [&_svg]:w-[var(--icon-size-xs)] [&_svg]:h-[var(--icon-size-xs)] [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:min-w-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation";
   return (
     <div className="markdown-table-card group/table w-full mb-[var(--space-3)]">
-      <div className="markdown-table-wrap w-full mb-0 [.markdown-list_&]:my-[var(--space-1)] overflow-x-auto">
+      <div className="markdown-table-wrap w-full mb-0 [.markdown-list_&]:my-[var(--space-1)] overflow-x-auto overflow-y-hidden rounded-lg border [border-width:var(--hairline)] border-border-hairline bg-surface-frame-panel bg-clip-padding [&_thead_th]:bg-surface-well [&_tbody_tr:last-child_td]:border-b-0">
         <table><thead><tr>{header.map((cell, cellIndex) => <th key={cellIndex}><Inline nodes={cell} /></th>)}</tr></thead>
           <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={cellIndex}><Inline nodes={cell} /></td>)}</tr>)}</tbody>
         </table>
       </div>
       <div className="markdown-table-bar flex items-center justify-end gap-[var(--space-1)] mt-[var(--space-1)] opacity-0 transition-opacity duration-[var(--dur-fast)] ease-out select-none group-focus-within/table:opacity-100 group-hover/table:opacity-100 [@media(pointer:coarse)]:opacity-100">
-        <button type="button" className={`${copyBtnBase}${copied === "md" ? " is-copied border-status-done text-status-done" : " border-border text-text-dim"}`} onClick={() => void copy("md")} aria-label={t("Copy table as Markdown")} title={t("Copy table as Markdown")}>
+        <button type="button" className={`${copyBtnBase}${copied === "md" ? " is-copied text-status-done" : " text-text-dim"}`} onClick={() => void copy("md")} aria-label={t("Copy table as Markdown")} title={t("Copy table as Markdown")}>
           {copied === "md" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
           <span>{copied === "md" ? t("Copied") : "MD"}</span>
         </button>
-        <button type="button" className={`${copyBtnBase}${copied === "csv" ? " is-copied border-status-done text-status-done" : " border-border text-text-dim"}`} onClick={() => void copy("csv")} aria-label={t("Copy table as CSV")} title={t("Copy table as CSV")}>
+        <button type="button" className={`${copyBtnBase}${copied === "csv" ? " is-copied text-status-done" : " text-text-dim"}`} onClick={() => void copy("csv")} aria-label={t("Copy table as CSV")} title={t("Copy table as CSV")}>
           {copied === "csv" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
           <span>{copied === "csv" ? t("Copied") : "CSV"}</span>
         </button>
@@ -578,7 +631,7 @@ function ExternalLinkIcon({ kind }: { kind: ExternalLinkKind }) {
     : kind === "gitlab-mr" ? <GitMerge aria-hidden="true" />
     : kind === "gitlab" || kind === "git" ? <GitBranch aria-hidden="true" />
     : <Globe aria-hidden="true" />;
-  return <span className={`markdown-link-icon is-${kind} inline-block w-[0.9em] h-[0.9em] me-[0.28em] align-[-0.14em] [.is-chip_&]:align-[0] [&_svg]:block [&_svg]:w-full [&_svg]:h-full ${LINK_ICON_TONES[kind] ?? "text-text-dim"}`} aria-hidden="true">{glyph}</span>;
+  return <span className={`markdown-link-icon is-${kind} inline-block w-[0.9em] h-[0.9em] me-[0.28em] align-[-0.14em] [.is-chip_&]:w-[var(--icon-size-xs)] [.is-chip_&]:h-[var(--icon-size-xs)] [.is-chip_&]:align-[0] [&_svg]:block [&_svg]:w-full [&_svg]:h-full ${LINK_ICON_TONES[kind] ?? "text-text-dim"}`} aria-hidden="true">{glyph}</span>;
 }
 
 const ALERT_ICONS: Record<MarkdownAlertKind, typeof Info> = {
@@ -616,8 +669,8 @@ function BlockquoteBlock({ blocks }: { blocks: MarkdownBlock[] }) {
     : alert.kind === "warning" ? t("Warning")
     : t("Caution");
   return (
-    <div role="note" className={`markdown-alert is-${alert.kind} mb-[var(--space-3)] px-[var(--space-3)] py-[var(--space-2)] border-l-2 rounded-r-md [&>:last-child]:mb-0 ${ALERT_BOX_TONES[alert.kind]}`} data-markdown-alert={alert.kind}>
-      <p className={`markdown-alert-title flex items-center gap-[6px] m-0 mb-[var(--space-1)] text-xs font-semibold [&_svg]:flex-none [&_svg]:w-[14px] [&_svg]:h-[14px] ${ALERT_TITLE_TONES[alert.kind]}`}><Icon aria-hidden="true" /><span>{label}</span></p>
+    <div role="note" className={`markdown-alert is-${alert.kind} mb-[var(--space-3)] px-[var(--space-3)] py-[var(--space-2)] border-l-[length:var(--rail-w)] rounded-r-md [&>:last-child]:mb-0 ${ALERT_BOX_TONES[alert.kind]}`} data-markdown-alert={alert.kind}>
+      <p className={`markdown-alert-title flex items-center gap-[var(--space-1-5)] m-0 mb-[var(--space-1)] text-meta font-semibold [&_svg]:flex-none [&_svg]:w-[var(--icon-size-sm)] [&_svg]:h-[var(--icon-size-sm)] ${ALERT_TITLE_TONES[alert.kind]}`}><Icon aria-hidden="true" /><span>{label}</span></p>
       {alert.blocks.length > 0 && <Blocks blocks={alert.blocks} />}
     </div>
   );
@@ -685,7 +738,7 @@ const SettledMarkdownBlock = memo(function SettledMarkdownBlock({
       : parseCachedMarkdown(source, html, visualizations)),
     [source, html, visualizations, active],
   );
-  return <Blocks blocks={blocks} />;
+  return <ArrivingContext.Provider value={active}><Blocks blocks={blocks} /></ArrivingContext.Provider>;
 });
 
 /**
@@ -744,7 +797,8 @@ export const Markdown = memo(function Markdown({ children, className, html = fal
             />
           ))
         ) : (
-          <Blocks blocks={blocks!} />
+          // not split, so which block is still arriving is not known: none is a failure until the reply ends
+          <ArrivingContext.Provider value={streaming}><Blocks blocks={blocks!} /></ArrivingContext.Provider>
         )}
       </div>
       </TableCellBreaksContext.Provider>

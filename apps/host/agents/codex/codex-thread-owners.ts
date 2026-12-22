@@ -1,10 +1,12 @@
 /** Which pane a new Codex thread belongs to: the store's rows read for it and the other Codex stores beside it. */
+import { remember } from "../../platform/remember.ts";
 import { Database } from "bun:sqlite";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { sameDirectory } from "../../platform/directory-key.ts";
+import { argvOf } from "../../platform/linux-process.ts";
 import type { AgentInfo } from "../../../../packages/protocol/runtime-api.ts";
 import { paneProcessInfo, type ProcessInfo } from "../../herdr/client.ts";
 import { resolveAgent } from "../common/pane-context.ts";
@@ -88,9 +90,7 @@ export async function safeShortThreads(rows: readonly CodexThreadRow[], home: st
           : await scanShortText(path, stat.size, grown ? cached.scan : { offset: 0, retained: 0, text: "", dead: false });
         const after = statSync(path);
         if (after.size !== stat.size || after.ino !== stat.ino || after.mtimeMs !== stat.mtimeMs) return null;
-        shortScans.delete(path);
-        shortScans.set(path, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, scan });
-        if (shortScans.size > 128) shortScans.delete(shortScans.keys().next().value!);
+        remember(shortScans, path, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, scan }, 128);
       }
       if (scan.dead || scan.offset !== stat.size) return null;
       const text = scan.text;
@@ -125,11 +125,7 @@ export async function withoutOtherCodexStores(
       const named = await certainProcessCodexHome(pid, argv ?? []);
       return named === null ? null : databaseIdentity(named);
     }));
-  const unread = (info: ProcessInfo | undefined) => (info?.foreground_processes ?? []).some(({ pid, argv }) => {
-    if (argv?.length) return false;
-    if (process.platform !== "linux") return true;
-    try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").length === 0; } catch { return true; }
-  });
+  const unread = (info: ProcessInfo | undefined) => (info?.foreground_processes ?? []).some(({ pid, argv }) => !argv?.length && !argvOf(pid)?.length);
   let store: string | null;
   try {
     store = databaseIdentity(home);

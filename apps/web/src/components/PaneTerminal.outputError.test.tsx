@@ -88,7 +88,6 @@ const splitSnapshot = (zoomed: boolean, focusedPaneId = "p1"): SessionSnapshot =
 });
 
 describe("PaneTerminal output overload banner visibility (#5298)", () => {
-  const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let sessions: MachineSessionRegistry;
   let fetchSpy: ReturnType<typeof spyOn> | null = null;
@@ -107,7 +106,7 @@ describe("PaneTerminal output overload banner visibility (#5298)", () => {
     Object.defineProperty(page.window.navigator, "platform", { configurable: true, value: "Linux" });
     Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
     Object.defineProperty(page.window.document, "hasFocus", { configurable: true, value: () => true });
-    for (const [key, value] of Object.entries({
+    page.setGlobals({
       WebSocket: FakeSocket,
       requestAnimationFrame: raf,
       cancelAnimationFrame: caf,
@@ -129,10 +128,7 @@ describe("PaneTerminal output overload banner visibility (#5298)", () => {
       MouseEvent: page.window.MouseEvent,
       PointerEvent: page.window.PointerEvent,
       ResizeObserver: page.window.ResizeObserver,
-    })) {
-      descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-      Object.defineProperty(globalThis, key, { configurable: true, value });
-    }
+    });
     const realFetch = globalThis.fetch;
     fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -150,11 +146,6 @@ describe("PaneTerminal output overload banner visibility (#5298)", () => {
     await page.close();
     fetchSpy?.mockRestore();
     fetchSpy = null;
-    for (const [key, descriptor] of descriptors) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    descriptors.clear();
   });
 
   const draw = async (snapshot: SessionSnapshot, selectedPaneId: string, hosted?: { machine: Machine; lost?: boolean }) => {
@@ -231,9 +222,9 @@ describe("PaneTerminal output overload banner visibility (#5298)", () => {
     } finally { await page.render(null); setTransport(before); list.mockRestore(); }
   });
 
-  const renderCodex = (target: string | null, status: "idle" | "blocked" = "blocked") => page.render(
+  const renderCodex = (target: string | null, status: "idle" | "working" | "blocked" = "blocked", view: "chat" | "terminal" = "chat") => page.render(
     <SettingsProvider><MachineSessionsProvider machineIds={["local"]} sessions={sessions}>
-      <PaneTerminal paneId="p1" terminalId="p1:term" agent="codex" agentStatus={status} view="chat" active codexTarget={target}
+      <PaneTerminal paneId="p1" terminalId="p1:term" agent="codex" agentStatus={status} view={view} active codexTarget={target}
         terminalFontSize={13} terminalWheelSpeed={1} terminalFontFamily="monospace" colors={COLORS} />
     </MachineSessionsProvider></SettingsProvider>,
   );
@@ -280,6 +271,80 @@ describe("PaneTerminal output overload banner visibility (#5298)", () => {
       await act(async () => socket.receive({ type: "submit-result", id: messages()[1]!.id, pane_id: "p1", ok: true }));
       expect(box.value).toBe("");
     } finally { observePaneSessions([{ id: "local", snapshot: { panes: [] } }]); }
+  });
+
+  it("withdraws the old recap and next step until the selected session has a fresh recap", async () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let frame = 0;
+    page.setGlobals({
+      requestAnimationFrame: (callback: FrameRequestCallback) => { frames.set(++frame, callback); return frame; },
+      cancelAnimationFrame: (id: number) => frames.delete(id),
+    });
+    readPrompt = async () => Response.json({ prompt: null });
+    await renderCodex("first", "idle");
+    const socket = FakeSocket.all[0]!;
+    await act(async () => {
+      socket.open();
+      socket.receive({ type: "snapshot", snapshot: twoTabsSnapshot, features: ["input-ready", "conversation-watch"] });
+      socket.receive({ type: "input-ready", pane_id: "p1" });
+    });
+    let offset = 0;
+    const send = socket.send.bind(socket);
+    const write = async (data: string) => {
+      const parsed = Promise.withResolvers<void>();
+      socket.send = (message) => {
+        send(message);
+        if (socket.sent.at(-1)?.type === "pty-ack") parsed.resolve();
+      };
+      await act(async () => {
+        offset += new TextEncoder().encode(data).length;
+        socket.receive({ type: "pty-data", pane_id: "p1", data, flow: { stream_id: "s", offset } });
+        await parsed.promise;
+      });
+      await act(async () => {
+        const due = [...frames.values()];
+        frames.clear();
+        for (const run of due) run(performance.now());
+      });
+    };
+    const screen = (summary: string, next: string) =>
+      `\x1b[2J\x1b[H  ↳ Recap: ${summary}\r\n           Next: ${next}\r\n\r\n› Ask Codex\r\n\r\n  GPT-6 · demo`;
+    const recap = () => [...page.container.querySelectorAll(".chat-agent-recap dd")].map(node => node.textContent);
+    await write(screen("First recap", "First task"));
+    expect(recap()).toEqual(["First recap", "First task"]);
+    expect([...page.container.querySelectorAll(".chat-agent-recap dt")].map(node => node.textContent)).toEqual(["Codex recap", "Next step"]);
+    await renderCodex("first", "working");
+    expect(recap()).toEqual([]);
+    await renderCodex("first", "idle");
+    expect(recap()).toEqual(["First recap", "First task"]);
+    await renderCodex("second", "idle");
+    expect(recap()).toEqual([]);
+    await write("\x1b[6;1H\x1b[2K  esc cancel");
+    await write("\x1b[6;1H\x1b[2K  GPT-6 · demo");
+    expect(recap()).toEqual([]);
+    await renderCodex("second", "idle", "terminal");
+    await renderCodex("second", "idle");
+    expect(recap()).toEqual([]);
+    await write("\x1b[1;1H\x1b[2K  ↳ Recap: Second recap");
+    expect(recap()).toEqual(["Second recap"]);
+    await write("\x1b[2;1H\x1b[2K           Next: Second task");
+    expect(recap()).toEqual(["Second recap", "Second task"]);
+
+    await renderCodex("third", "idle");
+    expect(recap()).toEqual([]);
+    await write("\x1b[2J\x1b[H› Ask Codex");
+    await write(screen("Second recap", "Third task"));
+    expect(recap()).toEqual(["Second recap", "Third task"]);
+
+    await renderCodex("third", "idle", "terminal");
+    await write(screen("Terminal only", "Old task"));
+    await renderCodex("fourth", "idle", "terminal");
+    await renderCodex("fourth", "idle");
+    expect(recap()).toEqual([]);
+    await write("\x1b[2;1H\x1b[2K           Next: Fourth task");
+    expect(recap()).toEqual([]);
+    await write("\x1b[1;1H\x1b[2K  ↳ Recap: Fourth recap");
+    expect(recap()).toEqual(["Fourth recap", "Fourth task"]);
   });
 
   it("withdraws the old Codex approval on a selection change without detaching the terminal", async () => {

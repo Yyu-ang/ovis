@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { publicKey as key } from "../services/access/device-store.fixture.ts";
+import { tempFolders } from "../../../packages/protocol/fs-test-helpers.ts";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DeviceStore } from "../services/access/devices.ts";
 import { readDeviceRegistry, type StoredDevice } from "../services/access/device-registry.ts";
@@ -10,23 +11,12 @@ import { relayFixture } from "../relay/test-helpers.ts";
 import { ADMISSION_FILE, compareAdmission, isRowOrigin } from "./admission-order.ts";
 import { PcAccountState } from "./pc-binding.ts";
 
-const dirs: string[] = [];
+const stateDir = tempFolders("ovis-admission-order-");
 const fixtures: ReturnType<typeof relayFixture>[] = [];
 afterEach(async () => {
   for (const fixture of fixtures.splice(0)) await fixture.close();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  stateDir.removeAll();
 });
-
-function stateDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-admission-order-"));
-  dirs.push(dir);
-  return dir;
-}
-
-async function key(): Promise<string> {
-  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
-  return Buffer.from(await crypto.subtle.exportKey("spki", pair.publicKey)).toString("base64url");
-}
 
 const store = (dir: string) => new DeviceStore(dir, null, null, { pc: PcAccountState.open(dir) });
 
@@ -133,7 +123,6 @@ describe("one admission order per PC (origin and admit_no)", () => {
     expect(row(dir, older.id).origin).toBeUndefined();
     expect(compareAdmission(row(dir, older.id), row(dir, tiedA.id))).toBeNull();
 
-
   });
 
   test("T19: tied or unorderable rows grant no cross-key remote authority", async () => {
@@ -161,7 +150,6 @@ describe("one admission order per PC (origin and admit_no)", () => {
     expect(taken.relay_public_key).toBe("moved-key");
     expect(taken.origin).toBeUndefined();
   });
-
 
   test("T50: only this PC's one-time upgrade pass stamps a row legacy", async () => {
     // (a) the stamp is admit_no 0 with from legacy, and only that

@@ -72,20 +72,13 @@ function labelMapUses(): [key: string, file: string][] {
 
 const DICTIONARIES = { Korean: KO, Japanese: JA, Chinese: ZH };
 
-describe.each([["Korean", KO, /연결|접속/], ["Japanese", JA, /接続/], ["Chinese", ZH, /连接/]] as const)("%s Ready wording", (_name, dictionary, connected) => {
-  it.each(["Ready", "Ready · not in the account yet"])("does not say connected in %p", (key) => {
-    expect(dictionary[key]).toBeString();
-    expect(dictionary[key]).not.toMatch(connected);
-  });
-});
-
-describe.each(Object.entries(DICTIONARIES))("%s state words", (_name, dictionary) => {
-  it.each([
-    ["Ready", "Ready · not in the account yet"],
-  ])("reuses the %p word inside %p", (word, composed) => {
-    expect(dictionary[composed]).toBeString();
-    expect(dictionary[composed]).toContain(dictionary[word]!);
-  });
+it.each([["Korean", KO, /연결|접속/], ["Japanese", JA, /接続/], ["Chinese", ZH, /连接/]] as const)("%s uses Ready consistently without implying a connection", (_name, dictionary, connected) => {
+  const ready = dictionary["Ready"];
+  const composed = dictionary["Ready · not in the account yet"];
+  expect(ready).toBeString();
+  expect(composed).toBeString();
+  expect(composed).toContain(ready!);
+  expect(composed).not.toMatch(connected);
 });
 
 describe.each([["Korean", KO, ["업데이트", "갱신"]], ["Japanese", JA, ["アップデート", "更新"]], ["Chinese", ZH, ["更新", "升级"]]] as const)("%s update journey", (_name, dictionary, synonyms) => {
@@ -109,18 +102,15 @@ describe.each([["Korean", KO, ["업데이트", "갱신"]], ["Japanese", JA, ["�
   });
 });
 
+const inCode = keysInCode();
+const labels = labelMapUses();
+const keys = new Set([...inCode.keys(), ...labels.map(([key]) => key)]);
+
 describe.each(Object.entries(DICTIONARIES))("%s dictionary", (_name, dictionary) => {
-  const inCode = keysInCode();
-  const keys = new Set([...inCode.keys(), ...labelMapUses().map(([key]) => key)]);
-
-  it("has every string the code asks for", () => {
-    const missing = [...keys].filter((key) => !(key in dictionary)).sort();
-    expect(missing).toEqual([]);
-  });
-
-  it("keeps no entry the code no longer uses", () => {
+  it("contains exactly the strings the code uses", () => {
+    const missing = [...keys].filter((key) => !Object.hasOwn(dictionary, key)).sort();
     const stale = Object.keys(dictionary).filter((key) => !keys.has(key)).sort();
-    expect(stale).toEqual([]);
+    expect({ missing, stale }).toEqual({ missing: [], stale: [] });
   });
 
   it("keeps every placeholder of the English in the translation", () => {
@@ -134,31 +124,32 @@ describe.each(Object.entries(DICTIONARIES))("%s dictionary", (_name, dictionary)
 
   it("is not just the English repeated", () => {
     const themeNames = ["Codex", "Catppuccin", "Catppuccin Latte", "Tokyo Night", "Tokyo Night Day", "Gruvbox", "Gruvbox Light", "One Dark", "One Light", "Solarized", "Solarized Light", "Kanagawa", "Kanagawa Lotus", "Rosé Pine", "Rosé Pine Dawn", "Dracula", "Nord", "Vesper"];
-    const sameOnPurpose = new Set(["PC {name}", "SSH PC", "CPU", "CPU {value}", "Control C", "Control D", "Control Z", "Shift Tab", "Enter", "Shell", "Agent", "Ultracode", ...themeNames]);
+    const sameOnPurpose = new Set(["PC {name}", "SSH PC", "CPU", "CPU {value}", "Control C", "Control D", "Control Z", "Shift Tab", "Enter", "Shell", "Agent", "Ultracode", "GitHub", ...themeNames]);
     const same = Object.entries(dictionary).filter(([en, text]) => en === text && /[a-z]{3}/i.test(en) && !sameOnPurpose.has(en));
     expect(same.map(([en]) => en)).toEqual([]);
   });
 });
 
 const PART_FILES: Record<string, string[]> = {
-  settings: ["components/SettingsDialog.tsx", "components/GhosttyConfigImport.tsx", "components/PredictiveEchoSetting.tsx", "components/SettingsAppearancePage.tsx", "components/SettingsChatPage.tsx", "components/SettingsTerminalPage.tsx", "components/SettingsAlertsPage.tsx", "components/SettingsExperimentalPage.tsx", "components/SettingsShortcutsPage.tsx", "components/SettingsDevicesPage.tsx", "components/RelayUsage.tsx", "components/RelayOrbitMap.tsx", "components/RelayOrbitParts.tsx", "components/RelayOrbitDialog.tsx", "components/OrbitMarks.tsx", "lib/relayOrbitLayout.ts", "lib/orbitSatellites.ts", "components/SettingsAboutPage.tsx", "components/SharedSessionRow.tsx", "components/DeviceTimingRow.tsx", "lib/herdrWindow.ts", "components/SignOutRow.tsx", "components/KeyBarSettings.tsx", "components/KeyBarEditor.tsx", "components/KeyBarPalette.tsx", "components/KeyBarNewKey.tsx", "lib/paletteSettings.ts", "components/TelemetryControls.tsx", "components/SettingsControls.tsx", "components/AlertWebhookGroup.tsx", "components/ThemeFiles.tsx", "components/LinkBrowserRow.tsx", "components/TerminalCommandRow.tsx", "components/SettingsEnvironmentsPage.tsx"],
+  settings: ["components/SettingsDialog.tsx", "components/GhosttyConfigImport.tsx", "components/PredictiveEchoSetting.tsx", "components/SettingsAppearancePage.tsx", "components/SettingsChatPage.tsx", "components/SettingsTerminalPage.tsx", "components/SettingsAlertsPage.tsx", "components/SettingsExperimentalPage.tsx", "components/SettingsGitHubPage.tsx", "components/SettingsShortcutsPage.tsx", "components/SettingsDevicesPage.tsx", "components/RelayUsage.tsx", "components/RelayOrbitMap.tsx", "components/RelayOrbitParts.tsx", "components/RelayOrbitDialog.tsx", "components/OrbitMarks.tsx", "lib/relayOrbitLayout.ts", "lib/orbitSatellites.ts", "components/SettingsAboutPage.tsx", "components/SharedSessionRow.tsx", "components/DeviceTimingRow.tsx", "lib/herdrWindow.ts", "components/SignOutRow.tsx", "components/KeyBarSettings.tsx", "components/KeyBarEditor.tsx", "components/KeyBarPalette.tsx", "components/KeyBarNewKey.tsx", "lib/paletteSettings.ts", "components/TelemetryControls.tsx", "components/SettingsControls.tsx", "components/AlertWebhookGroup.tsx", "components/ThemeFiles.tsx", "components/LinkBrowserRow.tsx", "components/TerminalCommandRow.tsx", "components/SettingsEnvironmentsPage.tsx"],
   terminal: ["components/PaneTerminal.tsx", "components/PaneTerminalBanners.tsx", "components/TerminalSelectionParts.tsx", "components/HeldQueue.tsx", "components/paneNotices.tsx", "lib/useKeyBarInput.ts", "components/TerminalSelectOverlay.tsx", "lib/terminalTyping.ts", "lib/terminalMouseSelection.ts", "lib/terminalSessionListeners.ts", "lib/terminalTouchSelection.ts", "lib/terminalPresence.ts", "lib/useComposerSends.ts", "lib/usePeekReturn.ts", "lib/useTypedKeys.ts", "components/PaneCanvas.tsx", "components/KeyBar.tsx", "components/FindBar.tsx", "components/TerminalViewportTools.tsx", "components/SplitDropPreview.tsx", "components/TabStrip.tsx", "lib/terminalLabel.ts", "lib/tabName.ts"],
-  composer: ["components/Composer.tsx", "components/ComposerMenu.tsx", "components/ComposerAttachments.tsx", "components/ComposerNoteLine.tsx", "components/ComposerStatus.tsx", "components/useComposerAttachments.ts", "components/composerTaps.ts", "components/ComposerControls.tsx", "components/SideQuestions.tsx", "components/ComposerModel.tsx", "components/ReplyComments.tsx", "components/ComposerNotices.tsx", "components/VoiceInput.tsx", "components/SecretInput.tsx", "components/TerminalInput.tsx", "components/PendingMessages.tsx", "lib/compose.ts", "components/PromptCard.tsx", "lib/promptAnswer.ts", "../../../packages/protocol/card-text.ts"],
-  chat: ["components/CodexHistoryDialog.tsx", "components/ChatView.tsx", "components/ChatFallback.tsx", "components/ChatWork.tsx", "components/ChatTurn.tsx", "lib/chatImages.ts", "components/SentWaiting.tsx", "components/Markdown.tsx", "components/MermaidLightbox.tsx", "components/ChatMinimap.tsx", "components/ImageLightbox.tsx", "components/BackgroundTasks.tsx", "components/BackgroundAgentDetail.tsx", "components/Artifacts.tsx", "components/OmpBtw.tsx", "components/MarkdownLinkMenu.tsx", "lib/workBlocks.ts", "lib/toolVerbs.ts", "lib/outcomeChip.ts", "lib/chatTimestamp.ts", "lib/chatReadDeadline.ts", "components/ConversationSearch.tsx", "components/DelegationCards.tsx"],
+  composer: ["components/Composer.tsx", "components/ComposerMenu.tsx", "components/ComposerAttachments.tsx", "components/ComposerNoteLine.tsx", "components/ComposerStatus.tsx", "components/useComposerAttachments.ts", "components/composerTaps.ts", "components/ComposerControls.tsx", "components/SideQuestions.tsx", "components/ComposerModel.tsx", "components/ModelPicker.tsx", "components/ModelPickerChoices.tsx", "lib/usePaneModel.ts", "components/ReplyComments.tsx", "components/ComposerNotices.tsx", "components/VoiceInput.tsx", "components/SecretInput.tsx", "components/TerminalInput.tsx", "components/PendingMessages.tsx", "lib/compose.ts", "components/PromptCard.tsx", "lib/promptAnswer.ts", "../../../packages/protocol/card-text.ts"],
+  chat: ["components/CodexHistoryDialog.tsx", "components/ChatView.tsx", "components/ChatFallback.tsx", "components/ChatFirstRead.tsx", "components/ChatWork.tsx", "components/ChatTurn.tsx", "lib/chatImages.ts", "components/SentWaiting.tsx", "components/Markdown.tsx", "components/MermaidLightbox.tsx", "components/ChatMinimap.tsx", "components/ImageLightbox.tsx", "components/BackgroundTasks.tsx", "components/BackgroundAgentDetail.tsx", "components/Artifacts.tsx", "components/OmpBtw.tsx", "components/MarkdownLinkMenu.tsx", "lib/workBlocks.ts", "lib/toolVerbs.ts", "lib/outcomeChip.ts", "lib/chatTimestamp.ts", "lib/chatReadDeadline.ts", "components/ConversationSearch.tsx", "components/DelegationCards.tsx"],
   sidebar: ["components/Sidebar.tsx", "components/SidebarParts.tsx", "components/WorkspacePrBadge.tsx", "components/WorkspacePullRequestsDialog.tsx", "components/AgentSidebar.tsx", "components/agentOwnMenu.ts", "components/agentTabMenu.ts", "components/SidebarResizer.tsx", "components/SidebarSplit.tsx", "components/FoldHelpersRow.tsx"],
   machines: ["components/MachineSidebar.tsx", "components/MachineHeader.tsx", "components/MachineDialog.tsx", "components/FoundHerdrChoices.tsx", "lib/bridgeProgress.ts", "components/MachineStats.tsx", "lib/systemReport.ts"],
   workspace: ["components/NewSessionDialog.tsx", "components/PullRequestsOverviewDialog.tsx", "components/WorktreeDialog.tsx", "components/DirectoryBrowser.tsx", "components/RecentFolderChips.tsx", "components/SessionHistory.tsx", "lib/sessionHistory.ts", "lib/useAgentSkills.ts"],
-  files: ["lib/fileFailure.ts", "components/Visualization.tsx", "components/FileViewer.tsx", "components/PdfView.tsx", "components/RelayRenderedPage.tsx", "components/FilesDialog.tsx", "components/FileReader.tsx", "components/TextFileView.tsx", "components/TextFileEditor.tsx", "components/FilePathLink.tsx", "components/FilePanelResizer.tsx", "components/HighlightedCode.tsx", "components/RepoDiffViewer.tsx", "components/RepoChanges.tsx", "components/RepoDiff.tsx", "lib/repoDiff.ts", "lib/diffLineNotes.ts", "components/WebPanel.tsx", "components/PullRequestPanel.tsx", "lib/pullRequest.ts", "components/FileTextSizeRow.tsx", "components/FilesPanelRow.tsx", "components/MarkdownDocuments.tsx", "components/MarkdownOutline.tsx", "components/DocPanel.tsx"],
-  devices: ["components/DevicesPanel.tsx", "components/AccountManage.tsx", "components/RegisteredDevices.tsx", "components/ConnectPhoneDialog.tsx", "components/ConnectPhoneParts.tsx", "components/ConnectPhoneAccountQr.tsx", "components/ConnectPhoneRelayTab.tsx", "components/OtherAccountNotice.tsx", "lib/account/useAccountPcs.ts", "components/SidebarAccountPcs.tsx", "components/RelaySignIn.tsx", "components/CompactPair.tsx", "components/PhonePanel.tsx", "components/PortalPanel.tsx", "components/RelayPanel.tsx", "lib/useRelay.ts", "components/RelayNotice.tsx", "components/PortalAuth.tsx", "components/PortalInvite.tsx", "components/PushTestControls.tsx", "components/AccessGate.tsx", "components/LanExposureNotice.tsx", "components/DevicePairedNotice.tsx", "components/PendingKeys.tsx", "components/JoinWait.tsx", "components/BlockOutcomes.tsx", "components/InstallHint.tsx", "components/DesktopAppHint.tsx", "lib/install.ts", "lib/installHint.ts", "lib/portalAuth.ts", "../../../packages/protocol/portal.ts"],
+  files: ["lib/fileFailure.ts", "components/Visualization.tsx", "components/FileViewer.tsx", "components/PdfView.tsx", "components/RelayRenderedPage.tsx", "components/FilesDialog.tsx", "components/FileReader.tsx", "components/TextFileView.tsx", "components/TextFileEditor.tsx", "components/FilePathLink.tsx", "components/FilePanelResizer.tsx", "components/HighlightedCode.tsx", "components/RepoDiffViewer.tsx", "components/RepoChanges.tsx", "components/RepoDiff.tsx", "lib/repoDiff.ts", "lib/diffLineNotes.ts", "components/WebPanel.tsx", "components/PullRequestPanel.tsx", "lib/pullRequest.ts", "components/FileTextSizeRow.tsx", "components/FilesPanelRow.tsx", "components/MarkdownDocuments.tsx", "components/MarkdownOutline.tsx", "components/DocPanel.tsx", "components/PanelFiles.tsx", "lib/usePanelFiles.ts"],
+  devices: ["components/DevicesPanel.tsx", "components/AccountManage.tsx", "components/RegisteredDevices.tsx", "components/ConnectPhoneDialog.tsx", "components/ConnectPhoneParts.tsx", "components/ConnectPhoneAccountQr.tsx", "components/ConnectPhoneRelayTab.tsx", "components/OtherAccountNotice.tsx", "lib/account/useAccountPcs.ts", "components/SidebarAccountPcs.tsx", "components/RelaySignIn.tsx", "components/CompactPair.tsx", "components/PhonePanel.tsx", "components/PortalPanel.tsx", "components/RelayPanel.tsx", "lib/useRelay.ts", "components/RelayNotice.tsx", "components/PortalAuth.tsx", "components/PortalInvite.tsx", "components/PushTestControls.tsx", "components/AccessGate.tsx", "components/LanExposureNotice.tsx", "components/DevicePairedNotice.tsx", "components/JoinWait.tsx", "components/BlockOutcomes.tsx", "components/InstallHint.tsx", "components/DesktopAppHint.tsx", "lib/install.ts", "lib/installHint.ts", "lib/portalAuth.ts", "../../../packages/protocol/portal.ts"],
   usage: ["components/UsageAccountDialog.tsx", "components/UsageSignInDialog.tsx", "components/UsageLocalLogin.tsx", "components/UsageHubConnect.tsx", "components/CLIProxyLogin.tsx", "components/UsageMeters.tsx", "components/UsageRemoveAccount.tsx", "lib/usage.ts"],
   updates: ["components/UpdateControls.tsx", "lib/updateProgress.ts"],
   palette: ["components/CommandPalette.tsx"],
   setup: ["components/AddAgentPanel.tsx", "components/AgentTile.tsx", "components/AgentsSettings.tsx", "lib/agentLaunchMode.ts", "components/SettingsAgentTopics.tsx"],
   relay: ["components/relayPcState.tsx", "components/RelayShell.tsx", "components/RelayShellScreens.tsx", "components/NoPcOnline.tsx", "components/RelayAddPc.tsx", "components/ConnectStart.tsx", "components/AccountPcs.tsx", "lib/relay/shell.tsx", "lib/relay/accountController.ts", "components/relayFailureText.ts"],
   guide: ["components/SetupGuide.tsx", "components/SetupGuidePhone.tsx", "components/SetupGuideResume.tsx", "components/RelayOnlyWarning.tsx"],
-  dashboard: ["components/AddPcSheet.tsx", "components/relayPcState.tsx"],
   "runtime-move": ["components/RuntimeMove.tsx", "components/RuntimeMoveViews.tsx", "components/RuntimeMovePrevious.tsx", "lib/runtimeMove.ts"],
   "move-suggestion": ["components/MoveSuggestion.tsx", "components/MoveSuggestionConfirm.tsx"],
+  browser: ["components/BrowserPanelFacts.tsx", "components/BrowserControlView.tsx"],
+  "stopped-sessions": ["components/StoppedSessionsNotice.tsx"],
   inbox: ["components/InboxPanel.tsx"],
   team: ["components/TeamDeskPanel.tsx"],
 };
@@ -186,8 +177,8 @@ describe("dictionary parts", () => {
   it("keeps a key in a part when only that part's files use it, and in the base otherwise", () => {
     const uses = new Map<string, Set<string>>();
     const use = (key: string, file: string) => uses.set(key, new Set([...(uses.get(key) ?? []), file.replaceAll("\\", "/")]));
-    for (const [key, files] of keysInCode()) for (const file of files) use(key, file);
-    for (const [key, file] of labelMapUses()) use(key, file);
+    for (const [key, files] of inCode) for (const file of files) use(key, file);
+    for (const [key, file] of labels) use(key, file);
     const owner = (key: string) => Object.entries(PART_FILES).find(([, own]) => [...uses.get(key)!].every((file) => own.includes(file)))?.[0] ?? "base";
     const misplaced = Object.entries(KO_PARTS).flatMap(([part, entries]) => Object.keys(entries).filter((key) => owner(key) !== part).map((key) => `${key} (in ${part}, belongs in ${owner(key)})`));
     expect(misplaced).toEqual([]);
@@ -196,7 +187,7 @@ describe("dictionary parts", () => {
 
   it("writes Korean particles per word, never as a dual-particle template", () => {
     const relayFiles = [...(PART_FILES.relay ?? []), ...(PART_FILES.dashboard ?? []), "components/RelayPairingPrompt.tsx"];
-    const templated = [...keysInCode()]
+    const templated = [...inCode]
       .filter(([, files]) => files.every((file) => relayFiles.includes(file)))
       .map(([key]) => key)
       .filter((key) => /\((?:를|을|가|이|와|과|은|는)\)/.test(KO[key] ?? ""))
@@ -267,13 +258,11 @@ describe("translate", () => {
     expect(resolveLanguage("en", ["ko-KR"])).toBe("en");
     expect(resolveLanguage("ko", ["en-US"])).toBe("ko");
     expect(resolveLanguage("system", ["ja-JP"])).toBe("ja");
-    expect(resolveLanguage("system", ["en-US", "zh-CN", "ko"])).toBe("en");
     expect(resolveLanguage("system", ["zh-TW"])).toBe("zh");
     expect(resolveLanguage("ja", ["zh-CN"])).toBe("ja");
   });
 
   it("respects English priority regardless of region or later preferences", () => {
-    expect(resolveLanguage("system", ["en-US", "ja-JP"])).toBe("en");
     expect(resolveLanguage("system", ["en-JP", "ja-JP"])).toBe("en");
     expect(resolveLanguage("system", ["EN", "ja-JP"])).toBe("en");
     expect(resolveLanguage("system", ["ja-JP", "en-US"])).toBe("ja");
@@ -281,7 +270,9 @@ describe("translate", () => {
   });
 
   it("skips unsupported languages and falls back to English when none match", () => {
-    expect(resolveLanguage("system", ["fr-FR", "en-US", "ja-JP"])).toBe("en");
+    for (const preferred of ["en-US", "en-Latn-CA", "EN-au"]) {
+      expect(resolveLanguage("system", ["fr-FR", preferred, "ja-JP", "ko", "zh-TW"])).toBe("en");
+    }
     expect(resolveLanguage("system", ["fr-FR", "ja-JP", "en-US"])).toBe("ja");
     expect(resolveLanguage("system", ["fr-FR", "de-DE"])).toBe("en");
     expect(resolveLanguage("system", ["tr-TR", "en-US"])).toBe("en");

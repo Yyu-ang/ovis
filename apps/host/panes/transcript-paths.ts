@@ -1,19 +1,21 @@
+import { remember } from "../platform/remember.ts";
 import { createHash } from "node:crypto";
 import { closeSync, readSync, realpathSync, statSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import nodePath, { basename, dirname, relative, sep, type PlatformPath } from "node:path";
 import { defaultCodebuddyHome, codebuddySessionForPane } from "../agents/codebuddy/codebuddy-store.ts";
+import { setTimeout as pause } from "node:timers/promises";
 import { isDshProcess, jobDsh, resolveDshTranscript, type DshTranscript } from "../agents/dsh/dsh.ts";
 import { isKiroChatProcess, resolveKiroTranscript, type KiroTranscript } from "../agents/kiro/kiro.ts";
 import { authorizedTranscript } from "../agents/common/transcript-store.ts";
 import type { HerdrPane, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { OPENCODE_LAST_SEEN_SOURCE } from "../../../packages/protocol/opencode-session.ts";
-import { agentGet, herdrSocketPath, paneProcessInfo, paneRead, sessionSnapshot, type ProcessInfo } from "../herdr/client.ts";
+import { agentGet, HerdrError, herdrSocketPath, paneProcessInfo, paneRead, sessionSnapshot, type ProcessInfo } from "../herdr/client.ts";
 import { resolveAgent } from "../agents/common/pane-context.ts";
 import { followServedThread } from "../approvals/codex.ts";
 import { codexTranscriptPath, paneCodexHomePlaced, paneCodexProcess, rolloutThread } from "../agents/codex/codex.ts";
 import { type Held, heldOpenPlatform, openHeldDirectory } from "../platform/held-open.ts";
-import { processEnviron } from "../platform/process-env.ts";
+import { processEnviron, processExecutable } from "../platform/process-env.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import { gjcPidUnderShell, gjcTranscriptFileForPane, isGjcProcess } from "../agents/gjc/gjc-runtime.ts";
 import { recentProcessTable } from "../agents/common/agent-processes.ts";
@@ -26,19 +28,17 @@ import { opencodeDatabasePath, opencodeSessionId } from "../agents/opencode/open
 import { PI_NPM_ENTRY, piTranscriptPath, unwrittenSession } from "../agents/pi/pi.ts";
 import type { PiBranchSelection } from "../../../packages/protocol/pi-ask-bridge.ts";
 import { cmdTranscriptPath } from "../agents/cmd/cmd.ts";
-import { primeTranscriptPath } from "../agents/prime/prime.ts";
 import { defaultDevinDbPath } from "../agents/devin/devin.ts";
 import { resolveGrokSession } from "../agents/grok/grok-store.ts";
 import { AgyUnavailable, agyCatalogOffThread } from "../agents/agy/agy.ts";
 import { resolveAgyStore, sameAgyStore, type AgyStore } from "../agents/agy/agy-store.ts";
 import { MuseLogUnreadable, resolveMuseSession } from "../agents/muse/muse-store.ts";
 import { programName } from "../../../packages/hc/agent-identity.ts";
-import { resolveLettaTranscript } from "../agents/letta/letta-store.ts";
 import { kimiTranscriptForPane } from "../agents/kimi/kimi.ts";
 import { copilotApiTranscript, copilotExplicitResume, copilotHandoffSession, copilotTerminalOwner, copilotTranscriptFile, copilotUnwrittenSession, readCopilotProcessSession } from "../agents/copilot/copilot-store.ts";
 import { collapseCopilotLauncher, copilotSelectionUnchanged, readCopilotForeground } from "../agents/copilot/copilot-foreground.ts";
 import type { ToldSession } from "../approvals/hub.ts";
-import { readProcessBirth } from "../platform/process-owner.ts";
+import { processInDeepSleep, readProcessBirth } from "../platform/process-owner.ts";
 import { ConversationNotStarted, ConversationReadPending, ConversationUnavailable, openBound, readBound, type StreamSource } from "../agents/common/conversation-shared.ts";
 import { hermesTranscriptForPane } from "../agents/hermes/hermes.ts";
 import { geminiResolveTranscript, isGeminiProcess } from "../agents/gemini/index.ts";
@@ -47,7 +47,7 @@ import { opencodeStartScreenUnused } from "../agents/common/start-screen.ts";
 import { commandTranscriptRecords, PI_EVIDENCE_TYPES, type CommandTranscriptRecord } from "./outcome.ts";
 import { DevinLockMissing, devinLockProof, devinSessionForPane, isDevinProcess, type DevinLockProof } from "../agents/devin/devin-session.ts";
 import { userHome } from "../../../packages/protocol/user-home.ts";
-import { writtenSessions, remember, rememberPaneRead, noteBinding, forgets, forgottenSince, type CommandTranscript, commandTranscripts } from "./transcript-state.ts";
+import { writtenSessions, rememberPaneRead, noteBinding, forgets, forgottenSince, type CommandTranscript, commandTranscripts } from "./transcript-state.ts";
 import { windowStart, chunkDigests, sameOverlap } from "./transcript-stream.ts";
 import { SESSION_ID, claudeTranscriptPath } from "../agents/claude/transcript-claude.ts";
 
@@ -188,7 +188,7 @@ export async function paneProcessRoots(paneId: string, agent: string | null | un
     ...(typeof candidate.name === "string" ? { name: candidate.name } : {}),
     cwd: typeof candidate.cwd === "string" ? candidate.cwd : "",
   }));
-  const matched = agent && ["claude", "codex", "omp", "gjc", "pi", "opencode", "devin", "grok", "hermes", "agy", "copilot", "letta"].includes(agent)
+  const matched = agent && ["claude", "codex", "omp", "gjc", "pi", "opencode", "devin", "grok", "hermes", "agy", "copilot"].includes(agent)
     ? agentProcesses(foreground, agent)[0] ?? null : null;
   let chosen: { process: (typeof foreground)[number]; identity: NonNullable<ReturnType<typeof omoProcessIdentity>> } | null = null;
   for (const process of foreground) {
@@ -381,7 +381,28 @@ interface CopilotTranscriptBinding {
   foregroundUnchanged?: () => boolean;
 }
 
-export async function copilotTranscriptPath(pane: HerdrPane, panes: readonly HerdrPane[], previousClaims?: ReadonlySet<string>, peerInfo?: Map<string, Awaited<ReturnType<typeof paneProcessInfo>> | null>): Promise<CopilotTranscriptBinding> {
+/** The longest wait for a process herdr listed without its argv to end its sleep, before herdr is asked again whatever it does. */
+const UNREAD_ARGV_WAIT_MS = 50;
+/** The processes herdr listed without their argv that sleep now. */
+const asleep = (info: ProcessInfo | null | undefined) => info?.foreground_processes?.filter((entry) => !entry.argv?.length && typeof entry.pid === "number" && processInDeepSleep(entry.pid)) ?? [];
+async function awake(info: ProcessInfo | null | undefined, signal: AbortSignal | undefined): Promise<void> {
+  for (const deadline = performance.now() + UNREAD_ARGV_WAIT_MS; asleep(info).length > 0 && !signal?.aborted && performance.now() < deadline;) await pause(5);
+}
+const copilots = (info: ProcessInfo | null | undefined) => agentProcesses(info?.foreground_processes ?? [], "copilot");
+/**
+ * Whether herdr listed a process without its argv that may be a Copilot, and no Copilot with it. What it runs says so, not
+ * its name: Node 24 calls itself `MainThread`, and an npm Copilot is Node. One that has exited runs nothing.
+ */
+const copilotUnread = (info: ProcessInfo | null | undefined) => !copilots(info).some((entry) => entry.argv?.length)
+  && info?.foreground_processes?.some((entry) => !entry.argv?.length && typeof entry.pid === "number" && /^(copilot|node|bun)/.test(programName(processExecutable(entry.pid) ?? ""))) === true;
+/** What runs in another Copilot's pane; null when that pane is gone. A question that failed twice says nothing of it: refused, as the pane's own is. */
+const peerProcesses = (paneId: string) => paneProcessInfo(paneId).catch(() => paneProcessInfo(paneId)).catch((error: unknown) => {
+  if (error instanceof HerdrError && ["pane_not_found", "pane_not_restored"].includes(error.code)) return null;
+  throw new ConversationUnavailable("no_session_path", undefined, "copilot_process_lookup_failed");
+});
+
+/** `signal`: the request it is read for; once that has left, herdr is not asked again. */
+export async function copilotTranscriptPath(pane: HerdrPane, panes: readonly HerdrPane[], previousClaims?: ReadonlySet<string>, peerInfo?: Map<string, Awaited<ReturnType<typeof paneProcessInfo>> | null>, signal?: AbortSignal): Promise<CopilotTranscriptBinding> {
   const report = pane.agent_session;
   let peerClaims: Promise<ReadonlySet<string>> | undefined = previousClaims === undefined ? undefined : Promise.resolve(previousClaims);
   const gatherPeerClaims = async (): Promise<Set<string>> => {
@@ -389,9 +410,16 @@ export async function copilotTranscriptPath(pane: HerdrPane, panes: readonly Her
     await Promise.all(panes.map(async (peer) => {
       if (peer.pane_id === pane.pane_id || peer.agent !== "copilot") return;
       const cached = peerInfo?.has(peer.pane_id) === true;
-      const info = cached ? peerInfo!.get(peer.pane_id) : await paneProcessInfo(peer.pane_id).catch(() => null);
+      let info = cached ? peerInfo!.get(peer.pane_id) : await peerProcesses(peer.pane_id);
+      if (!cached && copilotUnread(info)) {
+        await awake(info, signal);
+        const again = signal?.aborted ? info : await peerProcesses(peer.pane_id);
+        if (copilotUnread(again)) throw new ConversationUnavailable("no_session_path", undefined, "copilot_process_unread");
+        // one the first answer knew by its name still holds its session when its child has the terminal in the second
+        if (copilots(again).length > 0 || copilots(info).length === 0) info = again;
+      }
       peerInfo?.set(peer.pane_id, info ?? null);
-      const raw = agentProcesses(info?.foreground_processes ?? [], "copilot");
+      const raw = copilots(info);
       // A cached peer process that has exited may have been replaced by one we never asked about.
       if (cached && raw.some((entry) => typeof entry.pid === "number" && !processAlive(entry.pid))) throw new ConversationUnavailable("no_session_path", undefined, "copilot_peer_process_replaced");
       const processes = await collapseCopilotLauncher(raw);
@@ -422,14 +450,16 @@ export async function copilotTranscriptPath(pane: HerdrPane, panes: readonly Her
   // A failed RPC does not prove an ownership change. Retry that read once; an answered
   // empty/conflicting process set still fails closed, as does a failed retry.
   // Nor does a process herdr lists without its argv: herdr (0.9.3) leaves that out while the process is
-  // in uninterruptible sleep or exiting, so the set is asked for once more. A set still unread cannot
-  // say which processes are Copilot or which store their arguments name, so it fails closed.
+  // in uninterruptible sleep or exiting. Asking again at once meets the same sleep, so the set is asked for
+  // once more when it has ended, or has gone on too long. A set still unread cannot say which processes
+  // are Copilot or which store their arguments name, so it fails closed.
   const ask = () => paneProcessInfo(pane.pane_id).catch(() => paneProcessInfo(pane.pane_id)).catch(() => null);
   const unread = (answer: Awaited<ReturnType<typeof ask>>) => answer?.foreground_processes?.some((entry) => !entry.argv?.length) === true;
   const first = await ask();
-  const info = unread(first) ? await ask() : first;
+  await awake(first, signal);
+  const info = unread(first) && !signal?.aborted ? await ask() : first;
   if (info === null) throw new ConversationUnavailable("no_session_path", undefined, "copilot_process_lookup_failed");
-  if (unread(info)) throw new ConversationUnavailable("no_session_path", undefined, "copilot_process_set_unproved");
+  if (unread(info)) throw new ConversationUnavailable("no_session_path", undefined, "copilot_process_unread");
   const processes = await collapseCopilotLauncher(agentProcesses(info?.foreground_processes ?? [], "copilot"));
   const foreground = processes[0];
   if (process.platform !== "linux" || ![1, 2].includes(processes.length) || typeof foreground?.pid !== "number") {
@@ -529,7 +559,7 @@ export type ResolvedTranscript =
     gjcFile?: string;
     omoFile?: string;
     claudeFile?: string;
-    codexFile?: string; kimiOwner?: string; letta?: { store: string; agent: string; conversation: string } } & (
+    codexFile?: string; kimiOwner?: string } & (
     | { source: Exclude<StreamSource, "copilot-transcript" | "grok-transcript"> }
     | { source: "grok-transcript"; grokDatabase?: string }
     | ({ source: "copilot-transcript" } & CopilotTranscriptBinding)
@@ -562,7 +592,7 @@ async function dshForeground(known: KnownProcesses): Promise<{ foreground_proces
  * label: omo's own store is read only when omo is really running
  * in that pane, never on a matching cwd alone.
  */
-export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?: string, panes?: HerdrPane[], opencodeDb?: string, hermesHome?: string, grokHome?: string, museData?: string, known?: KnownProcesses, agyHistoryId?: string, freshKimi = false, kimiFreshAfter?: number): Promise<ResolvedTranscript> {
+export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?: string, panes?: HerdrPane[], opencodeDb?: string, hermesHome?: string, grokHome?: string, museData?: string, known?: KnownProcesses, agyHistoryId?: string, freshKimi = false, kimiFreshAfter?: number, signal?: AbortSignal): Promise<ResolvedTranscript> {
   const paneId = pane.pane_id;
   let agent = resolveAgent(pane).agent ?? "";
   // herdr names no agent for this pane: a session report an earlier agent left behind says
@@ -591,7 +621,7 @@ export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?
     }
     else if (await paneCodexProcess(paneId, processInfo ?? null) !== null) agent = "codex";
   }
-  if ((agent === "muse" || agent === "letta" || agent === "dsh" || agent === "dsh-tui" || agent === "kiro" || agent === "gemini") && known === undefined) known = (await paneProcessInfo(paneId).catch(() => undefined)) ?? null;
+  if ((agent === "muse" || agent === "dsh" || agent === "dsh-tui" || agent === "kiro" || agent === "gemini") && known === undefined) known = (await paneProcessInfo(paneId).catch(() => undefined)) ?? null;
   if (await paneRunsOmo(paneId, known)) {
     const found = await omoTranscriptPath(paneId, cwd, panes);
     return { source: "omo-transcript", path: found.path, ...(found.identity === undefined ? {} : { omoFile: found.identity }) };
@@ -602,7 +632,7 @@ export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?
   try {
     if (agent === "dsh" || agent === "dsh-tui") return { source: "dsh-transcript", ...await resolveDshTranscript(await dshForeground(known)) };
     if (agent === "kiro") return { source: "kiro-transcript", ...await resolveKiroTranscript(known) };
-    if (agent === "copilot") return { source: "copilot-transcript", ...await copilotTranscriptPath(pane, panes ?? [pane]) };
+    if (agent === "copilot") return { source: "copilot-transcript", ...await copilotTranscriptPath(pane, panes ?? [pane], undefined, undefined, signal) };
     if (agent === "grok") {
       const found = await resolveGrokSession(pane, grokHome);
       if (!found) throw new ConversationUnavailable("no_session_path");
@@ -615,11 +645,6 @@ export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?
       });
       if (path === null) throw new ConversationUnavailable("no_session_path");
       return { source: "muse-transcript", path };
-    }
-    if (agent === "letta" && pane.agent === "letta") {
-      const found = await resolveLettaTranscript(pane, panes ?? [pane], known);
-      if (found === null) throw new ConversationUnavailable("no_session_path");
-      return { source: "letta-transcript", path: found.path, letta: { store: found.store, agent: found.agent, conversation: found.conversation } };
     }
     if (agent === "agy") {
       const found = await resolveAgyStore(pane);
@@ -681,12 +706,6 @@ export async function resolveTranscript(pane: HerdrPane, cwd: string, codexHome?
       if ("unwritten" in found) throw new ConversationNotStarted(found.unwritten.id, "cmd-transcript", found.unwritten.path);
       return { source: "cmd-transcript", path: found.path };
     }
-    if (agent === "prime-agent") {
-      const found = await primeTranscriptPath(paneId, known === undefined ? {} : { processes: known?.foreground_processes ?? [] });
-      if (found === null) throw new ConversationUnavailable("no_session_path");
-      // Prime Agent writes pi's session format
-      return { source: "pi-transcript", path: found.path, piAgentDir: found.agentDir, piFile: found.identity };
-    }
     if (agent === "opencode") {
       const session = opencodeSessionId(pane);
       if (session === null) throw new ConversationUnavailable("no_session_id");
@@ -733,7 +752,7 @@ async function omoTranscriptPath(paneId: string, cwd: string, panes?: HerdrPane[
   return { path: session.path, ...(session.identity === undefined ? {} : { identity: session.identity }) };
 }
 
-export async function paneTranscript(paneId: string, codexHome?: string, snapshot?: SessionSnapshot, devinDbPath?: string, opencodeDb?: string, hermesHome?: string, grokHome?: string, museData?: string, known?: KnownProcesses, agyHistoryId?: string, freshKimi = false, kimiFreshAfter?: number): Promise<NativeTranscript> {
+export async function paneTranscript(paneId: string, codexHome?: string, snapshot?: SessionSnapshot, devinDbPath?: string, opencodeDb?: string, hermesHome?: string, grokHome?: string, museData?: string, known?: KnownProcesses, agyHistoryId?: string, freshKimi = false, kimiFreshAfter?: number, signal?: AbortSignal): Promise<NativeTranscript> {
   const socket = herdrSocketPath();
   const panes = (snapshot ?? await sessionSnapshot()).panes;
   const pane = panes.find((candidate) => candidate.pane_id === paneId);
@@ -771,7 +790,7 @@ export async function paneTranscript(paneId: string, codexHome?: string, snapsho
     }
   }
 
-  const resolved = noteBinding(paneId, await resolveTranscript(pane, pane.cwd, codexHome, panes, opencodeDb, hermesHome, grokHome, museData, known, agyHistoryId, freshKimi, kimiFreshAfter));
+  const resolved = noteBinding(paneId, await resolveTranscript(pane, pane.cwd, codexHome, panes, opencodeDb, hermesHome, grokHome, museData, known, agyHistoryId, freshKimi, kimiFreshAfter, signal));
   if (resolved.source === "codex-transcript") {
     const threadId = rolloutThread(resolved.path);
     if (threadId !== null && herdrSocketPath() === socket) followServedThread(paneId, threadId);
@@ -862,9 +881,7 @@ export async function readCommandTranscript(paneId: string, codexHome?: string, 
     branch = !rooted ? "unresolved" : resumed ?? (continued ? cached.branch
       : createHash("sha256").update(forks.map(({ entry }) => String(entry.id)).join("\0")).digest("hex"));
     if (branch !== "unresolved" && leaf !== null) {
-      branches.delete(branch);
-      branches.set(branch, { id: leaf, offset: current.at(-1)!.offset });
-      if (branches.size > REMEMBERED_BRANCHES) branches.delete(branches.keys().next().value!);
+      remember(branches, branch, { id: leaf, offset: current.at(-1)!.offset }, REMEMBERED_BRANCHES);
     }
   }
   const cleared = current.reduce((last, { entry }, index) => isContextClear(entry, source) ? index : last, 0);

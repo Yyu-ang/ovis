@@ -1,3 +1,5 @@
+import { isAgentAtRest } from "../../../../packages/protocol/agent-status.ts";
+import { agentDriver } from "../../agents/agent-driver.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -14,6 +16,7 @@ import { startCoreWire } from "../../herdr-core/core-wire.ts";
 import { HcConnection } from "../../../../packages/hc/connection.ts";
 import { spawnHcConnect } from "../../herdr-core/hc-connect.ts";
 import { coreStartEnv, terminalEnvFor, userTerminalEnv } from "../../herdr-core/terminal-env.ts";
+import { HC_UPDATE_REQUIRED, supportedHcVersion } from "../../../../packages/protocol/hc-version.ts";
 import { findHc } from "../../herdr-core/discovery.ts";
 import { hcEnv } from "../../herdr-core/runtime.ts";
 import { coreEndpoint, CoreLockRefusal, takeCoreLock } from "../../herdr-core/core-lock.ts";
@@ -29,7 +32,7 @@ import type { SessionHistoryOptions } from "../../panes/session-history.ts";
 import { MOVE_LABEL } from "../../herdr-core/core-wire-parts.ts";
 import { moveAgentReaders, sessionAwarePane, withAgentSessions, type MoveTrackers } from "./runtime-move-agents.ts";
 import { promptBoxEmpty } from "../../agents/common/start-screen.ts";
-import { resumedAgentPid } from "./runtime-move-confirm.ts";
+import { confirmReopened } from "./runtime-move-confirm.ts";
 
 const WAIT_LOOK_MS = 2_000;
 const FORCE_AFTER_MS = 3_000;
@@ -135,12 +138,12 @@ export interface MoveService {
 export type InputLane = <T>(paneId: string, task: () => T | Promise<T>) => Promise<T>;
 
 /** A pane as a move reads it: its agent and whether its shell is in front, at `socket` (none: the herdr this server serves). */
-async function paneNow(read: (paneId: string) => Promise<Pick<PaneInfo, "agent" | "agent_status" | "agent_session">>, paneId: string, socket?: string): ReturnType<MoveSource["pane"]> {
+async function paneNow(read: (paneId: string) => Promise<Pick<PaneInfo, "agent" | "agent_status" | "agent_session"> & Partial<Pick<PaneInfo, "terminal_id">>>, paneId: string, socket?: string): ReturnType<MoveSource["pane"]> {
   try {
     const pane = await read(paneId);
     const info = await paneProcessInfo(paneId, socket).catch(() => undefined);
     const shellInFront = info?.shell_pid == null || info.foreground_process_group_id == null ? null : info.foreground_process_group_id === info.shell_pid;
-    return { agent: pane.agent ?? null, status: pane.agent_status, session: pane.agent_session?.value ?? null, shellInFront };
+    return { terminal: pane.terminal_id, agent: pane.agent ?? null, status: pane.agent_status, session: pane.agent_session?.value ?? null, shellInFront };
   } catch { return null; }
 }
 
@@ -150,6 +153,7 @@ export function herdrAtSocket(socket: string): HerdrAt {
     panes: async () => (await sessionSnapshot(socket)).panes,
     source: {
       pane: (paneId) => paneNow((id) => paneGet(id, socket), paneId, socket),
+      confirmRestored: (pane, session, agent) => confirmReopened(pane, session, agent, socket),
       start: async (paneId, argv) => {
         const started = await agentLaunch(paneId, { kind: argv[0]!, args: argv.slice(1) }, undefined, undefined, { socket });
         if (!started.agent_started) throw new HerdrError(started.error.code, started.error.message);
@@ -179,7 +183,7 @@ export function herdrSource(
   inputEmpty: MoveSource["inputEmpty"],
   lane: InputLane,
   prompt: typeof agentPrompt = (target, text, _socketPath, guard, _handOff, confirm) => inputController.promptAgent(ovisWriter("agent"), target, text, guard, confirm),
-  read: (paneId: string) => Promise<Pick<PaneInfo, "agent" | "agent_status" | "agent_session"> & { moveOwner?: string }> = (paneId) => sessionAwarePane(paneId),
+  read: (paneId: string) => Promise<Pick<PaneInfo, "agent" | "agent_status" | "agent_session"> & Partial<Pick<PaneInfo, "terminal_id">> & { moveOwner?: string }> = (paneId) => sessionAwarePane(paneId),
   type: typeof typeLine = typeLine,
   owners?: ReadonlyMap<string, string>,
 ): MoveSource {
@@ -193,15 +197,16 @@ export function herdrSource(
     // draft that starts between those reads and herdr's Enter, 300 ms after its paste, from outside the
     // lane (the terminal, herdr's own clients); herdr has no call that types only
     // into an idle agent with an empty box
-    sendExit: (paneId, agent, session, command) => lane(paneId, async () => {
+    sendExit: (paneId, agent, session, command, terminal) => lane(paneId, async () => {
       if (holdsPending(paneId)) return "agent_busy";
       if (await inputEmpty(paneId, agent) !== true) return "input_left";
-      const native = REOPEN_OR_STOP.has(agent);
+      const native = REOPEN_OR_STOP.has(agent) || agent === "claude" || agent === "codex";
       const check = async () => {
         const now = await read(paneId).catch(() => null);
-        if (!now || now.agent !== agent || (now.agent_status !== "idle" && now.agent_status !== "done")) return "agent_busy";
+        if (!now || now.agent !== agent || !isAgentAtRest(now.agent_status)) return "agent_busy";
+        if (terminal !== undefined && now.terminal_id !== terminal) return "plan_changed";
         if (native && owners && (!now.moveOwner || owners.get(paneId) !== now.moveOwner)) return "plan_changed";
-        if ((session !== null || native) && (now.agent_session?.value ?? null) !== session) return "plan_changed";
+        if ((now.agent_session?.value ?? null) !== session) return "plan_changed";
         return null;
       };
       const refused = await check();
@@ -216,9 +221,9 @@ export function herdrSource(
             if (!pasted) throw error;
             throw new Error("OmO's exit was typed, but Enter was not confirmed.", { cause: error });
           });
-        } else if (agent === "agy") {
+        } else {
           await prompt(paneId, command, undefined, guard, undefined, async () => await inputEmpty(paneId, agent) === true && await confirm());
-        } else await prompt(paneId, command, undefined, guard);
+        }
       } catch (error) {
         if (!(error instanceof HerdrError)) throw error;
         // nothing was typed only when this side sent nothing (the guard refused, herdr was never
@@ -231,7 +236,8 @@ export function herdrSource(
       }
       return "sent";
     }),
-    runsConversation: async (agent, session) => (await withAgentSessions(await sessionSnapshot())).panes.some((pane) => pane.agent === agent && (pane.agent_session?.value === session || (REOPEN_OR_STOP.has(agent) && pane.agent_session?.value === ""))),
+    confirmRestored: (pane, session, agent) => confirmReopened(pane, session, agent),
+    runsConversation: async (agent, session) => (await withAgentSessions(await sessionSnapshot())).panes.some((pane) => pane.agent === agent && (pane.agent_session?.value === session || (pane.agent_session?.value === ""))),
     start: async (paneId, argv) => {
       const started = await agentLaunch(paneId, { kind: argv[0]!, args: argv.slice(1) });
       // its code says whether herdr refused it or its answer was lost (runtime-move-reopen.ts REFUSED)
@@ -249,10 +255,18 @@ export async function coreDestination(stateDir: string, id: string, core: string
   const env = { ...(hcEnv() ?? process.env), HC_SOCKET: core };
   const [found, terminalEnv] = await Promise.all([findHc(), userTerminalEnv(env)]);
   if (found === null) throw new Error("no herdr-core found");
+  if (!supportedHcVersion(found.version)) throw new Error(HC_UPDATE_REQUIRED);
   const hc = new HcConnection(() => spawnHcConnect(found.bin, coreStartEnv(env, terminalEnv)));
-  // the address the move's calls name (apps/host/herdr/wire.ts): served in this process, nothing listens there
+  // The wire lives in this process. Verify the running core before opening a journal or ending a source agent.
   const socket = join(stateDir, `move-${id.slice(0, 8)}.sock`);
-  const wire = startCoreWire(hc, socket, undefined, { terminalEnv: terminalEnvFor(hc, terminalEnv, env) });
+  let wire: ReturnType<typeof startCoreWire>;
+  try {
+    await hc.hello();
+    wire = startCoreWire(hc, socket, undefined, { terminalEnv: terminalEnvFor(hc, terminalEnv, env) });
+  } catch (error) {
+    hc.close();
+    throw error;
+  }
   return {
     appArranged: async () => { const doc = await hc.call("doc.get", { name: LAYOUT_DOC }); return doc.value !== null && doc.value !== undefined; },
     createWorkspace: async (move, cwd, name) => {
@@ -276,10 +290,12 @@ export async function coreDestination(stateDir: string, id: string, core: string
       const resume = session ? await beginPersonResume(kind, session, () => sessionSnapshot(socket)) : null;
       if (resume && "error" in resume) throw new HerdrError(resume.error.code, resume.error.message);
       try {
+        // the PATH asked is the destination core's, not that of the core this server is on
+        const native = await agentDriver(kind).launch.file?.toStart({ core: hc }) ?? null;
         for (const deadline = Date.now() + 10_000; ;) {
           const names = (await sessionSnapshot(socket)).agents.map((agent) => agent.name);
           try {
-            await inputController.startAgent(ovisWriter("agent"), { name: freeAgentName(kind, names), kind, paneId, args: plain, timeoutMs: 60_000 }, socket);
+            await inputController.startAgent(ovisWriter("agent"), { name: freeAgentName(kind, names), kind, paneId, args: plain, timeoutMs: 60_000, ...(native !== null && { agentProgram: native }) }, socket);
             return;
           } catch (error) {
             if (!(error instanceof HerdrError && error.code === "agent_pane_busy" && Date.now() < deadline)) {
@@ -290,25 +306,7 @@ export async function coreDestination(stateDir: string, id: string, core: string
         }
       } finally { resume?.lock[Symbol.dispose](); }
     },
-    confirmResumed: async (paneId, sessionId, agent) => {
-      // the process naming the conversation in its arguments, the same one still up 3 s later: an agent that
-      // refuses an id (gone, another store) quits within that once it has come up
-      let seen: { pid: number; at: number } | null = null;
-      for (const deadline = Date.now() + 20_000; Date.now() < deadline;) {
-        const pid = agent === "agy" || agent === "omo"
-          ? await resumedAgentPid(agent, paneId, sessionId, socket)
-          : (await paneProcessInfo(paneId, socket).catch(() => undefined))?.foreground_processes?.find((entry) => entry.argv?.includes(sessionId))?.pid;
-        if (!pid) {
-          if (seen !== null) return false;
-        } else if (seen === null || seen.pid !== pid) {
-          seen = { pid, at: Date.now() };
-        } else if (Date.now() - seen.at >= 3_000) {
-          return true;
-        }
-        await Bun.sleep(250);
-      }
-      return false;
-    },
+    confirmResumed: (paneId, sessionId, agent) => confirmReopened(paneId, sessionId, agent, socket),
     endMove: async (move) => {
       // a killed terminal may take a moment to be listed as finished: look again until none is live
       for (const deadline = Date.now() + 10_000; ;) {
@@ -626,8 +624,7 @@ export function moveService(given: MoveServiceOptions): MoveService {
       const current = await plan(owners);
       if (wait !== generation || status.state !== "waiting") return;
       if (current.ready) {
-        // only what was shown moves: a pane, tab or conversation that is new or changed asks again, except
-        // that a pane shown busy or needing the person may since hold any conversation of its own agent, or a shell
+        // Recheck the original approval even when a busy pane has only just become ready.
         if (confirmed && !sameShape(confirmed.plan, current, confirmed.owners, owners)) { status = { state: "rolled_back", reason: "plan_changed", left: [] }; release(); return; }
         await go(current);
         return;
@@ -969,9 +966,14 @@ export function sameShape(shown: MovePlan, now: MovePlan, approved?: ReadonlyMap
   const before = new Map(shown.panes.map((pane) => [pane.pane_id, pane]));
   return now.panes.length === shown.panes.length && now.panes.every((pane) => {
     const was = before.get(pane.pane_id);
-    if (!was || was.cwd !== pane.cwd || was.name !== pane.name) return false;
-    const agentOf = (verdict: typeof pane.verdict): string | null => verdict.kind === "shell" ? null : verdict.kind === "busy" ? verdict.agent : verdict.agent;
-    if (was.verdict.kind === "busy" || was.verdict.kind === "needs_you") return pane.verdict.kind === "shell" || agentOf(was.verdict) === agentOf(pane.verdict);
+    if (!was || was.cwd !== pane.cwd || was.name !== pane.name || !was.terminal_id || was.terminal_id !== pane.terminal_id) return false;
+    if (was.conversation !== pane.conversation) return false;
+    if (was.verdict.kind === "busy" || was.verdict.kind === "needs_you") {
+      // Waiting authorizes finishing work, never ending a new conversation or falling back to a fresh launch.
+      if (pane.verdict.kind === "shell") return was.conversation === null;
+      if (pane.verdict.kind !== "resume" || !was.conversation || was.verdict.agent !== pane.verdict.agent) return false;
+      return pane.verdict.ended || approved?.get(pane.pane_id) === current?.get(pane.pane_id);
+    }
     if (approved?.get(pane.pane_id) !== current?.get(pane.pane_id)) return false;
     return JSON.stringify(was.verdict) === JSON.stringify(pane.verdict);
   });

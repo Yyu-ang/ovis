@@ -1,63 +1,33 @@
 /**
  * MachineManager's types, constants and small helpers (machines.ts): the runtime and job state shapes, the error classes,
- * the release checks, the messages the manager shows, and the pane-status and relay-PC helpers it calls.
+ * the release checks, the messages the manager shows, and the relay-PC helpers it calls.
  */
 import type { AccountAddTarget, Machine, MachineSettings, PcUpdateOffer, SetupJob, SetupStepCode, SshTarget } from "../../../../packages/protocol/machines.ts";
-import type { HerdrPane, ServerMessage, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
+import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { alertStatus } from "../../../../packages/protocol/notify-policy.ts";
 import type { FinishEpochLedger } from "../../panes/finish-epoch-ledger.ts";
+import type { RemoteFailures } from "./remote-failures.ts";
 import { appBuild } from "../updates/app-revision.ts";
 import { type SshConnection, waitsOnTailscale } from "./ssh.ts";
-import { isWssOrigin, type RelayOffer, SERVER_ID_PATTERN } from "../../../../packages/mux/relay-offer.ts";
+import { isWssOrigin, SERVER_ID_PATTERN } from "../../../../packages/mux/relay-offer.ts";
 import type { InstallPlan } from "./pc-install.ts";
 import type { WebForwards } from "./port-forward.ts";
 import type { BridgeDescriptor } from "./bridge.ts";
-import { AccountPcError } from "./account-pc-offer.ts";
-import { MuxProtocolError } from "../../../../packages/mux/relay-mux.ts";
-import { type RelayPcKey, RelayPcOutdated, RelayPcRefused, type RelayPcTunnel, type RouteProbes, type WindowRelayPcKey } from "./relay-pc.ts";
+import type { LeftoverBridge } from "./bridge-proof.ts";
+import type { LeftoverBridges } from "./leftover-bridges.ts";
 import { importPublicKey } from "../../../../packages/mux/relay-e2ee.ts";
 import { deriveServerId } from "../../../../packages/crypto/relay-server-proof.ts";
 import type { MachineBridge } from "../../herdr-core/machine-bridge.ts";
 import type { AccountAddChannel } from "./account-add-channel.ts";
 import { addressOrigin, type AddressPcForward } from "./address-pc.ts";
 
-/** a PC keeps the six-digit code in its offer for 10 minutes at most (apps/host/services/access/devices.ts) */
-export const RELAY_FOUND_MS = 10 * 60_000;
-/** the account service keeps an admission for 10 minutes: a key made for another PC of the account waits no longer */
-export const ACCOUNT_PC_MS = 10 * 60_000;
-/** shared across every tab viewing this PC: cap automatic status checks well below the relay's 30 connections/min limit */
-export const ACCOUNT_PC_CHECK_WINDOW_MS = 60_000;
-export const ACCOUNT_PC_CHECKS_PER_WINDOW = 8;
-export const ACCOUNT_PC_NEGATIVE_CACHE_MS = 1_000;
-export const ACCOUNT_PC_CHECK_CACHE_MAX = 128;
-
-export class WindowPcError extends Error {
-  constructor(readonly code: "invalid_body" | "already_listed" | "machine_unavailable" | "offer_changed", message: string) { super(message); }
-}
-
-export class WindowSignatureTimeout extends Error {
-  constructor() { super("The desktop window did not sign in time."); }
-}
-
-export interface WindowChallenge { readonly id: string; readonly server_id: string; readonly nonce: string }
-export interface WindowSigner { send(line: WindowChallenge | { ready: true; retained?: string[] }): void; close(): void }
-
-
-
-
-/** A key this PC made for another PC of the account (startAccountPc), in memory only, and its comparison while one runs. */
-export type HeldAccountPc = { offer: RelayOffer; key: RelayPcKey; id: string; name: string; at: number; running?: { comparison: AbortController; done: Promise<void> } | undefined };
-
 export type StoredMachine = { id: string; name: string; enabled: boolean; snapshot?: SessionSnapshot | null }
-  & ({ kind?: "ssh"; target: SshTarget; server_id?: string; bridge_fallback?: true } | { kind: "relay"; relay: NonNullable<Machine["relay"]> } | { kind: "address"; address: string });
+  & ({ kind?: "ssh"; target: SshTarget; server_id?: string; bridge_fallback?: true } | { kind: "address"; address: string });
 export interface Runtime {
   machine: Machine;
   ssh?: SshConnection | undefined;
   webForwards?: WebForwards | undefined;
-  tunnel?: RelayPcTunnel | undefined;
-  windowKey?: WindowRelayPcKey;
   forward?: AddressPcForward | undefined;
-  routeProbes?: RouteProbes;
   hc?: { id: string; name: string; bridge?: MachineBridge | undefined };
   endpoint?: { url: string; token: string } | undefined;
   observer?: WebSocket | undefined;
@@ -95,6 +65,11 @@ export interface Runtime {
   remoteIdentity?: string | undefined; // who the PC is, for its bridges' pins (bridge-pins.ts), as its last setup read it
   move?: { herdr?: Machine["herdr"]; snapshot?: SessionSnapshot; snapshotServer?: string | undefined; ownOvisAt?: SshTarget | null } | undefined;
   finishes: FinishEpochLedger;
+  failures: RemoteFailures;
+  /** the older bridges left running on that PC (Machine.leftover_bridge names the first) */
+  leftovers: LeftoverBridges<LeftoverBridge, SshConnection>;
+  /** when, by `now`, that PC was last asked about them */
+  leftoversAskedAt?: number;
   ownOffer?: PcUpdateOffer | null | undefined;
   /** the release that offer names (its latest_revision): an update asked for installs only that one */
   offerRevision?: string | undefined;
@@ -165,7 +140,6 @@ export const DEFAULT_SETTINGS: MachineSettings = { auto_update_bridges: true };
 export const INSTALL_FROM_CARD = "This PC needs Ovis installed again over SSH, which changes more on it than an update: read what it does first, then start it for this PC alone.";
 export const OWN_UPDATES_AT_ONCE = 4;
 export const TERMINAL = new Set<SetupJob["phase"]>(["connected", "failed", "cancelled"]);
-export const RELAY_PC_UPDATES = "A PC added through the relay runs its own Ovis, which updates itself: use Update on its card.";
 export const ADDRESS_PC_UPDATES = "A PC added by its address runs its own Ovis, which updates itself: use Update on its card.";
 export function savedOrigin(value: unknown): value is string {
   try { return addressOrigin(value) === value; } catch { return false; }
@@ -207,6 +181,8 @@ export const NOT_BRIDGE_APPROVED = "Review the bridge update in this PC's dialog
  * Each read has that PC build its whole plan, so not more often.
  */
 export const MOVE_OFFER_MS = { idle: 60_000, active: 5000 };
+/** how often pages have a PC asked about its older bridges (MachineManager.rosterShown); a PC that connects is asked at once */
+export const LEFTOVER_ASK_MS = 60_000;
 export const HC_MACHINE_MANAGED = "This PC is a machine of herdr-core: add, rename or remove it with `hc machine` or in the Herdr app.";
 export const SOURCE_CHECK_INTERVAL_MS = 1000;
 export const DEMANDED_RETRY_INTERVAL_MS = 5000;
@@ -272,58 +248,6 @@ export function waitsOnApproval(runtime: Runtime, message: string): boolean {
   if (runtime.machine.kind !== "ssh" || !waitsOnTailscale(message)) return false;
   runtime.machine.action_required = "tailscale_check"; runtime.failingSince = undefined; runtime.attempts = 0;
   return true;
-}
-
-export function paneAfterStatus(p: HerdrPane, message: Extract<ServerMessage, { type: "pane-status" }>): HerdrPane {
-  const { background_tasks: before, background_wait: _waited, turn_failed: _failed, plan: planBefore, context: contextBefore, finish_id: _finish, copilot_processing: processing, core_status_time: oldTime, ...pane } = p;
-  const tasks = message.background_tasks === undefined ? before : message.background_tasks > 0 ? message.background_tasks : undefined;
-  const plan = message.plan === undefined ? planBefore : message.plan ?? undefined;
-  const context = message.context === undefined ? contextBefore : message.context ?? undefined;
-  const started = message.agent_status === "working" && p.agent_status !== "working";
-  const sample = started && processing === false ? undefined : processing;
-  const time = message.core_status_time ?? (message.agent_status === p.agent_status ? oldTime : undefined);
-  return { ...pane, agent_status: message.agent_status, ...(time ? { core_status_time: time } : {}), ...(sample === undefined ? {} : { copilot_processing: sample }), ...(message.finish_id === undefined ? {} : { finish_id: message.finish_id }), ...(tasks === undefined ? {} : { background_tasks: tasks }), ...(message.background_wait ? { background_wait: true } : {}), ...(message.turn_failed ? { turn_failed: true } : {}), ...(plan === undefined ? {} : { plan }), ...(context === undefined ? {} : { context }) };
-}
-
-export function snapshotAfterStatus(snapshot: SessionSnapshot, message: Extract<ServerMessage, { type: "pane-status" }>): SessionSnapshot {
-  return { ...snapshot, finish_epoch: message.finish_epoch, panes: snapshot.panes.map((pane) => {
-    if (pane.pane_id === message.pane_id) return paneAfterStatus(pane, message);
-    if (snapshot.finish_epoch === message.finish_epoch) return pane;
-    const { finish_id: _finish, ...rest } = pane;
-    return rest;
-  }) };
-}
-
-/**
- * Why adding another PC of the account failed (pairAccountPc). Once the request was shown there, the PC closing it at its
- * deadline (`timeout`, apps/host/relay/session.ts) is nobody answering, kept apart from a member's Deny: a page remembers a
- * Deny, never an unanswered request.
- */
-export function accountPcFailure(error: unknown, { shown, aborted }: { shown: boolean; aborted: boolean }): AccountPcError {
-  if (aborted) return new AccountPcError("cancelled", "Cancelled. Nothing was added.", { cause: error });
-  if (error instanceof RelayPcOutdated) return new AccountPcError("outdated", error.message, { cause: error });
-  if (shown) {
-    for (let at: unknown = error; at instanceof Error; at = at.cause) {
-      if (at instanceof MuxProtocolError && at.code === "timeout") return new AccountPcError("unanswered", "That PC did not finish adding this one in time. Nothing was added.", { cause: error });
-    }
-    return new AccountPcError("declined", "That PC did not let this one in. Nothing was added.", { cause: error });
-  }
-  // most often a PC of the account that no device of the account was paired at: nobody there may approve another PC
-  // (apps/host/relay/session.ts accountJoin), however often it is asked
-  if (error instanceof RelayPcRefused) return new AccountPcError("refused", "That PC did not take the request. Only a device of your account that is paired with that PC can let another PC in there.", { cause: error });
-  return new AccountPcError("offline", `That PC could not be reached through the relay: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
-}
-
-/** A PC that admitted this one only to watch says so, so no device here is offered writes that PC refuses. */
-export function viewOnlyFrom(runtime: Runtime, tunnel: RelayPcTunnel): void {
-  const { machine } = runtime;
-  if (runtime.windowKey) {
-    // a PC the own window opened: everyone else here watches it, and the window drives it only if that PC lets its key
-    machine.view_only = true;
-    if (tunnel.role === "drive") machine.own_window_drives = true; else delete machine.own_window_drives;
-    return;
-  }
-  if (tunnel.role === "watch") machine.view_only = true; else delete machine.view_only;
 }
 
 export function forAlerts(panes: readonly HerdrPane[]): HerdrPane[] {

@@ -1,14 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../packages/protocol/fs-test-helpers.ts";
 import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { architectures, assetFile, crateTree, expectedArchitectures, install, OVIS_LAUNCHER, TREE_RELEASE, type Manifest } from "./pty-sidecar.ts";
 
 import { parseWorkflow, runScript } from "./shell-workflow-rules.ts";
+import { importClosure, read } from "./source-scan.ts";
 import { tagTree } from "./tag-tree.ts";
 import { generateKeyPair, PTY_ASSETS, SERVER_PLATFORMS, releaseFile, DIST_ARCHIVE, signManifest, writeManifest, RELEASE_PUBLIC_KEY } from "./server-manifest.ts";
 import { testGitEnv } from "./test-git.ts";
+import { outsidePaths } from "./workflow-paths.test-helpers.ts";
 
 const version = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
 const HOST = "#!/bin/sh\nprintf 'pty-sidecar: usage: fixture\\n' >&2\nexit 2\n";
@@ -356,6 +359,55 @@ describe("pty-sidecar-attach.yml", () => {
     expect(result.uploads).toEqual([]);
   });
 
+  // `writer | grep -q` under pipefail misses a match when grep leaves before the writer is done: SIGPIPE ends the writer and
+  // the pipe fails. A listing longer than a pipe holds (64 KiB) makes the writer outlast grep every time.
+  const LONG_LISTING = ["ovis-pty-sidecar.json", ...Array.from({ length: 4_000 }, (_, index) => `another-asset-of-this-release-${index}.zip`)].join("\n");
+  it("uploads nothing to a release that already has the host, however much is listed after it", async () => {
+    const before = await attach(LONG_LISTING);
+    expect([before.staged, before.code, before.uploads]).toEqual([false, 1, []]);
+    const since = await attach("ovis-pty-sidecar-linux-x64", undefined, ({ assets }) => writeFileSync(assets, LONG_LISTING + "\n"));
+    expect([since.staged, since.code, since.uploads]).toEqual([true, 1, []]);
+  });
+
+  /** Each `| grep` of `script` told to be quiet, in any of grep's spellings and on whichever line it stands; `||` is no pipe. */
+  const quietPipes = (script: string): string[] =>
+    [...script.replace(/^\s*#.*\n/gm, "").replace(/\\\n/g, " ").matchAll(/(?<!\|)\|&?\s*[ef]?grep\b([^|;&\n]*)/g)]
+      .filter((pipe) => /\s(?:-[a-zA-Z]*q[a-zA-Z]*|--quiet|--silent)(?=\s|$)/.test(pipe[1]!.split(/\s--(?=\s|$)/)[0]!)).map((pipe) => pipe[0]);
+  it("never pipes into grep -q, which takes a match for a miss when it leaves before the writer", () => {
+    expect(quietPipes(STAGE + "\n" + ATTACH)).toEqual([]);
+  });
+
+  it.each([
+    ["one word of options", "list | grep -qx name"],
+    ["an option of its own", "list | grep -xF -q -- name"],
+    ["the long option", "list | grep --quiet name"],
+    ["the other long option", "list | grep -x --silent name"],
+    ["the next line, after the pipe", "list |\n  grep -q name"],
+    ["the next line, after a comment", "list |\n  # the name alone\n  grep -q name"],
+    ["the next line, before the pipe", "list \\\n  | grep -q name"],
+    ["the option last", "list | grep name -q"],
+    ["options on two lines", "list | grep -x \\\n  -q name"],
+    ["the errors too", "list |& grep -q name"],
+  ])("sees a pipe into a quiet grep written with %s", (_, script) => {
+    expect(quietPipes(script)).toHaveLength(1);
+  });
+
+  it.each([
+    ["a here-string", 'grep -qxF -- name <<<"$list"'],
+    ["an or", 'test -f name || grep -q name <<<"$list"'],
+    ["a grep that reads to the end", "list | grep -xF -- name"],
+    ["a pattern that looks like the option", "list | grep -x -- -q"],
+  ])("takes %s for no such pipe", (_, script) => {
+    expect(quietPipes(script)).toEqual([]);
+  });
+
+  // a dot in a pattern is any character: each of these names is another file than the one it looks like
+  it.each([["ovis-pty-sidecar-json"], ["ovis-server-json"]])("takes a listed name for the host's or the signed manifest's only when it is exactly that, unlike %s", async (listed) => {
+    const result = await attach(listed);
+    expect([result.staged, result.code], result.stderr).toEqual([true, 0]);
+    expect(result.uploads).toHaveLength(2);
+  });
+
   it("attaches the launchers, Windows' included, only to a release with their own signed companion", async () => {
     const result = await attach(SERVER + "\n" + COMPANION, "good");
     expect(result.code, result.stderr).toBe(0);
@@ -489,29 +541,26 @@ describe("pty-sidecar-attach.yml", () => {
 });
 
 describe("crateTree", () => {
-  it("refuses crate sources that differ from HEAD", () => {
-    const repo = mkdtempSync(join(tmpdir(), "ovis-pty-sidecar-git-"));
-    try {
-      const git = (...args: string[]) => expect(Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, env: testGitEnv() }).exitCode).toBe(0);
-      git("init", "-q");
-      mkdirSync(join(repo, "crates/pty-sidecar/src"), { recursive: true });
-      writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() {}\n");
-      git("add", ".");
-      git("commit", "-qm", "crate");
-      expect("tree" in crateTree(repo)).toBe(true);
-      writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() { loop {} }\n");
-      expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
-      git("checkout", "-q", "--", ".");
-      writeFileSync(join(repo, "crates/pty-sidecar/src/extra.rs"), "");
-      expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
-      expect(crateTree(repo, OVIS_LAUNCHER.crate)).toEqual({ error: expect.stringContaining("not a git checkout") });
-      mkdirSync(join(repo, "crates/ovis-launcher/src"), { recursive: true });
-      writeFileSync(join(repo, "crates/ovis-launcher/src/main.rs"), "fn main() {}\n");
-      git("add", "crates/ovis-launcher");
-      git("commit", "-qm", "launcher");
-      expect("tree" in crateTree(repo, OVIS_LAUNCHER.crate)).toBe(true);
-    } finally { rmSync(repo, { recursive: true, force: true }); }
-  });
+  it("refuses crate sources that differ from HEAD", () => withTempDir("ovis-pty-sidecar-git-", (repo) => {
+    const git = (...args: string[]) => expect(Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, env: testGitEnv() }).exitCode).toBe(0);
+    git("init", "-q");
+    mkdirSync(join(repo, "crates/pty-sidecar/src"), { recursive: true });
+    writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() {}\n");
+    git("add", ".");
+    git("commit", "-qm", "crate");
+    expect("tree" in crateTree(repo)).toBe(true);
+    writeFileSync(join(repo, "crates/pty-sidecar/src/main.rs"), "fn main() { loop {} }\n");
+    expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
+    git("checkout", "-q", "--", ".");
+    writeFileSync(join(repo, "crates/pty-sidecar/src/extra.rs"), "");
+    expect(crateTree(repo)).toEqual({ error: expect.stringContaining("not committed") });
+    expect(crateTree(repo, OVIS_LAUNCHER.crate)).toEqual({ error: expect.stringContaining("not a git checkout") });
+    mkdirSync(join(repo, "crates/ovis-launcher/src"), { recursive: true });
+    writeFileSync(join(repo, "crates/ovis-launcher/src/main.rs"), "fn main() {}\n");
+    git("add", "crates/ovis-launcher");
+    git("commit", "-qm", "launcher");
+    expect("tree" in crateTree(repo, OVIS_LAUNCHER.crate)).toBe(true);
+  }));
 });
 
 describe("architectures", () => {
@@ -536,5 +585,31 @@ describe("architectures", () => {
     expect(architectures(file(fat)).sort()).toEqual(expectedArchitectures(["aarch64-apple-darwin", "x86_64-apple-darwin"]));
     expect(expectedArchitectures(["x86_64-unknown-linux-musl"])).toEqual(["elf-x86_64"]);
     expect(architectures(file(Buffer.from("#!/bin/sh\n")))).toEqual(["unknown"]);
+  });
+});
+
+describe("the launcher's test on Windows", () => {
+  const root = join(import.meta.dir, "..");
+  const test = "apps/host/services/updates/launcher.test.ts";
+  const workflow = parseWorkflow(join(root, ".github/workflows/pty-sidecar.yml"));
+
+  // imported, and yet nothing the test sees depends on it
+  const LEFT_OUT: Record<string, string> = {
+    "package.json": "its version, which only a compiled server reads there; every release changes it",
+  };
+
+  it("runs before a merge for a pull request that changes the launcher, the test or a file of Ovis the test runs", () => {
+    // what the server that the test writes imports: join(import.meta.dir, "<file>")
+    const written = [...read(test).matchAll(/import\.meta\.dir, "(\.{1,2}\/[^"]+\.ts)"/g)].map((found) => posix.join(posix.dirname(test), found[1]!));
+    expect(written).toContain("apps/host/platform/launcher-channel.ts");
+    const { reached } = importClosure([test, ...written], read);
+    expect(outsidePaths(workflow, ["crates/ovis-launcher/src/main.rs", "crates/ovis-launcher/Cargo.lock", ...reached])).toEqual(Object.keys(LEFT_OUT));
+  });
+
+  it("is a step of the Windows build", () => {
+    const job = workflow.jobs["build-windows"]!;
+    expect(job["runs-on"]).toStartWith("windows-");
+    expect(job.if).toBeUndefined();
+    expect((job.steps ?? []).filter((step) => step.run?.includes(test)).map((step) => step.if)).toEqual(["hashFiles('crates/ovis-launcher/Cargo.toml') != ''"]);
   });
 });

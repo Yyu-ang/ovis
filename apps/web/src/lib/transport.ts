@@ -33,20 +33,16 @@ export interface Transport {
   openSocket(url: string): WebSocketLike;
   openEventSource(url: string): EventSourceLike;
   resourceUrl(path: string, signal?: AbortSignal): string | Promise<string>;
+  /** A PC-served page may route only some of its resources over device sessions. */
+  usesRelay?(path: string): boolean;
   /** The carrier a relay transport has up now; undefined while it reconnects. */
   readonly route?: "relay" | "direct" | undefined;
   /** While a relay transport reconnects: `pc`, the relay has nobody for the PC; `relay`, no relay was reached. */
   readonly unreached?: "pc" | "relay" | undefined;
   /**
-   * The suite a relay transport's carrier runs now, with `notice` when it is weaker than the strongest this device had with
-   * the PC (DESIGN 2.3, "What the user sees"); undefined while it reconnects. One value per carrier, so a new one is told.
+   * The suite a relay transport's carrier runs now; undefined while it reconnects.
    */
   readonly security?: RelayChannel["security"] | undefined;
-  /**
-   * The banner drew `security`'s notice on a visible page: a one-time notice of that very carrier is no longer owed
-   * (DESIGN 2.3, Q13). Nothing else uses one up: this app passes no onSecurityNotice.
-   */
-  acknowledgeNotice?(security: RelayChannel["security"]): void;
   /** Calls `listener` each time the carrier goes up, down or changes, and when `unreached` changes. */
   onRouteChange?(listener: () => void): () => void;
   /**
@@ -148,4 +144,8 @@ export function setTransport(transport: Transport): void {
 
 export function serverResourceUrl(path: string, transport: Transport = current, signal?: AbortSignal): string | Promise<string> {
   return path.startsWith("/api/") ? transport.resourceUrl(path, signal) : path;
+}
+
+export function usesRelay(path: string, transport: Transport = current): boolean {
+  return transport.kind === "relay" || transport.usesRelay?.(path) === true;
 }

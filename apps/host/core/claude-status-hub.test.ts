@@ -168,16 +168,6 @@ describe("a Claude pane whose turn ended on an API error", () => {
     expect(h.failures).toEqual([]);
   });
 
-  it("finishes a turn that answered, as before", async () => {
-    const h = await claudeHub("");
-    handlers.onStatus(h.pane.pane_id, "working", "claude");
-    writeFileSync(h.path, `${prompt("go")}${answer("Done")}`);
-    handlers.onStatus(h.pane.pane_id, "idle", "claude");
-    expect(h.last().status).toBe("done");
-    expect(h.alerts).toEqual(["working", "done"]);
-    expect(h.failures).toEqual([]);
-  });
-
   it("reads an API error written after the rest was told at the next snapshot, and a retry's answer after it as the finish", async () => {
     const h = await claudeHub("");
     handlers.onStatus(h.pane.pane_id, "working", "claude");
@@ -224,6 +214,8 @@ describe("a Claude pane whose turn ended on an API error", () => {
     writeFileSync(h.path, `${prompt("go")}${answer("Done")}`);
     handlers.onStatus(h.pane.pane_id, "idle", "claude");
     expect(h.last().status).toBe("done");
+    expect(h.alerts).toEqual(["working", "done"]);
+    expect(h.failures).toEqual([]);
     appendFileSync(h.path, `${prompt("next")}${failedEntry}`);
     h.herdrSays({ ...h.pane, agent_status: "done" });
     expect((await h.snapshot()).panes[0]!.agent_status).toBe("done");
@@ -541,6 +533,39 @@ describe("a Claude pane whose Stop hook told its turn ended", () => {
     expect((await h.snapshot()).panes[0]!.agent_status).toBe("working");
     turn(h, "ended", "p2");
     expect(h.last().status).toBe("done");
+  });
+
+  it("deduplicates a named start but keeps independent starts without prompt IDs", async () => {
+    const h = await claudeHub("");
+    const id = h.pane.pane_id;
+    turn(h, "began", "once");
+    handlers.onStatus(id, "working", "claude");
+    turn(h, "began", "once");
+    turn(h, "ended", "once");
+    expect(h.last().status).toBe("done");
+    expect(h.pending.current(id)).toBe("working");
+
+    handlers.onStatus(id, "working", "claude");
+    for (let i = 0; i < 2; i++) h.status.hookTurn(id, "claude", { turn: "began", prompt: null });
+    h.status.hookTurn(id, "claude", { turn: "ended", prompt: null });
+    expect(h.last().status).toBe("working");
+    h.status.hookTurn(id, "claude", { turn: "ended", prompt: null });
+    expect(h.last().status).toBe("done");
+  });
+
+  it("keeps an autonomous turn running through repeated late Stops for a consumed prompt", async () => {
+    const h = await claudeHub("");
+    const id = h.pane.pane_id;
+    turn(h, "began", "first");
+    handlers.onStatus(id, "working", "claude");
+    turn(h, "began", "queued");
+    turn(h, "ended", "queued");
+    handlers.onStatus(id, "idle", "claude");
+    handlers.onStatus(id, "working", "claude");
+    turn(h, "ended", "first");
+    turn(h, "ended", "first");
+    expect(h.last().status).toBe("working");
+    expect(h.pending.current(id)).toBe("working");
   });
 
   it("rests at the Stop of the latest prompt a turn took in, and not at a Stop for a prompt no longer open", async () => {

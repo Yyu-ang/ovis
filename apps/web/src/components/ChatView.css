@@ -159,6 +159,44 @@
 
 .chat-inline-error { color: var(--status-blocked); }
 
+.chat-agent-recap {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: fit-content(35%) minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--bg-elevated);
+  border-radius: var(--radius-md);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
+.chat-agent-recap > div {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+}
+
+.chat-agent-recap dt {
+  display: flex;
+  line-height: calc(var(--fs-sm) * var(--lh-base));
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+}
+
+.chat-agent-recap svg { flex: none; width: var(--icon-size-sm); height: var(--icon-size-sm); }
+.chat-agent-recap dd { margin: 0; }
+
+@container (max-width: 26rem) {
+  .chat-agent-recap > div { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+}
+
 /* --- Markdown prose typography, image slots, tables, and chat style presets --- */
 
 .markdown {
@@ -304,7 +342,7 @@
   background: none;
 }
 [data-markdown-style="editorial"] .chat-turn-agent .markdown :not(pre):not(.markdown-file):not(.markdown-code-link):not(a) > code {
-  background: color-mix(in srgb, var(--bg-elevated) 92%, var(--accent));
+  background: color-mix(in srgb, var(--bg-elevated) 98%, var(--accent));
   border: 0;
   /* one text color, never a mix of two: an imported theme may put them on either side of its ground */
   color: var(--text-strong);
@@ -417,12 +455,19 @@ ol.markdown-list {
 }
 
 .markdown :not(pre) > code {
-  padding: 2px 6px;
+  padding: var(--space-half) var(--space-1-5);
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--bg-elevated) 90%, transparent);
   color: var(--text-strong);
   font-family: var(--font-mono);
   font-size: 0.87em;
+  font-variant-ligatures: contextual common-ligatures;
+  font-feature-settings: "calt" 1, "liga" 1;
+}
+
+.markdown pre code {
+  font-variant-ligatures: contextual common-ligatures;
+  font-feature-settings: "calt" 1, "liga" 1;
 }
 
 .chat-bubble .markdown :not(pre) > code {
@@ -496,7 +541,7 @@ ol.markdown-list {
 .markdown-skill {
   display: inline-block;
   padding: 0 var(--space-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-pill);
   background: var(--accent-tint);
   color: var(--text-strong);
@@ -504,6 +549,12 @@ ol.markdown-list {
   font-size: 0.9em;
   line-height: 1.5;
   white-space: nowrap;
+}
+
+@media (prefers-contrast: more) {
+  .markdown-skill {
+    box-shadow: inset 0 0 0 var(--hairline) var(--border-contrast);
+  }
 }
 
 .markdown-skill svg {

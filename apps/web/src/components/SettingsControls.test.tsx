@@ -115,6 +115,11 @@ describe("typedStep", () => {
     expect(typedStep("１６", 10, 22)).toBe(16);
     expect(typedStep("1６", 10, 22)).toBe(16);
     expect(typedStep(" ２２ ", 10, 22)).toBe(22);
+    expect(typedStep(" １0 ", 10, 22)).toBe(10);
+    for (const [i, digit] of Array.from("０１２３４５６７８９").entries()) {
+      const value = 200 + i;
+      expect(typedStep(` ２0${digit} `, value, value)).toBe(value);
+    }
   });
 
   it("still refuses a full-width number out of range, and anything that is not a whole number", () => {
@@ -301,6 +306,24 @@ describe("a row's sentence, as its hook keeps it (#3275)", () => {
     await mouseEnters();
     await restEnds();
     expect(row().shown).toBe("hover");
+  });
+
+  it("takes Escape for a sentence the mouse moved to, and leaves it to Settings when the row came under a mouse that stayed still", async () => {
+    await draw();
+    await mouseEnters();
+    await pointer(target("a"), "pointermove", "mouse");
+    await restEnds();
+    drawn();
+    expect(await escape()).toBe(false);
+    expect(row().shown).toBeNull();
+
+    await pointer(target("a"), "pointerout", "mouse");
+    await mouseEnters();
+    await restEnds();
+    expect(row().shown).toBe("hover");
+    drawn();
+    expect(await escape()).toBe(true);
+    expect(row().shown).toBeNull();
   });
 
   it("closes a sentence a tap opened on Escape, before Settings, and with a row the search hides", async () => {

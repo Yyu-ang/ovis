@@ -5,7 +5,7 @@ import type { AgentStatus, ConversationMetadata } from "../../../../packages/pro
 import { composerModelDraw, composerStatusWord } from "../lib/compose.ts";
 import { useT } from "../lib/i18n.ts";
 import type { Settings } from "../lib/settings-model.ts";
-import { composerUsage, formatPercent, formatResetIn, HIGH_PERCENT, isCurrent, meterPercent, meterText, planForPane, recordedNote, resetSinceReadText, startedOver, statusWindows, usageName, useUsage, windowLabel } from "../lib/usage.ts";
+import { composerUsage, formatPercent, formatResetIn, HIGH_PERCENT, isCurrent, meterPercent, meterText, planForPane, recordedNote, resetSinceReadText, startedOver, statusWindows, usageName, useUsage, WARN_PERCENT, windowLabel } from "../lib/usage.ts";
 import { AgentMark } from "./AgentMark.tsx";
 import {
   COMPOSER_MODEL_ID_CLS,
@@ -18,17 +18,22 @@ import {
   COMPOSER_STATUS_META_CLS,
 } from "./composerClasses.ts";
 import { ContextRing } from "./ComposerContextRing.tsx";
-import { ModelSwitch, type usePaneModel } from "./ComposerModel.tsx";
+import { EffortGlyph } from "./ModelPickerChoices.tsx";
+import { ModelSwitch } from "./ComposerModel.tsx";
+import { modelMakerMark, pillModel } from "../lib/modelName.ts";
+import type { usePaneModel } from "../lib/usePaneModel.ts";
 import { cn } from "./ui/cn.ts";
 
 /** The plan meter of the pane's agent, read again when a window it shows resets. */
-export function useComposerUsage(usageEnabled: boolean, kind: string | null, provider: string | undefined, settings: Settings, resolvedLanguage: string) {
+export function useComposerUsage(usageEnabled: boolean, kind: string | null, provider: string | undefined, settings: Settings, resolvedLanguage: string, remotePane = false) {
   const t = useT();
-  const { report: usageReport } = useUsage(usageEnabled);
+  const { report: usageReport, sourceStatus } = useUsage(usageEnabled, settings.usageSource);
+  const remoteSource = sourceStatus?.kind === "remote";
+  const suppressedLocalFallback = remotePane && (sourceStatus.kind === "fallback" || sourceStatus.kind === "local");
   const [usageNow, setUsageNow] = useState(() => Date.now());
   const usage = useMemo(
-    () => usageEnabled && usageReport !== null ? composerUsage(usageReport.providers, kind, settings.usageOrder, settings.usageHidden, provider, settings.usageSort, settings.usageGlance, usageNow) : undefined,
-    [usageEnabled, usageReport, kind, settings.usageOrder, settings.usageHidden, provider, settings.usageSort, settings.usageGlance, usageNow],
+    () => usageEnabled && !suppressedLocalFallback && usageReport !== null ? composerUsage(usageReport.providers, kind, remoteSource ? [] : settings.usageOrder, remoteSource ? [] : settings.usageHidden, provider, settings.usageSort, settings.usageGlance, usageNow) : undefined,
+    [usageEnabled, suppressedLocalFallback, usageReport, kind, remoteSource, settings.usageOrder, settings.usageHidden, provider, settings.usageSort, settings.usageGlance, usageNow],
   );
   const usageWindows = useMemo(() => (usage === undefined ? [] : statusWindows(usage)), [usage]);
   const resetSourceWindows = useMemo(() => {
@@ -61,9 +66,11 @@ export function useComposerUsage(usageEnabled: boolean, kind: string | null, pro
     }).join("\n");
     const caption = activeLimit === undefined ? "" : `${activeLimit.kind === "session" ? "5h" : windowLabel(activeLimit)} ${formatPercent(meterPercent(activeLimit, settings.usageCount))}`;
     const recorded = usage === undefined ? null : recordedNote(usage, now);
-    const accessible = usage === undefined ? "" : `${t("Subscription usage")}: ${usageName(usage)}, ${recorded ? `${recorded.join(", ")}, ` : ""}${detail.replaceAll("\n", ", ")}`;
-    return { usageActiveLimit: activeLimit, usageDetail: detail, usageCaption: caption, usageRecorded: recorded, usageAccessible: accessible };
-  }, [usageWindows, usage, usageNow, settings.usageCount, resolvedLanguage, t]);
+    const origin = usage?.originPc ?? (sourceStatus?.kind === "remote" ? sourceStatus.name : undefined);
+    const titleHead = usage === undefined ? "" : origin ? `${usageName(usage)} (${origin})` : usageName(usage);
+    const accessible = usage === undefined ? "" : `${t("Subscription usage")}: ${titleHead}, ${recorded ? `${recorded.join(", ")}, ` : ""}${detail.replaceAll("\n", ", ")}`;
+    return { usageActiveLimit: activeLimit, usageDetail: detail, usageCaption: caption, usageRecorded: recorded, usageAccessible: accessible, usageTitleHead: titleHead };
+  }, [usageWindows, usage, usageNow, settings.usageCount, sourceStatus, resolvedLanguage, t]);
   return { usage, ...meter };
 }
 
@@ -126,10 +133,6 @@ export interface ComposerStatusRowProps {
   hintText: string | null;
   agent: string | null;
   agentLabel: string;
-  model: { text: string; named: boolean } | null;
-  shownModel: string | null | undefined;
-  shownEffort: string | null | undefined;
-  modelShown: boolean;
   paneModel: ReturnType<typeof usePaneModel>;
   metadata: ConversationMetadata | null | undefined;
   mobile: boolean;
@@ -139,28 +142,35 @@ export interface ComposerStatusRowProps {
 
 /**
  * Between the two control groups of the card's last row. The agent's name, its separator and the
- * state word are read, not drawn: the mark and the header name the agent, and Stop, the live row and
+ * state word are read, not drawn: the header names the agent, and Stop, the live row and
  * the prompt card say the state. All state words stay available to assistive tech only.
  * The model's name is never cut: where the row is short, the rest gives way to it (fitComposerStatus marks data-model)
  */
 export function ComposerStatusRow({
-  statusRef, hintRef, active, connected, shownStatus, hint, hintText, agent, agentLabel, model, shownModel, shownEffort,
-  modelShown, paneModel, metadata, mobile, usage: { usage, usageActiveLimit, usageDetail, usageCaption, usageRecorded, usageAccessible }, backgroundTasks,
+  statusRef, hintRef, active, connected, shownStatus, hint, hintText, agent, agentLabel, paneModel,
+  metadata, mobile, usage: { usage, usageActiveLimit, usageDetail, usageCaption, usageRecorded, usageAccessible, usageTitleHead }, backgroundTasks,
 }: ComposerStatusRowProps) {
   const t = useT();
+  const { model: shownModel, effort: shownEffort } = paneModel.shown;
+  const model = useMemo(() => shownModel ? pillModel(shownModel, paneModel.state) : null, [shownModel, paneModel.state]);
+  const mark = model && modelMakerMark(model.id) === "agy" ? "agy" : agent;
+  const effortLabel = paneModel.state?.efforts.find(({ id }) => id === shownEffort)?.label || shownEffort;
+  const emptyLabel = paneModel.state && paneModel.state.models.length > 1 ? t("Select model") : t("Model —");
+  const modelShown = Boolean(model || shownEffort || paneModel.trouble || paneModel.state);
   const modelCls = !model ? COMPOSER_MODEL_NONE_CLS : model.named ? COMPOSER_MODEL_NAMED_CLS : COMPOSER_MODEL_ID_CLS;
   const modelInner = (
     <>
-      {/* a name where one is known for certain, or the agent lists the model by one (reportedModelName); any other id is drawn as received, in the identifier face */}
-      <span className={modelCls} title={shownModel ?? t("Model not available")}>{model?.text ?? t("Model —")}</span>
+      <span className={modelCls} title={model?.id ?? t("Model not available")}>{model?.text ?? emptyLabel}</span>
       {/* behind a name the id as received is still read; a touch cannot reach the title */}
-      {model?.named && <span className="composer-model-id visually-hidden">{shownModel}</span>}
+      {model?.named && <span className="composer-model-id visually-hidden">{model.id}</span>}
       {/* no level recorded: nothing is drawn for it, no dot and no dash; the sentence is still read */}
       <span className={shownEffort ? COMPOSER_REASONING_CLS : "composer-reasoning visually-hidden"} title={shownEffort ? t("Reasoning effort: {effort}", { effort: shownEffort }) : t("Reasoning effort not available")}>
-        <span className="composer-reasoning-full visually-hidden">{t("Reasoning {effort}", { effort: shownEffort ?? "—" })}</span>
+        <span className="composer-reasoning-full visually-hidden">{t("Reasoning {effort}", { effort: effortLabel ?? "—" })}</span>
         {shownEffort && <>
-          <span className="composer-reasoning-dot mr-[var(--space-2)]" aria-hidden="true">·</span>
-          <span className="composer-reasoning-short inline-block align-bottom first-letter:uppercase" aria-hidden="true">{shownEffort}</span>
+          {paneModel.state?.efforts.length
+            ? <EffortGlyph level={shownEffort} />
+            : <span className="composer-reasoning-dot mr-[var(--space-2)]" aria-hidden="true">·</span>}
+          <span className="composer-reasoning-short inline-block align-bottom" translate="no" aria-hidden="true">{effortLabel}</span>
         </>}
       </span>
     </>
@@ -178,7 +188,7 @@ export function ComposerStatusRow({
             number (ComposerContextRing.tsx). A pane that names no model draws no pill
             (.is-bare): the mark, a level if it has one, and the ring stand in the row as they are */}
         <span className={shownModel ? COMPOSER_PILL_CLS : COMPOSER_PILL_BARE_CLS}>
-          {agent && <AgentMark agent={agent} size={14} />}
+          {mark && <span className="contents" aria-hidden="true"><AgentMark agent={mark} size={14} /></span>}
           {modelShown && <ModelSwitch control={paneModel}>{modelInner}</ModelSwitch>}
           {/* plan mode (Claude Code's, or a Codex Ovis started) is the one mode the pill marks: in words on a desktop, as an
               icon on a phone, where the row has no room for them; every other mode draws nothing */}
@@ -192,11 +202,15 @@ export function ComposerStatusRow({
           {metadata?.context && <ContextRing context={metadata.context} pressable={mobile} />}
           {usage !== undefined && isCurrent(usage) && usageActiveLimit !== undefined && <span
             className={cn(
-              "composer-usage flex-none text-xs",
-              usageActiveLimit.used_percent >= HIGH_PERCENT ? "is-high text-status-blocked" : "text-text-dim",
+              "composer-usage flex-none text-xs tabular-nums",
+              usageActiveLimit.used_percent >= HIGH_PERCENT
+                ? "is-high text-status-blocked"
+                : usageActiveLimit.used_percent >= WARN_PERCENT
+                  ? "is-warn text-notice"
+                  : "text-text-dim",
               usage.recorded && "is-recorded underline decoration-dotted underline-offset-[3px]",
             )}
-            title={`${usageName(usage)}${usageRecorded ? `\n${usageRecorded.join("\n")}` : ""}\n${usageDetail}`}
+            title={`${usageTitleHead}${usageRecorded ? `\n${usageRecorded.join("\n")}` : ""}\n${usageDetail}`}
           >
             <span aria-hidden="true">{usageCaption}</span>
             <span className="visually-hidden">{usageAccessible}</span>

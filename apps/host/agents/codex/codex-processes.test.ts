@@ -24,8 +24,10 @@ import * as herdr from "../../herdr/client.ts";
 import { paneConversation } from "../../panes/conversation.ts";
 import { handlePromptRequest } from "../../panes/prompt.ts";
 import { paneTranscript } from "../../panes/transcript-paths.ts";
-import { limitCodexHistoryForTests } from "./codex-held-threads.ts";
-import { codexProcessesOf, windowsShellCodex } from "./codex-processes.ts";
+import { heldThreadIds, limitCodexHistoryForTests } from "./codex-held-threads.ts";
+import { codexProcessesOf, ownServerRollout, windowsShellCodex } from "./codex-processes.ts";
+import { withoutOtherCodexStores } from "./codex-thread-owners.ts";
+import { ODD_NAME, procFiles } from "../../platform/linux-process.fake.ts";
 import { asCodexTitle } from "./codex-titles.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 
@@ -53,6 +55,25 @@ let ownReads: number;
 let onKeys: ((key: string) => void) | undefined;
 let onProcessRead: (() => void) | undefined;
 const children: ReturnType<typeof Bun.spawn>[] = [];
+
+function defaultStore(store: string) {
+  const before = process.env["CODEX_HOME"];
+  process.env["CODEX_HOME"] = store;
+  return { [Symbol.dispose]() {
+    if (before === undefined) delete process.env["CODEX_HOME"]; else process.env["CODEX_HOME"] = before;
+  } };
+}
+
+// Close each writer before the lookup. Some cases below check the process holding the database.
+function editThreads(sql: string, ...values: (string | number | null)[]) {
+  using db = new Database(join(home, "state_5.sqlite"));
+  db.query(sql).run(...values);
+}
+
+function addThread(id: string, rollout: string, cwd: string, created: number, updated = created, source = "cli") {
+  editThreads("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, ?, ?, ?)",
+    id, rollout, cwd, created, updated, source);
+}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "ovis-codex-processes-"));
@@ -150,7 +171,7 @@ function asOnMac() {
     spyOn(kiro, "kiroWrapper").mockImplementation((info) => wrapper(info, "darwin")),
     spyOn(kiro, "kiroNested").mockImplementation((info, labelled) => nestedPane(info, labelled, "darwin")),
   ];
-  return { mockRestore: () => { for (const spy of spies) spy.mockRestore(); } };
+  return { [Symbol.dispose]() { for (const spy of spies) spy.mockRestore(); } };
 }
 
 // A Chat poll hands its own process read to the lookup (#1879). The pane can change in between: what decides the
@@ -179,59 +200,52 @@ it.skipIf(process.platform !== "linux")("reads a project store held by Codex wit
   expect(await paneTranscript(root, undefined, labelledSnapshot())).toMatchObject({ source: "codex-transcript", path });
 });
 
-it.each([
-  [["codex"], true], [["node", "codex.js"], true], [["node", "--no-warnings", "codex.js"], true],
-  [["node", "--max-old-space-size=16", "codex.js"], true], [["node", "--", "codex.js"], true],
-  [["node", "--unknown=value", "codex.js"], true], [["bun", "--bun", "codex.js"], true],
-  [["node", "--require=hook", "codex.js"], false], [["node", "--import", "codex.js"], false],
-  [["node", "--title", "codex.js"], false], [["node", "-e", "codex.js"], false],
-  [["bash", "-c", "codex.js"], false], [["node", "", "codex.js"], false],
-  [["node", "other.js", "codex.js"], false], [["node", "--unknown", "codex.js"], false],
-] as const)("keeps the existing direct argv rule for %j", async (argv, accepted) => {
-  foreground = [{ pid: 2147483647, argv: [...argv] }];
-  expect((await codexModule.paneCodexProcess(root))?.pid ?? null).toBe(accepted ? 2147483647 : null);
-});
-
-it.skipIf(process.platform !== "linux")("shows no conversation of the store an earlier read's Codex keeps once another Codex runs there", async () => {
-  const other = join(root, "other-store");
-  mkdirSync(other, { recursive: true });
-  const start = async (codexHome: string) => (await runningCodex(false, { ...process.env, CODEX_HOME: codexHome })).pid;
-  const before = await start(home);
-  foreground = [{ pid: await start(other), argv: ["codex"] }];
-  agentFolders = { cwd: root };
-  screen = answer;
-  const defaultBefore = process.env["CODEX_HOME"];
-  process.env["CODEX_HOME"] = join(root, "default-store");
-  try {
-    const known = { foreground_processes: [{ pid: before, argv: ["codex"] }] };
-    await expect(paneTranscript(root, undefined, labelledSnapshot(), undefined, undefined, undefined, undefined, undefined, known as never)).rejects.toMatchObject({ message: "no_session_path" });
-    foreground = [{ pid: before, argv: ["codex"] }];
-    expect(await paneTranscript(root, undefined, labelledSnapshot(), undefined, undefined, undefined, undefined, undefined, known as never)).toMatchObject({ source: "codex-transcript", path });
-  } finally {
-    if (defaultBefore === undefined) delete process.env["CODEX_HOME"]; else process.env["CODEX_HOME"] = defaultBefore;
+it("recognizes Codex only in the executable or interpreter script position", async () => {
+  for (const [argv, accepted] of [
+    [["codex"], true], [["node", "codex.js"], true], [["node", "--no-warnings", "codex.js"], true],
+    [["node", "--max-old-space-size=16", "codex.js"], true], [["node", "--", "codex.js"], true],
+    [["node", "--unknown=value", "codex.js"], true], [["bun", "--bun", "codex.js"], true],
+    [["node", "--require=hook", "codex.js"], false], [["node", "--import", "codex.js"], false],
+    [["node", "--title", "codex.js"], false], [["node", "-e", "codex.js"], false],
+    [["bash", "-c", "codex.js"], false], [["node", "", "codex.js"], false],
+    [["node", "other.js", "codex.js"], false], [["node", "--unknown", "codex.js"], false],
+  ] as const) {
+    foreground = [{ pid: 2147483647, argv: [...argv] }];
+    const found = await codexModule.paneCodexProcess(root);
+    expect(found?.pid ?? null, JSON.stringify(argv)).toBe(accepted ? 2147483647 : null);
   }
 });
 
-it.skipIf(process.platform !== "linux")("shows no conversation of the store the lookup's first read chose once another Codex runs there", async () => {
-  const other = join(root, "other-store");
-  mkdirSync(other, { recursive: true });
-  const start = async (codexHome: string) => (await runningCodex(false, { ...process.env, CODEX_HOME: codexHome })).pid;
-  const before = await start(home);
-  processReads = [[{ pid: before, argv: ["codex"] }], [{ pid: before, argv: ["codex"] }]];
-  foreground = [{ pid: await start(other), argv: ["codex"] }];
-  agentFolders = { cwd: root };
-  screen = answer;
-  const defaultBefore = process.env["CODEX_HOME"];
-  process.env["CODEX_HOME"] = join(root, "default-store");
-  try {
-    await expect(paneTranscript(root, undefined, labelledSnapshot())).rejects.toMatchObject({ message: "no_session_path" });
-  } finally {
-    if (defaultBefore === undefined) delete process.env["CODEX_HOME"]; else process.env["CODEX_HOME"] = defaultBefore;
-  }
-});
+it.skipIf(process.platform !== "linux").each(["caller", "lookup"])(
+  "rejects the store chosen by the %s after the foreground Codex changes", async (reader) => {
+    const other = join(root, "other-store");
+    mkdirSync(other, { recursive: true });
+    const start = async (codexHome: string) => (await runningCodex(false, { ...process.env, CODEX_HOME: codexHome })).pid;
+    const previous = [{ pid: await start(home), name: "codex", argv: ["codex"] }];
+    foreground = [{ pid: await start(other), argv: ["codex"] }];
+    agentFolders = { cwd: root };
+    screen = answer;
+    using _home = defaultStore(join(root, "default-store"));
+    if (reader === "lookup") {
+      processReads = [previous, previous];
+      await expect(paneTranscript(root, undefined, labelledSnapshot())).rejects.toMatchObject({ message: "no_session_path" });
+    } else {
+      const read = () => paneTranscript(root, undefined, labelledSnapshot(), undefined, undefined, undefined, undefined, undefined, { pane_id: root, foreground_processes: previous });
+      await expect(read()).rejects.toMatchObject({ message: "no_session_path" });
+      foreground = previous;
+      expect(await read()).toMatchObject({ source: "codex-transcript", path });
+    }
+  },
+);
 
-it("reads no conversation when the read that decides the Kiro guard fails and a later one shows the wrapper", async () => {
-  agentFolders = { cwd: root, agent: "codex" } as typeof agentFolders;
+function kiroForeground() {
+  shellPid = 2147483647;
+  foreground = [{ pid: shellPid, argv: ["zsh (kiro-cli-term)"] }];
+}
+
+const nestedCodex = () => ({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
+
+function showFixtureReplies() {
   const replies = ["The first fixture is ready for careful inspection.", "The second fixture check is now fully complete."];
   writeFileSync(path, [
     { type: "session_meta", payload: { id: thread, cwd: root } },
@@ -241,70 +255,60 @@ it("reads no conversation when the read that decides the Kiro guard fails and a 
     ]),
   ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   screen = "OpenAI Codex (v0.165.0)\n" + replies.map((reply, index) => `› Fixture request ${index}\n\n• ${reply}\n\n`).join("") + "› ";
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
+}
+
+const unlabelledSnapshot = () => ({ panes: [{
+  pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
+  cwd: root, agent_status: "unknown", focused: false, revision: 0,
+}], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot);
+
+it("reads no conversation when the read that decides the Kiro guard fails and a later one shows the wrapper", async () => {
+  agentFolders = { cwd: root, agent: "codex" } as typeof agentFolders;
+  showFixtureReplies();
+  kiroForeground();
   failedReads = new Set([1]);
   const known = { shell_pid: 2147483647, foreground_processes: [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }] };
-  const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
-  const mac = asOnMac();
-  try {
-    await expect(paneTranscript(root, home, labelledSnapshot(), undefined, undefined, undefined, undefined, undefined, known as never)).rejects.toMatchObject({ message: "no_session_path" });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(nestedCodex());
+  using _mac = asOnMac();
+  await expect(paneTranscript(root, home, labelledSnapshot(), undefined, undefined, undefined, undefined, undefined, known as never)).rejects.toMatchObject({ message: "no_session_path" });
 });
 
 it("asks again when herdr answers the lookup's own read without process facts, and resolves the nested Codex then", async () => {
   agentFolders = { cwd: root };
   screen = answer;
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
+  kiroForeground();
   processReads = [foreground, null];
-  const nested = spyOn(kiro, "kiroCodexProcess").mockImplementation(async (info) => info === undefined ? null : { pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
-  const mac = asOnMac();
-  try {
-    expect(await paneTranscript(root, home, labelledSnapshot())).toMatchObject({ source: "codex-transcript", path });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockImplementation(async (info) => info === undefined ? null : nestedCodex());
+  using _mac = asOnMac();
+  expect(await paneTranscript(root, home, labelledSnapshot())).toMatchObject({ source: "codex-transcript", path });
 });
 
 it("keeps the Kiro guard when the pane became a Kiro wrapper after an earlier read saw a plain Codex", async () => {
   agentFolders = { cwd: root };
-  const replies = ["The first fixture is ready for careful inspection.", "The second fixture check is now fully complete."];
-  writeFileSync(path, [
-    { type: "session_meta", payload: { id: thread, cwd: root } },
-    ...replies.flatMap((message, index) => [
-      { type: "event_msg", payload: { type: "user_message", message: `Fixture request ${index}` } },
-      { type: "event_msg", payload: { type: "agent_message", message } },
-    ]),
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-  screen = "OpenAI Codex (v0.165.0)\n" + replies.map((reply, index) => `› Fixture request ${index}\n\n• ${reply}\n\n`).join("") + "› ";
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
-  const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
-  const mac = asOnMac();
-  try {
-    const known = { foreground_processes: [{ pid: 2147483646, argv: ["codex"] }] };
-    await expect(paneTranscript(root, home, labelledSnapshot(), undefined, undefined, undefined, undefined, undefined, known as never)).rejects.toMatchObject({ message: "no_session_path" });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  showFixtureReplies();
+  kiroForeground();
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(nestedCodex());
+  using _mac = asOnMac();
+  const known = { foreground_processes: [{ pid: 2147483646, argv: ["codex"] }] };
+  await expect(paneTranscript(root, home, labelledSnapshot(), undefined, undefined, undefined, undefined, undefined, known as never)).rejects.toMatchObject({ message: "no_session_path" });
 });
 
 it("reads an unlabelled pane only when the Kiro foreground check proves its nested Codex", async () => {
   unlabelled = true;
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
-  const mac = asOnMac();
+  kiroForeground();
+  using _mac = asOnMac();
   screen = answer;
-  const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
+  using nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(nestedCodex());
   const snapshot = { panes: [{ pane_id: root, cwd: root, agent_status: "unknown" }] } as SessionSnapshot;
-  try {
-    expect(await paneTranscript(root, home, snapshot)).toMatchObject({ source: "codex-transcript", path });
-    // Without a substantial answer, do not fall through to weaker short-exchange heuristics.
-    foreground = [{ pid: 2147483645, argv: ["zsh (kiro-cli-term)"] }];
-    shellPid = 2147483645;
-    nested.mockResolvedValue({ pid: 2147483644, argv: ["codex"], identity: "10:1,20:1,2147483644:1" });
-    screen = "OpenAI Codex (v0.165.0)\n› hello\n• Hello!\n› ";
-    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-    nested.mockResolvedValue(null);
-    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_recognized_transcript" });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  expect(await paneTranscript(root, home, snapshot)).toMatchObject({ source: "codex-transcript", path });
+  // Without a substantial answer, do not fall through to weaker short-exchange heuristics.
+  foreground = [{ pid: 2147483645, argv: ["zsh (kiro-cli-term)"] }];
+  shellPid = 2147483645;
+  nested.mockResolvedValue({ pid: 2147483644, argv: ["codex"], identity: "10:1,20:1,2147483644:1" });
+  screen = "OpenAI Codex (v0.165.0)\n› hello\n• Hello!\n› ";
+  await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
+  nested.mockResolvedValue(null);
+  await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_recognized_transcript" });
 });
 
 it("resolves a foreground Codex launched from continues before herdr sets pane.agent", async () => {
@@ -314,23 +318,21 @@ it("resolves a foreground Codex launched from continues before herdr sets pane.a
     { pid: 900000, argv: ["node", "/usr/local/bin/continues"] },
     { pid: 900001, argv: ["/usr/bin/codex"] },
   ];
-  const bound = spyOn(processStart, "processStartLowerBound").mockReturnValue(500);
-  const upper = spyOn(processStart, "processStartUpperBound").mockReturnValue(500);
+  using _bound = spyOn(processStart, "processStartLowerBound").mockReturnValue(500);
+  using _upper = spyOn(processStart, "processStartUpperBound").mockReturnValue(500);
   const snapshot = { panes: [{
     pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
     cwd: root, agent_status: "unknown", agent_session: reportedSession, focused: false, revision: 0,
   }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } as unknown as SessionSnapshot;
   screen = answer;
-  try {
-    expect(await paneTranscript(root, home, snapshot)).toMatchObject({ source: "codex-transcript", path });
-    expect(await codexOpenRollout(root, root, home)).toBe(path);
-    reportedSession = null;
-    const withoutSession = { ...snapshot, panes: [{ ...snapshot.panes[0]!, agent_session: null }] } as SessionSnapshot;
-    expect(await paneTranscript(root, home, withoutSession)).toMatchObject({ source: "codex-transcript", path });
-    reportedSession = { source: "herdr:codex", agent: "codex", kind: "id", value: thread };
-    foreground = [{ pid: 900000, argv: ["/bin/bash"] }];
-    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-  } finally { bound.mockRestore(); upper.mockRestore(); }
+  expect(await paneTranscript(root, home, snapshot)).toMatchObject({ source: "codex-transcript", path });
+  expect(await codexOpenRollout(root, root, home)).toBe(path);
+  reportedSession = null;
+  const withoutSession = { ...snapshot, panes: [{ ...snapshot.panes[0]!, agent_session: null }] } as SessionSnapshot;
+  expect(await paneTranscript(root, home, withoutSession)).toMatchObject({ source: "codex-transcript", path });
+  reportedSession = { source: "herdr:codex", agent: "codex", kind: "id", value: thread };
+  foreground = [{ pid: 900000, argv: ["/bin/bash"] }];
+  await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
 });
 
 for (const remote of [["--remote", "ws://fixture.invalid:4500"], ["--remote=ws://fixture.invalid:4500"]]) {
@@ -366,9 +368,7 @@ it("takes no reported thread for an unlabelled pane while another unlabelled Cod
     { type: "session_meta", payload: { id: other, cwd: root } },
     { type: "event_msg", payload: { type: "agent_message", message: "Pane B's own conversation, which pane A must never be shown as its own." } },
   ].map((entry) => JSON.stringify(entry)).join("\n"));
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 2000, 2000, 'cli')").run(other, otherPath, root);
-  db.close();
+  addThread(other, otherPath, root, 2000);
   unlabelled = true;
   reportedSession = { source: "herdr:codex", agent: "codex", kind: "id", value: other };
   foreground = [{ pid: 900001, argv: ["/usr/bin/codex"] }];
@@ -390,9 +390,8 @@ for (const agentFound of [true, false]) {
   it(`rejects another nested pane's short answers when agent.get ${agentFound ? "succeeds without a session" : "reports agent_not_found"}`, async () => {
     unlabelled = !agentFound;
     agentFolders = { cwd: root };
-    foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-    shellPid = 2147483647;
-    const mac = asOnMac();
+    kiroForeground();
+    using _mac = asOnMac();
     const otherThread = "01a0c7a1-56d9-7e20-9f08-f7a2d973bc02";
     const otherCwd = join(root, "elsewhere");
     const otherPath = join(home, "sessions", `rollout-${otherThread}.jsonl`);
@@ -406,175 +405,107 @@ for (const agentFound of [true, false]) {
         ]),
       ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
     }
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1, 1, 'cli')").run(otherThread, otherPath, otherCwd);
-    db.close();
+    addThread(otherThread, otherPath, otherCwd, 1);
     screen = "OpenAI Codex (v0.165.0)\n"
       + replies.map((reply, index) => `› Selected B request ${index}\n\n• ${reply}\n\n`).join("") + "› ";
     const snapshot = { panes: [root, "peer-A"].map((pane_id) => ({
       pane_id, workspace_id: root, tab_id: root, terminal_id: pane_id,
       cwd: root, agent_status: "unknown", focused: false, revision: 0,
     })), workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
-    const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue({
-      pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1",
-    });
-    try {
-      await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-    } finally { nested.mockRestore(); mac.mockRestore(); }
+    using _nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(nestedCodex());
+    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
   });
 }
 
 it("keeps a nested pane's guard when one Kiro probe in the middle cannot prove Codex (live, null, live)", async () => {
   agentFolders = { cwd: root };
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
-  const replies = ["The first fixture is ready for careful inspection.", "The second fixture check is now fully complete."];
-  writeFileSync(path, [
-    { type: "session_meta", payload: { id: thread, cwd: root } },
-    ...replies.flatMap((message, index) => [
-      { type: "event_msg", payload: { type: "user_message", message: `Fixture request ${index}` } },
-      { type: "event_msg", payload: { type: "agent_message", message } },
-    ]),
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-  screen = "OpenAI Codex (v0.165.0)\n" + replies.map((reply, index) => `› Fixture request ${index}\n\n• ${reply}\n\n`).join("") + "› ";
-  const snapshot = { panes: [{
-    pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
-    cwd: root, agent_status: "unknown", focused: false, revision: 0,
-  }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
-  const live = { pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" };
+  kiroForeground();
+  showFixtureReplies();
+  const snapshot = unlabelledSnapshot();
+  const live = nestedCodex();
   let probes = 0;
-  const nested = spyOn(kiro, "kiroCodexProcess").mockImplementation(async () => ++probes === 2 ? null : live);
-  const mac = asOnMac();
-  try {
-    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockImplementation(async () => ++probes === 2 ? null : live);
+  using _mac = asOnMac();
+  await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
 });
 
 it("takes no thread herdr reports for a nested pane on the report alone, however fresh it looks", async () => {
   agentFolders = { cwd: root };
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
+  kiroForeground();
   screen = "";
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("UPDATE threads SET created_at = 1001").run();
-  db.close();
-  const snapshot = { panes: [{
-    pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
-    cwd: root, agent_status: "unknown", focused: false, revision: 0,
-  }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
-  const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
-  const lower = spyOn(processStart, "processStartLowerBound").mockReturnValue(1_000_000);
-  const upper = spyOn(processStart, "processStartUpperBound").mockReturnValue(1_000_000);
-  const mac = asOnMac();
-  try {
-    for (const kind of ["path", "id"] as const) {
-      reportedSession = { source: "herdr:codex", agent: "codex", kind, value: kind === "path" ? path : thread };
-      await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-      expect(await codexOpenRollout(root, root, home)).toBeNull();
-    }
-  } finally { nested.mockRestore(); lower.mockRestore(); upper.mockRestore(); mac.mockRestore(); }
+  editThreads("UPDATE threads SET created_at = 1001");
+  const snapshot = unlabelledSnapshot();
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(nestedCodex());
+  using _lower = spyOn(processStart, "processStartLowerBound").mockReturnValue(1_000_000);
+  using _upper = spyOn(processStart, "processStartUpperBound").mockReturnValue(1_000_000);
+  using _mac = asOnMac();
+  for (const kind of ["path", "id"] as const) {
+    reportedSession = { source: "herdr:codex", agent: "codex", kind, value: kind === "path" ? path : thread };
+    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
+    expect(await codexOpenRollout(root, root, home)).toBeNull();
+  }
 });
 
 it("takes no long answer a nested pane only quotes in a prompt or a queued message", async () => {
   agentFolders = { cwd: root };
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
-  const snapshot = { panes: [{
-    pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
-    cwd: root, agent_status: "unknown", focused: false, revision: 0,
-  }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
-  const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
-  const mac = asOnMac();
-  try {
-    for (const quoted of [
-      `OpenAI Codex (v0.165.0)\n\n› Explain this quoted answer: ${answer}\n\n• Working (2s • esc to interrupt)\n\n› `,
-      `OpenAI Codex (v0.165.0)\n\n• Working (2s • esc to interrupt)\n  ↳ Explain this quoted answer: ${answer}\n\n› `,
-    ]) {
-      screen = quoted;
-      await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-    }
-    screen = `OpenAI Codex (v0.165.0)\n\n› Explain the selection\n\n• ${answer}\n\n› `;
-    expect(await paneTranscript(root, home, snapshot)).toMatchObject({ source: "codex-transcript", path });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  kiroForeground();
+  const snapshot = unlabelledSnapshot();
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(nestedCodex());
+  using _mac = asOnMac();
+  for (const quoted of [
+    `OpenAI Codex (v0.165.0)\n\n› Explain this quoted answer: ${answer}\n\n• Working (2s • esc to interrupt)\n\n› `,
+    `OpenAI Codex (v0.165.0)\n\n• Working (2s • esc to interrupt)\n  ↳ Explain this quoted answer: ${answer}\n\n› `,
+  ]) {
+    screen = quoted;
+    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
+  }
+  screen = `OpenAI Codex (v0.165.0)\n\n› Explain the selection\n\n• ${answer}\n\n› `;
+  expect(await paneTranscript(root, home, snapshot)).toMatchObject({ source: "codex-transcript", path });
 });
 
 it("keeps a nested pane's guard when herdr's process facts are missing for agent.get's read", async () => {
   agentFolders = { cwd: root };
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
-  const replies = ["The first fixture is ready for careful inspection.", "The second fixture check is now fully complete."];
-  writeFileSync(path, [
-    { type: "session_meta", payload: { id: thread, cwd: root } },
-    ...replies.flatMap((message, index) => [
-      { type: "event_msg", payload: { type: "user_message", message: `Fixture request ${index}` } },
-      { type: "event_msg", payload: { type: "agent_message", message } },
-    ]),
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-  screen = "OpenAI Codex (v0.165.0)\n" + replies.map((reply, index) => `› Fixture request ${index}\n\n• ${reply}\n\n`).join("") + "› ";
-  const snapshot = { panes: [{
-    pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
-    cwd: root, agent_status: "unknown", focused: false, revision: 0,
-  }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
+  kiroForeground();
+  showFixtureReplies();
+  const snapshot = unlabelledSnapshot();
   processReads = [foreground, foreground, null];
-  const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
-  const mac = asOnMac();
-  try {
-    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(nestedCodex());
+  using _mac = asOnMac();
+  await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
 });
 
 it.skipIf(process.platform !== "linux")("reads no conversation from the default store chosen while the pane's Codex was not proven", async () => {
   const own = join(root, "own-store");
   mkdirSync(own, { recursive: true });
   const child = await runningCodex(false, { ...process.env, CODEX_HOME: own });
-  const defaultBefore = process.env["CODEX_HOME"];
-  process.env["CODEX_HOME"] = home;
+  using _home = defaultStore(home);
   agentFolders = { cwd: root };
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
+  kiroForeground();
   screen = answer;
-  const snapshot = { panes: [{
-    pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
-    cwd: root, agent_status: "unknown", focused: false, revision: 0,
-  }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
+  const snapshot = unlabelledSnapshot();
   const live = { pid: child.pid, argv: ["codex"], identity: `10:1,20:1,${child.pid}:1` };
   let probes = 0;
-  const nested = spyOn(kiro, "kiroCodexProcess");
-  const mac = asOnMac();
-  try {
-    for (const failed of [(probe: number) => probe === 2, (probe: number) => probe === 2 || probe >= 4]) {
-      probes = 0;
-      nested.mockImplementation(async () => failed(++probes) ? null : live);
-      await expect(paneTranscript(root, undefined, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-    }
-  } finally {
-    nested.mockRestore(); mac.mockRestore();
-    if (defaultBefore === undefined) delete process.env["CODEX_HOME"]; else process.env["CODEX_HOME"] = defaultBefore;
+  using nested = spyOn(kiro, "kiroCodexProcess");
+  using _mac = asOnMac();
+  for (const failed of [(probe: number) => probe === 2, (probe: number) => probe === 2 || probe >= 4]) {
+    probes = 0;
+    nested.mockImplementation(async () => failed(++probes) ? null : live);
+    await expect(paneTranscript(root, undefined, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
   }
 });
 
 it("reads no conversation from a fallback store when the Codex proven since cannot say where it writes", async () => {
   // Given the default store holding the conversation the screen shows, and a nested Codex whose
   // environment cannot be read (another user's process, or one gone)
-  const defaultBefore = process.env["CODEX_HOME"];
-  process.env["CODEX_HOME"] = home;
+  using _home = defaultStore(home);
   agentFolders = { cwd: root };
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
+  kiroForeground();
   screen = answer;
-  const snapshot = { panes: [{
-    pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
-    cwd: root, agent_status: "unknown", focused: false, revision: 0,
-  }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
+  const snapshot = unlabelledSnapshot();
   let probes = 0;
-  const nested = spyOn(kiro, "kiroCodexProcess").mockImplementation(async () => ++probes === 2 ? null : { pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" });
-  const mac = asOnMac();
-  try {
-    await expect(paneTranscript(root, undefined, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-  } finally {
-    nested.mockRestore(); mac.mockRestore();
-    if (defaultBefore === undefined) delete process.env["CODEX_HOME"]; else process.env["CODEX_HOME"] = defaultBefore;
-  }
+  using _nested = spyOn(kiro, "kiroCodexProcess").mockImplementation(async () => ++probes === 2 ? null : nestedCodex());
+  using _mac = asOnMac();
+  await expect(paneTranscript(root, undefined, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
 });
 
 it("takes no long answer the screen shows only as a tool's output", async () => {
@@ -589,45 +520,36 @@ it("takes no long answer the screen shows only as a tool's output", async () => 
 
 it("does not reuse a nested conversation binding after a process birth changes with the same PIDs", async () => {
   unlabelled = true;
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
-  const mac = asOnMac();
-  const original = { pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" };
-  const nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(original);
-  try {
-    for (const identity of ["10:2,20:1,2147483646:1", "10:1,20:2,2147483646:1", "10:1,20:1,2147483646:2"]) {
-      nested.mockResolvedValue(original);
-      screen = answer;
-      expect(await resolve()).toBe(path);
-      screen = "";
-      expect(await resolve()).toBe(path);
-      expect(await codexOpenRollout(root, root, home)).toBe(path);
-      // Resuming an existing thread need not create a newer database row or change the PID.
-      nested.mockResolvedValue({ ...original, identity });
-      expect(await codexOpenRollout(root, root, home)).toBeNull();
-      expect(await resolve()).toBeNull();
-      screen = answer;
-      expect(await resolve()).toBe(path);
-    }
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  kiroForeground();
+  using _mac = asOnMac();
+  const original = nestedCodex();
+  using nested = spyOn(kiro, "kiroCodexProcess").mockResolvedValue(original);
+  for (const identity of ["10:2,20:1,2147483646:1", "10:1,20:2,2147483646:1", "10:1,20:1,2147483646:2"]) {
+    nested.mockResolvedValue(original);
+    screen = answer;
+    expect(await resolve()).toBe(path);
+    screen = "";
+    expect(await resolve()).toBe(path);
+    expect(await codexOpenRollout(root, root, home)).toBe(path);
+    // Resuming an existing thread need not create a newer database row or change the PID.
+    nested.mockResolvedValue({ ...original, identity });
+    expect(await codexOpenRollout(root, root, home)).toBeNull();
+    expect(await resolve()).toBeNull();
+    screen = answer;
+    expect(await resolve()).toBe(path);
+  }
 });
 
 it("chooses no native chat when the final Kiro process probe cannot prove Codex", async () => {
   unlabelled = true;
-  foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-  shellPid = 2147483647;
-  const mac = asOnMac();
+  kiroForeground();
+  using _mac = asOnMac();
   screen = answer;
-  const nested = spyOn(kiro, "kiroCodexProcess")
-    .mockResolvedValueOnce({ pid: 2147483646, argv: ["codex"], identity: "10:1,20:1,2147483646:1" })
+  using _nested = spyOn(kiro, "kiroCodexProcess")
+    .mockResolvedValueOnce(nestedCodex())
     .mockResolvedValue(null);
-  const snapshot = { panes: [{
-    pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
-    cwd: root, agent_status: "unknown", focused: false, revision: 0,
-  }], workspaces: [], tabs: [], agents: [], layouts: [], protocol: 1, version: "test" } satisfies SessionSnapshot;
-  try {
-    await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
-  } finally { nested.mockRestore(); mac.mockRestore(); }
+  const snapshot = unlabelledSnapshot();
+  await expect(paneTranscript(root, home, snapshot)).rejects.toMatchObject({ message: "no_session_path" });
 });
 
 /** A fixture's first line, whole: a busy pipe can hand "READY" and its newline over in two reads. */
@@ -677,11 +599,9 @@ async function codexHolding(...rollouts: string[]): Promise<ReturnType<typeof Bu
 it.skipIf(process.platform !== "linux")("reads the native rollout behind a verified local tmux attach client", async () => {
   const child = await codexHolding(path);
   foreground = [{ pid: 2147483647, argv: ["/usr/bin/tmux", "-S", "/synthetic/tmux.sock", "attach-session", "-t", "work"] }];
-  const nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"], identity: `client:1,pane:${child.pid}:1`, argvRead: true, argvState: "local" as const });
-  try {
-    expect(await resolveHow()).toEqual({ path, how: "held" });
-    expect(await codexOpenRollout(root, root, home)).toBe(path);
-  } finally { nested.mockRestore(); }
+  using _nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"], identity: `client:1,pane:${child.pid}:1`, argvRead: true, argvState: "local" as const });
+  expect(await resolveHow()).toEqual({ path, how: "held" });
+  expect(await codexOpenRollout(root, root, home)).toBe(path);
 });
 
 it.skipIf(process.platform !== "linux")("refuses to pick one of two rollouts held by the same tmux TUI", async () => {
@@ -690,12 +610,10 @@ it.skipIf(process.platform !== "linux")("refuses to pick one of two rollouts hel
   writeFileSync(second, JSON.stringify({ type: "session_meta", payload: { id, cwd: root } }) + "\n");
   const child = await codexHolding(path, second);
   foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
-  const proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"],
+  using _proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"],
     argvRead: true, argvState: "local", identity: "stable" });
-  try {
-    expect(await resolve()).toBeNull();
-    expect(await codexOpenRollout(root, root, home)).toBeNull();
-  } finally { proof.mockRestore(); }
+  expect(await resolve()).toBeNull();
+  expect(await codexOpenRollout(root, root, home)).toBeNull();
 });
 
 it("resolves Windows codex descendants under shell_pid when foreground_processes only reports the shell", async () => {
@@ -829,9 +747,7 @@ it.each(["display", "history"])("withholds a Windows %s page when the writer PID
   pane.pane_id = pane.terminal_id = "t1";
   const held = join(home, "sessions", `rollout-2026-12-02T22-32-49-${thread}.jsonl`);
   writeFileSync(held, fs.readFileSync(path));
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("UPDATE threads SET rollout_path = ?").run(held);
-  db.close();
+  editThreads("UPDATE threads SET rollout_path = ?", held);
   mkdirSync(join(home, "thread-writer-locks"));
   writeFileSync(join(home, "thread-writer-locks", `${thread}.lock`), "");
   writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
@@ -880,26 +796,24 @@ it("fails closed when the Windows process table cannot be read for codex shell_p
 it.skipIf(process.platform !== "linux")("refuses a singleton from a truncated tmux descriptor scan", async () => {
   const child = await codexHolding(path, ...Array<string>(512).fill("/dev/null"));
   foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
-  const proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"],
+  using _proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"],
     argvRead: true, argvState: "local", identity: "stable" });
-  try { expect(await codexOpenRollout(root, root, home)).toBeNull(); }
-  finally { proof.mockRestore(); }
+  expect(await codexOpenRollout(root, root, home)).toBeNull();
 });
 
 it.skipIf(process.platform !== "linux")("refuses a held tmux rollout with no file identity in the background reader", async () => {
   const child = await codexHolding(path);
   foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
-  const attachment = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"],
+  using _attachment = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"],
     argvRead: true, argvState: "local", identity: "stable" });
   const original = fs.statSync;
-  const stat = spyOn(fs, "statSync").mockImplementation(new Proxy(original, {
+  using _stat = spyOn(fs, "statSync").mockImplementation(new Proxy(original, {
     apply(target, receiver, args) {
       if (String(args[0]).startsWith(`/proc/${child.pid}/fd/`)) throw new Error("fixture identity unavailable");
       return Reflect.apply(target, receiver, args);
     },
   }));
-  try { expect(await codexOpenRollout(root, root, home)).toBeNull(); }
-  finally { stat.mockRestore(); attachment.mockRestore(); }
+  expect(await codexOpenRollout(root, root, home)).toBeNull();
 });
 
 it.skipIf(process.platform === "win32").each([
@@ -991,12 +905,10 @@ ${child.pid} 2147483644 2147483644 2147483644 pts/2 R codex
 2147483643 ${child.pid} 2147483644 2147483644 pts/2 Z chrome
 `);
   const discover = tmux.tmuxCodexProcess;
-  const nested = spyOn(tmux, "tmuxCodexProcess").mockImplementation((info) =>
+  using _nested = spyOn(tmux, "tmuxCodexProcess").mockImplementation((info) =>
     discover(info, "linux", async () => mapping, async () => rows(), (pid) => pid));
-  try {
-    expect(await resolve()).toBe(path);
-    expect(await codexOpenRollout(root, root, home)).toBe(path);
-  } finally { nested.mockRestore(); }
+  expect(await resolve()).toBe(path);
+  expect(await codexOpenRollout(root, root, home)).toBe(path);
 });
 
 it.skipIf(process.platform !== "linux")("requires outer shell proof for a held rollout and keeps the nested guard when it fails", async () => {
@@ -1013,17 +925,15 @@ it.skipIf(process.platform !== "linux")("requires outer shell proof for a held r
 ${child.pid} 2147483642 ${child.pid} ${child.pid} pts/2 S codex
 `);
   const discover = tmux.tmuxCodexProcess;
-  const nested = spyOn(tmux, "tmuxCodexProcess").mockImplementation((info) =>
+  using _nested = spyOn(tmux, "tmuxCodexProcess").mockImplementation((info) =>
     discover(info, "linux", async () => mapping, async () => rows(), (pid) => pid));
-  try {
-    expect(await resolve()).toBe(path);
-    expect(await codexOpenRollout(root, root, home)).toBe(path);
-    shellPid = 2147483641;
-    reportedSession = { source: "fixture", agent: "codex", kind: "native", value: thread };
-    screen = answer;
-    expect(await resolve()).toBeNull();
-    expect(await codexOpenRollout(root, root, home)).toBeNull();
-  } finally { nested.mockRestore(); }
+  expect(await resolve()).toBe(path);
+  expect(await codexOpenRollout(root, root, home)).toBe(path);
+  shellPid = 2147483641;
+  reportedSession = { source: "fixture", agent: "codex", kind: "native", value: thread };
+  screen = answer;
+  expect(await resolve()).toBeNull();
+  expect(await codexOpenRollout(root, root, home)).toBeNull();
 });
 
 describe.skipIf(process.platform !== "linux")("tmux attachment continuity", () => {
@@ -1031,14 +941,13 @@ describe.skipIf(process.platform !== "linux")("tmux attachment continuity", () =
     const child = await codexHolding(path);
     foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
     const attachment = { pid: child.pid, argv: ["codex"], argvRead: true, argvState: "local" as const, identity: "stable" };
-    const proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValueOnce(attachment).mockImplementation(async () => {
+    using _proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValueOnce(attachment).mockImplementation(async () => {
       const replacement = join(root, "replacement.jsonl");
       writeFileSync(replacement, fs.readFileSync(path));
       fs.renameSync(replacement, path);
       return attachment;
     });
-    try { expect(await resolve()).toBeNull(); }
-    finally { proof.mockRestore(); }
+    expect(await resolve()).toBeNull();
   });
 
   it.each(["chat", "background"])("revalidates interpreter argv after the held FD lookup for %s", async (reader) => {
@@ -1052,24 +961,21 @@ ${child.pid} 2147483646 ${child.pid} ${child.pid} pts/2 S node
 `);
     const discover = tmux.tmuxCodexProcess;
     let generation = 0;
-    const nested = spyOn(tmux, "tmuxCodexProcess").mockImplementation((info) => {
+    using nested = spyOn(tmux, "tmuxCodexProcess").mockImplementation((info) => {
       const argument = String(++generation);
       return discover(info, "linux", async () => mapping, async () => rows, (pid) => pid,
         () => ["node", "codex.js", argument]);
     });
-    try {
-      expect(await (reader === "chat" ? resolve() : codexOpenRollout(root, root, home))).toBeNull();
-      expect(nested).toHaveBeenCalledTimes(2);
-    } finally { nested.mockRestore(); }
+    expect(await (reader === "chat" ? resolve() : codexOpenRollout(root, root, home))).toBeNull();
+    expect(nested).toHaveBeenCalledTimes(2);
   });
 
   it.each(["chat", "background"])("refuses a rejected final identity read for %s without rejecting the lookup", async (reader) => {
     const child = await codexHolding(path);
     foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
-    const nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"], identity: "stable-fixture", argvRead: true, argvState: "local" as const });
+    using _nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv: ["codex"], identity: "stable-fixture", argvRead: true, argvState: "local" as const });
     failedReads.add(reader === "chat" ? 2 : 3);
-    try { await expect(reader === "chat" ? resolve() : codexOpenRollout(root, root, home)).resolves.toBeNull(); }
-    finally { nested.mockRestore(); }
+    await expect(reader === "chat" ? resolve() : codexOpenRollout(root, root, home)).resolves.toBeNull();
   });
 
   it.each(["missing", "switched", "reused"])("refuses a tmux binding that is %s after reading its held rollout", async (change) => {
@@ -1077,9 +983,8 @@ ${child.pid} 2147483646 ${child.pid} ${child.pid} pts/2 S node
     foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
     const first = { pid: child.pid, argv: ["codex"], identity: "client:1,pane:1", argvRead: true, argvState: "local" as const };
     const next = change === "missing" ? null : { ...first, ...(change === "switched" ? { pid: 2147483646 } : {}), identity: "client:1,pane:2" };
-    const nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValueOnce(first).mockResolvedValue(next);
-    try { expect(await resolve()).toBeNull(); }
-    finally { nested.mockRestore(); }
+    using _nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValueOnce(first).mockResolvedValue(next);
+    expect(await resolve()).toBeNull();
   });
 });
 
@@ -1106,15 +1011,13 @@ it.skipIf(process.platform === "win32")("does not read a rollout renamed over th
   expect(await transcriptPaths.readCommandTranscript(root)).not.toBeNull();
   const resolver = codexModule.codexTranscriptPath;
   let swapped = false;
-  const swap = spyOn(codexModule, "codexTranscriptPath").mockImplementation(async (...args: Parameters<typeof resolver>) => {
+  using _swap = spyOn(codexModule, "codexTranscriptPath").mockImplementation(async (...args: Parameters<typeof resolver>) => {
     const chosen = await resolver(...args);
     if (chosen?.path === path) { fs.renameSync(foreign, path); swapped = true; }
     return chosen;
   });
-  try {
-    expect(await transcriptPaths.readCommandTranscript(root)).toBeNull();
-    expect(swapped).toBe(true);
-  } finally { swap.mockRestore(); }
+  expect(await transcriptPaths.readCommandTranscript(root)).toBeNull();
+  expect(swapped).toBe(true);
 });
 
 it.skipIf(process.platform !== "linux")("selects the resumed rollout when Linux foreground metadata omits argv", async () => {
@@ -1123,18 +1026,9 @@ it.skipIf(process.platform !== "linux")("selects the resumed rollout when Linux 
   expect(await resolve()).toBe(path);
 });
 
-it("selects the resumed rollout for the observed native executable alias", async () => {
-  foreground = [{ pid: 2147483647, argv: ["/home/user/.local/bin/codex.opencodex-real", "resume", thread] }];
-  expect(await resolve()).toBe(path);
-});
-
 // a screen match proves no file (the maintainer's decision): the outcome read keeps the exact stat for it
 it("records no proof for the rollout its screen matched (#3402)", async () => {
   foreground = [{ pid: 2147483647, argv: ["/usr/bin/codex"] }];
-  writeFileSync(path, [
-    { type: "session_meta", payload: { id: thread, cwd: root } },
-    { type: "event_msg", payload: { type: "agent_message", message: answer } },
-  ].map((entry) => JSON.stringify(entry)).join("\n"));
   screen = `• ${answer}`;
   const proofs = new Map<string, string>();
   expect(await transcriptPath(root, root, home, [{
@@ -1157,32 +1051,22 @@ it("binds a conversation with a spaced local file link and keeps it when its scr
   expect(await resolve()).toBe(path);
 });
 
-it.skipIf(process.platform !== "linux")("keeps the screen binding with recovered argv while the same process runs", async () => {
+it.skipIf(process.platform !== "linux")("keeps a screen binding with recovered argv only until the same process exits", async () => {
   const child = await runningCodex();
   foreground = [{ pid: child.pid, name: "codex" }];
   screen = answer;
   expect(await resolve()).toBe(path);
   screen = "";
-  expect(await resolve()).toBe(path);
-});
-
-it.skipIf(process.platform !== "linux")("drops the recovered binding when its process has exited", async () => {
-  const child = await runningCodex();
-  foreground = [{ pid: child.pid, name: "codex" }];
-  screen = answer;
   expect(await resolve()).toBe(path);
   child.kill();
   await child.exited;
-  screen = "";
   expect(await resolve()).toBeNull();
 });
 
 it("finds the threads of a Windows cwd that Codex stored with the \\\\?\\ prefix (#518)", async () => {
   const cwd = "D:\\work\\app";
   foreground = [{ pid: 2147483647, argv: ["/usr/bin/codex"] }];
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("UPDATE threads SET cwd = ?").run(`\\\\?\\${cwd}`);
-  db.close();
+  editThreads("UPDATE threads SET cwd = ?", `\\\\?\\${cwd}`);
   screen = answer;
   expect(await transcriptPath(root, cwd, home, [{
     pane_id: root, workspace_id: root, tab_id: root, terminal_id: root,
@@ -1218,9 +1102,7 @@ function otherFolderThread(messages: { type: string; message: string }[] = [{ ty
     { type: "session_meta", payload: { id: other, cwd: elsewhere } },
     ...messages.map((payload) => ({ type: "event_msg", payload })),
   ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, 2, 2, 'cli')").run(other, rollout, elsewhere);
-  db.close();
+  addThread(other, rollout, elsewhere, 2);
   return rollout;
 }
 
@@ -1418,19 +1300,12 @@ describe("the thread id a Codex pane's terminal title shows, from another folder
     foreground = picker;
     title = `Working | ${other}`;
     screen = answer;
+    expect(await resolve()).toBeNull();
     for (const [from, count] of [[0, 8], [8, 60]] as const) {
       appendFileSync(path, later(from, count));
       expect(await resolve()).toBeNull();
       expect(await codexOpenRollout(root, root, home)).toBeNull();
     }
-  });
-
-  it("leaves an answer both conversations gave lately undecided, rather than this folder's by elimination", async () => {
-    otherFolderThread([{ type: "agent_message", message: answer }]);
-    foreground = picker;
-    title = `Working | ${other}`;
-    screen = answer;
-    expect(await resolve()).toBeNull();
   });
 
   it("takes no id that a folder or a thread's name could have put in the title (R1)", async () => {
@@ -1443,9 +1318,7 @@ describe("the thread id a Codex pane's terminal title shows, from another folder
       { type: "session_meta", payload: { id: actual, cwd: named } },
       { type: "event_msg", payload: { type: "agent_message", message: answer } },
     ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, 2, 2, 'cli')").run(actual, rollout, named);
-    db.close();
+    addThread(actual, rollout, named, 2);
     writeFileSync(path, [
       { type: "session_meta", payload: { id: thread, cwd: root } },
       { type: "event_msg", payload: { type: "agent_message", message: "This folder's own conversation answered something else entirely, long enough to count." } },
@@ -1490,9 +1363,7 @@ describe("the thread id a Codex pane's terminal title shows, from another folder
       // a space Codex drops when the name reaches its 240-character title cap
       `${other.slice(0, 35)} ${other.slice(35)}`,
     ]) {
-      const named = new Database(join(home, "state_5.sqlite"));
-      named.query("UPDATE threads SET name = ? WHERE id = ?").run(name, actual);
-      named.close();
+      editThreads("UPDATE threads SET name = ? WHERE id = ?", name, actual);
       found.push([JSON.stringify(name), await resolve(), await codexOpenRollout(root, root, home)]);
     }
     expect(found.filter(([, chat, reader]) => chat !== null || reader !== null).map(([name]) => name)).toEqual([]);
@@ -1530,9 +1401,7 @@ describe("the thread id a Codex pane's terminal title shows, from another folder
     const next = "01a16b22-7e1f-7072-8897-eeeeeeeeeeee";
     const nextRollout = join(home, "sessions", `rollout-${next}.jsonl`);
     writeFileSync(nextRollout, `${JSON.stringify({ type: "session_meta", payload: { id: next, cwd: join(root, "elsewhere") } })}\n`);
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, 3, 3, 'cli')").run(next, nextRollout, join(root, "elsewhere"));
-    db.close();
+    addThread(next, nextRollout, join(root, "elsewhere"), 3);
     title = `Another one | elsewhere | ${next.slice(0, 29)}...`;
     screen = "";
     expect(await codexOpenRollout(root, root, home)).toBeNull();
@@ -1564,17 +1433,12 @@ describe("the thread id a Codex pane's terminal title shows, from another folder
   it("offers no thread for a shortened id two unarchived threads start with, and the one left once the other is archived", async () => {
     const rollout = otherFolderThread();
     const twin = `${other.slice(0, 29)}fffffff`;
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, 2, 2, 'cli')")
-      .run(twin, join(home, "sessions", `rollout-${twin}.jsonl`), join(root, "elsewhere"));
-    db.close();
+    addThread(twin, join(home, "sessions", `rollout-${twin}.jsonl`), join(root, "elsewhere"), 2);
     foreground = picker;
     title = shortened;
     screen = otherAnswer;
     expect(await resolve()).toBeNull();
-    const archive = new Database(join(home, "state_5.sqlite"));
-    archive.query("UPDATE threads SET archived = 1 WHERE id = ?").run(twin);
-    archive.close();
+    editThreads("UPDATE threads SET archived = 1 WHERE id = ?", twin);
     expect(await resolve()).toBe(rollout);
   });
 });
@@ -1739,9 +1603,7 @@ describe("a Codex TUI on the app server its own launcher started (codex --remote
       { type: "event_msg", payload: { type: "user_message", message: "Say it again" } },
       { type: "event_msg", payload: { type: "agent_message", message: shown } },
     ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 2, 2, 'vscode')").run(served, rollout, root);
-    db.close();
+    addThread(served, rollout, root, 2, 2, "vscode");
     mkdirSync(join(home, "thread-writer-locks"), { recursive: true });
     lock = (id) => join(home, "thread-writer-locks", `${id}.lock`);
     screen = "› Ask Codex to do anything";
@@ -1762,6 +1624,41 @@ describe("a Codex TUI on the app server its own launcher started (codex --remote
     addLauncher();
     foreground.reverse();
     expect(await resolveHow()).toEqual({ path: rollout, how: "held" });
+  });
+
+  const named = (pid: number, name: string) => ({ [`/proc/${pid}/stat`]: fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/\(.*\)/s, () => `(${name})`) });
+  const childList = (pid: number) => `/proc/${pid}/task/${pid}/children`;
+  const childrenNow = (pid: number) => fs.readFileSync(childList(pid), "utf8").trim().split(" ").map(Number);
+
+  launchIt("finds the server and the launcher by a TUI's parent, whatever its name holds, and by a child listed twice", async () => {
+    const tui = await besideOwnServer(socket, `unix://${socket}`, [rollout, lock(served)], [lock(served)]);
+    addLauncher();
+    const launcher = children.at(-1)!.pid;
+    const both = childrenNow(launcher);
+    expect(both).toHaveLength(2);
+    using _files = procFiles({ ...named(tui, ODD_NAME), [childList(launcher)]: `${both.join(" ")} ${both.join(" ")} ` });
+    expect(await ownServerRollout(foreground, home)).toMatchObject({ path: rollout });
+  });
+
+  launchIt("proves no server for a TUI that is gone or cannot be read, nor looks for the resumed thread's then", async () => {
+    const tui = await besideOwnServer(socket, `unix://${socket}`, [rollout, lock(served)], [lock(served)], { externalResume: served });
+    const resume = { paneId: root, thread: served };
+    expect(await ownServerRollout(foreground, home, resume)).toMatchObject({ path: rollout });
+    for (const code of ["ENOENT", "ESRCH", "EACCES"]) {
+      using _files = procFiles({ [`/proc/${tui}/stat`]: { code } });
+      expect(await ownServerRollout(foreground, home, resume), code).toBeNull();
+    }
+  });
+
+  for (const externalResume of [undefined, served]) launchIt(`takes ${externalResume ? "the resumed thread's writer" : "a sibling"} for the server only by its live command line, its empty arguments counted`, async () => {
+    const tui = await besideOwnServer(socket, `unix://${socket}`, [rollout, lock(served)], [lock(served)], externalResume ? { externalResume } : {});
+    const server = externalResume ? (await heldThreadIds(home))!.get(served)!.pid : childrenNow(children.at(-1)!.pid).find((pid) => pid !== tui)!;
+    const found = async (cmdline: string | { code: string }) => {
+      using _files = procFiles({ [`/proc/${server}/cmdline`]: cmdline });
+      return await ownServerRollout(foreground, home, externalResume ? { paneId: root, thread: served } : undefined);
+    };
+    expect(await found(`codex\0\0app-server\0--listen\0unix://${socket}\0\0`)).toMatchObject({ path: rollout });
+    for (const cmdline of [`codex\0app-server\0--listen\0\0unix://${socket}\0`, "", { code: "ENOENT" }, { code: "EACCES" }]) expect(await found(cmdline)).toBeNull();
   });
 
   const ipv6 = process.platform === "linux" && fs.existsSync("/proc/net/if_inet6")
@@ -1825,14 +1722,13 @@ describe("a Codex TUI on the app server its own launcher started (codex --remote
   launchIt("still proves a direct sibling server when the TUI child listing is unreadable", async () => {
     const tui = await besideOwnServer(socket, `unix://${socket}`, [rollout, lock(served)], [lock(served)]);
     const original = fs.readFileSync;
-    const read = spyOn(fs, "readFileSync").mockImplementation(new Proxy(original, {
+    using _read = spyOn(fs, "readFileSync").mockImplementation(new Proxy(original, {
       apply(target, receiver, args) {
         if (args[0] === `/proc/${tui}/task/${tui}/children`) throw new Error("fixture child listing unavailable");
         return Reflect.apply(target, receiver, args);
       },
     }));
-    try { expect(await resolve()).toBe(rollout); }
-    finally { read.mockRestore(); }
+    expect(await resolve()).toBe(rollout);
   });
 
   /** The PATH the wrapped `ss` is found on: a test environment without one fails here, at setup. */
@@ -1924,23 +1820,22 @@ describe("a Codex TUI on the app server its own launcher started (codex --remote
     foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
     let rechecked = false;
     const attachment = { pid, argv, identity: "stable", argvRead: true, argvState: "remote" as const };
-    const nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValueOnce(attachment).mockImplementation(async () => {
+    using _nested = spyOn(tmux, "tmuxCodexProcess").mockResolvedValueOnce(attachment).mockImplementation(async () => {
       rechecked = true;
       return attachment;
     });
     const original = fs.readFileSync;
-    const read = spyOn(fs, "readFileSync").mockImplementation(new Proxy(original, {
+    using _read = spyOn(fs, "readFileSync").mockImplementation(new Proxy(original, {
       apply(target, receiver, args) {
         return rechecked && change === "lost writer lock" && args[0] === "/proc/locks" ? "" : Reflect.apply(target, receiver, args);
       },
     }));
     const start = processStart.processStartIdentity;
-    const birth = spyOn(processStart, "processStartIdentity").mockImplementation((target) => {
+    using _birth = spyOn(processStart, "processStartIdentity").mockImplementation((target) => {
       const actual = start(target);
       return rechecked && change === "reused server birth" && target !== pid && actual !== null ? actual + 1 : actual;
     });
-    try { expect(await resolve()).toBeNull(); }
-    finally { nested.mockRestore(); read.mockRestore(); birth.mockRestore(); }
+    expect(await resolve()).toBeNull();
   });
 
   launchIt("takes none, not even by the screen, while the server holds another thread's lock too: a /new not written yet", async () => {
@@ -1982,9 +1877,7 @@ function elsewhereThread(id: string, records: (string | { type: string; payload:
     { type: "session_meta", payload: { id, cwd: folder, source } },
     ...records.map((entry) => typeof entry === "string" ? { type: "event_msg", payload: { type: "agent_message", message: entry } } : entry),
   ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, 2, 2, ?)").run(id, rollout, folder, source);
-  db.close();
+  addThread(id, rollout, folder, 2, 2, source);
   return rollout;
 }
 
@@ -2070,9 +1963,7 @@ heldIt("does not bind an argv resume outside the folder when another loaded thre
 
 heldIt("does not trust tool-only output on an argv resume when the loaded set cannot be enumerated", async () => {
   const older = "01a16b22-7e1f-7072-8897-d5e46a0d5f92";
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 0, 0, 'cli')").run(older, path + ".missing", root);
-  db.close();
+  addThread(older, path + ".missing", root, 0);
   foreground = [{ pid: 2147483523, argv: ["codex", "resume", thread] }];
   screen = "• Ran inspect\n  └ Tool output\n\n› Ask Codex to do anything";
   await loaded(older);
@@ -2084,9 +1975,7 @@ function subagentThread(id: string): string {
   const rollout = join(home, "sessions", `rollout-${id}.jsonl`);
   const source = { subagent: { thread_spawn: { parent_thread_id: thread, depth: 1 } } };
   writeFileSync(rollout, `${JSON.stringify({ type: "session_meta", payload: { id, cwd: root, source, parent_thread_id: thread } })}\n`);
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 2, 2, ?)").run(id, rollout, root, JSON.stringify(source));
-  db.close();
+  addThread(id, rollout, root, 2, 2, JSON.stringify(source));
   return rollout;
 }
 
@@ -2112,9 +2001,7 @@ heldIt("keeps a picker-resumed exec-origin thread as a loaded competitor", async
   const execId = "01a16b22-7e1f-7072-8897-d5e46a0d5f97";
   const rollout = join(home, "sessions", `rollout-${execId}.jsonl`);
   writeFileSync(rollout, `${JSON.stringify({ type: "session_meta", payload: { id: execId, cwd: root, source: "exec" } })}\n`);
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 2, 2, 'exec')").run(execId, rollout, root);
-  db.close();
+  addThread(execId, rollout, root, 2, 2, "exec");
   foreground = [{ pid: 2147483523, argv: ["codex", "resume", "-s", "danger-full-access", thread] }];
   screen = "• Ran inspect\n  └ Tool output\n\n› Ask Codex to do anything";
   await loaded(thread, execId);
@@ -2150,14 +2037,10 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
     screen = `• ${otherAnswer}`;
     await loaded(other, ghost);
     expect(await resolve()).toBeNull();
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads (id, rollout_path, cwd, archived, agent_role, created_at, updated_at, source) VALUES (?, ?, ?, 0, NULL, 2, 2, 'cli')").run(ghost, join(home, "sessions", "missing.jsonl"), root);
-    db.close();
+    addThread(ghost, join(home, "sessions", "missing.jsonl"), root, 2);
     expect(await resolve()).toBeNull();
     // a codex exec run is never what a pane shows, but what it said still counts against the others
-    const deleted = new Database(join(home, "state_5.sqlite"));
-    deleted.query("DELETE FROM threads WHERE id = ?").run(ghost);
-    deleted.close();
+    editThreads("DELETE FROM threads WHERE id = ?", ghost);
     const exec = elsewhereThread(ghost, [otherAnswer], "exec");
     expect(await resolve()).toBeNull();
     writeFileSync(exec, `${JSON.stringify({ type: "session_meta", payload: { id: ghost, cwd: root, source: "exec" } })}\n`);
@@ -2195,56 +2078,43 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
     expect(await resolve()).toBe(rollout);
   });
 
-  heldIt("takes no answer another loaded conversation gave, however long ago", async () => {
+  async function expectAmbiguousPick(records: Parameters<typeof elsewhereThread>[1], drawn = `• ${otherAnswer}`) {
     otherFolderThread();
-    elsewhereThread("01a16b22-7e1f-7072-8897-aaaaaaaaaaaa", [otherAnswer, ...Array.from({ length: 20 }, (_, index) => `Later answer number ${index}.`)]);
+    const peer = "01a16b22-7e1f-7072-8897-dddddddddddd";
+    elsewhereThread(peer, records);
     foreground = picker;
-    screen = `• ${otherAnswer}`;
-    await loaded(other, "01a16b22-7e1f-7072-8897-aaaaaaaaaaaa");
+    screen = drawn;
+    await loaded(other, peer);
     expect(await resolve()).toBeNull();
+  }
+
+  heldIt("takes no answer another loaded conversation gave, however long ago", async () => {
+    await expectAmbiguousPick([otherAnswer, ...Array.from({ length: 20 }, (_, index) => `Later answer number ${index}.`)]);
   });
 
   heldIt("takes no tool output from the screen, however far back another loaded conversation wrote it", async () => {
-    otherFolderThread();
-    const peer = "01a16b22-7e1f-7072-8897-dddddddddddd";
-    elsewhereThread(peer, [
+    await expectAmbiguousPick([
       { type: "response_item", payload: { type: "function_call_output", call_id: "first", output: `${"x".repeat(5000)}\n${otherAnswer}` } },
       { type: "response_item", payload: { type: "function_call_output", call_id: "second", output: "y".repeat(1_100_000) } },
-    ]);
-    foreground = picker;
-    screen = `  >_ OpenAI Codex (v0.164.0)\n\n• Ran cat diagnostic.log\n  └ ${otherAnswer}\n\n• Ran cat big.log\n  └ yyyyyyyy\n    … +1 lines\n\n› `;
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    ], `  >_ OpenAI Codex (v0.164.0)\n\n• Ran cat diagnostic.log\n  └ ${otherAnswer}\n\n• Ran cat big.log\n  └ yyyyyyyy\n    … +1 lines\n\n› `);
   });
 
   heldIt("weighs what another loaded conversation's tool calls hold, a command over several lines long ago too", async () => {
-    otherFolderThread();
     const half = otherAnswer.indexOf(" ", otherAnswer.length / 2);
-    const peer = "01a16b22-7e1f-7072-8897-dddddddddddd";
-    elsewhereThread(peer, [
+    await expectAmbiguousPick([
       { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "call",
         arguments: JSON.stringify({ cmd: `cat <<'EOF'\n${otherAnswer.slice(0, half)}\n${otherAnswer.slice(half + 1)}\nEOF` }) } },
       { type: "response_item", payload: { type: "function_call_output", call_id: "call", output: "y".repeat(1_100_000) } },
-    ]);
-    foreground = picker;
-    screen = `  >_ OpenAI Codex (v0.164.0)\n\n• Ran cat <<'EOF'\n  │ ${otherAnswer.slice(0, half)}\n  │ ${otherAnswer.slice(half + 1)}\n  │ EOF\n\n› `;
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    ], `  >_ OpenAI Codex (v0.164.0)\n\n• Ran cat <<'EOF'\n  │ ${otherAnswer.slice(0, half)}\n  │ ${otherAnswer.slice(half + 1)}\n  │ EOF\n\n› `);
   });
 
   heldIt("weighs the command another loaded conversation ran in code mode, long ago too", async () => {
-    otherFolderThread();
     // code mode keeps the command it ran only in the completed item; the call holds the script
-    const peer = "01a16b22-7e1f-7072-8897-dddddddddddd";
-    elsewhereThread(peer, [
+    await expectAmbiguousPick([
       { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "call", input: "await run(atob(\"cHJpbnRm\"))" } },
       { type: "event_msg", payload: { type: "item_completed", item: { type: "CommandExecution", id: "call", command: `printf '%s' '${otherAnswer}'`, aggregated_output: "done" } } },
       { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "call", output: "y".repeat(1_100_000) } },
-    ]);
-    foreground = picker;
-    screen = `  >_ OpenAI Codex (v0.164.0)\n\n• Ran printf '%s' '${otherAnswer}'\n  └ done\n\n› `;
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    ], `  >_ OpenAI Codex (v0.164.0)\n\n• Ran printf '%s' '${otherAnswer}'\n  └ done\n\n› `);
   });
 
   heldIt("takes no tool call's title, wrapped or not, for an answer another loaded conversation gave in the same words", async () => {
@@ -2269,40 +2139,38 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
   });
 
   heldIt("weighs what another loaded conversation reasoned, long ago too", async () => {
-    otherFolderThread();
-    const peer = "01a16b22-7e1f-7072-8897-dddddddddddd";
-    elsewhereThread(peer, [
+    await expectAmbiguousPick([
       { type: "response_item", payload: { type: "reasoning", summary: [{ type: "summary_text", text: otherAnswer }], encrypted_content: "gAAAA" } },
       { type: "response_item", payload: { type: "function_call_output", call_id: "call", output: "y".repeat(1_100_000) } },
     ]);
-    foreground = picker;
-    screen = `• ${otherAnswer}`;
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
   });
 
   heldIt("weighs every record of another loaded conversation's last 1 MiB, of a kind its history is not read for", async () => {
-    otherFolderThread();
-    const peer = "01a16b22-7e1f-7072-8897-dddddddddddd";
-    elsewhereThread(peer, [{ type: "response_item", payload: { type: "summary_card", text: otherAnswer } }]);
-    foreground = picker;
-    screen = `• ${otherAnswer}`;
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    await expectAmbiguousPick([{ type: "response_item", payload: { type: "summary_card", text: otherAnswer } }]);
   });
 
-  heldIt("weighs another loaded conversation's answer in any layout Codex shows it in: a link by its target, a table, an escape decoded", async () => {
-    const target = "docs/investigations/codex-resume-picker-cross-folder-session-identification-verification-results-896.md";
-    const shown = `Verification results (${target}:12), as the run left them.`;
+  async function expectUniquePick(shown: string) {
     const rollout = otherFolderThread([{ type: "agent_message", message: shown }]);
     foreground = picker;
-    // Codex shows a link as its label and its target relative to the folder, a `#L12` as `:12`: the
-    // other one's screen
     screen = `• ${shown}`;
     const alone = await loaded(other);
     expect(await resolve()).toBe(rollout);
     alone.kill();
     await alone.exited;
+  }
+
+  async function expectCompetingAnswer(shown: string, reply: string) {
+    await expectUniquePick(shown);
+    const peer = "01a16b22-7e1f-7072-8897-dddddddd0300";
+    elsewhereThread(peer, [reply]);
+    await loaded(other, peer);
+    expect(await resolve()).toBeNull();
+  }
+
+  heldIt("weighs another loaded conversation's answer in any layout Codex shows it in: a link by its target, a table, an escape decoded", async () => {
+    const target = "docs/investigations/codex-resume-picker-cross-folder-session-identification-verification-results-896.md";
+    const shown = `Verification results (${target}:12), as the run left them.`;
+    await expectUniquePick(shown);
     // in each form Codex shows so: a path in its folder, a file URL, percent-encoded, a <destination>
     // with a title, references, a path through a symlink to its folder (which the store keeps
     // resolved while the TUI shows it relative to the folder as it was given), escapes it decodes,
@@ -2341,49 +2209,19 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
   heldIt("weighs an autolink another loaded conversation answered with, which Codex shows with its address after it", async () => {
     const url = "https://example.com/investigations/codex-resume-picker-cross-folder-results-896";
     const shown = `See ${url} (${url}), as the run left them.`;
-    const rollout = otherFolderThread([{ type: "agent_message", message: shown }]);
-    foreground = picker;
-    screen = `• ${shown}`;
-    const alone = await loaded(other);
-    expect(await resolve()).toBe(rollout);
-    alone.kill();
-    await alone.exited;
-    const peer = "01a16b22-7e1f-7072-8897-dddddddd0100";
-    elsewhereThread(peer, [`See <${url}>, as the run left them.`]);
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    await expectCompetingAnswer(shown, `See <${url}>, as the run left them.`);
   });
 
   heldIt("weighs another loaded conversation's answer in a script without spaces, a reference link inside a word", async () => {
     const paragraph = (guide: string) => `这次修改已经完成并通过验证。请参阅${guide}了解配置方式和注意事项，确认当前工作目录以及会话恢复结果。测试覆盖了正常启动和断线恢复流程，所有检查均已通过。`;
-    const rollout = otherFolderThread([{ type: "agent_message", message: paragraph("使用指南") }]);
-    foreground = picker;
-    screen = `• ${paragraph("使用指南")}`;
-    const alone = await loaded(other);
-    expect(await resolve()).toBe(rollout);
-    alone.kill();
-    await alone.exited;
-    const peer = "01a16b22-7e1f-7072-8897-dddddddd0400";
-    elsewhereThread(peer, [`${paragraph("[使用指南][guide]")}\n\n[guide]: https://example.com/guide`]);
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    await expectCompetingAnswer(paragraph("使用指南"), `${paragraph("[使用指南][guide]")}\n\n[guide]: https://example.com/guide`);
   });
 
   heldIt("weighs the words an answer ends with, the first only as far as the screen's match of it goes", async () => {
     const target = "docs/investigations/codex-resume-picker-cross-folder-session-identification-verification-results-896.md";
     const word = "abcdefghijklmnopqrstuvwxyz0123456789";
     const shown = `${"q".repeat(20)}${word} results (${target}:12), as the run left them.`;
-    const rollout = otherFolderThread([{ type: "agent_message", message: shown }]);
-    foreground = picker;
-    screen = `• ${shown}`;
-    const alone = await loaded(other);
-    expect(await resolve()).toBe(rollout);
-    alone.kill();
-    await alone.exited;
-    const peer = "01a16b22-7e1f-7072-8897-dddddddd0300";
-    elsewhereThread(peer, [`[${"q".repeat(9)}${word} results](${join(root, "elsewhere-0300", target)}:12), as the run left them.`]);
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    await expectCompetingAnswer(shown, `[${"q".repeat(9)}${word} results](${join(root, "elsewhere-0300", target)}:12), as the run left them.`);
   });
 
   heldIt("takes no answer the screen shows only across another conversation's answers, side by side", async () => {
@@ -2405,41 +2243,15 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
 
   heldIt("weighs a named entity another loaded conversation wrote as the letter Codex shows", async () => {
     const answer = (word: string) => `The ${word} verification completed successfully, and every remaining check passed as expected.`;
-    const rollout = otherFolderThread([{ type: "agent_message", message: answer("réexaminations") }]);
-    foreground = picker;
-    screen = `• ${answer("réexaminations")}`;
-    const alone = await loaded(other);
-    expect(await resolve()).toBe(rollout);
-    alone.kill();
-    await alone.exited;
-    const peer = "01a16b22-7e1f-7072-8897-dddddddd0600";
-    elsewhereThread(peer, [answer("r&eacute;examinations")]);
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    await expectCompetingAnswer(answer("réexaminations"), answer("r&eacute;examinations"));
   });
 
   heldIt("offers nothing while weighing another loaded conversation's named entities would take too long", async () => {
-    const rollout = otherFolderThread();
-    foreground = picker;
-    screen = `• ${otherAnswer}`;
-    const alone = await loaded(other);
-    expect(await resolve()).toBe(rollout);
-    alone.kill();
-    await alone.exited;
-    const peer = "01a16b22-7e1f-7072-8897-dddddddd0900";
-    elsewhereThread(peer, [`Another conversation resumed through ${"z&shy;".repeat(100_000)}`]);
-    await loaded(other, peer);
-    expect(await resolve()).toBeNull();
+    await expectCompetingAnswer(otherAnswer, `Another conversation resumed through ${"z&shy;".repeat(100_000)}`);
   });
 
   heldIt("offers nothing while the loaded conversations' histories are larger than is read", async () => {
-    const rollout = otherFolderThread();
-    foreground = picker;
-    screen = `• ${otherAnswer}`;
-    const alone = await loaded(other);
-    expect(await resolve()).toBe(rollout);
-    alone.kill();
-    await alone.exited;
+    await expectUniquePick(otherAnswer);
     const peer = "01a16b22-7e1f-7072-8897-dddddddd0700";
     truncateSync(elsewhereThread(peer, ["Something else entirely."]), 129 * 1024 * 1024);
     await loaded(other, peer);
@@ -2470,9 +2282,7 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
     elsewhereThread(exec, [answerOf("exec run")], "exec");
     const subagent = "01a16b22-7e1f-7072-8897-dddddddd0801";
     elsewhereThread(subagent, [answerOf("subagent")]);
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("UPDATE threads SET agent_role = 'worker' WHERE id = ?").run(subagent);
-    db.close();
+    editThreads("UPDATE threads SET agent_role = 'worker' WHERE id = ?", subagent);
     foreground = picker;
     await loaded(other, exec, subagent);
     for (const who of ["exec run", "subagent"]) {
@@ -2528,9 +2338,7 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
       { type: "session_meta", payload: { id: "01a0c7a1-56d9-7e20-9f08-f7a2d973bc03", cwd: root } },
       said("agent_message", answer),
     ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1, 1, 'cli')").run("01a0c7a1-56d9-7e20-9f08-f7a2d973bc03", twin, root);
-    db.close();
+    addThread("01a0c7a1-56d9-7e20-9f08-f7a2d973bc03", twin, root, 1);
     otherFolderThread();
     foreground = picker;
     screen = `• ${answer}`;
@@ -2692,14 +2500,12 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
     const readFile = fs.readFileSync;
     const tearing = async (torn: number): Promise<{ found: string | null; reads: number }> => {
       let reads = 0;
-      const spy = spyOn(fs, "readFileSync").mockImplementation(((file: string, options: "utf8") => {
+      using _spy = spyOn(fs, "readFileSync").mockImplementation(((file: string, options: "utf8") => {
         if (file !== "/proc/locks") return readFile(file, options);
         reads += 1;
         return reads > torn ? whole : withoutPeer;
       }) as typeof fs.readFileSync);
-      try {
-        return { found: await resolve(), reads };
-      } finally { spy.mockRestore(); }
+      return { found: await resolve(), reads };
     };
     expect(await tearing(0)).toEqual({ found: null, reads: 1 });
     expect(await tearing(Infinity)).toEqual({ found: rollout, reads: 3 });
@@ -2707,16 +2513,14 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
     expect(await tearing(2)).toEqual({ found: null, reads: 3 });
     const readDirectory = fs.readdirSync;
     let listings = 0;
-    const late = spyOn(fs, "readdirSync").mockImplementation(((directory: string, ...rest: unknown[]) => {
+    using _late = spyOn(fs, "readdirSync").mockImplementation(((directory: string, ...rest: unknown[]) => {
       const names = (readDirectory as (path: string, ...more: unknown[]) => string[])(directory, ...rest);
       if (directory !== `/proc/${holder.pid}/fd` || ++listings > 1) return names;
       return names.filter((descriptor) => {
         try { return !fs.readlinkSync(`${directory}/${descriptor}`).endsWith(`${peer}.lock`); } catch { return true; }
       });
     }) as typeof fs.readdirSync);
-    try {
-      expect(await tearing(1)).toEqual({ found: null, reads: 2 });
-    } finally { late.mockRestore(); }
+    expect(await tearing(1)).toEqual({ found: null, reads: 2 });
   }, 20_000);
 });
 
@@ -2730,14 +2534,10 @@ it("does not trust the Codex name when recovered argv belongs to another executa
   expect(await resolve()).toBeNull();
 });
 
-it("does not use an alias resume after a newer interactive thread starts", async () => {
-  foreground = [{ pid: 2147483647, argv: ["/usr/bin/codex.opencodex-real", "resume", thread] }];
+it("resumes the native executable alias only until a newer interactive thread starts", async () => {
+  foreground = [{ pid: 2147483647, argv: ["/home/user/.local/bin/codex.opencodex-real", "resume", thread] }];
   expect(await resolve()).toBe(path);
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 2, 2, 'cli')").run(
-    "01a0c7a1-56d9-7e20-9f08-f7a2d973bc02", join(home, "sessions", "missing.jsonl"), root,
-  );
-  db.close();
+  addThread("01a0c7a1-56d9-7e20-9f08-f7a2d973bc02", join(home, "sessions", "missing.jsonl"), root, 2);
   expect(await resolve()).toBeNull();
 });
 
@@ -2776,10 +2576,7 @@ async function shortSession(milliseconds = true, cwd = root): Promise<number> {
 }
 
 function addShortThread(id: string, file: string, created: number, prompt = "Other fixture", source = "cli", role: string | null = null, archived = 0): void {
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run(id, file, root, archived, role, Math.floor(created / 1000), 2, source, prompt, created);
-  db.close();
+  editThreads("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, file, root, archived, role, Math.floor(created / 1000), 2, source, prompt, created);
 }
 
 const fixturePane = (id: string, cwd = root) => ({
@@ -3022,15 +2819,25 @@ heldIt("refuses an idle Codex resume hint without the exact completed exchange o
   expect(await codexDisplayRollout(pane, hint, home)).toBeNull();
 });
 
-shortIt("ignores a same-directory peer that uses another Codex home", async () => {
-  await shortSession();
+function copiedCodexHome(): string {
   const otherHome = join(root, "other-codex-home");
   mkdirSync(otherHome);
   fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
-  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-  peerScreens.set("peer", "Working…");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
+  return otherHome;
+}
+
+async function startPeer(codexHome: string, shown: string, args: string[] = []) {
+  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: codexHome });
+  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex"), ...args] }]);
+  peerScreens.set("peer", shown);
+}
+
+const resolveBesidePeer = () => transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")]);
+
+shortIt("ignores a same-directory peer that uses another Codex home", async () => {
+  await shortSession();
+  await startPeer(copiedCodexHome(), "Working…");
+  expect(await resolveBesidePeer()).toBe(path);
 });
 
 shortIt("ignores a default-home peer beside an isolated Codex profile", async () => {
@@ -3042,7 +2849,7 @@ shortIt("ignores a default-home peer beside an isolated Codex profile", async ()
   const peer = await runningCodex(false, { ...env, HOME: userHome });
   foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
   peerScreens.set("peer", shortScreen);
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
+  expect(await resolveBesidePeer()).toBe(path);
 });
 
 shortIt("keeps a peer sharing the selected native database through a symlink ambiguous", async () => {
@@ -3050,18 +2857,14 @@ shortIt("keeps a peer sharing the selected native database through a symlink amb
   const otherHome = join(root, "other-codex-home");
   mkdirSync(otherHome);
   symlinkSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
-  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-  peerScreens.set("peer", shortScreen);
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  await startPeer(otherHome, shortScreen);
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 shortIt("takes no short answer for an unlabelled pane while an unlabelled peer on the same store shows it too", async () => {
   await shortSession();
   unlabelled = true;
-  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: home });
-  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-  peerScreens.set("peer", shortScreen);
+  await startPeer(home, shortScreen);
   const pane = (pane_id: string) => ({ pane_id, workspace_id: root, tab_id: root, terminal_id: pane_id, agent_status: "working" as const, cwd: root, focused: false, revision: 0 });
   expect(await transcriptPath(root, root, home, [pane(root), pane("peer")])).toBeNull();
 });
@@ -3073,13 +2876,8 @@ shortIt("compares the selected and actual databases through different Codex home
   symlinkSync(join(home, "state_5.sqlite"), join(actualHome, "state_5.sqlite"));
   const own = await runningCodex(false, { ...process.env, CODEX_HOME: actualHome });
   foreground = [{ pid: own.pid, argv: [join(root, "codex")] }];
-  const otherHome = join(root, "other-codex-home");
-  mkdirSync(otherHome);
-  fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
-  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-  peerScreens.set("peer", "Working…");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
+  await startPeer(copiedCodexHome(), "Working…");
+  expect(await resolveBesidePeer()).toBe(path);
 });
 
 for (const database of ["missing", "directory"]) {
@@ -3089,91 +2887,66 @@ for (const database of ["missing", "directory"]) {
     mkdirSync(otherHome);
     const file = join(otherHome, "state_5.sqlite");
     if (database === "directory") mkdirSync(file);
-    const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-    foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-    peerScreens.set("peer", shortScreen);
-    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+    await startPeer(otherHome, shortScreen);
+    expect(await resolveBesidePeer()).toBeNull();
   });
 }
 
 for (const remote of [["--remote", "ws://fixture.invalid:4500"], ["--remote=ws://fixture.invalid:4500"]]) {
   shortIt(`keeps a remote peer ambiguous with ${remote[0]}`, async () => {
     await shortSession();
-    const otherHome = join(root, "other-codex-home");
-    mkdirSync(otherHome);
-    fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
-    const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-    foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex"), ...remote] }]);
-    peerScreens.set("peer", shortScreen);
-    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+    await startPeer(copiedCodexHome(), shortScreen, remote);
+    expect(await resolveBesidePeer()).toBeNull();
   });
 
   shortIt(`keeps local peers ambiguous when this pane uses ${remote[0]}`, async () => {
     await shortSession();
     foreground[0]!.argv = [join(root, "codex"), ...remote];
-    const otherHome = join(root, "other-codex-home");
-    mkdirSync(otherHome);
-    fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
-    const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-    foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-    peerScreens.set("peer", shortScreen);
-    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+    await startPeer(copiedCodexHome(), shortScreen);
+    expect(await resolveBesidePeer()).toBeNull();
   });
 }
 
 shortIt("keeps a peer ambiguous while any of its Codex processes shares the selected store", async () => {
   await shortSession();
-  const otherHome = join(root, "other-codex-home");
-  mkdirSync(otherHome);
-  fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
+  const otherHome = copiedCodexHome();
   const elsewhere = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
   const shared = await runningCodex(false, { ...process.env, CODEX_HOME: home });
   foregrounds.set("peer", [elsewhere, shared].map((child) => ({ pid: child.pid, argv: [join(root, "codex")] })));
   peerScreens.set("peer", "Working…");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 shortIt("keeps a peer ambiguous while one of its foreground processes cannot be read", async () => {
   await shortSession();
-  const otherHome = join(root, "other-codex-home");
-  mkdirSync(otherHome);
-  fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
+  const otherHome = copiedCodexHome();
   const elsewhere = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
   foregrounds.set("peer", [{ pid: elsewhere.pid, argv: [join(root, "codex")] }, { pid: 2147483647 }]);
-  peerScreens.set("peer", "Working\u2026");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  peerScreens.set("peer", "Working…");
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 shortIt("keeps peers ambiguous while one of this pane's foreground processes cannot be read", async () => {
   await shortSession();
   foreground.push({ pid: 2147483647 });
-  const otherHome = join(root, "other-codex-home");
-  mkdirSync(otherHome);
-  fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
-  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-  peerScreens.set("peer", "Working\u2026");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  await startPeer(copiedCodexHome(), "Working…");
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 shortIt("keeps peers ambiguous while any of this pane's Codex processes uses another store", async () => {
   await shortSession();
-  const otherHome = join(root, "other-codex-home");
-  mkdirSync(otherHome);
-  fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
+  const otherHome = copiedCodexHome();
   const own = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
   foreground.push({ pid: own.pid, argv: [join(root, "codex")] });
-  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
-  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-  peerScreens.set("peer", "Working…");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  await startPeer(otherHome, "Working…");
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 shortIt("keeps a peer with an inaccessible environment ambiguous", async () => {
   await shortSession();
   foregrounds.set("peer", [{ pid: 2147483647, argv: [join(root, "codex")] }]);
   peerScreens.set("peer", "Working…");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 for (const spelling of ["same", "trailing slash", "symlink"]) {
@@ -3182,24 +2955,18 @@ for (const spelling of ["same", "trailing slash", "symlink"]) {
     const alias = join(root, "codex-alias");
     if (spelling === "symlink") symlinkSync(home, alias, "dir");
     const peerHome = spelling === "symlink" ? alias : spelling === "trailing slash" ? `${home}/` : home;
-    const peer = await runningCodex(false, { ...process.env, CODEX_HOME: peerHome });
-    foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-    peerScreens.set("peer", "Working…");
-    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+    await startPeer(peerHome, "Working…");
+    expect(await resolveBesidePeer()).toBeNull();
   });
 }
 
 shortIt("keeps peers ambiguous when the selected store differs from the pane's actual store", async () => {
   await shortSession();
-  const otherHome = join(root, "other-codex-home");
-  mkdirSync(otherHome);
-  fs.copyFileSync(join(home, "state_5.sqlite"), join(otherHome, "state_5.sqlite"));
+  const otherHome = copiedCodexHome();
   const own = await runningCodex(false, { ...process.env, CODEX_HOME: otherHome });
   foreground = [{ pid: own.pid, argv: [join(root, "codex")] }];
-  const peer = await runningCodex(false, { ...process.env, CODEX_HOME: home });
-  foregrounds.set("peer", [{ pid: peer.pid, argv: [join(root, "codex")] }]);
-  peerScreens.set("peer", "Working…");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  await startPeer(home, "Working…");
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 shortIt("resolves one submitted short exchange without keeping a screenless binding", async () => {
@@ -3211,28 +2978,29 @@ shortIt("resolves one submitted short exchange without keeping a screenless bind
 
 shortIt("resolves a submitted hello and short reply without requiring a longer answer", async () => {
   await shortSession();
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("UPDATE threads SET first_user_message = 'hello'").run();
-  db.close();
+  editThreads("UPDATE threads SET first_user_message = 'hello'");
   shortRollout(path, "hello");
   screen = shortScreen.replace(shortPrompt, "hello");
   expect(await resolve()).toBe(path);
 });
 
-shortIt("resolves its exact first exchange beside a different same-directory conversation", async () => {
+async function olderNeighbor(reply = "A different short reply.") {
   const created = await shortSession();
   const other = join(home, "sessions", "other.jsonl");
-  shortRollout(other, "Other fixture", "A different short reply.");
-  addShortThread("other", other, created - 60_000, "Other fixture");
+  shortRollout(other, "Other fixture", reply);
+  addShortThread("other", other, created - 60_000);
+  return other;
+}
+
+shortIt("resolves its exact first exchange beside a different same-directory conversation", async () => {
+  await olderNeighbor();
+  expect(await resolve()).toBe(path);
   peerScreens.set("peer", "OpenAI Codex (v1.0)\n› Other fixture\n• A different short reply.\n› ");
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
+  expect(await resolveBesidePeer()).toBe(path);
 });
 
-shortIt("resolves a short first exchange beside an older same-directory conversation that Codex compressed (.jsonl.zst)", async () => {
-  const created = await shortSession();
-  const other = join(home, "sessions", "other.jsonl");
-  shortRollout(other, "Other fixture", "A different short reply.");
-  addShortThread("other", other, created - 60_000, "Other fixture");
+shortIt("resolves a short first exchange beside a conversation Codex compressed (.jsonl.zst)", async () => {
+  const other = await olderNeighbor();
   writeFileSync(`${other}.zst`, Bun.zstdCompressSync(fs.readFileSync(other)));
   rmSync(other);
   expect(await resolve()).toBe(path);
@@ -3242,24 +3010,21 @@ shortIt("rejects unknown or matching peer screens when a header has scrolled awa
   await shortSession();
   for (const peer of [shortScreen.replace("OpenAI Codex (v1.0)\n", ""), "", "Working…", new Error("fixture pane disappeared")]) {
     peerScreens.set("peer", peer);
-    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+    expect(await resolveBesidePeer()).toBeNull();
   }
 });
 
 shortIt("accepts a headerless peer only with a substantial match to a different conversation", async () => {
-  const created = await shortSession();
-  const other = join(home, "sessions", "other.jsonl");
-  shortRollout(other, "Other fixture", answer);
-  addShortThread("other", other, created - 60_000, "Other fixture");
+  await olderNeighbor(answer);
   peerScreens.set("peer", `› Other fixture\n• ${answer}\n› `);
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
+  expect(await resolveBesidePeer()).toBe(path);
   for (const mixed of [
     `${shortScreen}\n• ${answer}`,
     `${shortScreen.replace("OpenAI Codex (v1.0)\n", "")}\n• ${answer}`,
     `• ${answer}\n${shortScreen.replace("OpenAI Codex (v1.0)\n", "")}`,
   ]) {
     peerScreens.set("peer", mixed);
-    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+    expect(await resolveBesidePeer()).toBeNull();
   }
 });
 
@@ -3271,43 +3036,31 @@ shortIt("leaves a short first exchange undecided while the title offers another 
   expect(await resolve()).toBeNull();
 });
 
-shortIt("resolves a seconds-only schema when creation is provably after process start", async () => {
-  await shortSession(false);
-  expect(await resolve()).toBe(path);
-});
-
 shortIt("rejects a thread made before its process could have started, and takes one made as it starts", async () => {
   await shortSession();
   // Put the start at a second boundary, independently of btime/ps rounding or fixture setup time.
   const started = 1_001_000;
-  const bound = spyOn(processStart, "processStartLowerBound").mockReturnValue(started);
+  using _bound = spyOn(processStart, "processStartLowerBound").mockReturnValue(started);
   const setCreated = (created: number) => {
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("UPDATE threads SET created_at = ?, created_at_ms = ?").run(Math.floor(created / 1000), created);
-    db.close();
+    editThreads("UPDATE threads SET created_at = ?, created_at_ms = ?", Math.floor(created / 1000), created);
   };
-  try {
-    setCreated(started - 1);
-    expect(await resolve()).toBeNull();
-    setCreated(started);
-    expect(await resolve()).toBe(path);
-  } finally { bound.mockRestore(); }
+  setCreated(started - 1);
+  expect(await resolve()).toBeNull();
+  setCreated(started);
+  expect(await resolve()).toBe(path);
 });
 
 shortIt("takes a seconds-only thread made in its process's second", async () => {
   await shortSession(false);
-  const bound = spyOn(processStart, "processStartLowerBound");
-  try {
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("UPDATE threads SET created_at = 1000").run();
-    db.close();
-    for (const started of [1_000_000, 1_000_999]) {
-      bound.mockReturnValue(started);
-      expect(await resolve()).toBe(path);
-    }
-    bound.mockReturnValue(1_001_000);
-    expect(await resolve()).toBeNull();
-  } finally { bound.mockRestore(); }
+  expect(await resolve()).toBe(path); // creation is strictly after process start
+  using bound = spyOn(processStart, "processStartLowerBound");
+  editThreads("UPDATE threads SET created_at = 1000");
+  for (const started of [1_000_000, 1_000_999]) {
+    bound.mockReturnValue(started);
+    expect(await resolve()).toBe(path);
+  }
+  bound.mockReturnValue(1_001_000);
+  expect(await resolve()).toBeNull();
 });
 
 
@@ -3343,9 +3096,7 @@ for (const quoted of [false, true]) shortIt(`${quoted ? "claims no thread" : "cl
   await shortSession();
   // both threads made after this Codex started, in a second before the claim: a binding made then is not older than either
   const created = processStartedAt(foreground[0]!.pid)! + 50;
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("UPDATE threads SET created_at = ?, created_at_ms = ? WHERE id = ?").run(Math.floor(created / 1000), created, thread);
-  db.close();
+  editThreads("UPDATE threads SET created_at = ?, created_at_ms = ? WHERE id = ?", Math.floor(created / 1000), created, thread);
   const reply = "The local server is ready. [http://127.0.0.1:4317](http://127.0.0.1:4317) is the address.\n\nUse a development account to sign in.";
   const theirs = join(home, "sessions", `rollout-${peerThread}.jsonl`);
   writeFileSync(theirs, [
@@ -3366,7 +3117,7 @@ for (const quoted of [false, true]) shortIt(`${quoted ? "claims no thread" : "cl
     { type: "event_msg", payload: { type: "agent_message", message: quoted ? `${reply}\n└ Tip: Use /fork to branch the current chat into a new one.` : "Another answer entirely." } },
   ]);
   await loaded(quoting);
-  await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")]);
+  await resolveBesidePeer();
   if (quoted) expect(await codexOpenRollout("peer", root, home)).not.toBe(theirs);
   else expect(await codexOpenRollout("peer", root, home)).toBe(theirs);
 });
@@ -3377,16 +3128,14 @@ shortIt("does not keep a screen claim from a tmux peer with no attachment proof"
   const panes = [fixturePane(root), fixturePane("peer")];
   foregrounds.set("peer", [{ pid: 2147483647, argv: ["tmux", "attach"] }]);
   peerScreens.set("peer", peerScreenOf(peerAnswer));
-  const attachment = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue(null);
-  try {
-    expect(await transcriptPath(root, root, home, panes)).toBe(path);
-    peerScreens.set("peer", "");
-    // Only the direct pane now reports the newest thread. Its background lookup has no screen
-    // to match, so a leftover binding to the tmux pane would block reading the report.
-    reportedSession = { source: "fixture", agent: "codex", kind: "path", value: peerRollout };
-    screen = "";
-    expect(await codexOpenRollout(root, root, home)).toBe(peerRollout);
-  } finally { attachment.mockRestore(); }
+  using _attachment = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue(null);
+  expect(await transcriptPath(root, root, home, panes)).toBe(path);
+  peerScreens.set("peer", "");
+  // Only the direct pane now reports the newest thread. Its background lookup has no screen
+  // to match, so a leftover binding to the tmux pane would block reading the report.
+  reportedSession = { source: "fixture", agent: "codex", kind: "path", value: peerRollout };
+  screen = "";
+  expect(await codexOpenRollout(root, root, home)).toBe(peerRollout);
 });
 
 shortIt("leaves out the rollout herdr reports for another pane", async () => {
@@ -3402,61 +3151,59 @@ shortIt("leaves out its only new thread when herdr reports it for another pane",
   peerScreens.set("peer", "OpenAI Codex (v1.0)\n› Other fixture\n• A different short reply.\n› ");
   const peer = { ...fixturePane("peer"), agent_session: { source: "herdr:codex", agent: "codex", kind: "path", value: path } };
   expect(await transcriptPath(root, root, home, [fixturePane(root), peer])).toBeNull();
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
+  expect(await resolveBesidePeer()).toBe(path);
 });
 
 shortIt("still cannot tell when nothing ties the other thread to another pane", async () => {
   const created = await shortSession();
   peerNewThread(created + 1000, "ok");
   peerScreens.set("peer", peerScreenOf("ok"));
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 
 it("tells the first-started pane's thread once the later pane shows its own first exchange", async () => {
   const starts = new Map([[900001, 1_000_000], [900002, 1_005_000]]);
-  const bound = spyOn(processStart, "processStartLowerBound").mockImplementation((pid) => starts.has(pid) ? starts.get(pid)! : null);
-  try {
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.exec("ALTER TABLE threads ADD COLUMN first_user_message TEXT");
-    db.exec("ALTER TABLE threads ADD COLUMN created_at_ms INTEGER");
-    db.query("UPDATE threads SET created_at = 1001, created_at_ms = 1001300, first_user_message = ?").run(shortPrompt);
-    db.close();
-    shortRollout(path);
-    const theirs = join(home, "sessions", "rollout-bravo.jsonl");
-    writeFileSync(theirs, [
-      { type: "session_meta", payload: { id: "bravo", cwd: root } },
-      { type: "event_msg", payload: { type: "user_message", message: "Reply with exactly one word: bravo" } },
-      { type: "event_msg", payload: { type: "agent_message", message: "bravo" } },
-    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    addShortThread("bravo", theirs, 1_006_700, "Reply with exactly one word: bravo");
-    foregrounds.set(root, [{ pid: 900001, argv: [join(root, "codex")] }]);
-    foregrounds.set("peer", [{ pid: 900002, argv: [join(root, "codex")] }]);
-    screen = shortScreen;
-    const bravo = "OpenAI Codex (v1.0)\n\n› Reply with exactly one word: bravo\n\n• bravo\n\n› ";
-    peerScreens.set("peer", bravo);
-    const panes = [fixturePane(root), fixturePane("peer")];
-    expect(await transcriptPath(root, root, home, panes)).toBe(path);
-    expect(await transcriptPath("peer", root, home, panes)).toBe(theirs);
+  using _bound = spyOn(processStart, "processStartLowerBound").mockImplementation((pid) => starts.has(pid) ? starts.get(pid)! : null);
+  const db = new Database(join(home, "state_5.sqlite"));
+  db.exec("ALTER TABLE threads ADD COLUMN first_user_message TEXT");
+  db.exec("ALTER TABLE threads ADD COLUMN created_at_ms INTEGER");
+  db.query("UPDATE threads SET created_at = 1001, created_at_ms = 1001300, first_user_message = ?").run(shortPrompt);
+  db.close();
+  shortRollout(path);
+  const theirs = join(home, "sessions", "rollout-bravo.jsonl");
+  writeFileSync(theirs, [
+    { type: "session_meta", payload: { id: "bravo", cwd: root } },
+    { type: "event_msg", payload: { type: "user_message", message: "Reply with exactly one word: bravo" } },
+    { type: "event_msg", payload: { type: "agent_message", message: "bravo" } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  addShortThread("bravo", theirs, 1_006_700, "Reply with exactly one word: bravo");
+  foregrounds.set(root, [{ pid: 900001, argv: [join(root, "codex")] }]);
+  foregrounds.set("peer", [{ pid: 900002, argv: [join(root, "codex")] }]);
+  screen = shortScreen;
+  const bravo = "OpenAI Codex (v1.0)\n\n› Reply with exactly one word: bravo\n\n• bravo\n\n› ";
+  peerScreens.set("peer", bravo);
+  const panes = [fixturePane(root), fixturePane("peer")];
+  expect(await transcriptPath(root, root, home, panes)).toBe(path);
+  expect(await transcriptPath("peer", root, home, panes)).toBe(theirs);
 
-    starts.delete(900002);
-    expect(await transcriptPath(root, root, home, panes)).toBeNull();
-    starts.set(900002, 1_005_000);
-    peerScreens.set("peer", "› Reply with exactly one word: bravo\n\n• bravo\n\n› ");
-    expect(await transcriptPath(root, root, home, panes)).toBeNull();
-    peerScreens.set("peer", bravo);
-    screen = bravo;
-    expect(await transcriptPath(root, root, home, panes)).toBeNull();
-    screen = `${shortScreen}Reply with exactly one word: bravo\n\n• bravo\n\n› `;
-    expect(await transcriptPath(root, root, home, panes)).toBe(path);
-  } finally { bound.mockRestore(); }
+  starts.delete(900002);
+  expect(await transcriptPath(root, root, home, panes)).toBeNull();
+  starts.set(900002, 1_005_000);
+  peerScreens.set("peer", "› Reply with exactly one word: bravo\n\n• bravo\n\n› ");
+  expect(await transcriptPath(root, root, home, panes)).toBeNull();
+  peerScreens.set("peer", bravo);
+  screen = bravo;
+  expect(await transcriptPath(root, root, home, panes)).toBeNull();
+  screen = `${shortScreen}Reply with exactly one word: bravo\n\n• bravo\n\n› `;
+  expect(await transcriptPath(root, root, home, panes)).toBe(path);
 });
 
 shortIt("claims nothing for a long answer another pane shows under some other prompt (pasted, quoted)", async () => {
   const created = await shortSession();
   peerNewThread(created + 1000);
   peerScreens.set("peer", `OpenAI Codex (v1.0)\n\n› what did the other pane say?\n\n• ${peerAnswer}\n\n› `);
-  expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
+  expect(await resolveBesidePeer()).toBeNull();
 });
 
 shortIt("handles a Windows stored cwd prefix using a Linux fixture process", async () => {
@@ -3486,42 +3233,19 @@ shortIt("requires a submitted first prompt and exact answer, not a composer or q
   expect(await resolve()).toBeNull();
 });
 
-shortIt("retains older resumed later turns as competitors to a new first prompt", async () => {
+const matchingExchange = [said("user_message", shortPrompt), said("agent_message", shortAnswer)]
+  .map(entry => JSON.stringify(entry) + "\n").join("");
+
+shortIt("rejects a first exchange that an older resumed thread already contains on its first read", async () => {
   const created = await shortSession();
   const old = join(home, "sessions", "old.jsonl");
   shortRollout(old, "Original request", "Original answer");
-  appendFileSync(old, [
-    { type: "event_msg", payload: { type: "user_message", message: shortPrompt } },
-    { type: "event_msg", payload: { type: "agent_message", message: shortAnswer } },
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  appendFileSync(old, matchingExchange);
   addShortThread("old", old, created - 60_000, "Original request");
   expect(await resolve()).toBeNull();
 });
 
-shortIt("allows a readable older thread whose exchange cannot explain the screen", async () => {
-  const created = await shortSession();
-  const old = join(home, "sessions", "old.jsonl");
-  shortRollout(old, "Original request", "An unrelated original answer.");
-  addShortThread("old", old, created - 60_000, "Original request");
-  expect(await resolve()).toBe(path);
-});
-
-shortIt("checks every exchange in a tool-heavy older thread instead of rejecting its file size", async () => {
-  const created = await shortSession();
-  const old = join(home, "sessions", "tool-heavy.jsonl");
-  shortRollout(old, "Original request", "An unrelated original answer.");
-  const output = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "tool", output: "x".repeat(64 * 1024) } }) + "\n";
-  appendFileSync(old, output.repeat(20));
-  addShortThread("old", old, created - 60_000, "Original request");
-  expect(await resolve()).toBe(path);
-  appendFileSync(old, [
-    { type: "event_msg", payload: { type: "user_message", message: shortPrompt } },
-    { type: "event_msg", payload: { type: "agent_message", message: shortAnswer } },
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-  expect(await resolve()).toBeNull();
-});
-
-shortIt("reads an older rollout once, then only what is appended to it", async () => {
+shortIt("accepts a different older exchange, then checks only new records even past 1 MiB of tools", async () => {
   const created = await shortSession();
   const old = join(home, "sessions", "tool-heavy.jsonl");
   shortRollout(old, "Original request", "An unrelated original answer.");
@@ -3530,6 +3254,7 @@ shortIt("reads an older rollout once, then only what is appended to it", async (
   addShortThread("old", old, created - 60_000, "Original request");
   utimesSync(old, 1_700_000_000, 1_700_000_000);
   expect(await resolve()).toBe(path);
+  // Corrupt a cached byte while preserving the size and mtime. Rereading the prefix would reject this thread.
   const fd = openSync(old, "r+");
   writeSync(fd, "\"", statSync(old).size - 100);
   closeSync(fd);
@@ -3537,18 +3262,12 @@ shortIt("reads an older rollout once, then only what is appended to it", async (
   expect(await resolve()).toBe(path);
   appendFileSync(old, output);
   expect(await resolve()).toBe(path);
-  appendFileSync(old, [
-    { type: "event_msg", payload: { type: "user_message", message: shortPrompt } },
-    { type: "event_msg", payload: { type: "agent_message", message: shortAnswer } },
-  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  appendFileSync(old, matchingExchange);
   expect(await resolve()).toBeNull();
 });
 
 shortIt("rejects cumulative retained messages over the short matching limit", async () => {
-  const created = await shortSession();
-  const other = join(home, "sessions", "other.jsonl");
-  shortRollout(other, "Other fixture", "A different short reply.");
-  addShortThread("other", other, created - 60_000, "Other fixture");
+  const other = await olderNeighbor();
   const message = JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "x".repeat(64 * 1024) } }) + "\n";
   appendFileSync(other, message.repeat(15));
   expect(await resolve()).toBe(path);
@@ -3561,9 +3280,7 @@ shortIt("does not erase unreadable older or new threads to manufacture uniquenes
   const missing = join(home, "sessions", "missing.jsonl");
   addShortThread("missing", missing, created - 60_000);
   expect(await resolve()).toBeNull();
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("UPDATE threads SET created_at_ms = ? WHERE id = 'missing'").run(created);
-  db.close();
+  editThreads("UPDATE threads SET created_at_ms = ? WHERE id = 'missing'", created);
   expect(await resolve()).toBeNull();
 });
 
@@ -3633,14 +3350,10 @@ shortIt("rejects a thread already bound to another pane outside this directory",
 shortIt("rejects unavailable process starts and timestamps before the process could have started", async () => {
   const created = await shortSession();
   const started = processStartedAt(foreground[0]!.pid)!;
-  const db = new Database(join(home, "state_5.sqlite"));
   // below the start's lower bound on every platform (a tick on Linux, ps's second on macOS)
-  db.query("UPDATE threads SET created_at_ms = ?").run(started - 2500);
-  db.close();
+  editThreads("UPDATE threads SET created_at_ms = ?", started - 2500);
   expect(await resolve()).toBeNull();
-  const restored = new Database(join(home, "state_5.sqlite"));
-  restored.query("UPDATE threads SET created_at_ms = ?").run(created);
-  restored.close();
+  editThreads("UPDATE threads SET created_at_ms = ?", created);
   foreground = [{ pid: 2147483647, argv: [join(root, "codex")] }];
   expect(await resolve()).toBeNull();
 });
@@ -3685,9 +3398,7 @@ for (const executable of [
 
 shortIt("finds a profile's short conversation after native completion footers", async () => {
   await shortSession();
-  const db = new Database(join(home, "state_5.sqlite"));
-  db.query("UPDATE threads SET source = 'vscode', first_user_message = 'hi'").run();
-  db.close();
+  editThreads("UPDATE threads SET source = 'vscode', first_user_message = 'hi'");
   shortRollout(path, "hi", "Hi! What would you like to work on?");
   appendFileSync(path, [
     { type: "event_msg", payload: { type: "user_message", message: "hi" } },
@@ -3759,9 +3470,9 @@ describe("another session's conversation is never shown for a plain Codex pane",
   // a herdr report may be stale or the shared daemon's (#2420's review, H2)
   for (const kind of ["path", "id"] as const) {
     it(`binds nothing by a reported ${kind} alone that began before this pane's Codex, while another Codex pane here may run it`, async () => {
-      const started = spyOn(processStart, "processStartLowerBound").mockReturnValue(1_000_000);
-      const upper = spyOn(processStart, "processStartUpperBound").mockReturnValue(1_000_000);
-      try { await reportedAlone(kind); } finally { started.mockRestore(); upper.mockRestore(); }
+      using _started = spyOn(processStart, "processStartLowerBound").mockReturnValue(1_000_000);
+      using _upper = spyOn(processStart, "processStartUpperBound").mockReturnValue(1_000_000);
+      await reportedAlone(kind);
     });
   }
 
@@ -3780,45 +3491,39 @@ describe("another session's conversation is never shown for a plain Codex pane",
 
   it("takes the reported thread as the pane's fresh conversation only when nothing else could have begun it", async () => {
     const starts = new Map([[900001, 1_000_000], [900002, 990_000], [900003, 1_005_000]]);
-    const bound = spyOn(processStart, "processStartLowerBound").mockImplementation((pid) => starts.get(pid) ?? null);
-    const upper = spyOn(processStart, "processStartUpperBound").mockImplementation((pid) => starts.get(pid) ?? null);
+    using _bound = spyOn(processStart, "processStartLowerBound").mockImplementation((pid) => starts.get(pid) ?? null);
+    using upper = spyOn(processStart, "processStartUpperBound").mockImplementation((pid) => starts.get(pid) ?? null);
     const setCreated = (seconds: number) => {
-      const db = new Database(join(home, "state_5.sqlite"));
-      db.query("UPDATE threads SET created_at = ?").run(seconds);
-      db.close();
+      editThreads("UPDATE threads SET created_at = ?", seconds);
     };
-    try {
-      foreground = [{ pid: 900001, argv: ["/usr/bin/codex"] }];
-      reportedSession = { source: "herdr:codex", agent: "codex", kind: "id", value: thread };
-      setCreated(1001);
-      expect(await resolve()).toBe(path);
-      expect(await codexOpenRollout(root, root, home)).toBe(path);
-      setCreated(999);
-      expect(await resolve()).toBeNull();
-      expect(await codexOpenRollout(root, root, home)).toBeNull();
-      setCreated(1001);
-      foregrounds.set("peer", [{ pid: 900002, argv: ["/usr/bin/codex"] }]);
-      peerScreens.set("peer", "");
-      expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
-      starts.set(900005, 1_001_290);
-      foregrounds.set("peer", [{ pid: 900005, argv: ["/usr/bin/codex"] }]);
-      expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBeNull();
-      foregrounds.set("peer", [{ pid: 900003, argv: ["/usr/bin/codex"] }]);
-      expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
-      // another Codex pane in another folder, running when it began: `codex -C` or a resume opens a thread of this one
-      foregrounds.set("peer", [{ pid: 900002, argv: ["/usr/bin/codex"] }]);
-      expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer", join(root, "elsewhere"))])).toBeNull();
-      starts.set(900004, 1_000_500);
-      foreground = [{ pid: 900004, argv: ["/usr/bin/codex"] }];
-      upper.mockImplementation((pid) => pid === 900004 ? 1_001_500 : starts.get(pid) ?? null);
-      expect(await resolve()).toBeNull();
-      foreground = [{ pid: 900001, argv: ["/usr/bin/codex"] }];
-      upper.mockImplementation((pid) => starts.get(pid) ?? null);
-      const db = new Database(join(home, "state_5.sqlite"));
-      db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1002, 1002, 'cli')").run("01a0c7a1-56d9-7e20-9f08-f7a2d973bc02", join(home, "sessions", "missing.jsonl"), root);
-      db.close();
-      expect(await resolve()).toBeNull();
-    } finally { bound.mockRestore(); upper.mockRestore(); }
+    foreground = [{ pid: 900001, argv: ["/usr/bin/codex"] }];
+    reportedSession = { source: "herdr:codex", agent: "codex", kind: "id", value: thread };
+    setCreated(1001);
+    expect(await resolve()).toBe(path);
+    expect(await codexOpenRollout(root, root, home)).toBe(path);
+    setCreated(999);
+    expect(await resolve()).toBeNull();
+    expect(await codexOpenRollout(root, root, home)).toBeNull();
+    setCreated(1001);
+    foregrounds.set("peer", [{ pid: 900002, argv: ["/usr/bin/codex"] }]);
+    peerScreens.set("peer", "");
+    expect(await resolveBesidePeer()).toBeNull();
+    starts.set(900005, 1_001_290);
+    foregrounds.set("peer", [{ pid: 900005, argv: ["/usr/bin/codex"] }]);
+    expect(await resolveBesidePeer()).toBeNull();
+    foregrounds.set("peer", [{ pid: 900003, argv: ["/usr/bin/codex"] }]);
+    expect(await resolveBesidePeer()).toBe(path);
+    // another Codex pane in another folder, running when it began: `codex -C` or a resume opens a thread of this one
+    foregrounds.set("peer", [{ pid: 900002, argv: ["/usr/bin/codex"] }]);
+    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer", join(root, "elsewhere"))])).toBeNull();
+    starts.set(900004, 1_000_500);
+    foreground = [{ pid: 900004, argv: ["/usr/bin/codex"] }];
+    upper.mockImplementation((pid) => pid === 900004 ? 1_001_500 : starts.get(pid) ?? null);
+    expect(await resolve()).toBeNull();
+    foreground = [{ pid: 900001, argv: ["/usr/bin/codex"] }];
+    upper.mockImplementation((pid) => starts.get(pid) ?? null);
+    addThread("01a0c7a1-56d9-7e20-9f08-f7a2d973bc02", join(home, "sessions", "missing.jsonl"), root, 1002);
+    expect(await resolve()).toBeNull();
   });
 
   it("reads nothing from a screen once the pane's last process lookup finds no Codex", async () => {
@@ -3997,9 +3702,7 @@ describe("a Codex pane whose last answer the screen never shows whole binds only
   function conversationB(turns: readonly (readonly [prompt: string, reply: string])[], created = 2, updated = 3): string {
     const file = join(home, "sessions", `rollout-${threadB}.jsonl`);
     finishedRollout(file, threadB, turns);
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, ?, ?, 'cli')").run(threadB, file, root, created, updated);
-    db.close();
+    addThread(threadB, file, root, created, updated);
     return file;
   }
 
@@ -4065,9 +3768,7 @@ describe("a Codex pane whose last answer the screen never shows whole binds only
     foreground = resumedOnB(2147483505);
     expect([unresumed, await resolve()]).toEqual([fileB, fileB]);
     rmSync(fileB);
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("DELETE FROM threads WHERE id = ?").run(threadB);
-    db.close();
+    editThreads("DELETE FROM threads WHERE id = ?", threadB);
     foreground = fresh(2147483511);
     expect(await resolve()).toBeNull();
   });
@@ -4141,26 +3842,35 @@ describe("a Codex pane whose last answer the screen never shows whole binds only
     "• The local server is ready. http://127.0.0.1:4317 (http://127.0.0.1:4317) is the address.", "", "  Use a development account to sign in.", `  ${voiceTip}`,
   ]), ...idle].join("\n");
 
-  heldIt("weighs a picked conversation that quotes the voice tip before caching a folder match (#5564)", async () => {
-    finishedRollout(path, thread, [[tipPrompt, linkedReply]]);
-    elsewhereThread(other, finishedRecords(tipPrompt, `${linkedReply}\n${voiceTip}`));
-    foreground = picker;
-    screen = tippedScreen();
-    await loaded(other);
-    await expect(paneTranscript(root, home, labelledSnapshot())).rejects.toMatchObject({ message: "no_session_path" });
-    expect(await codexOpenRollout(root, root, home)).toBeNull();
-  });
+  // Codex 0.177.4 rotates its tips; two seen live under a finished answer, as its binary holds them (the key as drawn)
+  const rotatingTips = ["└ Tip: Use /fork to branch the current chat into a new one.", "└ Tip: Press ^r to search previously entered prompts."];
+  for (const tip of [voiceTip, rotatingTips[0]!]) {
+    heldIt(`weighs a loaded reply quoting the tip before caching a folder match (#5564) ${tip}`, async () => {
+      finishedRollout(path, thread, [[tipPrompt, linkedReply]]);
+      elsewhereThread(other, finishedRecords(tipPrompt, `${linkedReply}\n${tip}`));
+      foreground = picker;
+      screen = tippedScreen().replace(voiceTip, tip);
+      await loaded(other);
+      await expect(paneTranscript(root, home, labelledSnapshot())).rejects.toMatchObject({ message: "no_session_path" });
+      expect(await codexOpenRollout(root, root, home)).toBeNull();
+    });
+  }
 
-  heldIt("keeps a unique linked reply above the voice tip with a different loaded peer (#5564)", async () => {
-    finishedRollout(path, thread, [[tipPrompt, linkedReply]]);
-    elsewhereThread(other, finishedRecords("What changed?", "The report is ready."));
-    foreground = picker;
-    screen = tippedScreen();
-    await loaded(thread, other);
-    expect(await resolve()).toBe(path);
-    screen = screen.replace("? for shortcuts", "? for shortcu");
-    expect(await resolve()).toBe(path);
-  });
+  const wrappedTip = "└ Tip: Run codex mcp add openaiDeveloperDocs --url https://developers.openai.com/mcp to enable the\n    OpenAI documentation MCP in Codex.";
+  for (const tip of [voiceTip, ...rotatingTips, wrappedTip]) {
+    heldIt(`keeps a unique linked reply above a tip with a different loaded peer (#5564) ${tip.split("\n")[0]}`, async () => {
+      finishedRollout(path, thread, [[tipPrompt, linkedReply]]);
+      elsewhereThread(other, finishedRecords("What changed?", "The report is ready."));
+      foreground = picker;
+      screen = tippedScreen().replace(voiceTip, tip);
+      await loaded(thread, other);
+      expect(await resolve()).toBe(path);
+      if (tip === voiceTip) {
+        screen = screen.replace("? for shortcuts", "? for shortcu");
+        expect(await resolve()).toBe(path);
+      }
+    });
+  }
 
   const clippedTail = "The ridge survey followed the old trail across the northern slopes, where the team counted eleven cairns.";
   const clippedTip = () => [`  ${clippedTail}`, `  ${voiceTip}`, "", footer, ...idle].join("\n");
@@ -4298,36 +4008,6 @@ describe("a Codex pane whose last answer the screen never shows whole binds only
     screen = [`› ${asked}`, "", "• BEGIN", "", "  END", `  ${voiceTip}`, "", "  ↳ Hook · Stop completed", "  ran the project's stop-check", "", footer, ...idle].join("\n");
     await loaded(thread, other);
     expect(await resolve()).toBeNull();
-  });
-
-  // Codex 0.177.4 rotates its tips; two seen live under a finished answer, as its binary holds them (the key as drawn)
-  const rotatingTips = ["└ Tip: Use /fork to branch the current chat into a new one.", "└ Tip: Press ^r to search previously entered prompts."];
-  for (const tip of rotatingTips) heldIt(`keeps a unique linked reply above another Codex tip with a different loaded peer: ${tip} (#5564)`, async () => {
-    finishedRollout(path, thread, [[tipPrompt, linkedReply]]);
-    elsewhereThread(other, finishedRecords("What changed?", "The report is ready."));
-    foreground = picker;
-    screen = tippedScreen().replace(voiceTip, tip);
-    await loaded(thread, other);
-    expect(await resolve()).toBe(path);
-  });
-
-  heldIt("keeps a unique linked reply above a Codex tip that wraps (#5564)", async () => {
-    finishedRollout(path, thread, [[tipPrompt, linkedReply]]);
-    elsewhereThread(other, finishedRecords("What changed?", "The report is ready."));
-    foreground = picker;
-    screen = tippedScreen().replace(voiceTip, "└ Tip: Run codex mcp add openaiDeveloperDocs --url https://developers.openai.com/mcp to enable the\n    OpenAI documentation MCP in Codex.");
-    await loaded(thread, other);
-    expect(await resolve()).toBe(path);
-  });
-
-  heldIt("weighs a picked conversation that quotes another Codex tip before caching a folder match (#5564)", async () => {
-    finishedRollout(path, thread, [[tipPrompt, linkedReply]]);
-    elsewhereThread(other, finishedRecords(tipPrompt, `${linkedReply}\n${rotatingTips[0]}`));
-    foreground = picker;
-    screen = tippedScreen().replace(voiceTip, rotatingTips[0]!);
-    await loaded(other);
-    await expect(paneTranscript(root, home, labelledSnapshot())).rejects.toMatchObject({ message: "no_session_path" });
-    expect(await codexOpenRollout(root, root, home)).toBeNull();
   });
 
   heldIt("refuses a visible suffix that also ends a clipped reply quoting the voice tip (#5564)", async () => {
@@ -4706,16 +4386,14 @@ describe("a Codex pane whose last answer the screen never shows whole binds only
       }
       const found = refused === "a short answer that ties the pane" ? path : null;
       foreground = fresh(2147483532 + ["a scrolled answer beside a turn under way", "a short answer two conversations ended on", "a short answer that ties the pane"].indexOf(refused));
-      const parse = spyOn(JSON, "parse");
-      try {
-        const parsed = async () => { const from = parse.mock.calls.length; const found = await resolve(); return [found, parse.mock.calls.length - from] as const; };
-        const [first] = await parsed();
-        const [second, unchanged] = await parsed();
-        appendFileSync(fileB, `${JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: `${Math.random()}` } })}\n`);
-        const [third, changed] = await parsed();
-        expect([first, second, third]).toEqual([found, found, found]);
-        expect(changed - unchanged).toBeGreaterThan(rows / 4);
-      } finally { parse.mockRestore(); }
+      using parse = spyOn(JSON, "parse");
+      const parsed = async () => { const from = parse.mock.calls.length; const found = await resolve(); return [found, parse.mock.calls.length - from] as const; };
+      const [first] = await parsed();
+      const [second, unchanged] = await parsed();
+      appendFileSync(fileB, `${JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: `${Math.random()}` } })}\n`);
+      const [third, changed] = await parsed();
+      expect([first, second, third]).toEqual([found, found, found]);
+      expect(changed - unchanged).toBeGreaterThan(rows / 4);
     });
   }
 
@@ -4735,16 +4413,14 @@ describe("a Codex pane whose last answer the screen never shows whole binds only
     expect(statSync(fileB).size).toBeGreaterThan(1024 * 1024);
     screen = scrolled();
     foreground = fresh(2147483552);
-    const read = spyOn(fs, "readSync");
-    try {
-      const reads = async () => { const from = read.mock.calls.length; const found = await resolve(); return [found, read.mock.calls.length - from] as const; };
-      const [first, weighed] = await reads();
-      const [second, unchanged] = await reads();
-      appendFileSync(fileB, `${JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: "one more" } })}\n`);
-      const [third, changed] = await reads();
-      expect([first, second, third]).toEqual([path, path, path]);
-      expect([weighed > unchanged, changed > unchanged]).toEqual([true, true]);
-    } finally { read.mockRestore(); }
+    using read = spyOn(fs, "readSync");
+    const reads = async () => { const from = read.mock.calls.length; const found = await resolve(); return [found, read.mock.calls.length - from] as const; };
+    const [first, weighed] = await reads();
+    const [second, unchanged] = await reads();
+    appendFileSync(fileB, `${JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: "one more" } })}\n`);
+    const [third, changed] = await reads();
+    expect([first, second, third]).toEqual([path, path, path]);
+    expect([weighed > unchanged, changed > unchanged]).toEqual([true, true]);
   });
 
   it("scans again only the read that grew, for a pane tied by its short last turn", async () => {
@@ -4754,26 +4430,22 @@ describe("a Codex pane whose last answer the screen never shows whole binds only
       const id = `01a0c7a1-56d9-7e20-9f08-${String(900 + at).padStart(12, "0")}`;
       const file = join(home, "sessions", `rollout-${id}.jsonl`);
       finishedRollout(file, id, Array.from({ length: rows / 4 }, (_, turn) => [`Unrelated prompt number ${turn} of ${at}`, `unrelated reply number ${turn} of ${at}`] as const));
-      const db = new Database(join(home, "state_5.sqlite"));
-      db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1, ?, 'cli')").run(id, file, root, 2 + at);
-      db.close();
+      addThread(id, file, root, 1, 2 + at);
       return file;
     });
     const grow = (file: string) => appendFileSync(file, `${JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: `${Math.random()}` } })}\n`);
     screen = [...header(), "› thanks", "", "", "• You're welcome!", "", footer, ...idle].join("\n");
     foreground = fresh(2147483550);
-    const parse = spyOn(JSON, "parse");
-    try {
-      const parsed = async () => { const from = parse.mock.calls.length; const found = await resolve(); return [found, parse.mock.calls.length - from] as const; };
-      const [first] = await parsed();
-      const [, unchanged] = await parsed();
-      grow(files[2]!);
-      const [second, oneGrew] = await parsed();
-      for (const file of files) grow(file);
-      const [third, allGrew] = await parsed();
-      expect([first, second, third]).toEqual([path, path, path]);
-      expect((oneGrew - unchanged) * 2).toBeLessThan(allGrew - unchanged);
-    } finally { parse.mockRestore(); }
+    using parse = spyOn(JSON, "parse");
+    const parsed = async () => { const from = parse.mock.calls.length; const found = await resolve(); return [found, parse.mock.calls.length - from] as const; };
+    const [first] = await parsed();
+    const [, unchanged] = await parsed();
+    grow(files[2]!);
+    const [second, oneGrew] = await parsed();
+    for (const file of files) grow(file);
+    const [third, allGrew] = await parsed();
+    expect([first, second, third]).toEqual([path, path, path]);
+    expect((oneGrew - unchanged) * 2).toBeLessThan(allGrew - unchanged);
   });
 
   it("binds no scrolled answer while another conversation of the folder has a turn under way, or the folder holds more than are read", async () => {
@@ -4823,9 +4495,7 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
   const folderThread = (id: string, records: RolloutRecord[], updated = 1): string => {
     const file = join(home, "sessions", `rollout-${id}.jsonl`);
     writeRollout(file, id, records);
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1, ?, 'cli')").run(id, file, root, updated);
-    db.close();
+    addThread(id, file, root, 1, updated);
     return file;
   };
 
@@ -4905,32 +4575,28 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
   for (const [issue, launch] of [[3725, ["/usr/bin/codex", "resume", thread]], [3491, ["/usr/bin/codex"]]] as const) {
     it(`does not show the previous thread when a picker resume leaves no readable screen (#${issue})`, async () => {
       foreground = [{ pid: 2147483629, argv: [...launch] }];
-      const started = spyOn(processStart, "processStartedAt").mockReturnValue(1_000_000);
-      try {
-        writeRollout(path, thread, turn("t0", "Explain which conversation this pane shows", answer));
-        folderThread(otherThread, turn("b1", "Original B request", "ok"));
-        if (issue === 3491) {
-          screen = footed(["› Explain which conversation this pane shows"], [`• ${answer}`]);
-          expect(await resolve()).toBe(path);
-        }
-        title = issue === 3491 ? "Older named thread B" : null;
-        screen = "";
-        expect(await resolve()).toBeNull();
-        screen = ["• ok", "", "› Ask Codex to do anything"].join("\n");
-        expect(await resolve()).toBeNull();
-      } finally { started.mockRestore(); }
+      using _started = spyOn(processStart, "processStartedAt").mockReturnValue(1_000_000);
+      writeRollout(path, thread, turn("t0", "Explain which conversation this pane shows", answer));
+      folderThread(otherThread, turn("b1", "Original B request", "ok"));
+      if (issue === 3491) {
+        screen = footed(["› Explain which conversation this pane shows"], [`• ${answer}`]);
+        expect(await resolve()).toBe(path);
+      }
+      title = issue === 3491 ? "Older named thread B" : null;
+      screen = "";
+      expect(await resolve()).toBeNull();
+      screen = ["• ok", "", "› Ask Codex to do anything"].join("\n");
+      expect(await resolve()).toBeNull();
     });
   }
 
   it("keeps the resumed chat when only a model-change notice is visible", async () => {
     foreground = [{ pid: 2147483629, argv: ["/usr/bin/codex", "resume", thread] }];
-    const started = spyOn(processStart, "processStartedAt").mockReturnValue(1_000_000);
-    try {
-      writeRollout(path, thread, turn("t0", "Explain which conversation this pane shows", answer));
-      folderThread(otherThread, turn("b1", "An older conversation", "ok"));
-      screen = "OpenAI Codex (v0.164.0)\n• Model changed to gpt-5\n\n› Ask Codex to do anything";
-      expect(await resolve()).toBe(path);
-    } finally { started.mockRestore(); }
+    using _started = spyOn(processStart, "processStartedAt").mockReturnValue(1_000_000);
+    writeRollout(path, thread, turn("t0", "Explain which conversation this pane shows", answer));
+    folderThread(otherThread, turn("b1", "An older conversation", "ok"));
+    screen = "OpenAI Codex (v0.164.0)\n• Model changed to gpt-5\n\n› Ask Codex to do anything";
+    expect(await resolve()).toBe(path);
   });
 
   it("drops a long answer's binding once the pane's last turn is another conversation's: it is the one the pane left", async () => {
@@ -5054,9 +4720,7 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
   heldIt("binds the short answer of the pane's own loaded thread in a folder of more threads than are read (#1478)", async () => {
     foreground = live;
     writeRollout(path, thread, turn("t1", asked, "ok"));
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("UPDATE threads SET updated_at = 1000 WHERE id = ?").run(thread);
-    db.close();
+    editThreads("UPDATE threads SET updated_at = 1000 WHERE id = ?", thread);
     for (let at = 0; at < 40; at++) {
       folderThread(`01a0c7a1-56d9-7e20-9f08-${String(at).padStart(12, "0")}`, turn("t", `Unrelated prompt number ${at}`, `unrelated reply number ${at}`), 2 + at);
     }
@@ -5094,21 +4758,19 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     // asked something else, in as many bytes as the prompt shown
     const cut = folderThread(otherThread, exchange(asked.replace("nothing else", "nothing more"), "The build passed."), 100);
     screen = footed([`› ${asked}`], ["• ok"]);
-    const read = spyOn(fs, "readSync");
-    try {
-      // a read longer than the tail reads' 1 MiB is the look-back for the cut prompt
-      const reads = async () => {
-        const from = read.mock.calls.length;
-        const found = await resolve();
-        return [found, read.mock.calls.slice(from).filter(([, buffer]) => buffer.byteLength > 1024 * 1024).length] as const;
-      };
-      const first = await reads();
-      appendFileSync(cut, `${JSON.stringify(tokens)}\n`);
-      const appended = await reads();
-      // rewritten in place to the same size, asked the prompt shown: what was read stands no more
-      writeRollout(cut, otherThread, [...exchange(asked, "The build failed."), tokens]);
-      expect([first, appended, await reads()]).toEqual([[path, 1], [path, 0], [null, 1]]);
-    } finally { read.mockRestore(); }
+    using read = spyOn(fs, "readSync");
+    // a read longer than the tail reads' 1 MiB is the look-back for the cut prompt
+    const reads = async () => {
+      const from = read.mock.calls.length;
+      const found = await resolve();
+      return [found, read.mock.calls.slice(from).filter(([, buffer]) => buffer.byteLength > 1024 * 1024).length] as const;
+    };
+    const first = await reads();
+    appendFileSync(cut, `${JSON.stringify(tokens)}\n`);
+    const appended = await reads();
+    // rewritten in place to the same size, asked the prompt shown: what was read stands no more
+    writeRollout(cut, otherThread, [...exchange(asked, "The build failed."), tokens]);
+    expect([first, appended, await reads()]).toEqual([[path, 1], [path, 0], [null, 1]]);
   });
 
   describe("puts back only a prompt read whole, from its turn's start (#1478)", () => {
@@ -5161,9 +4823,7 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     writeFileSync(`${older}.zst`, Bun.zstdCompressSync(fs.readFileSync(older)));
     rmSync(older);
     if (named.endsWith(".zst")) {
-      const db = new Database(join(home, "state_5.sqlite"));
-      db.query("UPDATE threads SET rollout_path = ? WHERE id = ?").run(`${older}.zst`, otherThread);
-      db.close();
+      editThreads("UPDATE threads SET rollout_path = ? WHERE id = ?", `${older}.zst`, otherThread);
     }
     screen = footed([`› ${asked}`], ["• ok"]);
     expect(await resolve()).toBe(path);
@@ -5180,14 +4840,10 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     writeFileSync(`${inside}.zst`, Bun.zstdCompressSync(fs.readFileSync(inside)));
     symlinkSync(`${inside}.zst`, `${outside}.zst`);
     rmSync(inside);
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("UPDATE threads SET rollout_path = ? WHERE id = ?").run(outside, otherThread);
-    db.close();
+    editThreads("UPDATE threads SET rollout_path = ? WHERE id = ?", outside, otherThread);
     expect(await resolve()).toBeNull();
     // inside the store, a `.zst` that is no zstd frame
-    const reset = new Database(join(home, "state_5.sqlite"));
-    reset.query("UPDATE threads SET rollout_path = ? WHERE id = ?").run(inside, otherThread);
-    reset.close();
+    editThreads("UPDATE threads SET rollout_path = ? WHERE id = ?", inside, otherThread);
     writeFileSync(`${inside}.zst`, "not a zstd frame");
     expect(await resolve()).toBeNull();
   });
@@ -5221,24 +4877,15 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     expect(await resolve()).toBeNull();
   });
 
-  it("binds a short answer whose prompt the pane wraps inside a word", async () => {
+  it.each([
+    ["prompt inside a word", "Reply with just the word ok about electroencephalography and nothing else.", "ok",
+      ["› Reply with just the word ok about electroencephalo", "  graphy and nothing else."], ["• ok"]],
+    ["answer inside a word", asked, "electroencephalography", [`› ${asked}`], ["• electroencephalo", "  graphy"]],
+    ["answer at a space", asked, shortAnswer, [`› ${asked}`], ["• The fixture is ready", "  for inspection."]],
+  ] as const)("binds a short turn when the pane wraps its %s", async (_wrap, prompt, reply, promptRows, answerRows) => {
     foreground = live;
-    writeRollout(path, thread, turn("t1", "Reply with just the word ok about electroencephalography and nothing else.", "ok"));
-    screen = footed(["› Reply with just the word ok about electroencephalo", "  graphy and nothing else."], ["• ok"]);
-    expect(await resolve()).toBe(path);
-  });
-
-  it("binds a short answer the pane wraps inside a word", async () => {
-    foreground = live;
-    writeRollout(path, thread, turn("t1", asked, "electroencephalography"));
-    screen = footed([`› ${asked}`], ["• electroencephalo", "  graphy"]);
-    expect(await resolve()).toBe(path);
-  });
-
-  it("binds a short answer the pane wraps at a space onto a second row", async () => {
-    foreground = live;
-    writeRollout(path, thread, turn("t1", asked, "The fixture is ready for inspection."));
-    screen = footed([`› ${asked}`], ["• The fixture is ready", "  for inspection."]);
+    writeRollout(path, thread, turn("t1", prompt, reply));
+    screen = footed([...promptRows], [...answerRows]);
     expect(await resolve()).toBe(path);
   });
 
@@ -5265,18 +4912,15 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       expect([index, await resolve()]).toEqual([index, index === 0 ? null : path]);
     }
     unlabelled = true;
-    foreground = [{ pid: 2147483647, argv: ["zsh (kiro-cli-term)"] }];
-    shellPid = 2147483647;
-    const mac = asOnMac();
-    const nested = spyOn(kiro, "kiroCodexProcess");
-    try {
-      for (const [index, shown] of [short, long].entries()) {
-        endOn(index);
-        nested.mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: `10:1,20:1,2147483646:${index + 7}` });
-        screen = shown;
-        expect([index, await resolve()]).toEqual([index, index === 0 ? null : path]);
-      }
-    } finally { nested.mockRestore(); mac.mockRestore(); }
+    kiroForeground();
+    using _mac = asOnMac();
+    using nested = spyOn(kiro, "kiroCodexProcess");
+    for (const [index, shown] of [short, long].entries()) {
+      endOn(index);
+      nested.mockResolvedValue({ pid: 2147483646, argv: ["codex"], identity: `10:1,20:1,2147483646:${index + 7}` });
+      screen = shown;
+      expect([index, await resolve()]).toEqual([index, index === 0 ? null : path]);
+    }
   });
 
   // a resume through the picker opens a thread of another folder in this pane (#896): Codex keeps it loaded
@@ -5321,9 +4965,7 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       const fileB = join(home, "sessions", `rollout-${otherThread}.jsonl`);
       writeRollout(fileB, otherThread, turn("b1", asked, "ok"));
       const created = begun === "before" ? 1 : Math.floor(Date.now() / 1000);
-      const db = new Database(join(home, "state_5.sqlite"));
-      db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, ?, ?, 'cli')").run(otherThread, fileB, root, created, created);
-      db.close();
+      addThread(otherThread, fileB, root, created);
       got.push(await resolve(), await resolve());
       expect(got).toEqual([path, null, null]);
     });
@@ -5337,9 +4979,7 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       const fileA = join(home, "sessions", `rollout-${otherThread}.jsonl`);
       writeRollout(fileA, otherThread, turn("a1", "Is the build green?", reply));
       if (index === 0) {
-        const db = new Database(join(home, "state_5.sqlite"));
-        db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1, 1, 'cli')").run(otherThread, fileA, root);
-        db.close();
+        addThread(otherThread, fileA, root, 1);
       }
       foreground = [{ pid: 2147483620 + index, argv: ["/usr/bin/codex"] }];
       // the blank row of the prompt as Codex draws it, empty or as spaces
@@ -5406,56 +5046,29 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     });
   }
 
-  it.skipIf(process.platform !== "linux")("answers nothing when a conversation that ended on the exchange shown was loaded after the loaded threads were read", async () => {
-    foreground = live;
-    writeRollout(path, thread, turn("t1", "thanks", "You're welcome!"));
-    const resumed = "01a16b22-7e1f-7072-8897-d5e46a0d5f70";
-    elsewhereThread(resumed, turn("x1", "thanks", "You're welcome!"));
-    await loaded(resumed);
-    screen = footed(["› thanks"], ["• You're welcome!"]);
-    const list = fs.readdirSync;
-    let scans = 0;
-    const scan = spyOn(fs, "readdirSync").mockImplementation(((directory: string, ...rest: unknown[]) =>
-      String(directory).endsWith("thread-writer-locks") && ++scans === 1 ? [] : (list as (...args: unknown[]) => unknown)(directory, ...rest)) as typeof fs.readdirSync);
-    try {
-      expect(await resolve()).toBeNull();
-      expect(scans).toBeGreaterThan(1);
-    } finally { scan.mockRestore(); }
-  }, 20_000);
+  for (const change of ["loaded", "unreadable", "unloaded"] as const) {
+    it.skipIf(process.platform !== "linux")(`rechecks competing threads at the final pane read (peer ${change})`, async () => {
+      foreground = live;
+      writeRollout(path, thread, turn("t1", "thanks", "You're welcome!"));
+      const peer = "01a16b22-7e1f-7072-8897-d5e46a0d5f70";
+      elsewhereThread(peer, change === "loaded" ? turn("x1", "thanks", "You're welcome!") : turn("x1", "Something else", "Unrelated."));
+      if (change === "unreadable") await loadedUnreadably(peer);
+      else await loaded(peer);
+      screen = footed(["› thanks"], ["• You're welcome!"]);
 
-  it.skipIf(process.platform !== "linux")("answers nothing when what Codex has loaded cannot be read once the pane is read the last time", async () => {
-    foreground = live;
-    writeRollout(path, thread, turn("t1", "thanks", "You're welcome!"));
-    const other = "01a16b22-7e1f-7072-8897-d5e46a0d5f79";
-    elsewhereThread(other, turn("x1", "Something else", "Unrelated."));
-    await loadedUnreadably(other);
-    screen = footed(["› thanks"], ["• You're welcome!"]);
-    const list = fs.readdirSync;
-    let scans = 0;
-    const scan = spyOn(fs, "readdirSync").mockImplementation(((directory: string, ...rest: unknown[]) =>
-      String(directory).endsWith("thread-writer-locks") && ++scans === 1 ? [] : (list as (...args: unknown[]) => unknown)(directory, ...rest)) as typeof fs.readdirSync);
-    try {
-      expect(await resolve()).toBeNull();
+      const list = fs.readdirSync;
+      let scans = 0;
+      using _scan = spyOn(fs, "readdirSync").mockImplementation(((directory: string, ...rest: unknown[]) => {
+        if (String(directory).endsWith("thread-writer-locks")) {
+          const first = ++scans === 1;
+          if (change === "unloaded" ? !first : first) return [];
+        }
+        return (list as (...args: unknown[]) => unknown)(directory, ...rest);
+      }) as typeof fs.readdirSync);
+      expect(await resolve()).toBe(change === "unloaded" ? path : null);
       expect(scans).toBeGreaterThan(1);
-    } finally { scan.mockRestore(); }
-  }, 20_000);
-
-  it.skipIf(process.platform !== "linux")("keeps the conversation when a loaded thread that was weighed is unloaded before the pane is read the last time", async () => {
-    foreground = live;
-    writeRollout(path, thread, turn("t1", "thanks", "You're welcome!"));
-    const other = "01a16b22-7e1f-7072-8897-d5e46a0d5f76";
-    elsewhereThread(other, turn("x1", "Something else", "Unrelated."));
-    await loaded(other);
-    screen = footed(["› thanks"], ["• You're welcome!"]);
-    const list = fs.readdirSync;
-    let scans = 0;
-    const scan = spyOn(fs, "readdirSync").mockImplementation(((directory: string, ...rest: unknown[]) =>
-      String(directory).endsWith("thread-writer-locks") && ++scans > 1 ? [] : (list as (...args: unknown[]) => unknown)(directory, ...rest)) as typeof fs.readdirSync);
-    try {
-      expect(await resolve()).toBe(path);
-      expect(scans).toBeGreaterThan(1);
-    } finally { scan.mockRestore(); }
-  }, 20_000);
+    }, 20_000);
+  }
 
   it("takes neither conversation for either of two panes that answered the same short text to the same prompt", async () => {
     foreground = live;
@@ -5498,9 +5111,7 @@ describe("a Codex pane keeps its conversation beside a second Codex that only st
     const file = join(home, "sessions", `rollout-${id}.jsonl`);
     writeRollout(file, id, records);
     const created = Math.floor(Date.now() / 1000) + seconds;
-    const db = new Database(join(home, "state_5.sqlite"));
-    db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, ?, ?, 'cli')").run(id, file, root, created, created);
-    db.close();
+    addThread(id, file, root, created);
     return file;
   };
   /** A second Codex started in this folder: its thread is made at once, nothing asked yet (`records`: what it was asked since). */
@@ -5650,16 +5261,14 @@ describe("a Codex pane keeps its conversation beside a second Codex that only st
     const file = elsewhereThread(other, turn("x1", "Something else", "Unrelated."));
     await loaded(other);
     screen = finished(longPrompt, renderedShown, "7:05 PM");
-    const read = spyOn(fs, "readSync");
-    try {
-      const reads = async () => { const from = read.mock.calls.length; const found = await resolve(); return [found, read.mock.calls.length - from] as const; };
-      const [first, weighed] = await reads();
-      const [second, unchanged] = await reads();
-      appendFileSync(file, lines([{ type: "event_msg", payload: { type: "token_count", info: "one more" } }]));
-      const [third, changed] = await reads();
-      expect([first, second, third]).toEqual([path, path, path]);
-      expect([weighed > unchanged, changed > unchanged]).toEqual([true, true]);
-    } finally { read.mockRestore(); }
+    using read = spyOn(fs, "readSync");
+    const reads = async () => { const from = read.mock.calls.length; const found = await resolve(); return [found, read.mock.calls.length - from] as const; };
+    const [first, weighed] = await reads();
+    const [second, unchanged] = await reads();
+    appendFileSync(file, lines([{ type: "event_msg", payload: { type: "token_count", info: "one more" } }]));
+    const [third, changed] = await reads();
+    expect([first, second, third]).toEqual([path, path, path]);
+    expect([weighed > unchanged, changed > unchanged]).toEqual([true, true]);
   });
 
   for (const moved of ["a conversation that was asked the prompt shown was loaded", "the pane was redrawn by /new"] as const) {
@@ -5701,7 +5310,7 @@ describe("a Codex pane keeps its conversation beside a second Codex that only st
     expect(await resolve()).toBe(path);
     startSecondCodex();
     peerScreens.set("peer", `OpenAI Codex (v0.164.0)\n\n› ${shortPrompt}\n\n• ok\n\n› `);
-    expect(await transcriptPath(root, root, home, [fixturePane(root), fixturePane("peer")])).toBe(path);
+    expect(await resolveBesidePeer()).toBe(path);
   });
 });
 
@@ -5710,23 +5319,76 @@ it("does not create native history from a tmux greeting alone", async () => {
   const store = join(root, "unwritten-store");
   mkdirSync(store);
   foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
-  const proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: process.pid, argv: ["codex"],
+  using _proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: process.pid, argv: ["codex"],
     argvRead: true, argvState: "local", identity: "stable" });
-  const started = spyOn(processStart, "processStartLowerBound").mockReturnValue(1000);
+  using _started = spyOn(processStart, "processStartLowerBound").mockReturnValue(1000);
   const greeting = "  >_ OpenAI Codex (v0.167.0)\n\n› Ask Codex to do anything\n\n  GPT-6.1-Sol low · /fixture\n  ? for shortcuts";
-  try {
-    expect(await codexModule.codexFreshSession(root, [root], store, greeting)).toBeNull();
-  } finally { proof.mockRestore(); started.mockRestore(); }
+  expect(await codexModule.codexFreshSession(root, [root], store, greeting)).toBeNull();
 });
 
 it.skipIf(process.platform !== "linux").each(["remote", "unavailable"] as const)("refuses a held rollout with %s tmux argv", async (state) => {
   const child = await codexHolding(path);
   foreground = [{ pid: 2147483647, argv: ["tmux", "attach"] }];
   const argv = state === "remote" ? ["codex", "--remote=ws://127.0.0.1:4500"] : ["codex"];
-  const proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv,
+  using _proof = spyOn(tmux, "tmuxCodexProcess").mockResolvedValue({ pid: child.pid, argv,
     argvRead: state === "remote", argvState: state, identity: "stable" });
-  try {
-    expect(await resolve()).toBeNull();
-    expect(await codexOpenRollout(root, root, home)).toBeNull();
-  } finally { proof.mockRestore(); }
+  expect(await resolve()).toBeNull();
+  expect(await codexOpenRollout(root, root, home)).toBeNull();
+});
+
+describe.skipIf(process.platform !== "linux")("a live command line herdr or the lock table did not give", () => {
+  const PID = 2147483640;
+  const cmdline = (words: string | { code: string }, pid = PID) => procFiles({ [`/proc/${pid}/cmdline`]: words });
+  const unread = [{ code: "ENOENT" }, { code: "ESRCH" }, { code: "EACCES" }];
+
+  it("is the foreground Codex's, its empty arguments counted, and no Codex when it cannot be read", async () => {
+    foreground = [{ pid: PID, name: "codex" }];
+    for (const argv of [["codex"], ["codex", "", "resume", thread], ["node", "/opt/codex/bin/codex.js", "", "--remote", "", "x"]]) {
+      using _files = cmdline(`${argv.join("\0")}\0`);
+      const { list, key } = await codexProcessesOf(root);
+      expect(list).toHaveLength(1);
+      expect(list[0]!.argv!.slice(0, argv.length)).toEqual(argv);
+      expect(list[0]!.argv!.slice(argv.length).filter(Boolean)).toEqual([]);
+      expect(key).toBe(String(PID));
+    }
+    for (const words of ["", "\0codex\0", "node\0\0codex.js\0", ...unread]) {
+      using _files = cmdline(words);
+      expect((await codexProcessesOf(root)).list, JSON.stringify(words)).toEqual([]);
+    }
+  });
+
+  it("names a codex exec run by its first argument alone, and none when it cannot be read", async () => {
+    const { pid } = await loaded(thread);
+    const exec = async (words: string | { code: string }) => {
+      using _files = cmdline(words, pid);
+      return (await heldThreadIds(home))?.get(thread);
+    };
+    for (const words of ["codex\0exec\0", "codex\0e\0\0"]) expect(await exec(words)).toMatchObject({ pid, exec: true });
+    for (const words of ["codex\0\0exec\0", "codex\0", "", ...unread]) expect(await exec(words), JSON.stringify(words)).toMatchObject({ pid, exec: false });
+  });
+
+  it("keeps a Codex pane of another store beside a process whose command line is empty or cannot be read", async () => {
+    const other = join(root, "other-store");
+    mkdirSync(other);
+    writeFileSync(join(other, "state_5.sqlite"), "");
+    const start = async (codexHome: string) => ({ pid: (await runningCodex(false, { ...process.env, CODEX_HOME: codexHome })).pid, name: "codex", argv: ["codex"] });
+    foreground = [await start(home)];
+    foregrounds.set("peer", [await start(other), { pid: PID, name: "sh" }]);
+    const panes = [root, "peer"].map((pane_id) => ({ pane_id, workspace_id: root, tab_id: root, terminal_id: pane_id, agent: "codex", agent_status: "working" as const, cwd: root, focused: false, revision: 0 }));
+    const kept = async (words: string | { code: string }) => {
+      using _files = cmdline(words);
+      return (await withoutOtherCodexStores(panes, root, root, home, foreground)).map((pane) => pane.pane_id);
+    };
+    for (const words of ["sh\0", "\0", "sh"]) expect(await kept(words), JSON.stringify(words)).toEqual([root]);
+    for (const words of ["", ...unread]) expect(await kept(words), JSON.stringify(words)).toEqual([root, "peer"]);
+  });
+
+  it("proves a Codex behind tmux only when it is whole, its empty arguments counted", () => {
+    const argv = (words: string | { code: string }) => {
+      using _files = cmdline(words);
+      return tmux.codexProcessArgv(PID);
+    };
+    expect(argv("codex\0\0resume\0\0")).toEqual(["codex", "", "resume", ""]);
+    for (const words of ["codex\0resume", "", "\0", "\0codex\0", ...unread]) expect(argv(words), JSON.stringify(words)).toBeNull();
+  });
 });

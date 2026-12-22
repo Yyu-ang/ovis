@@ -8,6 +8,7 @@ import { useAnnouncedText } from "../lib/useAnnouncedText.ts";
 import { useOwnPcRow } from "./PagePcs.tsx";
 import { pcWordText } from "./relayPcState.tsx";
 import { StoppedPaneBanner } from "./StoppedSessionsNotice.tsx";
+import { Button } from "./ui/Button.tsx";
 
 function TerminalInputStatus({ waiting, resumeHeld, showPcFailure }: { waiting: boolean; resumeHeld: boolean; showPcFailure: boolean }) {
   const t = useT();
@@ -19,9 +20,9 @@ function TerminalInputStatus({ waiting, resumeHeld, showPcFailure }: { waiting: 
         : waiting ? t("Waiting for terminal input…")
           : null,
   );
-  return <div className={!failed && words === null ? "visually-hidden" : "terminal-banner"}>
+  return <div className={!failed && words === null ? "visually-hidden" : failed?.retryOpen ? "terminal-banner terminal-banner-interactive" : "terminal-banner"}>
     <span role="status" aria-live="polite">{words}</span>
-    {failed?.retryOpen && <button type="button" className="btn terminal-banner-action" onClick={failed.retryOpen}>{t("Check again")}</button>}
+    {failed?.retryOpen && <Button size="bar" className="terminal-banner-action" onClick={failed.retryOpen}>{t("Check again")}</Button>}
   </div>;
 }
 
@@ -32,7 +33,9 @@ export function PanePlaceholder({ restoreError }: { restoreError: string | null 
       {restoreError !== null && (
         <div className="terminal-placeholder is-restore-error" role="status">
           <div className="terminal-placeholder-inner">
-            <TriangleAlert aria-hidden="true" />
+            <div className="terminal-placeholder-badge" aria-hidden="true">
+              <TriangleAlert aria-hidden="true" />
+            </div>
             <span>{t("herdr could not restore this pane")}</span>
             <span className="terminal-placeholder-detail">{restoreError}</span>
           </div>
@@ -41,11 +44,9 @@ export function PanePlaceholder({ restoreError }: { restoreError: string | null 
       {restoreError === null && (
         <div className="terminal-placeholder">
           <div className="terminal-placeholder-inner">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <rect x="2.5" y="4" width="19" height="16" rx="2.5" />
-              <path d="M7 9l3 3-3 3" />
-              <path d="M12.5 15h4.5" />
-            </svg>
+            <div className="terminal-placeholder-badge" aria-hidden="true">
+              <SquareTerminal strokeWidth={1.5} aria-hidden="true" />
+            </div>
             <span>{t("Select a pane to open its terminal")}</span>
           </div>
         </div>
@@ -54,6 +55,7 @@ export function PanePlaceholder({ restoreError }: { restoreError: string | null 
 }
 
 export interface PaneTerminalBannersProps {
+  children?: ReactNode;
   paneId: string | null;
   chatView: boolean;
   presented: boolean;
@@ -87,37 +89,39 @@ export interface PaneTerminalBannersProps {
   onEndPeek?: ((peek: TerminalPeek) => void) | undefined;
   onOpenTerminal?: (() => void) | undefined;
   clipboardNote: string | null;
+  pendingCopy?: { copy: () => void; dismiss: () => void } | null;
   /** the selection's row (Quote in message, Copy, Select text), drawn among the banners */
   selectionRow: ReactNode;
 }
 
 /** The terminal lens's status rows over the grid: what holds the pane, the connection, a peek, held input. */
-export function PaneTerminalBanners({ paneId, chatView, presented, shown, noticesDocked, held, observing, viewOnly, canTakeOver, onOpenHere, unsupported, outputError, reattachRef, inputError, setInputError, connected, connectedBefore, connectionShown, inputReady, ended, released, watching, idleView, resumeHeld = false, draft, sendDraft, discardDraft, secretActive, peek, autoPeek, onEndPeek, onOpenTerminal, clipboardNote, selectionRow }: PaneTerminalBannersProps) {
+export function PaneTerminalBanners({ children, paneId, chatView, presented, shown, noticesDocked, held, observing, viewOnly, canTakeOver, onOpenHere, unsupported, outputError, reattachRef, inputError, setInputError, connected, connectedBefore, connectionShown, inputReady, ended, released, watching, idleView, resumeHeld = false, draft, sendDraft, discardDraft, secretActive, peek, autoPeek, onEndPeek, onOpenTerminal, clipboardNote, pendingCopy = null, selectionRow }: PaneTerminalBannersProps) {
   const t = useT();
   return (
       <div className="terminal-banners">
+        {children}
         {paneId !== null && !observing && <StoppedPaneBanner paneId={paneId} />}
         {paneId !== null && held && !noticesDocked && (
-          <div className="terminal-banner terminal-banner-warning" role="status">
+          <div className="terminal-banner terminal-banner-interactive terminal-banner-warning" role="status">
             <span>{t("Another app has this pane open. It connects here as soon as that app lets go.")}</span>
             {!observing && canTakeOver && (
-               <button type="button" className="btn terminal-banner-action" title={t("Take this pane from another web app or terminal attach. That connection will close.")} onClick={() => { if (paneId !== null) onOpenHere(paneId); }}>{t("Open here")}</button>
+               <Button size="bar" className="terminal-banner-action" title={t("Take this pane from another web app or terminal attach. That connection will close.")} onClick={() => { if (paneId !== null) onOpenHere(paneId); }}>{t("Open here")}</Button>
             )}
           </div>
         )}
         {paneId !== null && !chatView && unsupported && (
-          <div className="terminal-banner terminal-banner-soon" role="status">
+          <div className="terminal-banner terminal-banner-interactive terminal-banner-soon" role="status">
             <span>{t("Live terminal is coming to Windows PCs: herdr cannot attach a terminal there yet. The chat lens works now.")}</span>
           </div>
         )}
         {/* hidden cached tabs and zoomed-out split siblings share the socket's 4008 state; only visible panes draw the banner */}
         {presented && shown && paneId !== null && outputError && !noticesDocked && (
-          <div className="terminal-banner terminal-banner-warning terminal-banner-output-error" role="status">
+          <div className="terminal-banner terminal-banner-interactive terminal-banner-warning terminal-banner-output-error" role="status">
             <span>{outputError}</span>
-            <button type="button" className="btn" onClick={() => reattachRef.current()}>{t("Reconnect")}</button>
+            <Button size="bar" className="terminal-banner-action" onClick={() => reattachRef.current()}>{t("Reconnect")}</Button>
           </div>
         )}
-        {!chatView && inputError && <div className="terminal-banner" role="status">{inputError}<button type="button" className="btn terminal-banner-action" onClick={() => setInputError(null)}>{t("Dismiss")}</button></div>}
+        {!chatView && inputError && <div className="terminal-banner terminal-banner-interactive" role="status"><span>{inputError}</span><Button size="bar" className="terminal-banner-action" onClick={() => setInputError(null)}>{t("Dismiss")}</Button></div>}
         <TerminalInputStatus waiting={paneId !== null && !chatView && !observing && connected && !inputReady && !held && !ended && !released}
           resumeHeld={paneId !== null && !chatView && !observing && connected && !held && !ended && !released && resumeHeld}
           showPcFailure={presented && shown && !inputReady && !held && !released} />
@@ -134,7 +138,7 @@ export function PaneTerminalBanners({ paneId, chatView, presented, shown, notice
           </div>
         )}
         {paneId !== null && peek !== null && (
-          <div className="terminal-banner terminal-banner-command" role="status">
+          <div className="terminal-banner terminal-banner-interactive terminal-banner-command" role="status">
             <span className="terminal-command-label">
               <SquareTerminal aria-hidden="true" />
               <span className="terminal-command-words">
@@ -143,13 +147,13 @@ export function PaneTerminalBanners({ paneId, chatView, presented, shown, notice
               </span>
             </span>
             <span className="terminal-command-actions">
-              <button type="button" className="btn btn-ghost" onClick={() => onEndPeek?.(peek)}><ArrowLeft aria-hidden="true" />{t("Back to Chat")}</button>
-              {onOpenTerminal && <button type="button" className="btn btn-ghost" onClick={onOpenTerminal}>{t("Keep Terminal")}</button>}
+              <Button variant="ghost" size="bar" onClick={() => onEndPeek?.(peek)}><ArrowLeft aria-hidden="true" />{t("Back to Chat")}</Button>
+              {onOpenTerminal && <Button variant="ghost" size="bar" onClick={onOpenTerminal}>{t("Keep Terminal")}</Button>}
             </span>
           </div>
         )}
         {paneId !== null && !ended && connected && !draftIsEmpty(draft) && !noticesDocked && (
-          <div className="terminal-banner terminal-banner-draft" role="status">
+          <div className="terminal-banner terminal-banner-interactive terminal-banner-draft" role="status">
             <span className="visually-hidden">{t("Input held:")}</span>
             {draft.text.length > 0 && <code className="draft-text" title={draft.text}>{draft.text}</code>}
             <span className="draft-actions">
@@ -171,6 +175,13 @@ export function PaneTerminalBanners({ paneId, chatView, presented, shown, notice
           </div>
         )}
         {selectionRow}
+        {pendingCopy && !noticesDocked && (
+          <div className="terminal-banner terminal-banner-interactive" role="status">
+            <span>{t("Copy terminal text to this device?")}</span>
+            <Button size="bar" className="terminal-banner-action" onClick={pendingCopy.copy}>{t("Copy")}</Button>
+            <Button size="bar" variant="ghost" className="terminal-banner-action" onClick={pendingCopy.dismiss}>{t("Dismiss")}</Button>
+          </div>
+        )}
         {clipboardNote && !noticesDocked && (
           <div className="terminal-banner" role="status">
             {clipboardNote}

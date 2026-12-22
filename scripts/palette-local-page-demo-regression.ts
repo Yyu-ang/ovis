@@ -29,6 +29,12 @@ async function run(browser: Browser, origin: string, port: number, width: number
   const search = page.getByRole("dialog", { name: "Command palette" }).getByRole("searchbox", { name: "Search panes and actions", exact: true });
   await search.waitFor();
   await search.fill(">open a page");
+  // the field has no padding at its sides: a focus ring drawn inside its edge lies over the first letter
+  const letter = await search.evaluate((input) => {
+    const style = getComputedStyle(input);
+    return { focused: input.matches(":focus-visible"), starts: parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft), ring: style.outlineStyle === "none" ? 0 : Math.max(0, -parseFloat(style.outlineOffset)) };
+  });
+  assert.ok(letter.focused && letter.ring <= letter.starts, `${tag}: the focus ring leaves the first letter typed whole (${JSON.stringify(letter)})`);
   await page.getByRole("option", { name: "Open a page on this PC…", exact: true }).click();
   assert.equal(await search.inputValue(), "localhost:", `${tag}: the row starts the address and keeps the palette open`);
   await search.pressSequentially(`${port}/#/graph`);
@@ -177,12 +183,19 @@ async function run(browser: Browser, origin: string, port: number, width: number
 
   await page.keyboard.press("ControlOrMeta+Shift+Comma");
   await page.locator(".settings-dialog").waitFor();
+  // the mouse rests on a row with a description, which opens by itself once the palette is gone from over it
+  const help = page.locator(".settings-help");
+  if (!phone) {
+    await page.locator(".settings-dialog .settings-row").filter({ has: page.locator(".settings-label", { hasText: /^Theme$/ }) }).locator(".settings-label").hover();
+    await help.waitFor();
+  }
   await page.keyboard.press("ControlOrMeta+Shift+K");
   await search.fill(`localhost:${port}`);
   await page.getByText("No matching panes or actions", { exact: true }).waitFor();
   assert.equal(await page.getByRole("option", { name: `Open localhost:${port}`, exact: true }).count(), 0, `${tag}: no page row over Settings`);
   await page.keyboard.press("Escape");
   await page.getByRole("dialog", { name: "Command palette" }).waitFor({ state: "detached" });
+  if (!phone) await help.waitFor();
   await page.keyboard.press("Escape");
   await page.locator(".settings-dialog").waitFor({ state: "detached" });
 

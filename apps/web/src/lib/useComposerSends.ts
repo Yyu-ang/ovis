@@ -1,7 +1,8 @@
+import { isAgentAtRest } from "../../../../packages/protocol/agent-status.ts";
 import { useCallback, useMemo, useRef, type MutableRefObject } from "react";
 import { ApiError } from "@ovis/sdk/host";
 import { answerFromText, answerRefusal, needsConfirmation, type TypedAnswer } from "./promptAnswer.ts";
-import { composerDelivery, composerMessage, pendingActionUncertain, submitNote, submitNotTyped, submitRefusal, type DraftRefusal } from "./compose.ts";
+import { composerDelivery, composerMessage, pendingActionUncertain, submitNote, submitNotTyped, submitRefusal, withheldRefusal, type DraftRefusal } from "./compose.ts";
 import type { PaneSubmitRetention } from "./paneSubmitRetention.ts";
 import { pendingMessages, UNCONFIRMED_SEND } from "./pendingMessages.ts";
 import { paneStorageId } from "../../../../packages/protocol/machines.ts";
@@ -18,6 +19,9 @@ import { canQueueText, checkQueueEditor, isPlainCodexText } from "../../../../pa
 import { timingPaint } from "./deviceTimings.ts";
 
 export interface ComposerSendsDeps {
+  /** a typed answer whose sending could not be confirmed after its text may have been typed (`answer_typed`): the PC
+   * and pane it was sent to */
+  onAnswerMayRemain?: (machine: string, pane: string) => void;
   agent: string | null;
   agentStatus: AgentStatus | undefined;
   codexTarget?: string | null;
@@ -53,7 +57,7 @@ export interface ComposerSendsDeps {
   stillOpenNote: (open: { pane: string; agent: string; command: string; named: boolean; history: string | undefined }) => string;
   stillOpenNotedRef: MutableRefObject<boolean>;
   stillOpenRef: MutableRefObject<{ pane: string; agent: string; command: string; named: boolean; history: string | undefined } | null>;
-  submitComposerMessage: (text: string, delivery: SubmitDelivery, clearDraft?: string, sendAnyway?: boolean, pendingId?: string, resendGeneration?: number, agentOnly?: boolean, holdOnly?: boolean, commandKey?: string, selection?: SubmitSelection) => Promise<SubmitResult> | null;
+  submitComposerMessage: (text: string, delivery: SubmitDelivery, clearDraft?: string, sendAnyway?: boolean, pendingId?: string, resendGeneration?: number, agentOnly?: boolean, holdOnly?: boolean, commandKey?: string, selection?: SubmitSelection, withheld?: "send" | "take_back") => Promise<SubmitResult> | null;
   submitRetention: PaneSubmitRetention | null;
   t: Translate;
 }
@@ -62,18 +66,29 @@ export function useComposerSends(deps: ComposerSendsDeps) {
   const { agent, agentStatus, codexTarget = null, answerPanePrompt, answering, answerPending, chatNavigation, draftHeldForRef, dropSecondEscape, ended, heldByOpenQueue, heldRef, inputAtRest, observeRef, paneId, paneRef, pendingAnswer, pendingScopeRef, queueOwner, queueStore, machineId, secretRef, sessionRef, setChatLocalSend, setPendingAnswer, setPromptRefresh, settings, noteSent, socketRef, stillOpenNote, stillOpenNotedRef, stillOpenRef, submitComposerMessage, submitRetention, t } = deps;
 
   const claudeTarget = agent === "claude" ? deps.claudeTarget ?? null : null;
+  const { onAnswerMayRemain } = deps;
   const openCodeTarget = agent === "opencode" ? deps.openCodeTarget ?? null : null;
   const sendAnswer = useCallback((pane: string, prompt: InteractivePrompt, choice: TypedAnswer): Promise<boolean | string> => {
     setPendingAnswer(null);
+    // the PC it goes to, as it goes: a refusal coming after a switch to another PC is still this one's
+    const machine = machineId;
     return answerPanePrompt({ pane_id: pane, prompt_id: prompt.id, ...choice }).then(
       () => { setPromptRefresh((key) => key + 1); return true; },
       (cause: unknown) => {
         setPromptRefresh((key) => key + 1);
         if (cause instanceof ApiError && cause.code === "reply_unconfirmed") return t("OpenCode did not confirm the answer. Check the question before sending again.");
+        if (cause instanceof ApiError && cause.status === 409 && cause.code === "prompt_changed" && cause.answerTyped) {
+          if (onAnswerMayRemain) { onAnswerMayRemain(machine, pane); return t("The answer could not be confirmed as sent."); }
+          return t("The answer could not be confirmed as sent. A draft may be left in Codex's input: check it before you send anything next.");
+        }
+        // a Codex queued question that cannot take this answer as written: nothing was typed
+        if (cause instanceof ApiError && cause.status === 400 && cause.code === "invalid_answer" && prompt.agent === "codex" && prompt.queued !== undefined) {
+          return `${t("This answer cannot be sent from here as written. Change it, or answer in the terminal.")} ${cause.detail}`;
+        }
         return cause instanceof ApiError && cause.status === 409 ? t("The question on screen changed; check it and answer again.") : plainError(cause);
       },
     );
-  }, [answerPanePrompt, setPendingAnswer, setPromptRefresh, t]);
+  }, [answerPanePrompt, machineId, onAnswerMayRemain, setPendingAnswer, setPromptRefresh, t]);
 
   const waitingAnswer = useMemo(() => {
     if (answerPending || paneId === null || answering === null || pendingAnswer === null || pendingAnswer.pane !== paneId || pendingAnswer.promptId !== answering.id) return null;
@@ -88,7 +103,8 @@ export function useComposerSends(deps: ComposerSendsDeps) {
 
   const composerSend = useCallback(
     // `hold`: Alt+Enter, kept in the queued list for its Send now alone, whatever automatic sending or the agent's state says
-    (text: string, clearDraft?: string, sendAnyway = false, agentOnly = false, now = false, hold = false): boolean | string | DraftRefusal | Promise<boolean | string | DraftRefusal> => {
+    // `withheld`: Send it or Take it back on `text`, whose Enter into Claude Code the PC withheld (withheldRefusal)
+    (text: string, clearDraft?: string, sendAnyway = false, agentOnly = false, now = false, hold = false, withheld?: "send" | "take_back"): boolean | string | DraftRefusal | Promise<boolean | string | DraftRefusal> => {
       const started = performance.now();
       const pane = paneRef.current;
       const selected = agent === "codex" || agent === "claude" || agent === "opencode";
@@ -105,7 +121,8 @@ export function useComposerSends(deps: ComposerSendsDeps) {
       const asDraft = clearDraft !== undefined && text === clearDraft;
       if (pane !== null && asDraft && answering !== null) return submitNote("agent_blocked", "");
       // a hold is typed into nothing now: it is never an answer, and its Send now checks the menu then
-      if (pane !== null && answering !== null && !hold) {
+      // Send it and Take it back are never an answer: the PC refuses them while a menu is open
+      if (pane !== null && answering !== null && !hold && withheld === undefined) {
         // never typed into the agent's menu: only as one of its options, or its own reply row
         const choice = answerFromText(answering, text);
         if (choice === null) return answerRefusal(answering);
@@ -116,6 +133,24 @@ export function useComposerSends(deps: ComposerSendsDeps) {
         return sendAnswer(pane, answering, choice);
       }
       if (!socketRef.current?.connected || heldRef.current || secretRef.current !== null) return false;
+      // the PC checks Claude's box holds exactly this paste, and that it is the same Claude, before it presses anything
+      if (withheld !== undefined) {
+        const sentAt = Date.now(), sentAfter = pane === null ? null : waitingBaseline(waitingKey(machineId, pane));
+        const result = submitComposerMessage(text, "immediate", undefined, false, undefined, undefined, false, false, undefined, { expectedTarget: undefined, current }, withheld);
+        return result === null ? false : result.then((answer) => {
+          if (!answer.ok) {
+            // the paste stays in Claude's box after any other refusal, and so does the way out of it, unless the Claude it went to is gone
+            if (answer.code === "pending_target_changed") return submitRefusal(answer.code, answer.message, answer.draft, answer.box, agent);
+            return withheldRefusal(text, answer.code === "input_changed" ? undefined : submitNote(answer.code, answer.message, agent), answer.code === "input_changed");
+          }
+          if (withheld === "send" && pane !== null && current()) {
+            setChatLocalSend((now) => ({ key: now.key + 1, navigationGeneration: chatNavigation.current }));
+            rememberWaitingSend(waitingKey(machineId, pane), text, sentAt, stampedBaseline(sentAfter, answer.sendingAt, sentAt), timingPaint("send", started));
+            noteSent(pane, text);
+          }
+          return true;
+        });
+      }
       // A screen a peek left open in the terminal would take the message: Send says so and keeps it,
       // and the note's Send anyway sends it once (the recognizer may be wrong), as a plain send: it
       // answers this guard, never a box the server showed
@@ -132,14 +167,15 @@ export function useComposerSends(deps: ComposerSendsDeps) {
       // a herdr-core server (`terminal-modes`) also shows a pane blocked while it reads a card its agent did not report.
       // Until this connection's features are known that cannot be told apart: a blocked pane is then taken as one
       const listening = socketRef.current;
+      const codexTextPaths = listening.codexTextPaths?.() === true;
       const cardWaits = listening?.featuresListed?.() === true ? listening.typesArrows() : true;
       const settled = composerDelivery(agent, agentStatus, cardWaits);
-      const checkEditor = (agentStatus === "idle" || agentStatus === "done") && checkQueueEditor(agent);
+      const checkEditor = isAgentAtRest(agentStatus) && checkQueueEditor(agent);
       let delivery: SubmitDelivery = settled;
       if (hold) delivery = "hold";
       else if ((agentStatus === "working" || checkEditor)
         && settings.autoSendQueued && !now && !sendAnyway && clearDraft === undefined
-        && canQueueText(agent, composerMessage(text))) delivery = { queueAgent: agent };
+        && canQueueText(agent, composerMessage(text), codexTextPaths)) delivery = { queueAgent: agent };
       else if (settled === "queue" && agentStatus === "working" && inputAtRest?.() === true) delivery = "immediate";
       else if (settled === "queue" && !settings.autoSendQueued) delivery = "hold";
       // Send anyway answered a box seen at once: an agent that started working since would queue it unchecked.
@@ -159,7 +195,7 @@ export function useComposerSends(deps: ComposerSendsDeps) {
       }
       if (codexTarget !== null) {
         const message = composerMessage(text);
-        if (delivery !== "immediate" || (clearDraft === undefined && !sendAnyway && (isPlainCodexText(message) || /^\/plan\s*$/u.test(message)))) {
+        if (delivery !== "immediate" || (clearDraft === undefined && !sendAnyway && (isPlainCodexText(message, codexTextPaths) || /^\/plan\s*$/u.test(message)))) {
           expectedTarget = codexTarget;
         }
       }
@@ -172,6 +208,7 @@ export function useComposerSends(deps: ComposerSendsDeps) {
           if (draftKey !== null && command !== undefined && answer.code === "submit_partial" && answer.message === FALLBACK_ENTER_WITHHELD_MESSAGE) {
             composerDrafts.forgetCommand(draftKey, command);
           }
+          if (agent === "claude" && answer.code === "submit_partial" && answer.message === FALLBACK_ENTER_WITHHELD_MESSAGE && socket?.withheldEnter()) return withheldRefusal(text);
           return submitRefusal(answer.code, answer.message, answer.draft, answer.box, agent);
         }
         if (selection && !selection.current()) return true;

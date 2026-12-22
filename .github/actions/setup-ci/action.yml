@@ -4,7 +4,7 @@ inputs:
   bun-version:
     description: Bun version for ci.yml, pages.yml and release.yml; the one place it is set.
     required: false
-    default: '1.4.4'
+    default: '1.5.0'
   node:
     description: "'true' installs Node 22 (some test fixtures and tools are Node programs)."
     required: false
@@ -42,7 +42,7 @@ runs:
         BROWSER_CACHE_DIR: ${{ github.workspace }}/.ci-cache/playwright
       run: printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$BROWSER_CACHE_DIR" >> "$GITHUB_ENV"
     - name: Verify prepared self-hosted tools
-      if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+      if: runner.environment == 'self-hosted'
       shell: bash
       env:
         EXPECTED_BUN_VERSION: ${{ inputs.bun-version }}
@@ -62,7 +62,7 @@ runs:
     # The runner host's copy of the default branch's packages (scripts/self-hosted-runner/run.sh),
     # read-only to jobs: bun install downloads only what this checkout's lockfile adds.
     - name: Seed Bun cache from the runner host
-      if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+      if: runner.environment == 'self-hosted'
       shell: bash
       run: bash scripts/ci-seed-bun-cache.sh
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -70,37 +70,38 @@ runs:
       with:
         bun-version: ${{ inputs.bun-version }}
         no-cache: ${{ inputs.cache == 'none' }}
-    # setup-bun installs into $HOME/.bun/bin. The self-hosted Mac runs jobs as a person's own account, whose Bun
-    # that would replace, so there it installs under the job's temp folder, which the runner empties after the job.
-    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      if: runner.environment == 'self-hosted' && runner.os != 'Linux'
-      env:
-        HOME: ${{ runner.temp }}/setup-bun-home
-      with:
-        bun-version: ${{ inputs.bun-version }}
-        no-cache: ${{ inputs.cache == 'none' }}
-    - if: inputs.node == 'true' && (runner.environment != 'self-hosted' || runner.os != 'Linux')
+    - if: inputs.node == 'true' && runner.environment != 'self-hosted'
       uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '22'
         # setup-node caches by itself when package.json's packageManager names npm: never here
         package-manager-cache: false
     - name: Cache Bun dependencies
+      id: bun-cache
       # On the measured self-hosted connection this archive costs 37–43s to restore,
       # versus 7–20s for a fresh install. Do not pay for restore/save on disposable runners.
       if: runner.environment != 'self-hosted' && inputs.cache == 'save'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .ci-cache/bun
-        key: bun-workspace-v2-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bun-version }}-${{ hashFiles('bun.lock') }}
+        key: bun-workspace-v2-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bun-version }}-tla-${{ hashFiles('bun.lock', '.claude/tla-tools/bun.lock') }}
         restore-keys: |
           bun-workspace-v2-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bun-version }}-
+    # A cache is written once per key, by the job that ends first, and few jobs install the model checker by themselves:
+    # without this it stays outside, and each of them asks npm for it (`-tla-` in the key left such caches behind).
+    # A new key reaches main with main's next full run, or a manual run of CI there (a commit the merge queue passed runs
+    # no jobs on main). Until then every job starts from main's last cache and asks npm only for what changed.
+    - name: Have the model checker in a cache this job may write
+      if: runner.environment != 'self-hosted' && inputs.cache == 'save' && steps.bun-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: .claude/tla-tools
+      run: bun install --frozen-lockfile
     - name: Restore Bun dependencies (read-only)
       if: runner.environment != 'self-hosted' && inputs.cache == 'restore'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .ci-cache/bun
-        key: bun-workspace-v2-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bun-version }}-${{ hashFiles('bun.lock') }}
+        key: bun-workspace-v2-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bun-version }}-tla-${{ hashFiles('bun.lock', '.claude/tla-tools/bun.lock') }}
         restore-keys: |
           bun-workspace-v2-${{ runner.environment }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bun-version }}-
     - name: Identify the Rust PTY host source trees

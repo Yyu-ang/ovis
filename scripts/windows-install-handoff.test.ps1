@@ -42,7 +42,7 @@ function herdr {
 }
 function bun {
     $global:LASTEXITCODE = 0
-    if ($args[0] -eq '--version') { return '1.4.4' }
+    if ($args[0] -eq '--version') { return '1.5.0' }
     if ($args[-1] -eq 'stop' -and $env:HERDR_PLUGIN_STATE_DIR -eq $pluginState -and $state.new) {
         $state.new = $false
         $state.births.Remove(4202)
@@ -155,11 +155,11 @@ try {
     if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
         Add-Type -OutputType ConsoleApplication -OutputAssembly $hc -TypeDefinition @'
 public static class HandoffTestCore {
-    public static void Main() { System.Console.WriteLine("hc 0.1.21"); }
+    public static void Main() { System.Console.WriteLine("hc 0.1.23"); }
 }
 '@
     } else {
-        Set-Content -LiteralPath $hc -Value "#!/bin/sh`nprintf 'hc 0.1.21\n'"
+        Set-Content -LiteralPath $hc -Value "#!/bin/sh`nprintf 'hc 0.1.23\n'"
         & /bin/chmod +x $hc
     }
     $env:OVIS_HC_BIN = $hc

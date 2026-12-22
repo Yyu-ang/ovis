@@ -1,18 +1,24 @@
-import { afterEach, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, expect, it, mock, type Mock, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import modernHermes from "../fixtures/hermes-input/modern-100.json";
+import { hermesLauncherArgv } from "../fixtures/hermes-installed-launcher.ts";
+import * as runtimeCapabilities from "../runtime/capabilities.ts";
 import * as herdr from "../herdr/client.ts";
 import * as processStart from "../platform/process-start.ts";
+import * as windowsProcesses from "../platform/windows-processes.ts";
 import * as agentProcesses from "../agents/common/agent-processes.ts";
 import * as omoModule from "../agents/omo/omo.ts";
 import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import { OPENCODE_LAST_SEEN_SOURCE } from "../../../packages/protocol/opencode-session.ts";
 import { connectionData } from "./connections.ts";
+import { serialLane } from "./pending.fake.ts";
 import { createPendingDelivery } from "./pending.ts";
+import { WithheldEnterError } from "./composer.ts";
 import { GROK_QUEUED_MESSAGE, GROK_SEND_UNCONFIRMED_MESSAGE, grokQueuedBehindMessage } from "../../../packages/protocol/submit-outcome.ts";
 import { grokScreen } from "./grok-screen.fake.ts";
+import { holdingCore } from "./holding-core.fake.ts";
 
 afterEach(() => mock.restore());
 
@@ -20,7 +26,7 @@ const COLLAPSED = "• WAITING\n• Queued follow-up inputs\n  ? 2 questions · 
 type Frame = { type: string; [key: string]: unknown };
 
 function delivery(foreground: { pid: number; name: string; argv0?: string; argv?: string[] }, status: string, afterPaste?: string, agent = "codex", currentLifetime: () => string | undefined = () => "test") {
-  const writes: string[] = [], frames: Frame[] = [], submitted: string[] = [];
+  const writes: string[] = [], frames: Frame[] = [], submitted: string[] = [], submissions: Record<string, unknown>[] = [];
   let screen = "› Ask Codex to do anything\n";
   const front = { now: foreground, next: [] as typeof foreground[] };
   const count = { reads: 0, atPaste: -1, atEnter: -1 };
@@ -42,11 +48,10 @@ function delivery(foreground: { pid: number; name: string; argv0?: string; argv?
   owner.data.attached.set("p", { keepSize: false });
   const pane = { pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent, agent_status: status, focused: false, revision: 0 };
   const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 80 };
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T,>(_pane: string, run: () => T | Promise<T>): Promise<T> => { const next = tail.catch(() => {}).then(run); tail = next; return next; };
+  const { serialize, current, settled } = serialLane();
   const pending = createPendingDelivery({
     options: { submitDelayMs: 0, currentLifetime }, clients: new Set([owner]), attachments: new Map(), sight: (() => ({ facts: () => facts, write: () => {} })), serialize,
-    lastTyped: new Map(), submitText: async (_pane: string, text: string) => { submitted.push(text); hooks.submitText?.(); }, authorizeSocket: () => {},
+    lastTyped: new Map(), submitText: async (_pane: string, text: string, ...rest: unknown[]) => { submitted.push(text); submissions.push(rest[4] as Record<string, unknown>); hooks.submitText?.(); }, authorizeSocket: () => {},
     clientSnapshot: async () => ({ panes: [{ ...pane }] }), omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 1000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
   } as unknown as Parameters<typeof createPendingDelivery>[0]);
   const submit = (id: number, delivery: "immediate" | "queue" | "hold", text = "> backup.txt\nkeep it", extra: Record<string, unknown> = {}) => pending.pendingFrames.submit(owner as never,
@@ -54,7 +59,7 @@ function delivery(foreground: { pid: number; name: string; argv0?: string; argv?
   const sendNow = (id: number, pendingId: string) => pending.pendingFrames["pending-action"](owner as never, { type: "pending-action", id, pane_id: "p", pending_id: pendingId, action: "steer" } as never);
   const result = (type: string, id: number) => frames.find((frame) => frame.type === type && frame.id === id);
   const setStatus = (next: string) => { pane.agent_status = next; pending.pending.status("p", next as never); pending.drainPending("p"); };
-  return { writes, submitted, submit, sendNow, result, front, count, setStatus, hooks, pane, frames, screen: (text: string) => { screen = text; }, settled: () => tail };
+  return { writes, submitted, submissions, submit, sendNow, result, front, count, setStatus, hooks, pane, frames, screen: (text: string) => { screen = text; }, settled: current, drained: settled };
 }
 
 it("refuses malformed pending targets and targets on the wrong delivery path", async () => {
@@ -79,6 +84,52 @@ it("refuses a target on any path that cannot check it at delivery", async () => 
   expect(d.writes).toEqual([]);
 });
 
+it("refuses Send it or Take it back on any path but an immediate send of the message itself", async () => {
+  const d = delivery({ pid: 41001, name: "codex" }, "idle");
+  for (const [index, [kind, extra]] of ([["immediate", { withheld: "now" }], ["queue", {}], ["hold", {}], ["immediate", { clear_draft: "old" }],
+    ["immediate", { send_anyway: true }], ["immediate", { resend_id: "old-copy" }], ["immediate", { expected_target: "target" }], ["immediate", { typed: true }]] as const).entries()) {
+    await d.submit(index, kind, undefined, { withheld: "send", ...extra });
+    expect(d.result("submit-result", index)).toMatchObject({ ok: false, code: "invalid_delivery" });
+  }
+  expect(d.submitted).toEqual([]);
+});
+
+it("answers Send it and Take it back only for the message whose Enter was withheld, on its pane, once it went", async () => {
+  // a Claude behind hc, so the arrival needs no local Claude record; submitText checks the paste's own Claude
+  process.env["OVIS_HC_MACHINE"] = "test";
+  try {
+    const d = delivery({ pid: 41000, name: "2.1.302", argv0: "Claude", argv: ["Claude"] }, "idle", undefined, "claude");
+    const identity = { agent: "claude", terminalId: "p", session: "s1" };
+    await d.submit(1, "immediate", "hello", { payload: "hello", withheld: "send" });
+    expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+    expect(d.submitted).toEqual([]);
+    d.hooks.submitText = () => { throw new WithheldEnterError(identity as never, "hello "); };
+    await d.submit(2, "immediate", "hello", { payload: "hello" });
+    expect(d.result("submit-result", 2)).toMatchObject({ ok: false, code: "submit_partial" });
+    delete d.hooks.submitText;
+    await d.submit(3, "immediate", "another", { payload: "another", withheld: "send" });
+    expect(d.result("submit-result", 3)).toMatchObject({ ok: false, code: "pending_target_changed" });
+    await d.submit(4, "immediate", "hello", { payload: "hello", withheld: "take_back" });
+    expect(d.result("submit-result", 4)).toMatchObject({ ok: true });
+    expect(d.submissions.at(-1)?.["withheld"]).toEqual({ action: "take_back", identity, pasted: "hello " });
+    await d.submit(5, "immediate", "hello", { payload: "hello", withheld: "send" });
+    expect(d.result("submit-result", 5)).toMatchObject({ ok: false, code: "pending_target_changed" });
+    expect(d.submitted).toEqual(["hello", "hello"]);
+  } finally {
+    delete process.env["OVIS_HC_MACHINE"];
+  }
+});
+
+it("never lets Pi take Send it or Take it back, which are for the Claude the paste went to", async () => {
+  const d = delivery({ pid: 41001, name: "node", argv: ["node", "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"] }, "idle", undefined, "pi");
+  for (const [id, action] of [[1, "send"], [2, "take_back"]] as const) {
+    await d.submit(id, "immediate", "hello", { payload: "hello", withheld: action });
+    expect(d.result("submit-result", id)).toMatchObject({ ok: false, code: "pending_target_changed" });
+  }
+  expect(d.writes).toEqual([]);
+  expect(d.submitted).toEqual([]);
+});
+
 // #511: herdr can keep naming an agent that has exited; the pane's own shell in front is no agent for a message
 // whose `> quote` lines a shell would run as redirects
 it.each(["immediate", "queue", "hold"] as const)("refuses an agent-only %s send while herdr names Codex but the shell is in front", async (kind) => {
@@ -87,6 +138,58 @@ it.each(["immediate", "queue", "hold"] as const)("refuses an agent-only %s send 
   expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "agent_not_ready" });
   expect(d.writes).toEqual([]);
   expect(d.submitted).toEqual([]);
+});
+
+// #7389: Chat stays open after its agent exits, and herdr can go on naming the agent: no message is for its shell then,
+// one that did not ask for an agent included
+it.each([["immediate", "opencode"], ["immediate", "codex"], ["immediate", "cursor"], ["queue", "codex"], ["hold", "codex"]] as const)(
+  "refuses an unflagged %s send while herdr names %s but the pane's shell is in front", async (kind, agent) => {
+    for (const shell of [{ name: "bash" }, { name: "zsh", argv: ["-zsh"] }, { name: "fish", argv: ["/usr/bin/fish", "-l"] }]) {
+      const d = delivery({ pid: 41000, ...shell }, "idle", undefined, agent);
+      // what a run of this test on Windows asks for the processes below the shell
+      spyOn(windowsProcesses, "windowsProcessTable").mockResolvedValue([{ pid: 41000, parent: 1, path: null, commandLine: shell.name }]);
+      await d.submit(1, kind, "rm -r build", { agent_only: undefined, ...(kind === "immediate" ? { payload: "rm -r build" } : {}) });
+      expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "agent_not_ready" });
+      expect(d.writes).toEqual([]);
+      expect(d.submitted).toEqual([]);
+      mock.restore();
+    }
+  });
+
+it.each([
+  ["an agent whose program has another name", "cursor", { name: "cursor-agent" }],
+  ["an agent a script started", "opencode", { name: "bash", argv: ["bash", "/usr/local/bin/opencode-wrapper"] }],
+  ["an agent behind ssh", "opencode", { name: "ssh", argv: ["ssh", "box"] }],
+])("sends an unflagged message to %s, which is no shell (control)", async (_what, agent, front) => {
+  const d = delivery({ pid: 41001, ...front }, "idle", undefined, agent);
+  await d.submit(1, "immediate", "hello", { agent_only: undefined, payload: "hello" });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true });
+  expect(d.submitted).toEqual(["hello"]);
+});
+
+// Windows names only the pane's shell in front, whatever runs below it: the shell with nothing below it has no agent
+it.each([[true, "opencode.exe"], [false, "conhost.exe"]] as const)("tells an agent below the pane's shell on Windows (%s) from a shell left alone", async (runs, below) => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+  spyOn(windowsProcesses, "windowsProcessTable").mockResolvedValue([
+    { pid: 41000, parent: 1, path: "C:\\Windows\\pwsh.exe", commandLine: "pwsh.exe" },
+    { pid: 41002, parent: 41000, path: `C:\\tools\\${below}`, commandLine: below },
+  ]);
+  try {
+    const d = delivery({ pid: 41000, name: "pwsh.exe" }, "idle", undefined, "opencode");
+    await d.submit(1, "immediate", "hello", { agent_only: undefined, payload: "hello" });
+    expect(d.result("submit-result", 1)).toMatchObject(runs ? { ok: true } : { ok: false, code: "agent_not_ready" });
+    expect(d.submitted).toEqual(runs ? ["hello"] : []);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
+it("still types the terminal's own line into the shell of a pane herdr names an agent for", async () => {
+  const d = delivery({ pid: 41000, name: "bash" }, "idle", undefined, "opencode");
+  await d.submit(1, "immediate", "ls", { agent_only: undefined, typed: true, payload: "ls" });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true });
+  expect(d.submitted).toEqual(["ls"]);
 });
 
 it("holds back the Enter of an agent-only Send now when Codex's question queue collapses during its paste", async () => {
@@ -143,6 +246,96 @@ it.each(["working", "idle"] as const)("queues a Copilot follow-up when its compo
   d.screen(copilotPrompt(""));
   await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
   expect(d.writes).toEqual([nativePaste, "ctrl+q"]);
+});
+
+// the frame Copilot 1.0.109 draws where it knows the terminal's background colour
+const copilotFrame = (text: string, footer = `◉ Working · 5.3 KiB ctrl+c interrupt${text ? " · ctrl+enter enqueue" : ""}`) =>
+  [`╻${"▄".repeat(79)}`, `┃ ${text}`.trimEnd(), `╹${"▀".repeat(79)}`, ` ${footer}     gpt-4o`].join("\n");
+
+it.each(["working", "idle"] as const)("queues a follow-up in Copilot's other frame, whatever herdr says (%s)", async status => {
+  const d = delivery({ pid: 41001, name: "copilot" }, status, copilotFrame("follow up"), "copilot");
+  d.screen(copilotFrame(""));
+  await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true });
+  expect(d.writes).toEqual([nativePaste, "ctrl+q"]);
+});
+
+it.each(["Shell · Manual Approval · ◉ Working · 25 B ctrl+c interrupt", "◉ Working · 25 B ctrl+c interrupt"])("types nothing into Copilot's box while it takes a shell command (%s)", async footer => {
+  const d = delivery({ pid: 41001, name: "copilot" }, "working", copilotFrame("follow up"), "copilot");
+  d.screen(copilotFrame("Execute shell command", footer));
+  await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
+  expect(d.writes).toEqual([]);
+});
+
+it("sends no queue key once Copilot's box turned to a shell command after the paste", async () => {
+  const d = delivery({ pid: 41001, name: "copilot" }, "working", copilotFrame("follow up", "Shell · Manual Approval · ◉ Working · 25 B ctrl+c interrupt · ctrl+enter enqueue"), "copilot");
+  d.screen(copilotFrame(""));
+  await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
+  expect(d.writes).toEqual([nativePaste]);
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pasted_not_sent" });
+});
+
+it("queues inside Copilot on herdr-core right after the last check, not when hc lets go of a named key", async () => {
+  const d = delivery({ pid: 41001, name: "copilot" }, "working", undefined, "copilot");
+  d.screen(copilotPrompt(""));
+  using core = holdingCore("copilot", { pasted: () => d.screen(copilotPrompt("follow up")) });
+  await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true });
+  expect(core.input).toEqual(['"\\u001b[113;5u" on the paste']);
+});
+
+it("sends Copilot no queue key once another client typed into its box, while the key's attach opens on herdr-core", async () => {
+  const d = delivery({ pid: 41001, name: "copilot" }, "working", undefined, "copilot");
+  d.screen(copilotPrompt(""));
+  using core = holdingCore("copilot", { pasted: () => d.screen(copilotPrompt("follow up")), painted: () => d.screen(copilotPrompt("follow up, no")) });
+  await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
+  expect(core.input).toEqual([]);
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pasted_not_sent" });
+});
+
+/** The reads that look at the box before a queue key are the ones with a limit; `look` answers them, and says how long it took. */
+function boxLooks(look: (limit: number, shown: Awaited<ReturnType<typeof herdr.paneRead>>) => { took: number; answer: Awaited<ReturnType<typeof herdr.paneRead>> | null }) {
+  const answers = (herdr.paneRead as unknown as Mock<typeof herdr.paneRead>).getMockImplementation()!;
+  const clock = performance.now.bind(performance);
+  const looks = { count: 0, ms: 0 };
+  spyOn(performance, "now").mockImplementation(() => clock() + looks.ms);
+  spyOn(herdr, "paneRead").mockImplementation(async (options) => {
+    const shown = await answers(options);
+    if (options.timeoutMs === undefined) return shown;
+    const { took, answer } = look(options.timeoutMs, shown);
+    looks.count++;
+    looks.ms += took;
+    if (answer === null) throw new herdr.HerdrError("timeout", "herdr pane.read timed out");
+    return answer;
+  });
+  return looks;
+}
+
+it("gives up on Copilot's box after two seconds when its reads stop answering, and lets go of the pane", async () => {
+  const d = delivery({ pid: 41001, name: "copilot" }, "working", undefined, "copilot");
+  d.screen(copilotPrompt(""));
+  let silent = false;
+  using core = holdingCore("copilot", { pasted: () => d.screen(copilotPrompt("follow up")), painted: () => { silent = true; } });
+  // a read nobody answers ends at its own limit, and never without one
+  const looks = boxLooks((limit, shown) => silent ? { took: limit, answer: null } : { took: 0, answer: shown });
+  await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
+  expect(looks.ms).toBeGreaterThan(1_000);
+  expect(looks.ms).toBeLessThanOrEqual(2_000);
+  expect(core.input).toEqual([]);
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pasted_not_sent" });
+  await herdr.paneSendKeys("p", ["F2"]);
+  expect(core.input).toHaveLength(1);
+});
+
+it("has two seconds for all looks at Copilot's box before one queue key, not for each", async () => {
+  const d = delivery({ pid: 41001, name: "copilot" }, "working", undefined, "copilot");
+  d.screen(copilotPrompt(""));
+  using core = holdingCore("copilot", { pasted: () => d.screen(copilotPrompt("follow up")) });
+  const looks = boxLooks((_, shown) => ({ took: 900, answer: shown }));
+  await d.submit(1, "queue", "follow up", { queue_agent: "copilot" });
+  expect(looks.count).toBeGreaterThan(1);
+  expect(core.input).toEqual([]);
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pasted_not_sent" });
 });
 
 it("waits for Copilot to draw the paste without typing it twice", async () => {
@@ -211,6 +404,28 @@ it.each([
   if (!key) expect(d.result("submit-result", 1)).toMatchObject({ ok: true, pending: { state: "queued" } });
 });
 
+it.each([
+  { argv: hermesLauncherArgv, accepted: true },
+  { argv: ["python3", "-I", "-c", "print('unrelated process')"], accepted: false },
+])("checks the installed Hermes launcher before an agent-only Chat send ($accepted)", async ({ argv, accepted }) => {
+  const d = delivery({ pid: 41001, name: "hermes", argv: [...argv] }, "idle", undefined, "hermes");
+  const paint = modernHermes.idle.join("\n");
+  const visible = stripVTControlCharacters(paint);
+  spyOn(herdr, "paneScrollInfo").mockResolvedValue(null);
+  spyOn(herdr, "paneRead").mockImplementation(async ({ source, format }) => ({
+    text: source === "detection" ? `older scrollback\n${visible}` : format === "ansi" ? paint : visible,
+  }) as Awaited<ReturnType<typeof herdr.paneRead>>);
+  await d.submit(1, "immediate", "hello Hermes", { payload: "hello Hermes" });
+  if (accepted) {
+    expect(d.result("submit-result", 1)).toMatchObject({ ok: true });
+    expect(d.submitted).toEqual(["hello Hermes"]);
+  } else {
+    expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "agent_not_ready" });
+    expect(d.submitted).toEqual([]);
+    expect(d.writes).toEqual([]);
+  }
+});
+
 function openCodeDelivery(currentLifetime?: () => string | undefined) {
   const d = delivery({ pid: 41001, name: "opencode", argv: ["opencode", "--standalone"] }, "working", undefined, "opencode", currentLifetime);
   const show = (value: string | null, source = "herdr:opencode") =>
@@ -231,6 +446,64 @@ it.each(["current", "last seen", "missing", "changed", "no target"])("only queue
   await d.submit(1, "queue", "follow up", { queue_agent: "opencode", pending_target: scenario === "no target" ? undefined : d.target });
   expect(d.writes).toEqual(scenario === "current" ? [nativePaste, "ctrl+x,Enter"] : []);
   if (scenario !== "current") expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+});
+
+const openCodeBox = (text: string) => readFileSync(join(import.meta.dir, "../fixtures/opencode-session-2.2.2.txt"), "utf8")
+  .replace("  ┃\n  ┃\n  ┃\n  ┃  Build", `  ┃\n  ┃  ${text}\n  ┃\n  ┃  Build`);
+
+it("queues inside OpenCode on herdr-core with both keys in one write, right after the last check", async () => {
+  const d = openCodeDelivery();
+  using core = holdingCore("opencode", { pasted: () => d.screen(openCodeBox("follow up")) });
+  await d.submit(1, "queue", "follow up", { queue_agent: "opencode", pending_target: d.target });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true });
+  expect(core.input).toEqual(['"\\u001b[120;5u\\r" on the paste']);
+});
+
+it("sends OpenCode no queue key once another client typed into its box, while the key's attach opens on herdr-core", async () => {
+  const d = openCodeDelivery();
+  using core = holdingCore("opencode", { pasted: () => d.screen(openCodeBox("follow up")), painted: () => d.screen(openCodeBox("follow up, no")) });
+  await d.submit(1, "queue", "follow up", { queue_agent: "opencode", pending_target: d.target });
+  expect(core.input).toEqual([]);
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false });
+});
+
+it.each(["working", "idle"])("retains the entire queued OpenCode follow-up over a draft when the host sees %s", async status => {
+  const d = openCodeDelivery();
+  const draft = openCodeBox("leftover draft");
+  expect(draft).toContain("leftover draft");
+  // A working frame still in the browser can request the native queue after
+  // the host has seen the turn finish. In either case the draft stays intact.
+  if (status === "idle") d.idle();
+  d.screen(status === "idle" ? draft.replace("esc interrupt", "") : draft);
+  await d.submit(1, "queue", "follow up", { queue_agent: "opencode", pending_target: d.target });
+  expect(d.writes).toEqual([]);
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true, pending: { state: "queued" } });
+  d.screen(draft.replace("esc interrupt", ""));
+  d.setStatus("idle");
+  await d.settled();
+  expect(d.writes).toEqual([]);
+  expect(queueOf(d.frames)).toMatchObject([{ text: "follow up", state: "held", error: { code: "input_draft" } }]);
+  d.screen(openCodeBox("").replace("esc interrupt", ""));
+  d.setStatus("idle");
+  await d.settled();
+  expect(d.writes).toEqual([]);
+  expect(queueOf(d.frames)).toMatchObject([{ text: "follow up", state: "held" }]);
+});
+
+it("logs which check refused a Chat send, and never its text", async () => {
+  const d = openCodeDelivery();
+  d.show("ses_B");
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  try {
+    await d.submit(1, "queue", "follow up private words", { queue_agent: "opencode", pending_target: d.target });
+    expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pending_target_changed" });
+    expect(d.result("submit-result", 1)).not.toHaveProperty("check");
+    const lines = info.mock.calls.map((call) => String(call[0]));
+    const refused = lines.map((line) => JSON.parse(line) as Record<string, unknown>).filter((line) => line["event"] === "submit.refused");
+    expect(refused).toEqual([{ time: expect.any(String), event: "submit.refused", code: "pending_target_changed", check: expect.stringMatching(/^[a-z][a-z-]+$/), agent: "opencode", delivery: "queue" }]);
+    expect(refused[0]!["check"]).not.toBe("untagged");
+    expect(lines.join("\n")).not.toContain("private words");
+  } finally { info.mockRestore(); }
 });
 
 it("does not wait for the legacy OpenCode target lookup in other agents", async () => {
@@ -575,6 +848,36 @@ it("refuses an agent-only message on Windows, even with Codex running under the 
   }
 });
 
+it("sends an agent-only message on Windows to a Codex herdr-core started as the terminal's own program (#7306)", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+  try {
+    spyOn(runtimeCapabilities, "capabilities").mockReturnValue(runtimeCapabilities.HERDR_CORE);
+    const d = delivery({ pid: 41000, name: "codex.exe" }, "idle");
+    // its Enter waits until Codex shows the message, and its ok until the box has let it go (keyed-paste.ts)
+    d.hooks.paste = () => d.screen("› > backup.txt\n  keep it\n");
+    d.hooks.keys = () => d.screen("› Ask Codex to do anything\n");
+    for (const [id, kind] of [[1, "hold"], [2, "immediate"]] as const) {
+      await d.submit(id, kind);
+      expect(d.result("submit-result", id)).toMatchObject({ ok: true });
+    }
+    // a shell or another program as the terminal's own
+    for (const [id, name] of [[3, "pwsh.exe"], [4, "vim.exe"]] as const) {
+      d.front.now = { pid: 41000, name };
+      await d.submit(id, "hold");
+      expect(d.result("submit-result", id)).toMatchObject({ ok: false, code: "agent_not_ready" });
+    }
+    // an agent whose own box no write looks for
+    mock.restore();
+    spyOn(runtimeCapabilities, "capabilities").mockReturnValue(runtimeCapabilities.HERDR_CORE);
+    const other = delivery({ pid: 41000, name: "grok.exe" }, "idle", undefined, "grok");
+    await other.submit(5, "hold");
+    expect(other.result("submit-result", 5)).toMatchObject({ ok: false, code: "agent_not_ready" });
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
 // herdr names the agent it found under the shell (Claude Code from npm here): a comment queued behind its turn goes
 it("sends an agent-only message on Windows to the agent herdr names under the pane's shell", async () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -680,12 +983,12 @@ it("never pastes a queued agent-only message again once an approval refused its 
   await d.submit(1, "queue");
   d.hooks.paste = () => { d.pane.agent_status = "blocked"; };
   d.setStatus("idle");
-  for (let turn = 0; turn < 8; turn++) { await d.settled(); await new Promise(setImmediate); }
+  await d.drained();
   expect(d.writes).toEqual(["\u001b[200~> backup.txt\nkeep it\u001b[201~"]);
   d.hooks.paste = undefined;
   d.setStatus("working");
   d.setStatus("idle");
-  for (let turn = 0; turn < 8; turn++) { await d.settled(); await new Promise(setImmediate); }
+  await d.drained();
   expect(d.writes).toEqual(["\u001b[200~> backup.txt\nkeep it\u001b[201~"]);
 });
 
@@ -697,11 +1000,11 @@ it("sends no later queued message while an earlier one's paste was left in the i
   await d.submit(2, "queue", "> second\nnext");
   d.hooks.paste = () => { d.pane.agent_status = "blocked"; };
   d.setStatus("idle");
-  for (let turn = 0; turn < 8; turn++) { await d.settled(); await new Promise(setImmediate); }
+  await d.drained();
   d.hooks.paste = undefined;
   d.setStatus("working");
   d.setStatus("idle");
-  for (let turn = 0; turn < 8; turn++) { await d.settled(); await new Promise(setImmediate); }
+  await d.drained();
   expect(d.writes).toEqual(["\u001b[200~> backup.txt\nkeep it\u001b[201~"]);
   expect(queueOf(d.frames).map((message) => [message.state, message.error?.code ?? null])).toEqual([["uncertain", "pasted_not_sent"], ["held", "pending_held"]]);
 });
@@ -711,7 +1014,7 @@ it("reports a paste left behind when the agent starts working before its Enter",
   await d.submit(1, "queue");
   d.hooks.paste = () => { d.pane.agent_status = "working"; };
   d.setStatus("idle");
-  for (let turn = 0; turn < 8; turn++) { await d.settled(); await new Promise(setImmediate); }
+  await d.drained();
   expect(d.writes).toEqual(["\u001b[200~> backup.txt\nkeep it\u001b[201~"]);
   expect(queueOf(d.frames).map((message) => [message.state, message.error?.code ?? null])).toEqual([["uncertain", "pasted_not_sent"]]);
 });

@@ -56,7 +56,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
           no-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -81,7 +81,7 @@ jobs:
             exit 1
           fi
           # a complete set already attached stays: replacing it would let installs see a mix of two builds
-          if printf '%s\n' "$assets" | grep -qx ovis-pty-sidecar.json; then
+          if grep -qxF -- ovis-pty-sidecar.json <<<"$assets"; then
             echo "::error::$RELEASE_TAG already has the Rust PTY host." >&2
             exit 1
           fi
@@ -97,10 +97,10 @@ jobs:
           launchers=(ovis-launcher-{linux-x64,linux-arm64,darwin-universal} ovis-launcher-windows-x64.exe)
           extras=()
           for file in "${hosts[@]}" ovis-pty-sidecar.json; do cp "$dir/$file" "$stage/$file"; done
-          if grep -qx ovis-server.json <<<"$assets"; then
+          if grep -qxF -- ovis-server.json <<<"$assets"; then
             # the hosts are checked against the release's signed server manifest; the launcher goes only where its own
             # signed companion is: an older release has none and gets no launcher
-            if grep -qx ovis-launcher-server.json <<<"$assets"; then extras=("${launchers[@]}")
+            if grep -qxF -- ovis-launcher-server.json <<<"$assets"; then extras=("${launchers[@]}")
             elif grep -q '^ovis-launcher' <<<"$assets"; then echo "Cannot repair an existing launcher without its signed companion" >&2; exit 1
             fi
             # the tag's own checker; one from before the launcher would let a launcher through unchecked
@@ -116,7 +116,7 @@ jobs:
             cp "$stage"/* "$check"/
             # the checker of v0.5.10 to v0.5.16 also reads the ACP keeper's signed companion and hashes the keepers: the
             # release's own, in a folder for checking only, so no keeper is ever staged
-            if grep -qx ovis-acp-keeper-server.json <<<"$assets"; then
+            if grep -qxF -- ovis-acp-keeper-server.json <<<"$assets"; then
               for file in ovis-acp-keeper-server.json ovis-acp-keeper-server.json.sig; do fetch "$file" "$docs/$file"; done
               for file in ovis-acp-keeper-{linux-x64,linux-arm64,darwin-universal}; do fetch "$file" "$check/$file"; done
             fi
@@ -175,7 +175,9 @@ jobs:
           set -euo pipefail
           cd pty-sidecar-attach
           batch=(ovis-pty-sidecar-{linux-x64,linux-arm64,darwin-universal} ovis-launcher-{linux-x64,linux-arm64,darwin-universal} ovis-launcher-windows-x64.exe SHA256SUMS)
-          known=("${batch[@]}" ovis-launcher.json ovis-pty-sidecar.json)
+          # read by grep from a here-string, never a pipe: grep -q leaves at its match, the writer dies of SIGPIPE on its
+          # next line, and pipefail turns the match into a miss
+          known=$(printf '%s\n' "${batch[@]}" ovis-launcher.json ovis-pty-sidecar.json)
           listed=$(printf '%s\n' "$SUMS" | sed -E 's/^[0-9a-f]{64}  //' | sort)
           present=$(find . -mindepth 1 -printf '%P\n' | sort)
           # exactly the files prepare hashed, each a name this job attaches, with the bytes prepare hashed
@@ -184,7 +186,7 @@ jobs:
             exit 1
           fi
           while IFS= read -r file; do
-            if ! printf '%s\n' "${known[@]}" | grep -qxF -- "$file"; then
+            if ! grep -qxF -- "$file" <<<"$known"; then
               echo "::error::$file is not a file this job attaches, so nothing was uploaded." >&2
               exit 1
             fi
@@ -198,7 +200,7 @@ jobs:
             echo "::error::could not read $RELEASE_TAG's assets, so nothing was uploaded; run this again." >&2
             exit 1
           fi
-          if printf '%s\n' "$assets" | grep -qx ovis-pty-sidecar.json; then
+          if grep -qxF -- ovis-pty-sidecar.json <<<"$assets"; then
             echo "::error::$RELEASE_TAG already has the Rust PTY host." >&2
             exit 1
           fi

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { evaluateKeyboardEvent } from "./terminalInput/keyboard.ts";
-import { altOtherKeySequence, clipboardKey, physicalKey, controlCode, ctrlEnterSequence, mirroredCtrlEnterKey, keySequence, modifyOtherKeysLevel, sanitizeKeyBarExtras, navigationSequence, terminalChord, keyFromData, NO_MODIFIER_LATCH, releaseLatched, stepModifier } from "./keys.ts";
+import { altOtherKeySequence, clipboardKey, physicalKey, controlCode, ctrlEnterSequence, mirroredCtrlEnterKey, keySequence, modifyOtherKeysLevel, sanitizeKeyBarExtras, navigationSequence, terminalChord, twoSetKey, twoSetChord, keyFromData, NO_MODIFIER_LATCH, NO_STICKY_MODIFIERS, releaseLatched, stepModifier } from "./keys.ts";
 
 describe("clipboardKey", () => {
   it("recognizes native Ctrl+C/V on Korean and Russian layouts without replacing Latin layout letters", () => {
@@ -167,16 +167,20 @@ describe("modifyOtherKeysLevel", () => {
 
 describe("ctrlEnterSequence", () => {
   it("keeps xterm.js's CR until the program asks for modifyOtherKeys", () => {
-    expect(ctrlEnterSequence(0)).toBeNull();
-    expect(ctrlEnterSequence(1)).toBe("\u001b[27;5;13~");
-    expect(ctrlEnterSequence(2)).toBe("\u001b[27;5;13~");
+    expect(ctrlEnterSequence(0, false, "claude")).toBeNull();
+    expect(ctrlEnterSequence(1, false, "claude")).toBe("\u001b[27;5;13~");
+    expect(ctrlEnterSequence(2, false, null)).toBe("\u001b[27;5;13~");
   });
 
   it("types a Windows control session's Ctrl+Enter as the console key record herdr writes for the real key", () => {
     // VK_RETURN 13, scan code 28, the LF Ctrl+Enter types (10), LEFT_CTRL_PRESSED (8): press, then release
-    expect(ctrlEnterSequence(0, true)).toBe("\u001b[13;28;10;1;8;1_\u001b[13;28;10;0;8;1_");
-    expect(ctrlEnterSequence(2, true)).toBe("\u001b[27;5;13~");
-    expect(ctrlEnterSequence(0, false)).toBeNull();
+    for (const agent of [null, "codex"]) expect(ctrlEnterSequence(0, true, agent)).toBe("\u001b[13;28;10;1;8;1_\u001b[13;28;10;0;8;1_");
+    expect(ctrlEnterSequence(2, true, null)).toBe("\u001b[27;5;13~");
+  });
+
+  it("types it for Claude Code in the form Claude reads there: the record is a line break to it", () => {
+    expect(ctrlEnterSequence(0, true, "claude")).toBe("\u001b[13;5u");
+    expect(ctrlEnterSequence(2, true, "claude")).toBe("\u001b[27;5;13~");
   });
 });
 
@@ -184,16 +188,18 @@ describe("altOtherKeySequence", () => {
   const key = (value: string, shiftKey = false) => ({ key: value, shiftKey });
 
   it("encodes Alt with a character as Ghostty and xterm do under modifyOtherKeys level 2 (#4898)", () => {
-    expect(altOtherKeySequence(key("k"), "\u001bk", 2)).toBe("\u001b[27;3;107~");
-    expect(altOtherKeySequence(key("K", true), "\u001bK", 2)).toBe("\u001b[27;4;75~");
-    expect(altOtherKeySequence(key(" "), "\u001b ", 2)).toBe("\u001b[27;3;32~");
-    expect(altOtherKeySequence(key("😀"), "\u001b😀", 2)).toBe("\u001b[27;3;128512~");
-    expect(altOtherKeySequence(key("Dead"), "\u001bn", 2)).toBe("\u001b[27;3;110~");
+    for (const [character, code] of [["k", 107], ["K", 75], [" ", 32], ["界", 30028], ["😀", 128512], ["n", 110]] as const) {
+      for (const shifted of [false, true]) for (const reported of [character, "Dead"]) {
+        const input = key(reported, shifted);
+        const typed = `\u001b${character}`;
+        expect(altOtherKeySequence(input, typed, 2)).toBe(`\u001b[27;${shifted ? 4 : 3};${code}~`);
+        expect(altOtherKeySequence(input, typed, 1)).toBeNull();
+      }
+    }
   });
 
   it("keeps ESC before the character below level 2, and every control or non-Alt key at any level", () => {
     expect(altOtherKeySequence(key("k"), "\u001bk", 0)).toBeNull();
-    expect(altOtherKeySequence(key("k"), "\u001bk", 1)).toBeNull();
     for (const typed of ["\u001b\r", "\u001b\u000b", "\u001b\u007f", "\u001b[1;3D", "\u001b", "k"]) expect(altOtherKeySequence(key("k"), typed, 2)).toBeNull();
   });
 
@@ -239,5 +245,22 @@ describe("key bar modifier latch", () => {
     const settled = releaseLatched(latch);
     expect(releaseLatched(settled)).toBe(settled);
     expect(releaseLatched(NO_MODIFIER_LATCH)).toBe(NO_MODIFIER_LATCH);
+  });
+});
+
+describe("twoSetKey and twoSetChord", () => {
+  it("maps standard Korean 2-set jamo to QWERTY chords and rejects syllables or non-2-set letters", () => {
+    const ctrl = { ...NO_STICKY_MODIFIERS, ctrl: true };
+    const alt = { ...NO_STICKY_MODIFIERS, alt: true };
+    expect(twoSetKey("ㅊ")).toBe("c");
+    expect(twoSetKey("ㅍ")).toBe("v");
+    expect(twoSetKey("ㅃ")).toBe("Q");
+    expect(twoSetKey("한")).toBeUndefined();
+    expect(twoSetKey("ㆍ")).toBeUndefined();
+    expect(twoSetChord("ㅊ", ctrl)).toBe("ctrl+c");
+    expect(twoSetChord("ㅍ", ctrl)).toBe("ctrl+v");
+    expect(twoSetChord("ㅠ", alt)).toBe("alt+b");
+    expect(twoSetChord("ㅃ", ctrl)).toBe("ctrl+shift+q");
+    expect(twoSetChord("한", ctrl)).toBeNull();
   });
 });

@@ -1,21 +1,26 @@
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ShieldOff } from "lucide-react";
 
 import { useT } from "../lib/i18n.ts";
+import { useNow } from "../lib/liveClock.ts";
 import { useSettings } from "../lib/settings.ts";
 import { useMachineId } from "../lib/machineContext.tsx";
 import { fetchAgentCatalog } from "../lib/api.ts";
-import { AGENT_PERMISSIONS, CLAUDE_EFFORTS, CODEX_EFFORTS, launchCapabilities, PERMISSION_ON, permissionOptions, skipPermission, withPermission } from "../lib/agentLaunchMode.ts";
+import { AGENT_PERMISSIONS, launchCapabilities, PERMISSION_ON, permissionOptions, skipPermission, withPermission } from "../lib/agentLaunchMode.ts";
 import type { AgentCatalogRow } from "../../../../packages/protocol/agent-catalog.ts";
 import { agentDisplayName } from "../../../../packages/protocol/agent-names.ts";
 import { SUPPORTED_AGENT_KINDS } from "../../../../packages/protocol/supported-agents.ts";
 import { AgentMark } from "./AgentMark.tsx";
-import { ClaudePermissionRow, CodexPermissionRow, LaunchDefaultRow, PiApprovalsRow, PlanLimits } from "./AgentsSettings.tsx";
+import { ClaudePermissionRow, CodexPermissionRow, PiApprovalsRow, PlanLimits } from "./AgentsSettings.tsx";
+import { LaunchDefaultRow, LaunchDefaultsHeader } from "./LaunchModelFields.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
-import { isHubAccount, PROVIDER_MARK, useUsage, visibleUsageAccounts } from "../lib/usage.ts";
-import { UsageProblemNote, UsageWindowRows } from "./UsageMeters.tsx";
+import { isHubAccount, PROVIDER_MARK, recordedNote, usageSourceNote, useUsage, visibleUsageAccounts, type UsageMachine } from "../lib/usage.ts";
+import { AccountLabel, UsageProblemNote, UsageWindowRows } from "./UsageMeters.tsx";
 import { PROVIDER_NAME } from "../lib/usage-provider-names.ts";
 import { SettingsBare, SettingsGroup, SettingsRow, SettingsSelect, Toggle } from "./SettingsControls.tsx";
+import { badgeClasses } from "./ui/Badge.tsx";
+import { cn } from "./ui/cn.ts";
+import { framePanelClasses, UiFrame } from "./ui/Frame.tsx";
 
 /** the agents this PC's catalog lists, harnesses and assistants such as Hermes alike (null until it answers) */
 function useCatalogAgents(): { agents: AgentCatalogRow[] | null; failed: boolean; retry: () => void } {
@@ -125,29 +130,18 @@ function listed(agents: readonly AgentCatalogRow[] | null, saved: readonly strin
 }
 
 /** Settings → Models: the model and effort a new agent starts with, one row per agent whose launch takes them */
-export function ModelsPage() {
-  const { settings, update } = useSettings();
-  const { agents } = useCatalogAgents();
-  const name = (id: string, fallback: string): string => agents?.find((agent) => agent.id === id)?.name ?? fallback;
+export function ModelsPage({ watching = false }: { watching?: boolean }) {
+  const { settings } = useSettings();
+  const { agents, failed, retry } = useCatalogAgents();
+  // The two legacy settings are always available, including when the PC cannot list its agents.
+  const names = new Map(listed(agents, Object.keys(settings.agentModels)).map(({ id, name }) => [id, name]));
+  const rows = [...new Set(["claude", "codex", ...names.keys()])].filter((id) => launchCapabilities(id).model);
   return (
     <SettingsBare.Provider value="rows">
       <SettingsGroup section="agent-models">
-        <LaunchDefaultRow agent="claude" name={name("claude", "Claude Code")} mark={<AgentMark agent="claude" size={16} />} model={settings.claudeLaunchModel} effort={settings.claudeLaunchEffort} efforts={CLAUDE_EFFORTS}
-          onModel={(claudeLaunchModel) => update({ claudeLaunchModel })} onEffort={(effort) => update({ claudeLaunchEffort: CLAUDE_EFFORTS.find((level) => level === effort) ?? "" })}
-          onReset={() => update({ claudeLaunchModel: "", claudeLaunchEffort: "" })} />
-        <LaunchDefaultRow agent="codex" name={name("codex", "Codex")} mark={<AgentMark agent="codex" size={16} />} model={settings.codexLaunchModel} effort={settings.codexLaunchEffort} efforts={CODEX_EFFORTS}
-          onModel={(codexLaunchModel) => update({ codexLaunchModel })} onEffort={(effort) => update({ codexLaunchEffort: CODEX_EFFORTS.find((level) => level === effort) ?? "" })}
-          onReset={() => update({ codexLaunchModel: "", codexLaunchEffort: "" })} />
-        {/* every other agent whose launch takes a model (agentLaunchMode.ts CAPABILITIES), in the catalog's order */}
-        {listed(agents, Object.keys(settings.agentModels)).filter((agent) => agent.id !== "claude" && agent.id !== "codex" && launchCapabilities(agent.id).model).map((agent) => {
-          const chosen = settings.agentModels[agent.id] ?? { model: "", effort: "" };
-          const save = (next: { model: string; effort: string }): void => update((latest) => {
-            const { [agent.id]: _dropped, ...others } = latest.agentModels;
-            return { agentModels: next.model === "" && next.effort === "" ? others : { ...others, [agent.id]: next } };
-          });
-          return <LaunchDefaultRow key={agent.id} agent={agent.id} name={agent.name} mark={<AgentMark agent={agent.id} size={16} />} model={chosen.model} effort={chosen.effort} efforts={launchCapabilities(agent.id).efforts}
-            onModel={(model) => save({ ...chosen, model })} onEffort={(effort) => save({ ...chosen, effort })} onReset={() => save({ model: "", effort: "" })} />;
-        })}
+        <LaunchDefaultsHeader />
+        {rows.map((id) => <LaunchDefaultRow key={id} agent={id} name={names.get(id) ?? agentDisplayName(id)} watching={watching} />)}
+        {failed && <CatalogFailed retry={retry} />}
       </SettingsGroup>
     </SettingsBare.Provider>
   );
@@ -158,59 +152,89 @@ export function ModelsPage() {
  * PC that read it (the device keeps every PC's latest reading of an account, #4997), then each agent Ovis has no usage
  * source for, greyed. The meters' own settings (Plan limits) head the page.
  */
-export function UsagePage({ watching }: { watching: boolean }) {
+export function UsagePage({ watching, machines = [] }: { watching: boolean; machines?: readonly UsageMachine[] }) {
   const t = useT();
   const { settings } = useSettings();
-  const usage = useUsage(settings.showUsage);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!settings.showUsage) return;
-    setNow(Date.now());
-    const tick = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(tick);
-  }, [settings.showUsage]);
+  const usage = useUsage(settings.showUsage, settings.usageSource);
+  const remoteSource = usage.sourceStatus?.kind === "remote";
+  const sourceNote = usage.sourceStatus ? usageSourceNote(usage.sourceStatus) : null;
+  const now = useNow(30_000, settings.showUsage);
   const { groups, accounts: providers } = settings.showUsage && usage.report
-    ? visibleUsageAccounts(usage.report.providers, settings.usageOrder, settings.usageHidden, settings.usageSort, settings.usageGlance, now)
+    ? visibleUsageAccounts(usage.report.providers, remoteSource ? [] : settings.usageOrder, remoteSource ? [] : settings.usageHidden, settings.usageSort, settings.usageGlance, now)
     : { groups: [], accounts: [] };
-  const showGroups = groups.some((group) => group.accounts.length > 1);
   return (
     <SettingsBare.Provider value="rows">
-      <PlanLimits watching={watching} />
-      {settings.showUsage && <SettingsGroup section="usage-accounts">
-        {providers.length === 0
-          ? <p className="settings-item settings-hint" role="status">{usage.loading ? t("Loading…") : t("No accounts yet.")}</p>
-          // each account grouped by provider and ordered by settings.usageSort, with its name, plan, source, and limit bars
-          : groups.map((group) => (
-            <Fragment key={group.id}>
-              {showGroups && (
-                <div className="settings-item usage-group-head flex items-center justify-between pt-2 pb-1 text-text-dim text-2xs font-semibold tracking-[var(--tracking-caps)] uppercase">
-                  <span>{PROVIDER_NAME[group.id]}</span>
-                  <span className="font-mono font-normal tabular-nums">{group.accounts.length}</span>
-                </div>
+      <PlanLimits watching={watching} machines={machines} />
+      {settings.showUsage && (
+        <section className="settings-section" data-section="usage-accounts" tabIndex={-1}>
+          {sourceNote && (
+            <p
+              className={cn(
+                "settings-description settings-note usage-source-note m-0 px-[var(--settings-inset)]",
+                usage.sourceStatus?.kind === "fallback" && "text-notice",
               )}
-              {group.accounts.map((entry) => {
-                const readOnLabel = entry.readOn !== undefined
-                  ? entry.readOn.pc
-                  : entry.mergedSources === "local+hub"
-                    ? `${t("this PC")} · ${t("Hub")}`
-                    : isHubAccount(entry) ? t("Hub") : t("this PC");
-                return (
-                  <section key={entry.key} className={`settings-item usage-provider usage-settings-account${entry.recorded?.stale ? " is-stale" : ""} flex flex-col gap-[var(--space-1-5)] m-0 pt-2 first:border-t-0`} aria-label={entry.account === null ? PROVIDER_NAME[entry.id] : `${PROVIDER_NAME[entry.id]} · ${entry.account}`}>
-                    <header className="usage-provider-head flex items-center gap-2 min-w-0">
-                      <AgentMark agent={PROVIDER_MARK[entry.id]} size={16} />
-                      <span className="usage-provider-name text-text-strong text-sm font-semibold">{PROVIDER_NAME[entry.id]}</span>
-                      {entry.plan && <span className="usage-plan inline-flex items-center h-[var(--chip-h)] px-2 border border-border rounded-pill text-text-dim font-mono text-2xs capitalize">{entry.plan}</span>}
-                      {entry.account && <span className="usage-account flex-auto min-w-0 overflow-hidden text-text-dim text-2xs text-right text-ellipsis whitespace-nowrap" title={entry.account}>{entry.account}</span>}
-                      <span className="usage-read-on ml-auto min-w-0 max-w-[40%] overflow-hidden text-text-dim text-xs text-ellipsis whitespace-nowrap" title={entry.readOn?.pc ?? readOnLabel}>{readOnLabel}</span>
-                    </header>
-                    <UsageProblemNote usage={entry} />
-                    {entry.windows.length === 0 && !entry.credits && !entry.resets ? <p className="usage-note m-0 text-text-dim text-sm">{t("No limits read")}</p> : <UsageWindowRows usage={entry} now={now} count={settings.usageCount} />}
-                  </section>
-                );
-              })}
-            </Fragment>
-          ))}
-      </SettingsGroup>}
+              role="status"
+            >
+              {sourceNote}
+            </p>
+          )}
+          {providers.length === 0 ? (
+            <div className="settings-card">
+              <p className="settings-item settings-hint" role="status">{usage.loading ? t("Loading…") : t("No accounts yet.")}</p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {/* each account grouped by provider and ordered by settings.usageSort, with a consistent header for single and multi-account providers */}
+              {groups.map((group) => (
+                <UiFrame key={group.id} className="gap-[var(--space-1-5)]">
+                  <div className="usage-group-head flex flex-row items-center gap-2 px-3 pt-2 pb-1 text-text-strong text-meta font-semibold tracking-[var(--tracking-tight)]">
+                    <AgentMark agent={PROVIDER_MARK[group.id]} size={16} />
+                    <span>{PROVIDER_NAME[group.id]}</span>
+                  </div>
+                  {group.accounts.map((entry) => {
+                    const originLabel = usage.sourceStatus?.kind === "remote" ? usage.sourceStatus.name : t("this PC");
+                    const readOnLabel = entry.originPc !== undefined
+                      ? (isHubAccount(entry) ? `${entry.originPc} · ${t("Hub")}` : entry.originPc)
+                      : entry.readOn !== undefined
+                        ? entry.readOn.pc
+                        : entry.mergedSources === "local+hub"
+                          ? `${originLabel} · ${t("Hub")}`
+                          : isHubAccount(entry) ? t("Hub")
+                            : usage.sourceStatus?.kind === "remote" ? usage.sourceStatus.name : null;
+                    const recorded = recordedNote(entry, now);
+                    const hasHeader = entry.account !== null || entry.plan !== null || readOnLabel !== null;
+                    return (
+                      <section
+                        key={entry.key}
+                        className={framePanelClasses(
+                          cn(
+                            "usage-provider usage-settings-account flex flex-col gap-[var(--space-2)] m-0 px-4 py-3",
+                            entry.recorded?.stale && "is-stale",
+                          ),
+                        )}
+                        aria-label={entry.account === null ? PROVIDER_NAME[entry.id] : `${PROVIDER_NAME[entry.id]} · ${entry.account}`}
+                      >
+                        {hasHeader && (
+                          <header className="usage-provider-head flex items-center gap-2 min-w-0">
+                            {entry.account !== null && (
+                              <AccountLabel value={entry.account} className="flex-1 text-text-strong text-sm font-medium" />
+                            )}
+                            {entry.plan && <span className={badgeClasses("usage-plan capitalize [&.usage-plan]:text-text", { tone: "neutral", size: "compact", radius: "sm" })}>{entry.plan}</span>}
+                            {readOnLabel && <span className={badgeClasses("usage-read-on ml-auto max-w-[40%] overflow-hidden text-ellipsis", { tone: "neutral", size: "compact", radius: "sm" })} title={entry.readOn?.pc ?? readOnLabel}>{readOnLabel}</span>}
+                          </header>
+                        )}
+                        {recorded && <p className="usage-note usage-recorded m-0 text-text-dim text-xs [&>span]:block">{recorded.map((line) => <span key={line}>{line}</span>)}</p>}
+                        <UsageProblemNote usage={entry} />
+                        {entry.windows.length === 0 && !entry.credits && !entry.resets ? <p className="usage-note m-0 text-text-dim text-sm">{t("No limits read")}</p> : <UsageWindowRows usage={entry} now={now} count={settings.usageCount} />}
+                      </section>
+                    );
+                  })}
+                </UiFrame>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </SettingsBare.Provider>
   );
 }

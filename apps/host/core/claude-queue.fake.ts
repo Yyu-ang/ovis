@@ -1,5 +1,6 @@
 import { spyOn } from "bun:test";
 import type { HerdrPane, PendingMessage, ServerMessage, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
+import { claudeShowing } from "../agents/claude/claude-box.fake.ts";
 import { selectedClaudePane } from "../agents/claude/claude-selection.ts";
 import * as herdr from "../herdr/client.ts";
 import { connectionData, type Client } from "./connections.ts";
@@ -9,17 +10,23 @@ import { createPendingDelivery } from "./pending.ts";
 export function claudeQueue(paneId: string, lane: Promise<void>, beforeWrite?: (step: "paste" | "Enter") => void | string, busy = false) {
   const settled = Promise.withResolvers<void>();
   const writes: string[] = [];
+  /** the generation each message sent at once was bound to */
+  const bound: (string | undefined)[] = [];
+  let refusal: string | undefined;
   const visible = new Map<string, PendingMessage>();
   let reply: Extract<ServerMessage, { type: "pending-result" }> | undefined;
   let screen = "";
   spyOn(herdr, "paneScrollInfo").mockResolvedValue(null);
   spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, pane_id: paneId, tab_id: "t", workspace_id: "w",
     revision: 0, truncated: false, source: "visible", format: "text" }));
-  spyOn(herdr, "paneSendText").mockImplementation(async (_id, _text, _socket, guard, confirm) => {
+  spyOn(herdr, "paneSendText").mockImplementation(async (_id, text, _socket, guard, confirm) => {
     if (beforeWrite && ((confirm && !await confirm()) || (guard && !guard()))) throw new herdr.HerdrError("cancelled", "Admission refused");
-    screen = beforeWrite?.("paste") ?? screen;
+    const given = beforeWrite?.("paste");
+    screen = given ?? screen;
     if ((confirm && !await confirm()) || (guard && !guard())) throw new herdr.HerdrError("cancelled", "Paste refused");
     writes.push("paste");
+    // Claude draws the paste in its box
+    if (given === undefined) screen = claudeShowing(text);
   });
   spyOn(herdr, "paneSendKeys").mockImplementation(async (_id, keys, _socket, guard, confirm) => {
     screen = beforeWrite?.("Enter") ?? screen;
@@ -34,6 +41,7 @@ export function claudeQueue(paneId: string, lane: Promise<void>, beforeWrite?: (
     send: (value: string) => {
       const frame = JSON.parse(value) as ServerMessage;
       if (frame.type === "pending-result") reply = frame;
+      if (frame.type === "submit-result" && !frame.ok) refusal = frame.code;
       if (frame.type === "pending-messages") {
         for (const item of frame.messages) visible.set(item.id, item);
         for (const item of frame.removed ?? []) visible.delete(item.id);
@@ -54,10 +62,10 @@ export function claudeQueue(paneId: string, lane: Promise<void>, beforeWrite?: (
   const delivery = createPendingDelivery({
     options: { submitDelayMs: 0 }, clients: new Set([owner]), attachments: new Map(),
     sight: (() => ({ facts: () => facts, write: () => {} })) as unknown as Parameters<typeof createPendingDelivery>[0]["sight"],
-    laneBusy: () => busy, serialize, lastTyped: new Map(), submitText: async () => { writes.push("immediate"); }, authorizeSocket: () => {},
+    laneBusy: () => busy, serialize, lastTyped: new Map(), submitText: async (...[, , , , , , submission]) => { writes.push("immediate"); bound.push(submission?.submittedClaude); }, authorizeSocket: () => {},
     clientSnapshot: async (): Promise<SessionSnapshot> => ({ panes: [await selectedClaudePane(row)], agents: [], layouts: [],
       tabs: [], workspaces: [], protocol: 1, version: "test" }),
-    omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 1_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
+    omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 45_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
   });
   return {
     occupy: (until: Promise<void>) => {
@@ -72,6 +80,11 @@ export function claudeQueue(paneId: string, lane: Promise<void>, beforeWrite?: (
     },
     first: () => delivery.queueFirstMessage(paneId, "FIRST", "claude", owner.data.connectionId),
     submit: () => delivery.pendingFrames.submit(owner, { type: "submit", id: 1, pane_id: paneId, text: "FOLLOWUP", payload: "FOLLOWUP", delivery: "queue" }),
+    refusal: () => refusal,
+    now: async () => {
+      await delivery.pendingFrames.submit(owner, { type: "submit", id: 4, pane_id: paneId, text: "AT ONCE", payload: "AT ONCE" });
+      return bound;
+    },
     resend: async () => {
       await delivery.pendingFrames.submit(owner, { type: "submit", id: 2, pane_id: paneId, text: "FOLLOWUP", payload: "FOLLOWUP", resend_id: "old-copy" });
       return writes;

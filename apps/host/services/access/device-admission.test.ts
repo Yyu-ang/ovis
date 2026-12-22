@@ -6,19 +6,17 @@
  * PC sessions, who may revoke whom, the binding a first link writes, keeps or takes back, the number a row admitted
  * now carries, the account approvers, and that a PC that fails closed lets nobody speak, sign or be admitted.
  */
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, type PathLike, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { accountDeviceId, exportAccountKey } from "../../../../packages/crypto/account-records.ts";
+import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { accountDeviceId } from "../../../../packages/crypto/account-records.ts";
 import type { AccessAnswer, AccountRow, AccountRowSource, ListCommit } from "../../account/account-devices.ts";
 import { deviceStoreRows } from "../../account/device-store-rows.ts";
 import { PcAccountState } from "../../account/pc-binding.ts";
-import { privateStateFs } from "../../platform/private-state.ts";
 import type { Access } from "./access.ts";
 import type { StoredDevice } from "./device-registry.ts";
-import { type ConfirmProof, DeviceStore } from "./devices.ts";
+import { DeviceStore } from "./devices.ts";
+import { useDeviceFiles, key, hash, registryFile, rowOnDisk, unreadableRows } from "./device-store.fixture.ts";
 
 const SERVER = "0123456789abcdef0123456789abcdef";
 const ACCOUNT = "acct_1";
@@ -27,51 +25,11 @@ const LISTED_AT = "2026-11-01T00:00:00.000Z";
 const T = Date.UTC(2026, 10, 2, 12);
 const iso = (at: number) => new Date(at).toISOString();
 const made = (day: number) => iso(Date.UTC(2026, 9, day));
-const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 
-const dirs: string[] = [];
-const restores: (() => void)[] = [];
-afterEach(() => {
-  for (const restore of restores.splice(0)) restore();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
-
-function folder(): string {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-device-admission-"));
-  dirs.push(dir);
-  return dir;
-}
+const { folder, recordWrites } = useDeviceFiles("ovis-device-admission-");
 
 interface Key { spki: string }
-async function key(): Promise<Key> {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  return { spki: await exportAccountKey(keys.publicKey) };
-}
 
-/** The real rename, taken before any spy. */
-const rename = privateStateFs.renameSync;
-
-/** Every private-state write, by file, in order; the write numbered n of a file in `failAt` fails as a full disk would. */
-function recordWrites(failAt: ReadonlyMap<string, number> = new Map()): string[] {
-  const log: string[] = [];
-  const seen = new Map<string, number>();
-  const spy = spyOn(privateStateFs, "renameSync").mockImplementation((from: PathLike, to: PathLike) => {
-    const file = basename(String(to));
-    const n = (seen.get(file) ?? 0) + 1;
-    seen.set(file, n);
-    if (failAt.get(file) === n) {
-      log.push(`fail ${file}`);
-      throw Object.assign(new Error(`EIO: planted write failure, ${file}`), { code: "EIO" });
-    }
-    rename(from, to);
-    log.push(`write ${file}`);
-  });
-  restores.push(() => spy.mockRestore());
-  return log;
-}
-
-const registryFile = (dir: string) => JSON.parse(readFileSync(join(dir, "devices.json"), "utf8")) as { gate_closed_at: string | null; devices: StoredDevice[] };
-const rowOnDisk = (dir: string, id: string) => registryFile(dir).devices.find(row => row.id === id);
 const registry = (dir: string, devices: StoredDevice[]) =>
   writeFileSync(join(dir, "devices.json"), JSON.stringify({ gate_closed_at: devices[0]?.created_at ?? made(1), devices }), { mode: 0o600 });
 const pcFile = (dir: string) => JSON.parse(readFileSync(join(dir, "account-pc.json"), "utf8")) as { binding: Record<string, unknown> | null; first: unknown; others_ever: boolean };
@@ -79,9 +37,6 @@ const pcFile = (dir: string) => JSON.parse(readFileSync(join(dir, "account-pc.js
 function row(id: string, k: Key | undefined, day: number, fields: Partial<StoredDevice> = {}): StoredDevice {
   return { id, label: id.slice(0, 2), role: "drive", token_hash: hash(id), ...(k === undefined ? {} : { relay_public_key: k.spki }), created_at: made(day), last_seen_at: null, ...fields };
 }
-
-/** An account-row source that says the account state cannot be read: the store fails closed with the flag on. */
-const unreadableRows = { blocked: () => "account rows unreadable", missing: () => false, rows: () => [], row: () => null, rowsByKey: () => [] } as unknown as AccountRowSource;
 
 const listedRow = (k: Key, no: number, label: string, held = false) => ({
   id: accountDeviceId(SERVER, k.spki), key: k.spki, no, label,
@@ -139,8 +94,6 @@ async function accountWorld(options: { listed?: string; accountBlocked?: string 
   return { ...w, rows: w.rows!, keys, l1: accountDeviceId(SERVER, keys.L1.spki), lh: accountDeviceId(SERVER, keys.H.spki), ln: accountDeviceId(SERVER, keys.N.spki) };
 }
 
-const proofOf = (k: Key): ConfirmProof => ({ codeId: "c".repeat(32), key: k.spki, source: "screen" });
-
 describe("the admission guard (admits, keptOut, admitsFromList)", () => {
   it("with the release flag off admits every key, a revoked one and a cookie included, while a list read never takes a revoked key", async () => {
     const dir = folder();
@@ -161,7 +114,7 @@ describe("the admission guard (admits, keptOut, admitsFromList)", () => {
     expect(blocked.admits(k.spki)).toBe(true);
   });
 
-  it("with the flag on keeps a revoked key out but for a pairing approved here, and a row's untrusted pairing time but for a confirm", async () => {
+  it("with the flag on keeps a revoked key out but for a pairing approved here, and keeps a row's untrusted pairing time out", async () => {
     const x = await key();
     const q = await key();
     const r = await key();
@@ -176,14 +129,12 @@ describe("the admission guard (admits, keptOut, admitsFromList)", () => {
     expect(store.keptOut(x.spki)).toBe("revoked");
     expect(store.keptOut(x.spki, { pairingHere: true })).toBeNull();
     expect(store.admits(x.spki)).toBe(false);
-    expect(store.admits(x.spki, proofOf(x))).toBe(false);
-    expect(store.admits(x.spki, undefined, { pairingHere: true })).toBe(true);
+    expect(store.admits(x.spki, { pairingHere: true })).toBe(true);
     expect(store.admitsFromList(x.spki)).toBe(false);
 
     expect(store.keptOut(q.spki)).toBe("untrusted");
     expect(store.keptOut(q.spki, { pairingHere: true })).toBeNull();
     expect(store.admits(q.spki)).toBe(false);
-    expect(store.admits(q.spki, proofOf(q))).toBe(true);
     expect(store.admitsFromList(q.spki)).toBe(true);
 
     expect(store.keptOut(k.spki)).toBeNull();
@@ -201,15 +152,14 @@ describe("the admission guard (admits, keptOut, admitsFromList)", () => {
       row(I.P, r, 1, { origin: pc.admit("pc", "code", null, Date.parse(made(1))) }),
       row(I.U, q, 2, { untrusted_created_at: made(2), origin: pc.admit("pc", "code", null, Date.parse(made(2))) }),
     ]);
-    expect(store.admits(r.spki, undefined, { retainId: I.P })).toBe(true);
-    expect(store.admits(k.spki, undefined, { retainId: I.P })).toBe(false);
-    expect(store.admits(r.spki, undefined, { retainId: "ffffffffffffffff" })).toBe(false);
-    expect(store.admits(q.spki, undefined, { retainId: I.U })).toBe(false);
-    expect(store.admits(q.spki, undefined, { retainId: I.U, pairingHere: true })).toBe(false);
-    expect(store.admits(q.spki, proofOf(q), { retainId: I.U })).toBe(true);
+    expect(store.admits(r.spki, { retainId: I.P })).toBe(true);
+    expect(store.admits(k.spki, { retainId: I.P })).toBe(false);
+    expect(store.admits(r.spki, { retainId: "ffffffffffffffff" })).toBe(false);
+    expect(store.admits(q.spki, { retainId: I.U })).toBe(false);
+    expect(store.admits(q.spki, { retainId: I.U, pairingHere: true })).toBe(false);
   });
 
-  it("while the PC fails closed keeps every key out, a pairing here, a confirm, a list read and a cookie included", async () => {
+  it("while the PC fails closed keeps every key out, a pairing here, a list read and a cookie included", async () => {
     const k = await key();
     const { store } = world(null, () => []);
     expect(store.keptOut(k.spki)).toBeNull();
@@ -217,7 +167,7 @@ describe("the admission guard (admits, keptOut, admitsFromList)", () => {
     expect(store.failsClosed).toBe(true);
     expect(store.keptOut(k.spki)).toBe("closed");
     expect(store.keptOut(k.spki, { pairingHere: true })).toBe("closed");
-    expect(store.admits(k.spki, proofOf(k), { pairingHere: true })).toBe(false);
+    expect(store.admits(k.spki, { pairingHere: true })).toBe(false);
     expect(store.admits(undefined)).toBe(false);
     expect(store.admitsFromList(k.spki)).toBe(false);
     const blocked = world(null, () => [], { accountBlocked: "a sibling's tombstones could not be merged" });
@@ -367,7 +317,7 @@ describe("a first link's binding (bindingWith) and the number a linked row carri
     const k = await key();
     const w = world(null, () => []);
     const paired = w.store.pairRelay(w.store.startPairing(T).code, "R", k.spki, T)!.device;
-    const log = recordWrites(new Map([["devices.json", 1]]));
+    const log = recordWrites({ failNth: new Map([["devices.json", 1]]) });
     expect(() => w.store.linkAccountKey(paired.id, k.spki, k.spki, ACCOUNT)).toThrow("EIO");
     expect(log).toEqual(["write account-pc.json", "fail devices.json", "write account-pc.json"]);
     expect(w.pc.account()).toBeNull();
@@ -381,7 +331,7 @@ describe("a first link's binding (bindingWith) and the number a linked row carri
     const k = await key();
     const w = world(null, () => []);
     const paired = w.store.pairRelay(w.store.startPairing(T).code, "R", k.spki, T)!.device;
-    const log = recordWrites(new Map([["account-pc.json", 2]]));
+    const log = recordWrites({ failNth: new Map([["account-pc.json", 2]]) });
     expect(() => w.store.linkAccountKey(paired.id, k.spki, k.spki, ACCOUNT)).toThrow("EIO");
     expect(log).toEqual(["write account-pc.json", "write devices.json", "fail account-pc.json"]);
     expect(rowOnDisk(w.dir, paired.id)?.account).toBe(ACCOUNT);
@@ -446,16 +396,13 @@ describe("a first link's binding (bindingWith) and the number a linked row carri
 });
 
 describe("the number a row admitted now carries (admitted) and the approver it names", () => {
-  it("numbers a code's row as a code, approved digits as digits, a member's code as that member's approval, and a non-member's as a plain code", async () => {
+  it("numbers a code's row as a code, a member's code as that member's approval, and a non-member's as a plain code", async () => {
     const w = await accountWorld();
     const s = w.store;
-    const k = { c: await key(), d: await key(), m: await key(), p: await key() };
+    const k = { c: await key(), m: await key(), p: await key() };
     let next = w.pc.nextAdmission();
     const byCode = s.pairRelay(s.startPairing(T).code, "C", k.c.spki, T)!.device;
     expect(s.originOf(byCode.id)).toEqual({ from: "remote", how: "code", by: null, admit_no: next, at: iso(T) });
-    next = w.pc.nextAdmission();
-    const byDigits = s.pairRelayApproved("D", k.d.spki, { path: "code" }, T + 1)!.device;
-    expect(s.originOf(byDigits.id)).toEqual({ from: "remote", how: "digits", by: null, admit_no: next, at: iso(T + 1) });
     next = w.pc.nextAdmission();
     const byMember = s.pairRelay(s.startPairing(T + 2, { remote: true, startedBy: I.M, memberRequired: true }).code, "Mm", k.m.spki, T + 2)!.device;
     expect(s.originOf(byMember.id)).toEqual({ from: "remote", how: "member", by: w.keys.M.spki, admit_no: next, at: iso(T + 2) });
@@ -562,30 +509,6 @@ describe("who may revoke whom from afar (remoteRevoke)", () => {
     const w = await accountWorld({ accountBlocked: "a sibling's tombstones could not be merged" });
     expect(w.store.remoteRevoke(I.P, I.P)).toBe("unorderable");
     expect(w.store.remoteRevoke(I.H, I.M)).toBe("unorderable");
-  });
-});
-
-describe("a vouched peer PC's session (isVouchedPeerPcSession)", () => {
-  it("is only a watching row a member's digits let in, with no account or add, whose session proved its own key", async () => {
-    const k = { V: await key(), D: await key(), N: await key(), C: await key(), Ad: await key(), Ac: await key() };
-    const ids = { V: "20202020202020a0", D: "20202020202020a1", N: "20202020202020a2", C: "20202020202020a3", Ad: "20202020202020a4", Ac: "20202020202020a5" };
-    const by = (await key()).spki;
-    const { store } = world(ACCOUNT, pc => {
-      const peer = (day: number, how: "digits" | "code" = "digits") => ({ role: "watch" as const, member_approved_in: ACCOUNT, origin: pc.admit("remote", how, by, Date.parse(made(day))) });
-      return [
-        row(ids.V, k.V, 1, peer(1)),
-        row(ids.D, k.D, 2, { ...peer(2), role: "drive" }),
-        row(ids.N, k.N, 3, (({ member_approved_in: _in, ...rest }) => rest)(peer(3))),
-        row(ids.C, k.C, 4, peer(4, "code")),
-        row(ids.Ad, k.Ad, 5, { ...peer(5), account_add: { kind: "add" } }),
-        row(ids.Ac, k.Ac, 6, { ...peer(6), account: ACCOUNT }),
-      ];
-    });
-    expect(store.isVouchedPeerPcSession(ids.V, k.V.spki)).toBe(true);
-    expect(store.isVouchedPeerPcSession(ids.V, "")).toBe(false);
-    expect(store.isVouchedPeerPcSession(ids.V, k.D.spki)).toBe(false);
-    expect(store.isVouchedPeerPcSession("ffffffffffffffff", k.V.spki)).toBe(false);
-    expect((["D", "N", "C", "Ad", "Ac"] as const).map(name => store.isVouchedPeerPcSession(ids[name], k[name].spki))).toEqual([false, false, false, false, false]);
   });
 });
 

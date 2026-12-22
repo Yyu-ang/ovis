@@ -7,13 +7,14 @@ import { FileNameLookupContext } from "../lib/fileNameLookup.ts";
 import { OpenFileContext } from "../lib/filePaths.ts";
 import { useT } from "../lib/i18n.ts";
 import { useMachineApi } from "../lib/machineContext.tsx";
-import { useSettings } from "../lib/settings.ts";
+import { shallowEqual, useSettingsSelector } from "../lib/settingsSelectors.ts";
 import { AgentMark } from "./AgentMark.tsx";
 import { Turn } from "./ChatTurn.tsx";
 import { ChatHistoryContext, ChatPaneContext, ToolPathRootContext } from "./ChatWork.tsx";
 import { MarkdownImageContext, MarkdownImageOpenContext } from "./Markdown.tsx";
 import { RenderBoundary } from "./RenderBoundary.tsx";
 import { Button } from "./ui/Button.tsx";
+import { cn } from "./ui/cn.ts";
 import { UiDialog, UiDialogBody, UiDialogDescription, UiDialogHeader, UiDialogTitle } from "./ui/Dialog.tsx";
 
 const SESSION_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -34,7 +35,10 @@ function sanitizeHistoryTurn(turn: ConversationTurn): { turn: ConversationTurn; 
 
 export function CodexHistoryDialog({ paneId, onClose }: { paneId: string; onClose: () => void }) {
   const t = useT();
-  const { settings } = useSettings();
+  const { showThinking, expandThinking, foldWork, foldUpdates } = useSettingsSelector(
+    (s) => ({ showThinking: s.showThinking, expandThinking: s.expandThinking, foldWork: s.foldWork, foldUpdates: s.foldUpdates }),
+    shallowEqual,
+  );
   const { fetchCodexHistoryView } = useMachineApi();
   const [value, setValue] = useState("");
   const [page, setPage] = useState<ConversationResponse | null>(null);
@@ -103,10 +107,10 @@ export function CodexHistoryDialog({ paneId, onClose }: { paneId: string; onClos
       <UiDialogTitle>{t("Codex history")}</UiDialogTitle>
       <Button variant="icon" aria-label={t("Close")} onClick={onClose}><X aria-hidden="true" /></Button>
     </UiDialogHeader>
-    <div className="space-y-2 px-5 py-3">
+    <div className={cn("space-y-2 px-5 py-3", page && "border-b border-border-hairline")}>
       <UiDialogDescription>{t("Read only. Opening a conversation here leaves your terminal and message destination unchanged.")}</UiDialogDescription>
       <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); void load(); }}>
-        <label className="field min-w-0 flex-auto">
+        <label className="field mb-0 min-w-0 flex-auto">
           <span className="field-label">{t("Codex session ID")}</span>
           <input ref={input} className="input min-w-0 w-full font-mono" autoCapitalize="off" autoComplete="off" spellCheck={false}
             readOnly={loading} value={value} onChange={event => { setValue(event.target.value); memories.current.clear(); setLoadedOlder(false); setPage(null); setError(null); }} />
@@ -155,9 +159,10 @@ export function CodexHistoryDialog({ paneId, onClose }: { paneId: string; onClos
                                         rowKey={rowKey}
                                         live={false}
                                         waiting={false}
-                                        showThinking={settings.showThinking}
-                                        expandThinking={settings.expandThinking}
-                                        foldWork={settings.foldWork}
+                                        showThinking={showThinking}
+                                        expandThinking={expandThinking}
+                                        foldWork={foldWork}
+                                        foldUpdates={foldUpdates}
                                         requestDetails
                                       />
                                     )}

@@ -1,20 +1,15 @@
-import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, expect, it, mock } from "bun:test";
 import { act } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
+import type { Page } from "../lib/page.fixture.ts";
+import { openComposerPage } from "./Composer.fixture.ts";
 import { Composer, type ComposerProps } from "./Composer.tsx";
-import * as settingsModule from "../lib/settings.ts";
 import { type Settings, DEFAULT_SETTINGS } from "../lib/settings-model.ts";
-import * as commandsModule from "../lib/usePaneCommands.ts";
-import * as usageModule from "../lib/usage.ts";
-import * as voiceModule from "./VoiceInput.tsx";
-import * as facesModule from "../lib/fontFaces.ts";
 import { composerDrafts } from "../lib/composerDraft.ts";
-import { paneLifetimes } from "../lib/paneLifetime.ts";
+import { replyComments, replyCommentsKey } from "../lib/replyComments.ts";
 import type { SlashCommand } from "../../../../packages/protocol/protocol.ts";
 
 // the parts drawn around the box: the menus, the note and its actions, quick replies, the suggestion chip, the status row
 const pane = "parts-pane", draftKey = `ovis:composer-draft:${pane}`;
-const saved = new Map<string, PropertyDescriptor | undefined>();
 const COMMANDS: SlashCommand[] = [
   { name: "new", description: "Start over. Then more.", source: "builtin" },
   { name: "hello", description: "a project command", source: "project" },
@@ -27,26 +22,8 @@ let page: Page;
 let settings: Settings;
 
 beforeEach(() => {
-  page = openPage("https://ovis.test/");
-  const values: Record<string, unknown> = {
-    ResizeObserver: page.window.ResizeObserver,
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame: () => {},
-  };
-  for (const [key, value] of Object.entries(values)) {
-    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  }
-  const data = new Map<string, string>();
-  spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((key) => data.get(key) ?? null);
-  spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
-  spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
   settings = { ...DEFAULT_SETTINGS, showUsage: false };
-  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
-  spyOn(commandsModule, "usePaneCommands").mockReturnValue(COMMANDS);
-  spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
-  spyOn(facesModule, "useFacesArrived").mockReturnValue(0);
-  spyOn(voiceModule, "useDictation").mockReturnValue({ shown: false, voice: { state: "idle" }, forget() {} } as unknown as ReturnType<typeof voiceModule.useDictation>);
+  page = openComposerPage({ commands: COMMANDS, settings: () => settings });
   composerDrafts.set(draftKey, "", "replace");
 });
 
@@ -54,11 +31,6 @@ afterEach(async () => {
   await page.close();
   composerDrafts.set(draftKey, "", "replace");
   mock.restore();
-  for (const [key, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else Reflect.deleteProperty(globalThis, key);
-  }
-  saved.clear();
 });
 
 const box = () => page.one<HTMLTextAreaElement>("textarea.composer-text");
@@ -85,11 +57,11 @@ it("lists a bare slash's commands under their source's heading, in the groups' o
   expect(texts(".composer-menu .menu-item-main")).toEqual(["/new", "/mine", "/hello", "/tidy", "/lint"]);
   // a grouped row says no source of its own; its description is cut to the first sentence
   expect(texts(".composer-menu .menu-item-hint")[0]).toBe("Start over");
-  // a skill names its owner to assistive tech only, beside its icon
+  // a skill has the book; its heading says whose it is, and a screen reader hears it in the row
   const skill = all(".composer-menu .menu-item")[3]!;
-  expect(skill.dataset.origin).toBe("user");
-  expect(skill.querySelector(".visually-hidden")?.textContent).toBe("Your skill");
-  expect(skill.querySelector("svg")).not.toBeNull();
+  expect(skill.getAttribute("aria-label")).toBe("/tidy, a skill of yours, Your skill");
+  expect(all(".composer-menu .menu-item").map((row) => row.querySelector("svg.lucide-book-open") !== null)).toEqual([false, false, false, true, true]);
+  expect(texts(".composer-menu .composer-menu-source")).toEqual([]);
   expect(all('[role="option"]').map((row) => row.getAttribute("aria-selected"))).toEqual(["true", "false", "false", "false", "false"]);
   expect(box().getAttribute("aria-expanded")).toBe("true");
   expect(box().getAttribute("aria-activedescendant")).toBe(`composer-menu-${pane}-0`);
@@ -109,13 +81,39 @@ it("moves the choice with the arrow keys and inserts the chosen command", async 
   expect(all(".composer-menu")).toHaveLength(0);
 });
 
-it("names each row's source in a filtered list, and a click picks that row", async () => {
+it("names a filtered row's source after its description, a built-in one's for a screen reader only, and a click picks that row", async () => {
   await page.render(<Composer {...props()} />);
   await page.type(box(), "/hel");
   expect(texts(".composer-menu .menu-heading")).toEqual([]);
-  expect(texts(".composer-menu .menu-item-hint")).toEqual(["Project · a project command"]);
+  expect(texts(".composer-menu .menu-item-hint")).toEqual(["a project command"]);
+  expect(texts(".composer-menu .composer-menu-source")).toEqual(["Project"]);
+  await page.type(box(), "/new");
+  expect(texts(".composer-menu .menu-item-main")).toEqual(["/new"]);
+  expect(texts(".composer-menu .menu-item-hint")).toEqual(["Start over"]);
+  expect(texts(".composer-menu .composer-menu-source")).toEqual([]);
+  expect(all(".composer-menu .menu-item").map((row) => row.getAttribute("aria-label"))).toEqual(["/new, Start over, Built in"]);
+  await page.type(box(), "/hel");
   await click(all(".composer-menu .menu-item")[0]!);
   expect(box().value).toBe("/hello ");
+});
+
+it("says at a filtered skill's end where it comes from, unless a plugin skill's name does", async () => {
+  await page.close();
+  const skill = (name: string, origin: SlashCommand["origin"]): SlashCommand => ({ name, description: "", source: "skill", origin });
+  page = openComposerPage({ commands: [skill("sk-mine", "user"), skill("sk-repo", "project"), skill("sk-agent", "bundled"), skill("sk-kit", "plugin"), skill("sk:kit", "plugin"), skill("skill:sk", "plugin")], settings: () => settings });
+  await page.render(<Composer {...props()} />);
+  await page.type(box(), "/sk");
+  const rows = all(".composer-menu .menu-item").map((row) => [row.querySelector(".menu-item-main")?.textContent, row.querySelector(".composer-menu-source")?.textContent, row.getAttribute("aria-label")]);
+  expect(rows).toEqual([
+    ["/sk-agent", "Built in", "/sk-agent, Built-in skill"],
+    ["/sk-kit", "Plugins", "/sk-kit, Plugin skill"],
+    ["/sk-mine", "User", "/sk-mine, Your skill"],
+    ["/sk-repo", "Project", "/sk-repo, Project skill"],
+    ["/sk:kit", undefined, "/sk:kit, Plugin skill"],
+    // some agents write skill: before every skill's name, which names no plugin
+    ["/skill:sk", "Plugins", "/skill:sk, Plugin skill"],
+  ]);
+  expect(all(".composer-menu .menu-item svg.lucide-book-open")).toHaveLength(6);
 });
 
 it("closes the menu with its close button and with Escape, and says when no command matches", async () => {
@@ -179,6 +177,92 @@ it("offers Send anyway for a box it could not tell empty", async () => {
   expect(sent[1]).toEqual(["hello", undefined, true]);
 });
 
+it("offers Send it and Take it back for a message pasted with its Enter withheld, keeping it here until it goes", async () => {
+  const sent: unknown[][] = [];
+  const withheld = { note: "Not sent yet: Enter was held back.", withheld: "hello" };
+  const changed = { note: "Nothing was pressed: the box changed.", withheld: "hello" };
+  const answers: unknown[] = [withheld, changed, true, true];
+  await page.render(<Composer {...props({ onSend: (...args) => { sent.push(args); return answers[sent.length - 1] as boolean; } })} />);
+  await page.type(box(), "hello");
+  await key("Enter");
+  expect(page.one(".composer-note-text").textContent).toBe(withheld.note);
+  expect(texts(".composer-note-action")).toEqual(["Send it", "Take it back"]);
+  expect(box().value).toBe("hello");
+  await click(all(".composer-note-action")[0]!);
+  expect(sent[1]).toEqual(["hello", undefined, false, false, false, false, "send"]);
+  expect(page.one(".composer-note-text").textContent).toBe(changed.note);
+  expect(box().value).toBe("hello");
+  await click(all(".composer-note-action")[1]!);
+  expect(sent[2]).toEqual(["hello", undefined, false, false, false, false, "take_back"]);
+  expect(all(".composer-note")).toHaveLength(0);
+  expect(box().value).toBe("hello");
+  await key("Enter");
+  expect(sent[3]).toEqual(["hello", undefined, false]);
+  expect(box().value).toBe("");
+});
+
+it("sends a withheld message with Send it and empties the box, and acts on the message pasted, never on an edit or a command here", async () => {
+  const sent: unknown[][] = [];
+  const withheld = (text: string) => ({ note: "Not sent yet: Enter was held back.", withheld: text });
+  await page.render(<Composer {...props({ onSend: (...args) => { sent.push(args); return args.length < 7 ? withheld(args[0] as string) : true; } })} />);
+  await page.type(box(), "hello");
+  await key("Enter");
+  await click(all(".composer-note-action")[0]!);
+  expect(sent[1]).toEqual(["hello", undefined, false, false, false, false, "send"]);
+  expect(box().value).toBe("");
+  expect(all(".composer-note")).toHaveLength(0);
+  await page.type(box(), "hi");
+  await key("Enter");
+  await page.type(box(), "/btw new question");
+  await click(all(".composer-note-action")[0]!);
+  expect(sent[3]).toEqual(["hi", undefined, false, false, false, false, "send"]);
+  expect(box().value).toBe("/btw new question");
+  composerDrafts.set(draftKey, "", "replace");
+});
+
+it("leaves a withheld message with comments in the composer for the user to check in Terminal", async () => {
+  const comments = replyCommentsKey(pane);
+  const sent: string[] = [];
+  await page.render(<Composer {...props({ onSend: text => { sent.push(text); return { note: "Withheld", withheld: text }; } })} />);
+  await act(async () => { replyComments.add(comments, "quote", "my comment"); });
+  await click(page.one(".composer-send"));
+  expect(sent).toEqual(["> quote\nmy comment"]);
+  expect(page.one(".composer-note-text").textContent).toContain("Check the terminal");
+  expect(texts(".composer-note-action")).toEqual([]);
+  expect(replyComments.read(comments)).toHaveLength(1);
+  expect(box().value).toBe("");
+});
+
+it("sending a withheld quick reply leaves a matching draft alone", async () => {
+  settings = { ...settings, showQuickReplies: true, quickReplies: ["yes"] };
+  await page.render(<Composer {...props({ onSend: (text, ...args) => args.length < 6 ? { note: "Withheld", withheld: text } : true })} />);
+  await page.type(box(), "yes");
+  await click(page.one(".composer-quick-reply"));
+  await click(all(".composer-note-action")[0]!);
+  expect(box().value).toBe("yes");
+  expect(all(".composer-note")).toHaveLength(0);
+});
+
+it("acts on a withheld quick reply, putting it back here only over an empty box", async () => {
+  settings = { ...settings, showQuickReplies: true, quickReplies: ["yes"] };
+  const sent: unknown[][] = [];
+  await page.render(<Composer {...props({ onSend: (...args) => { sent.push(args); return args.length < 7 ? { note: "Not sent yet.", withheld: args[0] as string } : true; } })} />);
+  await click(page.one(".composer-quick[role=\"group\"] .composer-quick-reply"));
+  await click(all(".composer-note-action")[1]!);
+  expect(sent[1]).toEqual(["yes", undefined, false, false, false, false, "take_back"]);
+  expect(box().value).toBe("yes");
+  await page.type(box(), "my own words");
+  await click(page.one(".composer-quick[role=\"group\"] .composer-quick-reply"));
+  await click(all(".composer-note-action")[1]!);
+  expect(box().value).toBe("my own words");
+  expect(page.one(".composer-note-text").textContent).toBe("Taken back from Claude Code's input box: “yes”");
+  await click(page.one(".composer-quick[role=\"group\"] .composer-quick-reply"));
+  await click(all(".composer-note-action")[0]!);
+  expect(sent.at(-1)).toEqual(["yes", undefined, false, false, false, false, "send"]);
+  expect(box().value).toBe("my own words");
+  composerDrafts.set(draftKey, "", "replace");
+});
+
 it("sends a quick reply as it reads, and fills the box from the suggestion chip", async () => {
   settings = { ...settings, showQuickReplies: true, quickReplies: ["yes", " ", "no"], suggestionChip: true };
   const sent: unknown[][] = [];
@@ -221,5 +305,19 @@ it("applies the explicit chat font-family utility to both the message box and it
     const field = page.one<HTMLTextAreaElement>(selector);
     expect(field.classList.contains("[font-family:var(--font-chat,var(--font-ui))]")).toBe(true);
     expect(field.classList.contains("font-[var(--font-chat,var(--font-ui))]")).toBe(false);
+  }
+});
+
+it("announces the same failure, background wait and unknown status as the pane", async () => {
+  for (const [input, state, word] of [
+    [{ turnFailed: true }, "failed", "Failed"],
+    [{ turnFailed: true, backgroundWait: true }, "waiting", "Background"],
+    [{ turnFailed: true, agentStatus: "blocked" }, "blocked", "Needs you"],
+    [{ agentStatus: "paused" }, "unknown", "Status unknown"],
+    [{ agentStatus: "idle" }, "idle", "Ready"],
+  ] as const) {
+    await page.render(<Composer {...props(input)} />);
+    expect(page.one(".composer-status").dataset.status).toBe(state);
+    expect(page.one(".composer-status strong").textContent).toBe(word);
   }
 });

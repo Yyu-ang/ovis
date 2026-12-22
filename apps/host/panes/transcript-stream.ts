@@ -1,3 +1,4 @@
+import { remember } from "../platform/remember.ts";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
 import { open as openHandle, type FileHandle } from "node:fs/promises";
@@ -17,7 +18,7 @@ import { isContextClear } from "../agents/common/transcript-records.ts";
 import { omoAnswerEntry, type OmoAskState, omoAskUpdates } from "../agents/common/omo-ask.ts";
 import type { TranscriptEntry } from "../agents/claude/claude-transcript.ts";
 import { claudeForks, followClaudeBranch } from "./transcript-turns.ts";
-import { transcriptRevisions, uncheckedGrowths, clearScans, remember } from "./transcript-state.ts";
+import { transcriptRevisions, uncheckedGrowths, clearScans } from "./transcript-state.ts";
 
 export const METADATA_HEAD_BYTES = 64 * 1024;
 
@@ -586,7 +587,7 @@ export function applyHistoryBoundary(path: string, stream: TranscriptStream, sou
 }
 
 export function* applyHistoryBoundarySteps(path: string, stream: TranscriptStream, source: RecognizedConversation["source"], apart: boolean, fresh = false): Steps<void> {
-  if (source === "codex-transcript" || source === "grok-transcript" || source === "agy-transcript" || source === "muse-transcript" || source === "letta-transcript") return;
+  if (source === "codex-transcript" || source === "grok-transcript" || source === "agy-transcript" || source === "muse-transcript") return;
   const previous = clearScans.get(path);
   const previousScanned = previous?.scanned;
   let scan = fresh ? undefined : previous;

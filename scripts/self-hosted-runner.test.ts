@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import { withTempDir, tempFolders } from "../packages/protocol/fs-test-helpers.ts";
 import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -19,17 +20,17 @@ const hookHarness = fileURLToPath(new URL("./self-hosted-runner/hook-test-harnes
  * 5 s timeout, which ends the parent spawnSync holds and nothing else. Every refusal the tests mean runs in
  * runHookIsolated.
  */
-/** job-started.sh with the merge queue list it reads at `heads` and its launcher's policy file at `policy` (its seam line replaced), waiting `wait` seconds for a list. */
-function hookWithQueueHeads(dir: string, heads: string, policy = join(dir, "no-policy"), wait = 0): string {
+/** job-started.sh with the merge queue list it reads at `heads` (its seam line replaced), waiting for none. */
+function hookWithQueueHeads(dir: string, heads: string): string {
   const text = readFileSync(jobStarted, "utf8");
-  const seam = "\nqueue_heads=/cache/queue-heads queue_wait=60 queue_policy=/etc/ovis-runner/merge-queue-guard\n";
+  const seam = "\nqueue_heads=/cache/queue-heads queue_wait=60\n";
   expect(text.split(seam).length).toBe(2);
   const hook = join(dir, "job-started-queue.sh");
-  writeFileSync(hook, text.replace(seam, `\nqueue_heads='${heads}' queue_wait=${wait} queue_policy='${policy}'\n`));
+  writeFileSync(hook, text.replace(seam, `\nqueue_heads='${heads}' queue_wait=0\n`));
   return hook;
 }
 
-function runJobStarted(eventName: string, payload: unknown, queueHeads?: string | null, policy?: string) {
+function runJobStarted(eventName: string, payload: unknown, queueHeads?: string | null) {
   const tempDir = mkdtempSync(join(tmpdir(), "herdr-runner-hook-test-"));
   try {
     const eventPath = join(tempDir, "event.json");
@@ -45,8 +46,7 @@ function runJobStarted(eventName: string, payload: unknown, queueHeads?: string 
     let hook = jobStarted;
     if (queueHeads !== undefined) {
       if (queueHeads !== null) writeFileSync(join(tempDir, "queue-heads"), queueHeads);
-      if (policy !== undefined) writeFileSync(join(tempDir, "policy"), policy);
-      hook = hookWithQueueHeads(tempDir, join(tempDir, "queue-heads"), join(tempDir, policy === undefined ? "no-policy" : "policy"));
+      hook = hookWithQueueHeads(tempDir, join(tempDir, "queue-heads"));
     }
     const result = spawnSync(parent, ["-c", 'bash "$0"; echo "next step ran"', hook], {
       encoding: "utf8",
@@ -220,6 +220,8 @@ function runRunner(options: {
   repo?: string;
   defaultBranch?: string;
   branches?: string[];
+  /** The default branch's .claude/tla-tools/bun.lock, as the fake git names it. */
+  toolsLock?: string;
   slots?: "no-volume" | "fail" | "fail-later" | "started-elsewhere";
   networks?: "fail";
   network?: string;
@@ -264,7 +266,7 @@ function launchRunner(options: RunnerOptions) {
   const { tempDir, args, env, logPath } = prepared;
   const stdout = openSync(join(tempDir, "stdout"), "w");
   const stderr = openSync(join(tempDir, "stderr"), "w");
-  // its own process group, so stop() reaches the slot loops too, and nothing else
+  // Its own process group lets disposal reach the slot loops too, and nothing else.
   const child = spawn("bash", args, { env, stdio: ["ignore", stdout, stderr], detached: true });
   const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
   const calls = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
@@ -282,7 +284,7 @@ function launchRunner(options: RunnerOptions) {
     stderr: stderrText,
     until,
     ended: () => Promise.race([exited, Bun.sleep(LOADED_BOUND_MS).then(() => "still running" as const)]),
-    async stop() {
+    async [Symbol.asyncDispose]() {
       // the whole group: its slot loops outlive a SIGKILL of the launcher alone (no EXIT trap runs) and would
       // poll the fixtures deleted below
       try {
@@ -682,6 +684,7 @@ case "$1" in
       case "$rev" in
         "refs/heads/$branch"|"refs/heads/$branch^{commit}") echo "$commit"; exit 0 ;;
         "refs/heads/$branch:bun.lock") echo "$lock"; exit 0 ;;
+        "refs/heads/$branch:.claude/tla-tools/bun.lock") [ -n "\${RUNNER_TEST_TOOLS_LOCK:-}" ] || exit 1; echo "$RUNNER_TEST_TOOLS_LOCK"; exit 0 ;;
         "$commit^{commit}") echo "$commit"; exit 0 ;;
         "$commit:scripts/self-hosted-runner")
           [ -z "\${RUNNER_TEST_TREE_GATE:-}" ] || read -r go < "$RUNNER_TEST_TREE_GATE"
@@ -812,6 +815,7 @@ for arg; do case "$arg" in /*) [ -z "$(find "$arg" -maxdepth "$depth" -name fore
       RUNNER_TEST_SELINUX: options.selinux ?? "",
       RUNNER_TEST_DEFAULT_BRANCH: options.defaultBranch ?? "main",
       RUNNER_TEST_BRANCHES: (options.branches ?? ["main"]).join(" "),
+      RUNNER_TEST_TOOLS_LOCK: options.toolsLock ?? "",
       XDG_CACHE_HOME: options.cacheHome ?? join(tempDir, "cache"),
       XDG_STATE_HOME: options.stateHome ?? join(tempDir, "state"),
       GIT_FETCH_EXIT: String(options.gitFetchExitCode ?? 0),
@@ -874,9 +878,13 @@ const commitSha = "1".repeat(40);
 const lockBlob = "2".repeat(40);
 const otherCommit = "3".repeat(40);
 const otherLock = "4".repeat(40);
+// --init gives the build a PID 1 that forwards SIGTERM at the deadline.
 const cacheBuild = /^docker run --rm --init --name herdr-ci-.+-cache /;
 
 describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () => {
+  const runnerFolder = tempFolders("herdr-runner-cache-");
+  afterEach(runnerFolder.removeAll);
+
   it("prints its header as --help, and no shell of its own", () => {
     const result = spawnSync("bash", [script, "--help"], { encoding: "utf8" });
     expect(result.status).toBe(0);
@@ -884,24 +892,40 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     expect(result.stdout).not.toContain("set -euo pipefail");
   });
 
-  it("runs without CPU or memory quotas by default", () => {
-    const { result, calls } = runRunner();
-    expect(result.status).toBe(0);
-    const dockerRun = calls.split("\n").find((call) => runnerRun.test(call));
-    expect(dockerRun).toBeDefined();
-    expect(dockerRun).not.toContain("--cpus");
-    expect(dockerRun).not.toContain("--memory");
-    expect(dockerRun).toContain("--shm-size 2g");
+  // These checks only read the log. The launcher and its temporary files are gone when runRunner returns.
+  const logs: Partial<Record<1 | 2, string>> = {};
+  function defaultCalls(count: 1 | 2): string {
+    if (logs[count] === undefined) {
+      const { result, calls } = runRunner({ count });
+      expect(result.status, result.stderr).toBe(0);
+      logs[count] = calls;
+    }
+    return logs[count];
+  }
+
+  it("starts runners with the default limits and no optional mounts or host settings", () => {
+    for (const count of [1, 2] as const) {
+      const calls = defaultCalls(count);
+      expect(calls).not.toContain("--env-file");
+      expect(calls).not.toContain("--cpuset-cpus");
+      expect(calls).not.toContain("--cgroup-parent");
+      expect(calls).not.toMatch(/:\/build-cache|OVIS_BUILD_CACHE_|build-cache-locks/);
+      const runs = calls.split("\n").filter((call) => runnerRun.test(call));
+      expect(runs).toHaveLength(count);
+      for (const run of runs) {
+        expect(run).not.toContain("--cpus");
+        expect(run).not.toContain("--memory");
+        expect(run).not.toContain("--tmpfs");
+        expect(run).toContain("--shm-size 2g");
+        expect(run).toContain("--ulimit core=0:1 ");
+      }
+    }
   });
 
   it("puts each runner container's checkout and /tmp in RAM only when asked", () => {
-    const tmpfsCalls = (args: string[]) => {
-      const { result, calls } = runRunner({ count: 2, args });
-      expect(result.status).toBe(0);
-      return calls.split("\n").filter((call) => runnerRun.test(call));
-    };
-    for (const run of tmpfsCalls([])) expect(run).not.toContain("--tmpfs");
-    const runs = tmpfsCalls(["--work-tmpfs", "16g"]);
+    const { result, calls } = runRunner({ count: 2, args: ["--work-tmpfs", "16g"] });
+    expect(result.status).toBe(0);
+    const runs = calls.split("\n").filter((call) => runnerRun.test(call));
     expect(runs).toHaveLength(2);
     for (const run of runs) {
       expect(run).toContain("--tmpfs /w:rw,exec,nosuid,size=16g,uid=1001,gid=1001,mode=0755");
@@ -910,14 +934,6 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     for (const size of ["16", "0g", "16t", "1,uid=0g", "123456g", "g"]) {
       expect(runRunner({ args: ["--work-tmpfs", size] }).result.status).toBe(2);
     }
-  });
-
-  it("turns core dumps off in every runner container, so a crash leaves no file in the checkout", () => {
-    const { result, calls } = runRunner({ count: 2 });
-    expect(result.status).toBe(0);
-    const runs = calls.split("\n").filter((call) => runnerRun.test(call));
-    expect(runs).toHaveLength(2);
-    for (const run of runs) expect(run).toContain("--ulimit core=0:1 ");
   });
 
   it("hands a host env file to every runner container, never to the check slots' keeper", () => {
@@ -929,98 +945,85 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     // before the image: after it, docker would take it as the container's command
     for (const call of runners) expect(call).toContain(`--env-file ${envFile} herdr-ci-runner:local`);
     expect(lines.filter((call) => call.startsWith("docker run -d ")).every((call) => !call.includes("--env-file"))).toBe(true);
-    expect(runRunner().calls).not.toContain("--env-file");
   });
 
-  it("mounts the build cache read-only in every runner container, with only its own outbox to write", () => {
-    const home = mkdtempSync(join(tmpdir(), "herdr-runner-build-cache-test-"));
-    try {
-      const stateHome = join(home, "state");
-      const { result, calls } = runRunner({ count: 2, stateHome, args: ["--build-cache", join(home, "shm"), "--build-cache-writer", "devswha"] });
-      expect(result.status).toBe(0);
-      const root = join(home, "shm/owner/repo");
-      const outboxes = join(stateHome, "ovis-ci-runner/build-outbox/owner/repo");
-      const lines = calls.split("\n");
-      const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
-      const locks = `herdr-ci-${host}-build-cache-locks`;
-      expect(lines).toContain(`docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=16m,mode=1777 ${locks}`);
-      const runners = lines.filter((call) => runnerRun.test(call));
-      expect(runners).toHaveLength(2);
-      for (const call of runners) {
-        const name = /--name (\S+)/.exec(call)![1]!;
-        expect(call).toContain(`-v ${root}/entries:/build-cache:ro -v ${locks}:/build-cache-locks -v ${outboxes}/${name}:/build-cache-outbox `);
-        expect(call).toContain("-e OVIS_BUILD_CACHE_DIR=/build-cache -e OVIS_BUILD_CACHE_LOCKS=/build-cache-locks -e OVIS_BUILD_CACHE_OUTBOX=/build-cache-outbox -e OVIS_BUILD_CACHE_WRITER=devswha ");
-        // the cache itself is never mounted writable, nor anything under it
-        expect(call).not.toMatch(/entries:\/build-cache(?!:ro)/);
-        expect(call).not.toContain(`-v ${root}/used`);
-      }
-      expect(lines.filter((call) => call.startsWith("docker run -d ")).every((call) => !call.includes("build-cache"))).toBe(true);
-      const mode = (path: string) => spawnSync("stat", ["-c", "%a", path], { encoding: "utf8" }).stdout.trim();
-      const first = join(outboxes, `herdr-ci-${host}-1`);
-      expect([mode(join(root, "entries")), mode(join(root, "used")), mode(first)]).toEqual(["755", "755", "1777"]);
-      // what the launcher hands a runner for the cache, not the words: the temp directory's own name may hold them
-      expect(runRunner().calls).not.toMatch(/:\/build-cache|OVIS_BUILD_CACHE_|build-cache-locks/);
-      mkdirSync(join(first, "junk"), { recursive: true });
-      writeFileSync(join(first, "junk/blob"), "x");
-      mkdirSync(join(outboxes, ".taken", "left"), { recursive: true });
-      const again = runRunner({ stateHome, args: ["--build-cache", join(home, "shm")] });
-      expect(again.calls.split("\n").filter((call) => call.includes(`-v ${first}:/outbox `) && call.includes("--user 1001:1001"))).toHaveLength(1);
-      expect(again.calls.split("\n").filter((call) => call.includes(`--cap-add DAC_OVERRIDE --user 0:0 -v ${outboxes}/.taken:/taken `)).length).toBeGreaterThanOrEqual(1);
-      // an outbox that cannot be emptied (here: one this user may not write) still holds the earlier job's claim:
-      // its runner starts without the build cache, so nothing reads that claim as the new job's
-      writeFileSync(join(first, `${"a".repeat(64)}.claim`), "7 1\n");
-      chmodSync(first, 0o555);
-      try {
-        const kept = runRunner({ stateHome, args: ["--build-cache", join(home, "shm")] });
-        expect(kept.result.stderr).toContain("its build cache outbox could not be emptied: starting it without the build cache");
-        const started = kept.calls.split("\n").filter((call) => call.includes(`--name herdr-ci-${host}-1 `));
-        expect(started).toHaveLength(1);
-        expect(started[0]).not.toMatch(/:\/build-cache|OVIS_BUILD_CACHE_|build-cache-locks/);
-      } finally {
-        chmodSync(first, 0o1777);
-      }
-      for (const mb of ["0", "00", "0000"]) expect(runRunner({ args: ["--build-cache", join(home, "shm"), "--build-cache-mb", mb] }).result.status).toBe(2);
-      expect(runRunner({ args: ["--build-cache", join(home, "shm"), "--build-cache-writer", "a b"] }).result.status).toBe(2);
-    } finally {
-      rmSync(home, { recursive: true, force: true });
+  it("mounts the build cache read-only in every runner container, with only its own outbox to write", () => withTempDir("herdr-runner-build-cache-test-", (home) => {
+    const stateHome = join(home, "state");
+    const { result, calls } = runRunner({ count: 2, stateHome, args: ["--build-cache", join(home, "shm"), "--build-cache-writer", "devswha"] });
+    expect(result.status).toBe(0);
+    const root = join(home, "shm/owner/repo");
+    const outboxes = join(stateHome, "ovis-ci-runner/build-outbox/owner/repo");
+    const lines = calls.split("\n");
+    const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
+    const locks = `herdr-ci-${host}-build-cache-locks`;
+    expect(lines).toContain(`docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=16m,mode=1777 ${locks}`);
+    const runners = lines.filter((call) => runnerRun.test(call));
+    expect(runners).toHaveLength(2);
+    for (const call of runners) {
+      const name = /--name (\S+)/.exec(call)![1]!;
+      expect(call).toContain(`-v ${root}/entries:/build-cache:ro -v ${locks}:/build-cache-locks -v ${outboxes}/${name}:/build-cache-outbox `);
+      expect(call).toContain("-e OVIS_BUILD_CACHE_DIR=/build-cache -e OVIS_BUILD_CACHE_LOCKS=/build-cache-locks -e OVIS_BUILD_CACHE_OUTBOX=/build-cache-outbox -e OVIS_BUILD_CACHE_WRITER=devswha ");
+      // the cache itself is never mounted writable, nor anything under it
+      expect(call).not.toMatch(/entries:\/build-cache(?!:ro)/);
+      expect(call).not.toContain(`-v ${root}/used`);
     }
-  });
-
-  it("labels the build cache and its outboxes for containers under SELinux, and runs without the cache when it cannot", () => {
-    const home = mkdtempSync(join(tmpdir(), "herdr-runner-build-cache-selinux-test-"));
+    expect(lines.filter((call) => call.startsWith("docker run -d ")).every((call) => !call.includes("build-cache"))).toBe(true);
+    const mode = (path: string) => spawnSync("stat", ["-c", "%a", path], { encoding: "utf8" }).stdout.trim();
+    const first = join(outboxes, `herdr-ci-${host}-1`);
+    expect([mode(join(root, "entries")), mode(join(root, "used")), mode(first)]).toEqual(["755", "755", "1777"]);
+    mkdirSync(join(first, "junk"), { recursive: true });
+    writeFileSync(join(first, "junk/blob"), "x");
+    mkdirSync(join(outboxes, ".taken", "left"), { recursive: true });
+    const again = runRunner({ stateHome, args: ["--build-cache", join(home, "shm")] });
+    expect(again.calls.split("\n").filter((call) => call.includes(`-v ${first}:/outbox `) && call.includes("--user 1001:1001"))).toHaveLength(1);
+    expect(again.calls.split("\n").filter((call) => call.includes(`--cap-add DAC_OVERRIDE --user 0:0 -v ${outboxes}/.taken:/taken `)).length).toBeGreaterThanOrEqual(1);
+    // an outbox that cannot be emptied (here: one this user may not write) still holds the earlier job's claim:
+    // its runner starts without the build cache, so nothing reads that claim as the new job's
+    writeFileSync(join(first, `${"a".repeat(64)}.claim`), "7 1\n");
+    chmodSync(first, 0o555);
     try {
-      const stateHome = join(home, "state");
-      const args = ["--build-cache", join(home, "cache")];
-      const outboxes = join(stateHome, "ovis-ci-runner/build-outbox/owner/repo");
-      const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
-      const slot = join(outboxes, `herdr-ci-${host}-1`);
-      const runs = (calls: string) => calls.split("\n").filter((call) => runnerRun.test(call));
-
-      const off = runRunner({ stateHome, args });
-      expect(off.calls).not.toContain("chcon");
-      expect(runs(off.calls)[0]).toContain(":/build-cache:ro ");
-
-      // an earlier job's directory the launcher could not empty, holding a file this user may not relabel
-      mkdirSync(join(slot, "left"), { recursive: true });
-      writeFileSync(join(slot, "left/foreign"), "x");
-      const on = runRunner({ stateHome, args, selinux: "on" });
-      expect(on.result.status).toBe(0);
-      const lines = on.calls.split("\n");
-      const before = (call: string) => lines.indexOf(call) >= 0 && lines.indexOf(call) < lines.findIndex((line) => runnerRun.test(line));
-      expect(before(`chcon -R -t container_file_t -l s0 ${join(home, "cache/owner/repo")}`)).toBe(true);
-      expect(before(`chcon -t container_file_t -l s0 ${outboxes}`)).toBe(true);
-      expect(before(`chcon -t container_file_t -l s0 ${slot}`)).toBe(true);
-      expect(on.result.stderr).not.toContain("container_file_t for SELinux");
-      expect(runs(on.calls)[0]).toContain(":/build-cache:ro ");
-
-      const refused = runRunner({ stateHome, args, selinux: "chcon-fails" });
-      expect(refused.result.status).toBe(0);
-      expect(refused.result.stderr).toContain("container_file_t for SELinux: running without it");
-      expect(runs(refused.calls)[0]).not.toMatch(/:\/build-cache|OVIS_BUILD_CACHE_/);
+      const kept = runRunner({ stateHome, args: ["--build-cache", join(home, "shm")] });
+      expect(kept.result.stderr).toContain("its build cache outbox could not be emptied: starting it without the build cache");
+      const started = kept.calls.split("\n").filter((call) => call.includes(`--name herdr-ci-${host}-1 `));
+      expect(started).toHaveLength(1);
+      expect(started[0]).not.toMatch(/:\/build-cache|OVIS_BUILD_CACHE_|build-cache-locks/);
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      chmodSync(first, 0o1777);
     }
-  });
+    for (const mb of ["0", "00", "0000"]) expect(runRunner({ args: ["--build-cache", join(home, "shm"), "--build-cache-mb", mb] }).result.status).toBe(2);
+    expect(runRunner({ args: ["--build-cache", join(home, "shm"), "--build-cache-writer", "a b"] }).result.status).toBe(2);
+  }));
+
+  it("labels the build cache and its outboxes for containers under SELinux, and runs without the cache when it cannot", () => withTempDir("herdr-runner-build-cache-selinux-test-", (home) => {
+    const stateHome = join(home, "state");
+    const args = ["--build-cache", join(home, "cache")];
+    const outboxes = join(stateHome, "ovis-ci-runner/build-outbox/owner/repo");
+    const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
+    const slot = join(outboxes, `herdr-ci-${host}-1`);
+    const runs = (calls: string) => calls.split("\n").filter((call) => runnerRun.test(call));
+
+    const off = runRunner({ stateHome, args });
+    expect(off.calls).not.toContain("chcon");
+    expect(runs(off.calls)[0]).toContain(":/build-cache:ro ");
+
+    // an earlier job's directory the launcher could not empty, holding a file this user may not relabel
+    mkdirSync(join(slot, "left"), { recursive: true });
+    writeFileSync(join(slot, "left/foreign"), "x");
+    const on = runRunner({ stateHome, args, selinux: "on" });
+    expect(on.result.status).toBe(0);
+    const lines = on.calls.split("\n");
+    const before = (call: string) => lines.indexOf(call) >= 0 && lines.indexOf(call) < lines.findIndex((line) => runnerRun.test(line));
+    expect(before(`chcon -R -t container_file_t -l s0 ${join(home, "cache/owner/repo")}`)).toBe(true);
+    expect(before(`chcon -t container_file_t -l s0 ${outboxes}`)).toBe(true);
+    expect(before(`chcon -t container_file_t -l s0 ${slot}`)).toBe(true);
+    expect(on.result.stderr).not.toContain("container_file_t for SELinux");
+    expect(runs(on.calls)[0]).toContain(":/build-cache:ro ");
+
+    const refused = runRunner({ stateHome, args, selinux: "chcon-fails" });
+    expect(refused.result.status).toBe(0);
+    expect(refused.result.stderr).toContain("container_file_t for SELinux: running without it");
+    expect(runs(refused.calls)[0]).not.toMatch(/:\/build-cache|OVIS_BUILD_CACHE_/);
+  }));
 
   it("pins every container it starts to --cpuset-cpus, and none without it", () => {
     const { result, calls } = runRunner({ count: 2, args: ["--cpuset-cpus", "0-95"] });
@@ -1029,7 +1032,6 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     expect(runs.filter((call) => call.startsWith("docker run --cpuset-cpus 0-95 -d "))).toHaveLength(1);
     expect(runs.filter((call) => runnerRun.test(call))).toHaveLength(2);
     for (const call of runs) expect(call).toContain("--cpuset-cpus 0-95 ");
-    expect(runRunner().calls).not.toContain("--cpuset-cpus");
   });
 
   it("puts every container it starts under --cgroup-parent, after --cpuset-cpus, and none without it", () => {
@@ -1038,7 +1040,6 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     const runs = calls.split("\n").filter((call) => call.startsWith("docker run "));
     expect(runs.filter((call) => runnerRun.test(call))).toHaveLength(2);
     for (const call of runs) expect(call).toContain("--cpuset-cpus 0-95 --cgroup-parent ovis-ci.slice ");
-    expect(runRunner().calls).not.toContain("--cgroup-parent");
     const built = runRunner({ args: ["--build", "--cgroup-parent", "ovis-ci.slice"] }).calls.split("\n").filter((call) => call.startsWith("docker build "));
     expect(built).toHaveLength(1);
     expect(built[0]).toStartWith("docker build --cgroup-parent ovis-ci.slice -t ");
@@ -1153,33 +1154,25 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
   });
 
   it("removes only the stopped container it looked at, never a new one that took the slot's name in between", async () => {
-    const launched = launchRunner({ takeover: true });
-    try {
-      const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
-      // the slot's removal, then its next look at the name, which a running container holds now
-      const calls = await launched.until(/^docker rm (-f )?(cid-held|herdr-ci-\S+-1)\n[\s\S]*docker container inspect -f \{\{\.Id\}\} \{\{\.State\.Status\}\} herdr-ci-\S+-1\n/m, "removed the stopped container and looked again");
-      const lines = calls.split("\n");
-      expect(lines).toContain("docker rm cid-held");
-      expect(lines.some((call) => /^docker (rm|stop|kill)\b.* (herdr-ci-\S+-1|cid-new)$/.test(call))).toBe(false);
-      // it waits for the new one, and starts no runner over it
-      expect(lines.filter((call) => runnerRun.test(call))).toEqual([]);
-      expect(lines.filter((call) => call === `docker container inspect -f {{.Id}} {{.State.Status}} herdr-ci-${host}-1`).length).toBeGreaterThanOrEqual(2);
-    } finally {
-      await launched.stop();
-    }
+    await using launched = launchRunner({ takeover: true });
+    const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
+    // the slot's removal, then its next look at the name, which a running container holds now
+    const calls = await launched.until(/^docker rm (-f )?(cid-held|herdr-ci-\S+-1)\n[\s\S]*docker container inspect -f \{\{\.Id\}\} \{\{\.State\.Status\}\} herdr-ci-\S+-1\n/m, "removed the stopped container and looked again");
+    const lines = calls.split("\n");
+    expect(lines).toContain("docker rm cid-held");
+    expect(lines.some((call) => /^docker (rm|stop|kill)\b.* (herdr-ci-\S+-1|cid-new)$/.test(call))).toBe(false);
+    // it waits for the new one, and starts no runner over it
+    expect(lines.filter((call) => runnerRun.test(call))).toEqual([]);
+    expect(lines.filter((call) => call === `docker container inspect -f {{.Id}} {{.State.Status}} herdr-ci-${host}-1`).length).toBeGreaterThanOrEqual(2);
   }, HUNG_RUN_MS);
 
   it("leaves a runner container with a job running when its launcher's whole process group gets SIGTERM", async () => {
-    const launched = launchRunner({ args: ["--no-cache"], runHold: true });
-    try {
-      await launched.until(/^docker run job running in /m, "started a runner that runs a job");
-      process.kill(-launched.child.pid!, "SIGTERM");
-      expect(await launched.ended()).not.toBe("still running");
-      expect(launched.calls()).not.toContain("docker run proxied a signal");
-      expect(launched.calls().split("\n").find((call) => runnerRun.test(call))).toContain(" --sig-proxy=false ");
-    } finally {
-      await launched.stop();
-    }
+    await using launched = launchRunner({ args: ["--no-cache"], runHold: true });
+    await launched.until(/^docker run job running in /m, "started a runner that runs a job");
+    process.kill(-launched.child.pid!, "SIGTERM");
+    expect(await launched.ended()).not.toBe("still running");
+    expect(launched.calls()).not.toContain("docker run proxied a signal");
+    expect(launched.calls().split("\n").find((call) => runnerRun.test(call))).toContain(" --sig-proxy=false ");
   }, HUNG_RUN_MS);
 
   it("keeps at its stop the registration of a slot's runner that registered after the stop looked at the slot", () => {
@@ -1243,28 +1236,23 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     expect(calls).not.toContain("docker run");
   });
 
-  it("checks a host env file named - as that file, never the launcher's stdin", () => {
-    const cwd = mkdtempSync(join(tmpdir(), "herdr-runner-dash-"));
-    try {
-      writeFileSync(join(cwd, "-"), "GH_TOKEN\n");
-      // stubs first on PATH: a launcher that wrongly went on must never reach the real gh or docker
-      const bin = join(cwd, "bin");
-      mkdirSync(bin);
-      for (const tool of ["gh", "docker"]) {
-        writeFileSync(join(bin, tool), "#!/bin/sh\nexit 1\n");
-        chmodSync(join(bin, tool), 0o755);
-      }
-      const result = spawnSync("bash", [script, "--repo", "owner/repo", "--once", "--env-file", "-"], {
-        cwd, encoding: "utf8", timeout: 10_000, input: "",
-        env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` },
-      });
-      expect(result.error).toBeUndefined();
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain("refused line(s): 1\n");
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
+  it("checks a host env file named - as that file, never the launcher's stdin", () => withTempDir("herdr-runner-dash-", (cwd) => {
+    writeFileSync(join(cwd, "-"), "GH_TOKEN\n");
+    // stubs first on PATH: a launcher that wrongly went on must never reach the real gh or docker
+    const bin = join(cwd, "bin");
+    mkdirSync(bin);
+    for (const tool of ["gh", "docker"]) {
+      writeFileSync(join(bin, tool), "#!/bin/sh\nexit 1\n");
+      chmodSync(join(bin, tool), 0o755);
     }
-  });
+    const result = spawnSync("bash", [script, "--repo", "owner/repo", "--once", "--env-file", "-"], {
+      cwd, encoding: "utf8", timeout: 10_000, input: "",
+      env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("refused line(s): 1\n");
+  }));
 
   it("refuses to start when it cannot read the host env file to check it", () => {
     const { result, calls } = runRunner({ envFile: "present", grepReadError: true });
@@ -1285,9 +1273,7 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
   });
 
   it("gives every slot a docker network of its own, on its own /28 of the block, never the host's or another container's, and removes them at its stop", () => {
-    const { result, calls } = runRunner({ count: 2 });
-    expect(result.status).toBe(0);
-    const lines = calls.split("\n");
+    const lines = defaultCalls(2).split("\n");
     const runners = lines.map((call, index) => ({ call, index })).filter(({ call }) => runnerRun.test(call));
     expect(runners).toHaveLength(2);
     const networks = runners.map(({ call, index }) => {
@@ -1502,9 +1488,7 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
   });
 
   it("keeps check.ts's slots as lock files in a volume every runner mounts, made by a keeper with no network and no capability, and stops it last", () => {
-    const { result, calls } = runRunner({ count: 2 });
-    expect(result.status).toBe(0);
-    const lines = calls.split("\n");
+    const lines = defaultCalls(2).split("\n");
     const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
     const slots = `herdr-ci-${host}-check-slots`;
     // RAM, small, and root's directory: a job cannot remove or replace a file in it
@@ -1597,9 +1581,7 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
   });
 
   it("waits two seconds before every container of a slot, the first after its start included", () => {
-    const { result, calls } = runRunner();
-    expect(result.status).toBe(0);
-    const lines = calls.split("\n");
+    const lines = defaultCalls(1).split("\n");
     const waits = lines.map((call, index) => (call === "sleep 2" ? index : -1)).filter((index) => index >= 0);
     expect(waits).toHaveLength(1);
     expect(waits[0]).toBeGreaterThan(lines.findLastIndex((call) => /^docker container inspect -f \{\{\.Id\}\} \{\{\.State\.Status\}\} herdr-ci-\S+-1$/.test(call)));
@@ -1611,10 +1593,7 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     );
     expect(first).toBeGreaterThanOrEqual(0);
     expect(waits[0]).toBeLessThan(first);
-    const two = runRunner({ count: 2 });
-    expect(two.result.status).toBe(0);
-    expect(two.calls.split("\n").filter((call) => call === "sleep 2")).toHaveLength(2);
-    expect(two.calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(2);
+    expect(defaultCalls(2).split("\n").filter((call) => call === "sleep 2")).toHaveLength(2);
   });
 
   it("registers the reserved slots with their own labels and every other slot with --labels", () => {
@@ -1624,11 +1603,13 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
       return Object.fromEntries(calls.split("\n").filter((call) => runnerRun.test(call))
         .map((call) => [call.match(/--name herdr-ci-.+-(\d+) /)![1], call.match(/-e RUNNER_LABELS=(\S+) /)![1]]));
     };
-    expect(labelsBySlot([])).toEqual({ 1: "self-hosted-ovis", 2: "self-hosted-ovis", 3: "self-hosted-ovis" });
-    expect(labelsBySlot(["--reserved", "2"])).toEqual({ 1: "self-hosted-ovis-main", 2: "self-hosted-ovis-main", 3: "self-hosted-ovis" });
+    // without the flags, the label ci.yml's route asks for: a runner no job asks for would wait for ever
+    const asked = /^ours='\["self-hosted","([^"]+)"\]'$/m.exec(readFileSync(join(import.meta.dir, "ci-runner-route.sh"), "utf8"))![1]!;
+    expect(labelsBySlot([])).toEqual({ 1: asked, 2: asked, 3: asked });
+    expect(labelsBySlot(["--reserved", "2"])).toEqual({ 1: asked, 2: asked, 3: asked });
+    expect(labelsBySlot(["--reserved", "1", "--labels", "pr-only"], 2)).toEqual({ 1: "pr-only", 2: "pr-only" });
     expect(labelsBySlot(["--reserved", "1", "--reserved-labels", "main-only", "--labels", "pr-only"]))
       .toEqual({ 1: "main-only", 2: "pr-only", 3: "pr-only" });
-    expect(labelsBySlot(["--reserved", "2"], 2)).toEqual({ 1: "self-hosted-ovis-main", 2: "self-hosted-ovis-main" });
   });
 
   it("refuses a --reserved it cannot honour before starting anything", () => {
@@ -1648,40 +1629,32 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     const built = (calls: string) => calls.split("\n").filter((call) => call.startsWith("docker build ") && call.includes("org.ovis.runner-tree="));
 
     it.skipIf(process.platform !== "linux")("is built again from the default branch's scripts/self-hosted-runner when it was built from another tree, before the first runner", () => {
-      const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-      try {
-        const { result, calls } = runRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: old });
-        expect(result.status).toBe(0);
-        expect(built(calls)).toEqual([`docker build -q --label org.ovis.runner-tree=${tree} -t herdr-ci-runner:local -`]);
-        const lines = calls.split("\n");
-        expect(lines.findIndex((call) => call.startsWith("docker build -q --label"))).toBeLessThan(lines.findIndex((call) => runnerRun.test(call)));
-        expect(lines).toContain(`git -C ${join(cacheHome, "ovis-ci-runner/owner/repo/git/repo.git")} archive --format=tar ${tree}`);
-        expect(token(calls)).toBe(true);
-        // the container starts from the image checked, by its id, not from the tag a later build may move
-        expect(calls.split("\n").find((call) => runnerRun.test(call))).toEndWith(` sha256:image-of-${tree}`);
-      } finally {
-        rmSync(cacheHome, { recursive: true, force: true });
-      }
+      const cacheHome = runnerFolder();
+      const { result, calls } = runRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: old });
+      expect(result.status).toBe(0);
+      expect(built(calls)).toEqual([`docker build -q --label org.ovis.runner-tree=${tree} -t herdr-ci-runner:local -`]);
+      const lines = calls.split("\n");
+      expect(lines.findIndex((call) => call.startsWith("docker build -q --label"))).toBeLessThan(lines.findIndex((call) => runnerRun.test(call)));
+      expect(lines).toContain(`git -C ${join(cacheHome, "ovis-ci-runner/owner/repo/git/repo.git")} archive --format=tar ${tree}`);
+      expect(token(calls)).toBe(true);
+      // the container starts from the image checked, by its id, not from the tag a later build may move
+      expect(calls.split("\n").find((call) => runnerRun.test(call))).toEndWith(` sha256:image-of-${tree}`);
     });
 
     it.skipIf(process.platform !== "linux")("starts no runner while its build from the default branch fails, and says why", () => {
-      const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-      try {
-        const { result, calls } = runRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: old, imageBuildExitCode: 1 });
-        expect(result.status).not.toBe(0);
-        expect(built(calls)).toHaveLength(1);
-        expect(token(calls)).toBe(false);
-        expect(calls.split("\n").some((call) => runnerRun.test(call))).toBe(false);
-        expect(result.stderr).toContain("the runner image is not built from the default branch's scripts/self-hosted-runner yet");
-      } finally {
-        rmSync(cacheHome, { recursive: true, force: true });
-      }
+      const cacheHome = runnerFolder();
+      const { result, calls } = runRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: old, imageBuildExitCode: 1 });
+      expect(result.status).not.toBe(0);
+      expect(built(calls)).toHaveLength(1);
+      expect(token(calls)).toBe(false);
+      expect(calls.split("\n").some((call) => runnerRun.test(call))).toBe(false);
+      expect(result.stderr).toContain("the runner image is not built from the default branch's scripts/self-hosted-runner yet");
     });
 
     it.skipIf(process.platform !== "linux")("starts no runner on the fallback's image once a refresh has had GitHub's answer, even with its token in hand", async () => {
       // --cache-wait runs out before GitHub answers, so the fallback lets the slot ask for a token; while that is held, the
       // refresh gets its answer and is held reading the tree: the slot then has a token, a fallback tree and an answer
-      const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
+      const cacheHome = runnerFolder();
       const { tempDir, args, env, logPath } = prepareRunner({ cacheHome, runnerTree: tree, imageTree: old, args: ["--cache-wait", "1"] });
       const gates = { token: join(tempDir, "token-gate"), lsRemote: join(tempDir, "ls-remote-gate"), tree: join(tempDir, "tree-gate") };
       spawnSync("mkfifo", Object.values(gates));
@@ -1706,21 +1679,16 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
         }
         await exited;
         rmSync(tempDir, { recursive: true, force: true });
-        rmSync(cacheHome, { recursive: true, force: true });
       }
     });
 
     it.skipIf(process.platform !== "linux")("is left as it is when it was built from the default branch's tree, or when that tree cannot be read", () => {
       for (const options of [{ runnerTree: tree, imageTree: tree }, {}]) {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        try {
-          const { result, calls } = runRunner({ count: 1, cacheHome, ...options });
-          expect(result.status).toBe(0);
-          expect(built(calls)).toEqual([]);
-          expect(token(calls)).toBe(true);
-        } finally {
-          rmSync(cacheHome, { recursive: true, force: true });
-        }
+        const cacheHome = runnerFolder();
+        const { result, calls } = runRunner({ count: 1, cacheHome, ...options });
+        expect(result.status).toBe(0);
+        expect(built(calls)).toEqual([]);
+        expect(token(calls)).toBe(true);
       }
     });
 
@@ -1734,31 +1702,27 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
       const slotLook = new RegExp(`docker container inspect -f \\{\\{\\.Id\\}\\} \\{\\{\\.State\\.Status\\}\\} herdr-ci-${host}-1\\n`);
 
       it.skipIf(process.platform !== "linux")("loses its registration once it is idle, ends on its own, and its slot starts the next runner on the default branch's image", () => {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        try {
-          const { result, calls } = runRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false } });
-          expect(result.status).toBe(0);
-          expect(result.stderr).toContain(`herdr-ci-${host}-1 is idle on another image (sha256:image-of-${old})`);
-          const lines = calls.split("\n");
-          const runner = lines.findIndex((call) => runnerRun.test(call));
-          // idle, then GitHub removes the registration (it refuses for a runner with a job), then the listener ends
-          expect(lines.indexOf("docker top cid-held -eo pid,etimes,args")).toBeLessThan(lines.indexOf(deregistered));
-          expect(lines.indexOf(deregistered)).toBeLessThan(runner);
-          expect(ended(lines.slice(0, runner))).toEqual([]);
-          expect(calls).not.toMatch(/^docker (stop|kill)\b.* cid-held$/m);
-          expect(lines.filter((call) => runnerRun.test(call))).toHaveLength(1);
-          expect(lines[runner]).toEndWith(` sha256:image-of-${tree}`);
-          expect(calls).not.toContain("/labels");
-        } finally {
-          rmSync(cacheHome, { recursive: true, force: true });
-        }
+        const cacheHome = runnerFolder();
+        const { result, calls } = runRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false } });
+        expect(result.status).toBe(0);
+        expect(result.stderr).toContain(`herdr-ci-${host}-1 is idle on another image (sha256:image-of-${old})`);
+        const lines = calls.split("\n");
+        const runner = lines.findIndex((call) => runnerRun.test(call));
+        // idle, then GitHub removes the registration (it refuses for a runner with a job), then the listener ends
+        expect(lines.indexOf("docker top cid-held -eo pid,etimes,args")).toBeLessThan(lines.indexOf(deregistered));
+        expect(lines.indexOf(deregistered)).toBeLessThan(runner);
+        expect(ended(lines.slice(0, runner))).toEqual([]);
+        expect(calls).not.toMatch(/^docker (stop|kill)\b.* cid-held$/m);
+        expect(lines.filter((call) => runnerRun.test(call))).toHaveLength(1);
+        expect(lines[runner]).toEndWith(` sha256:image-of-${tree}`);
+        expect(calls).not.toContain("/labels");
       });
 
       it.skipIf(process.platform !== "linux")("is never stopped once its registration is gone and a job runs in it, not even by the launcher's stop, and its slot starts the next runner once it ends", async () => {
         const heldSlot = { image: `sha256:image-of-${old}`, busy: false, worker: "after-delete" } as const;
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const waiting = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot });
-        try {
+        const cacheHome = runnerFolder();
+        {
+          await using waiting = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot });
           const calls = await waiting.until(slotLook, "looked at the held slot");
           expect(calls.split("\n").includes(deregistered)).toBe(true);
           expect(waiting.stderr()).toContain("waits for it to end on its own");
@@ -1770,56 +1734,38 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
           const lines = after.split("\n");
           expect(ended(lines.slice(0, lines.findIndex((call) => runnerRun.test(call))))).toEqual([]);
           expect(lines.find((call) => runnerRun.test(call))).toEndWith(` sha256:image-of-${tree}`);
-        } finally {
-          await waiting.stop();
         }
         // the launcher stopped while it waits: its cleanup leaves that container running too
-        const stopping = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot });
-        try {
-          await stopping.until(slotLook, "looked at the held slot");
-          stopping.child.kill("SIGTERM");
-          expect(await stopping.ended()).not.toBe("still running");
-          expect(stopping.calls()).toContain("docker stop -t 5 herdr-ci-");
-          expect(ended(stopping.calls().split("\n"))).toEqual([]);
-        } finally {
-          await stopping.stop();
-          rmSync(cacheHome, { recursive: true, force: true });
-        }
+        await using stopping = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot });
+        await stopping.until(slotLook, "looked at the held slot");
+        stopping.child.kill("SIGTERM");
+        expect(await stopping.ended()).not.toBe("still running");
+        expect(stopping.calls()).toContain("docker stop -t 5 herdr-ci-");
+        expect(ended(stopping.calls().split("\n"))).toEqual([]);
       }, HUNG_RUN_MS);
 
       it.skipIf(process.platform !== "linux")("stays retiring when GitHub's answer to the removal is lost, and the launcher's stop leaves it running", async () => {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, deleteLost: true } });
-        try {
-          await launched.until(slotLook, "looked at the held slot");
-          expect(launched.calls().split("\n")).toContain(deregistered);
-          expect(launched.stderr()).toContain(`herdr-ci-${host}-1: no clear answer from GitHub to the removal of its registration`);
-          launched.child.kill("SIGTERM");
-          expect(await launched.ended()).not.toBe("still running");
-          expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
-          expect(ended(launched.calls().split("\n"))).toEqual([]);
-        } finally {
-          await launched.stop();
-          rmSync(cacheHome, { recursive: true, force: true });
-        }
+        const cacheHome = runnerFolder();
+        await using launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, deleteLost: true } });
+        await launched.until(slotLook, "looked at the held slot");
+        expect(launched.calls().split("\n")).toContain(deregistered);
+        expect(launched.stderr()).toContain(`herdr-ci-${host}-1: no clear answer from GitHub to the removal of its registration`);
+        launched.child.kill("SIGTERM");
+        expect(await launched.ended()).not.toBe("still running");
+        expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
+        expect(ended(launched.calls().split("\n"))).toEqual([]);
       }, HUNG_RUN_MS);
 
       // the launcher's stop (SIGTERM, cleanup) while the slot waits for its container
       async function stopWhileWaiting(heldSlot: NonNullable<RunnerOptions["heldSlot"]>, image = `sha256:image-of-${old}`) {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const stateHome = mkdtempSync(join(tmpdir(), "herdr-runner-state-"));
-        const launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot: { ...heldSlot, image } });
-        try {
-          await launched.until(slotLook, "looked at the held slot");
-          launched.child.kill("SIGTERM");
-          expect(await launched.ended()).not.toBe("still running");
-          expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
-          return { calls: launched.calls(), stderr: launched.stderr(), recordKept: existsSync(join(stateHome, "ovis-ci-runner/retiring/cid-held")) };
-        } finally {
-          await launched.stop();
-          rmSync(cacheHome, { recursive: true, force: true });
-          rmSync(stateHome, { recursive: true, force: true });
-        }
+        const cacheHome = runnerFolder();
+        const stateHome = runnerFolder("herdr-runner-state-");
+        await using launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot: { ...heldSlot, image } });
+        await launched.until(slotLook, "looked at the held slot");
+        launched.child.kill("SIGTERM");
+        expect(await launched.ended()).not.toBe("still running");
+        expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
+        return { calls: launched.calls(), stderr: launched.stderr(), recordKept: existsSync(join(stateHome, "ovis-ci-runner/retiring/cid-held")) };
       }
 
       it.skipIf(process.platform !== "linux")("is left running at the launcher's stop when GitHub refused its removal and a job runs in it", async () => {
@@ -1846,90 +1792,64 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
       }, HUNG_RUN_MS);
 
       it.skipIf(process.platform !== "linux")("is left running at the launcher's stop when docker cannot say which container holds the slot", async () => {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, worker: "after-delete", inspectDown: true } });
-        try {
+        const cacheHome = runnerFolder();
+        await using launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, worker: "after-delete", inspectDown: true } });
+        await launched.until(slotLook, "looked at the held slot");
+        expect(launched.calls().split("\n")).toContain(deregistered);
+        // from here on every look at a container's identity fails, as with a docker daemon that does not answer
+        writeFileSync(launched.env.RUNNER_TEST_INSPECT_DOWN!, "");
+        launched.child.kill("SIGTERM");
+        expect(await launched.ended()).not.toBe("still running");
+        expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
+        expect(ended(launched.calls().split("\n"))).toEqual([]);
+        expect(launched.stderr()).toContain(`[herdr-ci-${host}-1] could not tell which container holds this slot`);
+      }, HUNG_RUN_MS);
+
+      it.skipIf(process.platform !== "linux")("stays retiring across launchers: none of them stops it while its job runs", async () => {
+        const cacheHome = runnerFolder();
+        const stateHome = runnerFolder("herdr-runner-state-");
+        // the first launcher removes its registration; a job starts in it
+        for (const heldSlot of [
+          { image: `sha256:image-of-${old}`, busy: false, worker: "after-delete" },
+          // every later one finds it running that job, with no registration left on GitHub
+          { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true },
+          { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true },
+        ] as const) {
+          await using launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot });
           await launched.until(slotLook, "looked at the held slot");
-          expect(launched.calls().split("\n")).toContain(deregistered);
-          // from here on every look at a container's identity fails, as with a docker daemon that does not answer
-          writeFileSync(launched.env.RUNNER_TEST_INSPECT_DOWN!, "");
           launched.child.kill("SIGTERM");
           expect(await launched.ended()).not.toBe("still running");
           expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
           expect(ended(launched.calls().split("\n"))).toEqual([]);
-          expect(launched.stderr()).toContain(`[herdr-ci-${host}-1] could not tell which container holds this slot`);
-        } finally {
-          await launched.stop();
-          rmSync(cacheHome, { recursive: true, force: true });
-        }
-      }, HUNG_RUN_MS);
-
-      it.skipIf(process.platform !== "linux")("stays retiring across launchers: none of them stops it while its job runs", async () => {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const stateHome = mkdtempSync(join(tmpdir(), "herdr-runner-state-"));
-        try {
-          // the first launcher removes its registration; a job starts in it
-          for (const heldSlot of [
-            { image: `sha256:image-of-${old}`, busy: false, worker: "after-delete" },
-            // every later one finds it running that job, with no registration left on GitHub
-            { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true },
-            { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true },
-          ] as const) {
-            const launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot });
-            try {
-              await launched.until(slotLook, "looked at the held slot");
-              launched.child.kill("SIGTERM");
-              expect(await launched.ended()).not.toBe("still running");
-              expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
-              expect(ended(launched.calls().split("\n"))).toEqual([]);
-            } finally {
-              await launched.stop();
-            }
-          }
-        } finally {
-          rmSync(cacheHome, { recursive: true, force: true });
-          rmSync(stateHome, { recursive: true, force: true });
         }
       }, 3 * HUNG_RUN_MS);
 
       it.skipIf(process.platform !== "linux")("stays retiring when docker's look at it fails with a 'No such' error about something else, and the launcher's stop leaves it running", async () => {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const stateHome = mkdtempSync(join(tmpdir(), "herdr-runner-state-"));
+        const cacheHome = runnerFolder();
+        const stateHome = runnerFolder("herdr-runner-state-");
         const record = join(stateHome, "ovis-ci-runner/retiring/cid-held");
         mkdirSync(join(stateHome, "ovis-ci-runner/retiring"), { recursive: true });
         writeFileSync(record, `${Math.floor(Date.now() / 1000)}\n`);
-        const launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true, inspectOtherError: true } });
-        try {
-          // the refresh looked at the recorded container, and its slot then at the slot
-          const calls = await launched.until(slotLook, "looked at the held slot");
-          expect(calls).toContain("docker container inspect -f {{.State.Status}} cid-held");
-          expect(existsSync(record)).toBe(true);
-          launched.child.kill("SIGTERM");
-          expect(await launched.ended()).not.toBe("still running");
-          expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
-          expect(ended(launched.calls().split("\n"))).toEqual([]);
-        } finally {
-          await launched.stop();
-          rmSync(cacheHome, { recursive: true, force: true });
-          rmSync(stateHome, { recursive: true, force: true });
-        }
+        await using launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true, inspectOtherError: true } });
+        // the refresh looked at the recorded container, and its slot then at the slot
+        const calls = await launched.until(slotLook, "looked at the held slot");
+        expect(calls).toContain("docker container inspect -f {{.State.Status}} cid-held");
+        expect(existsSync(record)).toBe(true);
+        launched.child.kill("SIGTERM");
+        expect(await launched.ended()).not.toBe("still running");
+        expect(launched.calls()).toContain("docker stop -t 5 herdr-ci-");
+        expect(ended(launched.calls().split("\n"))).toEqual([]);
       }, HUNG_RUN_MS);
 
       it.skipIf(process.platform !== "linux")("is still said to run 30 minutes after its registration went when a later launcher finds it", async () => {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const stateHome = mkdtempSync(join(tmpdir(), "herdr-runner-state-"));
+        const cacheHome = runnerFolder();
+        const stateHome = runnerFolder("herdr-runner-state-");
         // the record an earlier launcher left: when GitHub removed the registration, 31 minutes ago
         mkdirSync(join(stateHome, "ovis-ci-runner/retiring"), { recursive: true });
         writeFileSync(join(stateHome, "ovis-ci-runner/retiring/cid-held"), `${Math.floor(Date.now() / 1000) - 31 * 60}\n`);
-        const launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true } });
-        try {
-          await launched.until(new RegExp(`herdr-ci-${host}-1 still runs 31 minutes after GitHub removed its registration`), "warned", launched.stderr);
-          expect(ended(launched.calls().split("\n"))).toEqual([]);
-        } finally {
-          await launched.stop();
-          rmSync(cacheHome, { recursive: true, force: true });
-          rmSync(stateHome, { recursive: true, force: true });
-        }
+        await using launched = launchRunner({ count: 1, cacheHome, stateHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${old}`, busy: false, worker: "always", unregistered: true } });
+        await launched.until(new RegExp(`herdr-ci-${host}-1 still runs 31 minutes after GitHub removed its registration`), "warned", launched.stderr);
+        expect(ended(launched.calls().split("\n"))).toEqual([]);
       }, HUNG_RUN_MS);
 
       for (const [what, heldSlot, asksToDeregister] of [
@@ -1940,118 +1860,110 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
         ["it took a job after it was seen idle", { image: `sha256:image-of-${old}`, busy: false, refuseDelete: true }, true],
       ] as const) {
         it.skipIf(process.platform !== "linux")(`keeps running when ${what}, and its slot starts nothing`, async () => {
-          const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-          const launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot });
-          try {
-            // the slot's own look at the container comes after the refresh that would have stopped it
-            const calls = await launched.until(slotLook, "looked at the held slot");
-            expect(asked(calls)).toBe(true);
-            expect(calls.split("\n").includes(deregistered)).toBe(asksToDeregister);
-            expect(calls).not.toContain("/labels");
-            expect(ended(calls.split("\n"))).toEqual([]);
-            expect(calls.split("\n").filter((call) => runnerRun.test(call))).toEqual([]);
-          } finally {
-            await launched.stop();
-            rmSync(cacheHome, { recursive: true, force: true });
-          }
+          const cacheHome = runnerFolder();
+          await using launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot });
+          // the slot's own look at the container comes after the refresh that would have stopped it
+          const calls = await launched.until(slotLook, "looked at the held slot");
+          expect(asked(calls)).toBe(true);
+          expect(calls.split("\n").includes(deregistered)).toBe(asksToDeregister);
+          expect(calls).not.toContain("/labels");
+          expect(ended(calls.split("\n"))).toEqual([]);
+          expect(calls.split("\n").filter((call) => runnerRun.test(call))).toEqual([]);
         });
       }
 
       it.skipIf(process.platform !== "linux")("is not looked at when it runs the default branch's image already", async () => {
-        const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-        const launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${tree}`, busy: false } });
-        try {
-          const calls = await launched.until(slotLook, "looked at the held slot");
-          expect(calls).toContain(`docker container inspect -f {{.Id}} {{.Image}} herdr-ci-${host}-1`);
-          expect(asked(calls)).toBe(false);
-          expect(ended(calls.split("\n"))).toEqual([]);
-        } finally {
-          await launched.stop();
-          rmSync(cacheHome, { recursive: true, force: true });
-        }
+        const cacheHome = runnerFolder();
+        await using launched = launchRunner({ count: 1, cacheHome, runnerTree: tree, imageTree: tree, heldSlot: { image: `sha256:image-of-${tree}`, busy: false } });
+        const calls = await launched.until(slotLook, "looked at the held slot");
+        expect(calls).toContain(`docker container inspect -f {{.Id}} {{.Image}} herdr-ci-${host}-1`);
+        expect(asked(calls)).toBe(false);
+        expect(ended(calls.split("\n"))).toEqual([]);
       });
     });
   });
 
   it.skipIf(process.platform !== "linux")("lists the merge queue's heads up to the first entry from another repository before the first runner", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
+    const cacheHome = runnerFolder();
     let position = 0;
     const entry = (oid: string | null, cross: boolean | null, at?: number) => ({ position: at ?? ++position, headCommit: oid === null ? null : { oid }, pullRequest: { isCrossRepository: cross } });
     const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map((x) => x.repeat(40));
-    try {
-      for (const [entries, heads] of [
-        [[entry(a, false, 1), entry(null, false, 2), entry(c, false, 3), entry(d, true, 4), entry(e, false, 5)], [a, c]],
-        // a pull request that does not say where it comes from counts as another repository's
-        [[entry(a, false, 1), entry(b, null, 2), entry(c, false, 3)], [a]],
-        // by position, whatever order they come in; and only from the first on without a gap or a repeat
-        [[entry(c, false, 3), entry(a, false, 1), entry(b, false, 2)], [a, b, c]],
-        [[entry(a, false, 1), entry(c, false, 3)], [a]],
-        [[entry(b, false, 2), entry(c, false, 3)], []],
-        // two entries at one position: which came first is unknown, so the list stops before it, whatever order they came in
-        [[entry(a, false, 1), entry(b, false, 1), entry(c, false, 2)], []],
-        [[entry(a, false, 1), entry(b, false, 2), entry(c, true, 2), entry(d, false, 3)], [a]],
-        [[entry(c, true, 2), entry(b, false, 2), entry(a, false, 1)], [a]],
-        [[], []],
-      ] as const) {
-        const queueJson = JSON.stringify({ data: { repository: { mergeQueue: { entries: { nodes: entries } } } } });
-        const { result, calls } = runRunner({ count: 1, cacheHome, queueJson });
-        expect(result.status).toBe(0);
-        const lines = calls.split("\n");
-        expect(lines.findIndex((call) => call.startsWith("gh api graphql "))).toBeLessThan(lines.findIndex((call) => runnerRun.test(call)));
-        const [when, ...listed] = readFileSync(join(cacheHome, "ovis-ci-runner/owner/repo/queue-heads"), "utf8").trimEnd().split("\n");
-        expect(Math.abs(Number(when) - Date.now() / 1000)).toBeLessThan(60);
-        expect(listed.filter(Boolean)).toEqual([...heads]);
-      }
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
+    for (const [entries, heads] of [
+      [[entry(a, false, 1), entry(null, false, 2), entry(c, false, 3), entry(d, true, 4), entry(e, false, 5)], [a, c]],
+      // a pull request that does not say where it comes from counts as another repository's
+      [[entry(a, false, 1), entry(b, null, 2), entry(c, false, 3)], [a]],
+      // by position, whatever order they come in; and only from the first on without a gap or a repeat
+      [[entry(c, false, 3), entry(a, false, 1), entry(b, false, 2)], [a, b, c]],
+      [[entry(a, false, 1), entry(c, false, 3)], [a]],
+      [[entry(b, false, 2), entry(c, false, 3)], []],
+      // two entries at one position: which came first is unknown, so the list stops before it, whatever order they came in
+      [[entry(a, false, 1), entry(b, false, 1), entry(c, false, 2)], []],
+      [[entry(a, false, 1), entry(b, false, 2), entry(c, true, 2), entry(d, false, 3)], [a]],
+      [[entry(c, true, 2), entry(b, false, 2), entry(a, false, 1)], [a]],
+      [[], []],
+    ] as const) {
+      const queueJson = JSON.stringify({ data: { repository: { mergeQueue: { entries: { nodes: entries } } } } });
+      const { result, calls } = runRunner({ count: 1, cacheHome, queueJson });
+      expect(result.status).toBe(0);
+      const lines = calls.split("\n");
+      expect(lines.findIndex((call) => call.startsWith("gh api graphql "))).toBeLessThan(lines.findIndex((call) => runnerRun.test(call)));
+      const [when, ...listed] = readFileSync(join(cacheHome, "ovis-ci-runner/owner/repo/queue-heads"), "utf8").trimEnd().split("\n");
+      expect(Math.abs(Number(when) - Date.now() / 1000)).toBeLessThan(60);
+      expect(listed.filter(Boolean)).toEqual([...heads]);
     }
   });
 
   it.skipIf(process.platform !== "linux")("refreshes the host caches before the first runner and hands them to every runner read-only", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-    try {
-      const { result, calls } = runRunner({ count: 2, cacheHome });
-      expect(result.status).toBe(0);
-      const lines = calls.split("\n");
-      const cacheDir = join(cacheHome, "ovis-ci-runner/owner/repo");
-      const mirror = join(cacheDir, "git/repo.git");
-      const setup = lines.find((call) => call.includes(" config remote.origin.url "))!.match(/^git -C (\S+) /)![1]!;
-      expect(setup).toStartWith(join(cacheDir, "git/.new-"));
-      expect(lines).toContain(`git -C ${setup} config remote.origin.url https://github.com/owner/repo.git`);
-      // a job reads the mirror's objects in place: git never collects one on its own
-      for (const setting of ["gc.pruneExpire never", "gc.auto 0", "maintenance.auto false", "fetch.unpackLimit 1"]) expect(lines).toContain(`git -C ${setup} config ${setting}`);
-      expect(existsSync(join(mirror, "objects"))).toBe(true);
-      expect(existsSync(setup)).toBe(false);
-      expect(lines.filter((call) => call.includes("remote.origin.fetch")).map((call) => call.split(" ").at(-1)))
-        .toEqual(["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]);
-      const fetched = lines.findIndex((call) => call.startsWith(`git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 -C ${mirror} fetch `));
-      const runners = lines.map((call, index) => ({ call, index })).filter(({ call }) => runnerRun.test(call));
-      expect(runners).toHaveLength(2);
-      for (const { call, index } of runners) {
-        expect(index).toBeGreaterThan(fetched);
-        expect(fetched).toBeGreaterThanOrEqual(0);
-        expect(call).toContain(`-v ${cacheDir}:/cache:ro `);
-        expect(call).toContain("-e GIT_ALTERNATE_OBJECT_DIRECTORIES=/cache/git/repo.git/objects ");
-        // no other mount of the host's: the check slots are a docker volume
-        expect(call.match(/-v \S+/g)).toEqual([expect.stringMatching(/^-v herdr-ci-\S+-check-slots:\/check-slots$/), `-v ${cacheDir}:/cache:ro`]);
-        expect(call).toContain("--security-opt no-new-privileges --cap-drop ALL --pids-limit 8192 ");
-        expect(call).toEndWith(" herdr-ci-runner:local");
-      }
-      expect(readlinkSync(join(cacheDir, "bun/current"))).toBe(lockBlob);
-      expect(readdirSync(join(cacheDir, "bun", lockBlob))).toEqual(["package@1.0.0"]);
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
+    const cacheHome = runnerFolder();
+    const { result, calls } = runRunner({ count: 2, cacheHome });
+    expect(result.status).toBe(0);
+    const lines = calls.split("\n");
+    const cacheDir = join(cacheHome, "ovis-ci-runner/owner/repo");
+    const mirror = join(cacheDir, "git/repo.git");
+    const setup = lines.find((call) => call.includes(" config remote.origin.url "))!.match(/^git -C (\S+) /)![1]!;
+    expect(setup).toStartWith(join(cacheDir, "git/.new-"));
+    expect(lines).toContain(`git -C ${setup} config remote.origin.url https://github.com/owner/repo.git`);
+    // a job reads the mirror's objects in place: git never collects one on its own
+    for (const setting of ["gc.pruneExpire never", "gc.auto 0", "maintenance.auto false", "fetch.unpackLimit 1"]) expect(lines).toContain(`git -C ${setup} config ${setting}`);
+    expect(existsSync(join(mirror, "objects"))).toBe(true);
+    expect(existsSync(setup)).toBe(false);
+    expect(lines.filter((call) => call.includes("remote.origin.fetch")).map((call) => call.split(" ").at(-1)))
+      .toEqual(["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]);
+    const fetched = lines.findIndex((call) => call.startsWith(`git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 -C ${mirror} fetch `));
+    const runners = lines.map((call, index) => ({ call, index })).filter(({ call }) => runnerRun.test(call));
+    expect(runners).toHaveLength(2);
+    for (const { call, index } of runners) {
+      expect(index).toBeGreaterThan(fetched);
+      expect(fetched).toBeGreaterThanOrEqual(0);
+      expect(call).toContain(`-v ${cacheDir}:/cache:ro `);
+      expect(call).toContain("-e GIT_ALTERNATE_OBJECT_DIRECTORIES=/cache/git/repo.git/objects ");
+      // no other mount of the host's: the check slots are a docker volume
+      expect(call.match(/-v \S+/g)).toEqual([expect.stringMatching(/^-v herdr-ci-\S+-check-slots:\/check-slots$/), `-v ${cacheDir}:/cache:ro`]);
+      expect(call).toContain("--security-opt no-new-privileges --cap-drop ALL --pids-limit 8192 ");
+      expect(call).toEndWith(" herdr-ci-runner:local");
+    }
+    expect(readlinkSync(join(cacheDir, "bun/current"))).toBe(lockBlob);
+    expect(readdirSync(join(cacheDir, "bun", lockBlob))).toEqual(["package@1.0.0"]);
+  });
+
+  it.skipIf(process.platform !== "linux")("builds the Bun cache with the model checker's packages, and again when either lockfile changes", () => {
+    const cacheHome = runnerFolder();
+    const bun = join(cacheHome, "ovis-ci-runner/owner/repo/bun");
+    const builds = (toolsLock?: string) => runRunner({ cacheHome, ...(toolsLock !== undefined && { toolsLock }) }).calls.split("\n").filter((call) => cacheBuild.test(call));
+    // a host whose cache is from before they were in it
+    expect(builds()).toHaveLength(1);
+    expect(readlinkSync(join(bun, "current"))).toBe(lockBlob);
+    for (const toolsLock of ["7".repeat(40), "8".repeat(40)]) {
+      expect(builds(toolsLock)).toHaveLength(1);
+      expect(readlinkSync(join(bun, "current"))).toBe(`${lockBlob}-${toolsLock}`);
+      expect(builds(toolsLock)).toEqual([]);
     }
   });
 
   it.skipIf(process.platform !== "linux")("builds the Bun cache from the default branch's lockfile only, hardened, read-only to it and without package scripts", () => {
-    const { result, calls } = runRunner();
-    expect(result.status).toBe(0);
-    const builds = calls.split("\n").filter((call) => cacheBuild.test(call));
+    const builds = defaultCalls(1).split("\n").filter((call) => cacheBuild.test(call));
     expect(builds).toHaveLength(1);
     const build = builds[0]!;
-    // --init: a PID 1 that passes the deadline's SIGTERM on to the build
-    expect(build).toMatch(/^docker run --rm --init --name /);
     expect(build).toContain("--security-opt no-new-privileges --cap-drop ALL --pids-limit 8192 ");
     expect(build).toContain(`-e COMMIT=${commitSha} `);
     expect(build).toMatch(/-v \S+\/git\/repo\.git:\/cache\/git\/repo\.git:ro /);
@@ -2069,45 +1981,37 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
   });
 
   it.skipIf(process.platform !== "linux")("still starts the runners when a refresh or a build fails, builds nothing after a failed refresh, and retries a failed build only after 30 minutes", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-    try {
-      const unfetched = runRunner({ cacheHome, gitFetchExitCode: 1 });
-      expect(unfetched.result.status).toBe(0);
-      expect(unfetched.result.stderr).toContain("[cache] could not refresh the git mirror");
-      expect(unfetched.calls.split("\n").filter((call) => cacheBuild.test(call))).toEqual([]);
-      expect(unfetched.calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
-      const first = runRunner({ cacheHome, cacheBuildExitCode: 1 });
-      expect(first.result.status).toBe(0);
-      expect(first.result.stderr).toContain("[cache] could not build the Bun cache");
-      expect(first.calls.split("\n").filter((call) => cacheBuild.test(call))).toHaveLength(1);
-      expect(first.calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
-      const bun = join(cacheHome, "ovis-ci-runner/owner/repo/bun");
-      expect(readdirSync(bun)).toEqual([`.failed-${lockBlob}`]);
-      const again = runRunner({ cacheHome });
-      expect(again.result.status).toBe(0);
-      expect(again.calls.split("\n").filter((call) => cacheBuild.test(call))).toEqual([]);
-      const past = new Date(Date.now() - 31 * 60_000);
-      utimesSync(join(bun, `.failed-${lockBlob}`), past, past);
-      const later = runRunner({ cacheHome });
-      expect(later.calls.split("\n").filter((call) => cacheBuild.test(call))).toHaveLength(1);
-      expect(readdirSync(bun).sort()).toEqual([lockBlob, "current"]);
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
-    }
+    const cacheHome = runnerFolder();
+    const unfetched = runRunner({ cacheHome, gitFetchExitCode: 1 });
+    expect(unfetched.result.status).toBe(0);
+    expect(unfetched.result.stderr).toContain("[cache] could not refresh the git mirror");
+    expect(unfetched.calls.split("\n").filter((call) => cacheBuild.test(call))).toEqual([]);
+    expect(unfetched.calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
+    const first = runRunner({ cacheHome, cacheBuildExitCode: 1 });
+    expect(first.result.status).toBe(0);
+    expect(first.result.stderr).toContain("[cache] could not build the Bun cache");
+    expect(first.calls.split("\n").filter((call) => cacheBuild.test(call))).toHaveLength(1);
+    expect(first.calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
+    const bun = join(cacheHome, "ovis-ci-runner/owner/repo/bun");
+    expect(readdirSync(bun)).toEqual([`.failed-${lockBlob}`]);
+    const again = runRunner({ cacheHome });
+    expect(again.result.status).toBe(0);
+    expect(again.calls.split("\n").filter((call) => cacheBuild.test(call))).toEqual([]);
+    const past = new Date(Date.now() - 31 * 60_000);
+    utimesSync(join(bun, `.failed-${lockBlob}`), past, past);
+    const later = runRunner({ cacheHome });
+    expect(later.calls.split("\n").filter((call) => cacheBuild.test(call))).toHaveLength(1);
+    expect(readdirSync(bun).sort()).toEqual([lockBlob, "current"]);
   });
 
   it.skipIf(process.platform !== "linux")("waits 30 minutes after a crashed Bun cache build as after any other failure", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-    try {
-      // the OOM killer or the pids limit ends the build with 137, a crash with 139
-      for (const status of [137, 139]) {
-        rmSync(join(cacheHome, "ovis-ci-runner"), { recursive: true, force: true });
-        const { result } = runRunner({ cacheHome, cacheBuildExitCode: status });
-        expect(result.status).toBe(0);
-        expect(readdirSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun"))).toEqual([`.failed-${lockBlob}`]);
-      }
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
+    const cacheHome = runnerFolder();
+    // the OOM killer or the pids limit ends the build with 137, a crash with 139
+    for (const status of [137, 139]) {
+      rmSync(join(cacheHome, "ovis-ci-runner"), { recursive: true, force: true });
+      const { result } = runRunner({ cacheHome, cacheBuildExitCode: status });
+      expect(result.status).toBe(0);
+      expect(readdirSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun"))).toEqual([`.failed-${lockBlob}`]);
     }
   });
 
@@ -2124,66 +2028,50 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
 
   it.skipIf(process.platform !== "linux")("stops at once on SIGTERM during the first refresh, and records no failure for a build it stopped", async () => {
     for (const hang of ["fetch", "build"] as const) {
-      const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-      try {
-        const { ended, calls, stuck } = await runRunnerUntilHung({ hang, cacheHome }, "SIGTERM", STOP_AT_ONCE_MS);
-        expect(ended).toBe(143);
-        expect(calls).not.toContain("registration-token");
-        expect(stuck).toBe("");
-        if (hang === "build") expect(readdirSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun")).filter((name) => name.startsWith(".failed-"))).toEqual([]);
-      } finally {
-        rmSync(cacheHome, { recursive: true, force: true });
-      }
+      const cacheHome = runnerFolder();
+      const { ended, calls, stuck } = await runRunnerUntilHung({ hang, cacheHome }, "SIGTERM", STOP_AT_ONCE_MS);
+      expect(ended).toBe(143);
+      expect(calls).not.toContain("registration-token");
+      expect(stuck).toBe("");
+      if (hang === "build") expect(readdirSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun")).filter((name) => name.startsWith(".failed-"))).toEqual([]);
     }
   }, 2 * HUNG_RUN_MS);
 
   it.skipIf(process.platform !== "linux")("keeps each repository's caches apart, and sets up again a mirror of anything else", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-    try {
-      const first = runRunner({ cacheHome });
-      const second = runRunner({ cacheHome, repo: "other/repo" });
-      expect(first.result.status).toBe(0);
-      expect(second.result.status).toBe(0);
-      const mount = (calls: string) => calls.split("\n").find((call) => runnerRun.test(call))!.match(/-v (\S+):\/cache:ro/)![1];
-      expect(mount(first.calls)).toBe(join(cacheHome, "ovis-ci-runner/owner/repo"));
-      expect(mount(second.calls)).toBe(join(cacheHome, "ovis-ci-runner/other/repo"));
-      expect(second.calls).toContain("config remote.origin.url https://github.com/other/repo.git");
-      // a mirror whose origin is another repository's is not reused
-      const mirror = join(cacheHome, "ovis-ci-runner/owner/repo/git/repo.git");
-      writeFileSync(join(mirror, "config.remote.origin.url"), "https://github.com/someone/else.git\n");
-      const again = runRunner({ cacheHome });
-      expect(again.result.stderr).toContain("does not mirror https://github.com/owner/repo.git");
-      expect(readFileSync(join(mirror, "config.remote.origin.url"), "utf8")).toBe("https://github.com/owner/repo.git\n");
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
-    }
+    const cacheHome = runnerFolder();
+    const first = runRunner({ cacheHome });
+    const second = runRunner({ cacheHome, repo: "other/repo" });
+    expect(first.result.status).toBe(0);
+    expect(second.result.status).toBe(0);
+    const mount = (calls: string) => calls.split("\n").find((call) => runnerRun.test(call))!.match(/-v (\S+):\/cache:ro/)![1];
+    expect(mount(first.calls)).toBe(join(cacheHome, "ovis-ci-runner/owner/repo"));
+    expect(mount(second.calls)).toBe(join(cacheHome, "ovis-ci-runner/other/repo"));
+    expect(second.calls).toContain("config remote.origin.url https://github.com/other/repo.git");
+    // a mirror whose origin is another repository's is not reused
+    const mirror = join(cacheHome, "ovis-ci-runner/owner/repo/git/repo.git");
+    writeFileSync(join(mirror, "config.remote.origin.url"), "https://github.com/someone/else.git\n");
+    const again = runRunner({ cacheHome });
+    expect(again.result.stderr).toContain("does not mirror https://github.com/owner/repo.git");
+    expect(readFileSync(join(mirror, "config.remote.origin.url"), "utf8")).toBe("https://github.com/owner/repo.git\n");
   });
 
   it.skipIf(process.platform !== "linux")("builds the Bun cache from the branch GitHub names as the default, not the mirror's initial HEAD", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-    try {
-      const { result, calls } = runRunner({ cacheHome, defaultBranch: "stable", branches: ["main", "stable"] });
-      expect(result.status).toBe(0);
-      expect(calls.split("\n").find((call) => cacheBuild.test(call))).toContain(`-e COMMIT=${otherCommit} `);
-      expect(readlinkSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun/current"))).toBe(otherLock);
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
-    }
+    const cacheHome = runnerFolder();
+    const { result, calls } = runRunner({ cacheHome, defaultBranch: "stable", branches: ["main", "stable"] });
+    expect(result.status).toBe(0);
+    expect(calls.split("\n").find((call) => cacheBuild.test(call))).toContain(`-e COMMIT=${otherCommit} `);
+    expect(readlinkSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun/current"))).toBe(otherLock);
   });
 
   it.skipIf(process.platform !== "linux")("builds no Bun cache when GitHub names no default branch the mirror holds", () => {
     for (const github of [{ defaultBranch: "fail" }, { defaultBranch: "" }, { defaultBranch: "stable", branches: ["main"] }]) {
-      const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-      try {
-        const { result, calls } = runRunner({ cacheHome, ...github });
-        expect(result.status).toBe(0);
-        expect(result.stderr).toContain("[cache] could not refresh the git mirror");
-        expect(calls.split("\n").filter((call) => cacheBuild.test(call))).toEqual([]);
-        expect(existsSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun/current"))).toBe(false);
-        expect(calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
-      } finally {
-        rmSync(cacheHome, { recursive: true, force: true });
-      }
+      const cacheHome = runnerFolder();
+      const { result, calls } = runRunner({ cacheHome, ...github });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain("[cache] could not refresh the git mirror");
+      expect(calls.split("\n").filter((call) => cacheBuild.test(call))).toEqual([]);
+      expect(existsSync(join(cacheHome, "ovis-ci-runner/owner/repo/bun/current"))).toBe(false);
+      expect(calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
     }
   });
 
@@ -2201,43 +2089,35 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
   }, 5 * HUNG_RUN_MS);
 
   it.skipIf(process.platform !== "linux")("starts the runners without caches when the cache directory or the repository name cannot hold them", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-    try {
-      writeFileSync(join(cacheHome, "ovis-ci-runner"), "not a directory");
-      for (const run of [runRunner({ cacheHome }), runRunner({ repo: "owner/../escape" })]) {
-        expect(run.result.status).toBe(0);
-        expect(run.result.stderr).toContain("[cache]");
-        expect(run.calls).not.toContain("/cache:ro");
-        expect(run.calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
-      }
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
+    const cacheHome = runnerFolder();
+    writeFileSync(join(cacheHome, "ovis-ci-runner"), "not a directory");
+    for (const run of [runRunner({ cacheHome }), runRunner({ repo: "owner/../escape" })]) {
+      expect(run.result.status).toBe(0);
+      expect(run.result.stderr).toContain("[cache]");
+      expect(run.calls).not.toContain("/cache:ro");
+      expect(run.calls.split("\n").filter((call) => runnerRun.test(call))).toHaveLength(1);
     }
   });
 
   it.skipIf(process.platform !== "linux")("keeps a replaced Bun cache for an hour after it was replaced, then removes it", () => {
-    const cacheHome = mkdtempSync(join(tmpdir(), "herdr-runner-cache-"));
-    try {
-      const bun = join(cacheHome, "ovis-ci-runner/owner/repo/bun");
-      const hoursAgo = new Date(Date.now() - 2 * 3_600_000);
-      for (const version of ["replaced-earlier", "replaced-now"]) {
-        mkdirSync(join(bun, version), { recursive: true });
-        utimesSync(join(bun, version), hoursAgo, hoursAgo);
-      }
-      spawnSync("ln", ["-s", "replaced-now", join(bun, "current")]);
-      const { result } = runRunner({ cacheHome });
-      expect(result.status).toBe(0);
-      expect(readlinkSync(join(bun, "current"))).toBe(lockBlob);
-      expect(readdirSync(bun).sort()).toEqual([lockBlob, "current", "replaced-now"]);
-    } finally {
-      rmSync(cacheHome, { recursive: true, force: true });
+    const cacheHome = runnerFolder();
+    const bun = join(cacheHome, "ovis-ci-runner/owner/repo/bun");
+    const hoursAgo = new Date(Date.now() - 2 * 3_600_000);
+    for (const version of ["replaced-earlier", "replaced-now"]) {
+      mkdirSync(join(bun, version), { recursive: true });
+      utimesSync(join(bun, version), hoursAgo, hoursAgo);
     }
+    spawnSync("ln", ["-s", "replaced-now", join(bun, "current")]);
+    const { result } = runRunner({ cacheHome });
+    expect(result.status).toBe(0);
+    expect(readlinkSync(join(bun, "current"))).toBe(lockBlob);
+    expect(readdirSync(bun).sort()).toEqual([lockBlob, "current", "replaced-now"]);
   });
 
   describe("the offer gate", () => {
     const host = spawnSync("hostname", ["-s"], { encoding: "utf8" }).stdout.trim();
     const runnerRuns = (calls: string) => calls.split("\n").filter((call) => runnerRun.test(call));
-    const peer = (slot: number, labels = "self-hosted-ovis", worker = false, age?: number) => ({ name: `herdr-ci-${host}-${slot}`, labels, worker, age });
+    const peer = (slot: number, labels = "ovis-linux", worker = false, age?: number) => ({ name: `herdr-ci-${host}-${slot}`, labels, worker, age });
     /** A pool as the gate names it: the runner's repository URL and its labels. */
     const pool = (labels: string, repo = "owner/repo") => `https://github.com/${repo} ${labels}`;
 
@@ -2251,26 +2131,22 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
 
     it("holds a slot while a runner of its own pool on this host is idle, and starts it once that is offered a job", async () => {
       // pr-9 is another launcher copy's runner on this host: every launcher copy's runners count
-      const copy = (worker = false) => ({ ...peer(9, "self-hosted-ovis", worker), name: `herdr-ci-${host}-pr-9` });
-      const runner = launchRunner({ count: 1, offer: true, offerPause: undefined, peers: [copy()] });
-      try {
-        await runner.until(/waiting for room on this host: the runner herdr-ci-\S+-pr-9 of this pool is idle/, "saw the idle runner", runner.stderr);
-        expect(runner.stderr()).toContain(`[herdr-ci-${host}-1] waiting for room on this host`);
-        expect(runner.calls()).not.toContain("registration-token");
-        expect(runnerRuns(runner.calls())).toEqual([]);
-        // the idle runner takes a job: no runner of this pool is idle any more
-        writePeers(runner.peers, [copy(true)]);
-        expect(await runner.ended()).toBe(0);
-        expect(runnerRuns(runner.calls())).toHaveLength(1);
-        expect(runner.stderr()).toContain(`[herdr-ci-${host}-1] there is room on this host: starting a runner`);
-        expect(runner.calls()).toContain("docker top herdr-ci-");
-      } finally {
-        await runner.stop();
-      }
+      const copy = (worker = false) => ({ ...peer(9, "ovis-linux", worker), name: `herdr-ci-${host}-pr-9` });
+      await using runner = launchRunner({ count: 1, offer: true, offerPause: undefined, peers: [copy()] });
+      await runner.until(/waiting for room on this host: the runner herdr-ci-\S+-pr-9 of this pool is idle/, "saw the idle runner", runner.stderr);
+      expect(runner.stderr()).toContain(`[herdr-ci-${host}-1] waiting for room on this host`);
+      expect(runner.calls()).not.toContain("registration-token");
+      expect(runnerRuns(runner.calls())).toEqual([]);
+      // the idle runner takes a job: no runner of this pool is idle any more
+      writePeers(runner.peers, [copy(true)]);
+      expect(await runner.ended()).toBe(0);
+      expect(runnerRuns(runner.calls())).toHaveLength(1);
+      expect(runner.stderr()).toContain(`[herdr-ci-${host}-1] there is room on this host: starting a runner`);
+      expect(runner.calls()).toContain("docker top herdr-ci-");
     }, HUNG_RUN_MS);
 
     it("ignores an idle runner of another pool, and the check slots' keeper", () => {
-      const { result, calls } = runRunner({ count: 1, offer: true, peers: [peer(9, "self-hosted-ovis-main"), { name: `herdr-ci-${host}-check-slots`, labels: "" }] });
+      const { result, calls } = runRunner({ count: 1, offer: true, peers: [peer(9, "another-pool"), { name: `herdr-ci-${host}-check-slots`, labels: "" }] });
       expect(result.status).toBe(0);
       expect(result.stderr).not.toContain("waiting for room");
       expect(runnerRuns(calls)).toHaveLength(1);
@@ -2285,132 +2161,91 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
 
     it("holds a slot while a job started on this host less than 30 s ago, whatever pool it belongs to", async () => {
       // a runner of the other pool has just taken a job: its pressure shows up late, so the offer waits
-      const runner = launchRunner({ count: 1, offer: true, offerPause: "30", peers: [peer(9, "self-hosted-ovis-main", true, 5)] });
-      try {
-        await runner.until(/waiting for room on this host: a job started on this host \d+s ago, less than 30s/, "saw the young job", runner.stderr);
-        expect(runner.calls()).not.toContain("registration-token");
-        writePeers(runner.peers, [peer(9, "self-hosted-ovis-main", true, 3600)]);
-        expect(await runner.ended()).toBe(0);
-        expect(runnerRuns(runner.calls())).toHaveLength(1);
-      } finally {
-        await runner.stop();
-      }
+      await using runner = launchRunner({ count: 1, offer: true, offerPause: "30", peers: [peer(9, "another-pool", true, 5)] });
+      await runner.until(/waiting for room on this host: a job started on this host \d+s ago, less than 30s/, "saw the young job", runner.stderr);
+      expect(runner.calls()).not.toContain("registration-token");
+      writePeers(runner.peers, [peer(9, "another-pool", true, 3600)]);
+      expect(await runner.ended()).toBe(0);
+      expect(runnerRuns(runner.calls())).toHaveLength(1);
     }, HUNG_RUN_MS);
 
     it("holds a slot for a young job also when the container's process list is longer than a pipe holds", async () => {
-      const runner = launchRunner({ count: 1, offer: true, offerPause: "30", topPadding: true, peers: [peer(9, "self-hosted-ovis-main", true, 5)] });
-      try {
-        await runner.until(/waiting for room on this host: a job started on this host \d+s ago, less than 30s/, "saw the young job", runner.stderr);
-        expect(runnerRuns(runner.calls())).toEqual([]);
-      } finally {
-        await runner.stop();
-      }
+      await using runner = launchRunner({ count: 1, offer: true, offerPause: "30", topPadding: true, peers: [peer(9, "another-pool", true, 5)] });
+      await runner.until(/waiting for room on this host: a job started on this host \d+s ago, less than 30s/, "saw the young job", runner.stderr);
+      expect(runnerRuns(runner.calls())).toEqual([]);
     }, HUNG_RUN_MS);
 
     it("holds a slot while a container's processes cannot be read: it may run a job", async () => {
-      const runner = launchRunner({ count: 1, offer: true, offerPause: "30", topFails: true, peers: [peer(9, "self-hosted-ovis-main")] });
-      try {
-        await runner.until(/waiting for room on this host: the processes of herdr-ci-\S+-9 cannot be read, so it may run a job/, "held for the unreadable container", runner.stderr);
-        expect(runner.calls()).not.toContain("registration-token");
-        expect(runnerRuns(runner.calls())).toEqual([]);
-      } finally {
-        await runner.stop();
-      }
+      await using runner = launchRunner({ count: 1, offer: true, offerPause: "30", topFails: true, peers: [peer(9, "another-pool")] });
+      await runner.until(/waiting for room on this host: the processes of herdr-ci-\S+-9 cannot be read, so it may run a job/, "held for the unreadable container", runner.stderr);
+      expect(runner.calls()).not.toContain("registration-token");
+      expect(runnerRuns(runner.calls())).toEqual([]);
     }, HUNG_RUN_MS);
 
     it("holds a slot while this host's CPU or memory pressure is over its threshold, and starts it when both are under", async () => {
-      const runner = launchRunner({
+      await using runner = launchRunner({
         count: 1, offer: true, offerPause: undefined, envFile: "offer",
         psi: { cpu: "50.00", memory: "1.00" },
       });
-      try {
-        await runner.until(/waiting for room on this host: CPU pressure is 50\.00% \(this host's limit is under 10%\)/, "saw the CPU pressure", runner.stderr);
-        expect(runner.calls()).not.toContain("registration-token");
-        writeFileSync(join(runner.tempDir, "psi", "cpu"), "some avg10=9.99 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
-        writeFileSync(join(runner.tempDir, "psi", "memory"), "some avg10=4.99 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
-        expect(await runner.ended()).toBe(0);
-        expect(runnerRuns(runner.calls())).toHaveLength(1);
-        // the memory threshold is the other half: over it, the slot waits again for that reason
-        const memory = launchRunner({ count: 1, offer: true, offerPause: undefined, envFile: "offer", psi: { cpu: "0.00", memory: "5.01" } });
-        try {
-          await memory.until(/waiting for room on this host: memory pressure is 5\.01% \(this host's limit is under 5%\)/, "saw the memory pressure", memory.stderr);
-          expect(memory.calls()).not.toContain("registration-token");
-        } finally {
-          await memory.stop();
-        }
-      } finally {
-        await runner.stop();
-      }
+      await runner.until(/waiting for room on this host: CPU pressure is 50\.00% \(this host's limit is under 10%\)/, "saw the CPU pressure", runner.stderr);
+      expect(runner.calls()).not.toContain("registration-token");
+      writeFileSync(join(runner.tempDir, "psi", "cpu"), "some avg10=9.99 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+      writeFileSync(join(runner.tempDir, "psi", "memory"), "some avg10=4.99 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+      expect(await runner.ended()).toBe(0);
+      expect(runnerRuns(runner.calls())).toHaveLength(1);
+      // the memory threshold is the other half: over it, the slot waits again for that reason
+      await using memory = launchRunner({ count: 1, offer: true, offerPause: undefined, envFile: "offer", psi: { cpu: "0.00", memory: "5.01" } });
+      await memory.until(/waiting for room on this host: memory pressure is 5\.01% \(this host's limit is under 5%\)/, "saw the memory pressure", memory.stderr);
+      expect(memory.calls()).not.toContain("registration-token");
     }, HUNG_RUN_MS);
 
     it("holds a slot for 30 s after this host started a runner container, and starts it once that is over", async () => {
-      const offerDir = mkdtempSync(join(tmpdir(), "herdr-runner-offer-state-"));
-      try {
-        const stamp = join(offerDir, `offer-${host}.started`);
-        // a start in the future (a clock that went back) counts as now, so the hold lasts however slow this run is
-        writeFileSync(stamp, `${Math.floor(Date.now() / 1000) + 3600}\n`);
-        const runner = launchRunner({ count: 1, offer: true, offerPause: "30", offerDir });
-        try {
-          await runner.until(/waiting for room on this host: this host started a runner \d+s ago, less than 30s/, "saw the recent start", runner.stderr);
-          expect(runner.calls()).not.toContain("registration-token");
-          writeFileSync(stamp, `${Math.floor(Date.now() / 1000) - 3600}\n`);
-          expect(await runner.ended()).toBe(0);
-          expect(runnerRuns(runner.calls())).toHaveLength(1);
-        } finally {
-          await runner.stop();
-        }
-      } finally {
-        rmSync(offerDir, { recursive: true, force: true });
-      }
+      const offerDir = runnerFolder("herdr-runner-offer-state-");
+      const stamp = join(offerDir, `offer-${host}.started`);
+      // a start in the future (a clock that went back) counts as now, so the hold lasts however slow this run is
+      writeFileSync(stamp, `${Math.floor(Date.now() / 1000) + 3600}\n`);
+      await using runner = launchRunner({ count: 1, offer: true, offerPause: "30", offerDir });
+      await runner.until(/waiting for room on this host: this host started a runner \d+s ago, less than 30s/, "saw the recent start", runner.stderr);
+      expect(runner.calls()).not.toContain("registration-token");
+      writeFileSync(stamp, `${Math.floor(Date.now() / 1000) - 3600}\n`);
+      expect(await runner.ended()).toBe(0);
+      expect(runnerRuns(runner.calls())).toHaveLength(1);
     }, HUNG_RUN_MS);
 
     it("holds a slot while another slot of its pool has claimed room and not started its container yet", async () => {
-      const offerDir = mkdtempSync(join(tmpdir(), "herdr-runner-offer-state-"));
-      try {
-        const claim = join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-7`);
-        writeFileSync(claim, `${pool("self-hosted-ovis")}\n`);
-        writeFileSync(join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-8`), `${pool("self-hosted-ovis-main")}\n`);
-        writeFileSync(join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-6`), `${pool("self-hosted-ovis", "owner/app")}\n`);
-        const stale = join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-9`);
-        writeFileSync(stale, `${pool("self-hosted-ovis")}\n`);
-        utimesSync(stale, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
-        const runner = launchRunner({ count: 1, offer: true, offerPause: undefined, offerDir, peers: [] });
-        try {
-          await runner.until(/waiting for room on this host: the slot herdr-ci-\S+-pr-7 of this pool is starting its runner/, "saw the claim", runner.stderr);
-          expect(runner.calls()).not.toContain("registration-token");
-          // pr-7's container shows up: its claim goes, and the slot no longer waits for it
-          writePeers(runner.peers, [{ ...peer(7, "self-hosted-ovis", true), name: `herdr-ci-${host}-pr-7` }]);
-          expect(await runner.ended()).toBe(0);
-          expect(existsSync(claim)).toBe(false);
-          expect(existsSync(stale)).toBe(false);
-          expect(runnerRuns(runner.calls())).toHaveLength(1);
-          expect(existsSync(join(offerDir, `offer-${host}.claim.herdr-ci-${host}-1`))).toBe(false);
-        } finally {
-          await runner.stop();
-        }
-      } finally {
-        rmSync(offerDir, { recursive: true, force: true });
-      }
+      const offerDir = runnerFolder("herdr-runner-offer-state-");
+      const claim = join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-7`);
+      writeFileSync(claim, `${pool("ovis-linux")}\n`);
+      writeFileSync(join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-8`), `${pool("another-pool")}\n`);
+      writeFileSync(join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-6`), `${pool("ovis-linux", "owner/app")}\n`);
+      const stale = join(offerDir, `offer-${host}.claim.herdr-ci-${host}-pr-9`);
+      writeFileSync(stale, `${pool("ovis-linux")}\n`);
+      utimesSync(stale, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+      await using runner = launchRunner({ count: 1, offer: true, offerPause: undefined, offerDir, peers: [] });
+      await runner.until(/waiting for room on this host: the slot herdr-ci-\S+-pr-7 of this pool is starting its runner/, "saw the claim", runner.stderr);
+      expect(runner.calls()).not.toContain("registration-token");
+      // pr-7's container shows up: its claim goes, and the slot no longer waits for it
+      writePeers(runner.peers, [{ ...peer(7, "ovis-linux", true), name: `herdr-ci-${host}-pr-7` }]);
+      expect(await runner.ended()).toBe(0);
+      expect(existsSync(claim)).toBe(false);
+      expect(existsSync(stale)).toBe(false);
+      expect(runnerRuns(runner.calls())).toHaveLength(1);
+      expect(existsSync(join(offerDir, `offer-${host}.claim.herdr-ci-${host}-1`))).toBe(false);
     }, HUNG_RUN_MS);
 
     it("does not start a runner while the gate cannot write its state", async () => {
-      const offerDir = mkdtempSync(join(tmpdir(), "herdr-runner-offer-state-"));
+      const offerDir = runnerFolder("herdr-runner-offer-state-");
       try {
         writeFileSync(join(offerDir, `offer-${host}.lock`), "");
         chmodSync(offerDir, 0o555);
-        const runner = launchRunner({ count: 1, offer: true, offerPause: undefined, offerDir, peers: [] });
-        try {
-          await runner.until(/waiting for room on this host: the gate cannot write its state/, "saw the write fail", runner.stderr);
-          expect(runner.calls()).not.toContain("registration-token");
-          chmodSync(offerDir, 0o755);
-          expect(await runner.ended()).toBe(0);
-          expect(runnerRuns(runner.calls())).toHaveLength(1);
-        } finally {
-          await runner.stop();
-        }
+        await using runner = launchRunner({ count: 1, offer: true, offerPause: undefined, offerDir, peers: [] });
+        await runner.until(/waiting for room on this host: the gate cannot write its state/, "saw the write fail", runner.stderr);
+        expect(runner.calls()).not.toContain("registration-token");
+        chmodSync(offerDir, 0o755);
+        expect(await runner.ended()).toBe(0);
+        expect(runnerRuns(runner.calls())).toHaveLength(1);
       } finally {
         chmodSync(offerDir, 0o755);
-        rmSync(offerDir, { recursive: true, force: true });
       }
     }, HUNG_RUN_MS);
 
@@ -2422,40 +2257,32 @@ describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () 
     });
 
     it("starts a reserved slot at once, with the gate on and an idle runner of the pull request pool waiting", async () => {
-      const runner = launchRunner({ count: 2, args: ["--reserved", "1"], offer: true, offerPause: undefined, peers: [peer(9)] });
-      try {
-        await runner.until(/\[herdr-ci-\S+-2\] waiting for room on this host/, "saw the pull request slot wait", runner.stderr);
-        // the reserved slot is not gated: it starts while the other waits
-        await runner.until(/--name herdr-ci-\S+-1 /, "started the reserved slot", runner.calls);
-        const started = runnerRuns(runner.calls());
-        expect(started).toHaveLength(1);
-        expect(started[0]).toContain(`--name herdr-ci-${host}-1 `);
-        expect(started[0]).toContain("-e RUNNER_LABELS=self-hosted-ovis-main ");
-        expect(runner.stderr()).not.toContain(`[herdr-ci-${host}-1] waiting for room`);
-        writePeers(runner.peers, []);
-        expect(await runner.ended()).toBe(0);
-        expect(runnerRuns(runner.calls())).toHaveLength(2);
-      } finally {
-        await runner.stop();
-      }
+      await using runner = launchRunner({ count: 2, args: ["--reserved", "1", "--reserved-labels", "another-pool"], offer: true, offerPause: undefined, peers: [peer(9)] });
+      await runner.until(/\[herdr-ci-\S+-2\] waiting for room on this host/, "saw the pull request slot wait", runner.stderr);
+      // the reserved slot is not gated: it starts while the other waits
+      await runner.until(/--name herdr-ci-\S+-1 /, "started the reserved slot", runner.calls);
+      const started = runnerRuns(runner.calls());
+      expect(started).toHaveLength(1);
+      expect(started[0]).toContain(`--name herdr-ci-${host}-1 `);
+      expect(started[0]).toContain("-e RUNNER_LABELS=another-pool ");
+      expect(runner.stderr()).not.toContain(`[herdr-ci-${host}-1] waiting for room`);
+      writePeers(runner.peers, []);
+      expect(await runner.ended()).toBe(0);
+      expect(runnerRuns(runner.calls())).toHaveLength(2);
     }, HUNG_RUN_MS);
 
     it("fetches a slot's registration token only after the gate passes", async () => {
-      const runner = launchRunner({ count: 1, offer: true, offerPause: undefined, peers: [peer(9)] });
-      try {
-        await runner.until(/waiting for room on this host/, "saw the gate hold the slot", runner.stderr);
-        expect(runner.calls()).not.toContain("registration-token");
-        expect(runner.calls()).not.toMatch(/docker network (create|inspect)/);
-        writePeers(runner.peers, []);
-        expect(await runner.ended()).toBe(0);
-        const lines = runner.calls().split("\n");
-        expect(lines.filter((call) => call.includes("registration-token"))).toHaveLength(1);
-        expect(lines.indexOf("docker ps --filter name=herdr-ci-" + host + "- --format {{.Names}}")).toBeGreaterThanOrEqual(0);
-        expect(lines.findIndex((call) => call.includes("registration-token"))).toBeGreaterThan(lines.lastIndexOf("docker ps --filter name=herdr-ci-" + host + "- --format {{.Names}}"));
-        expect(runnerRuns(runner.calls())).toHaveLength(1);
-      } finally {
-        await runner.stop();
-      }
+      await using runner = launchRunner({ count: 1, offer: true, offerPause: undefined, peers: [peer(9)] });
+      await runner.until(/waiting for room on this host/, "saw the gate hold the slot", runner.stderr);
+      expect(runner.calls()).not.toContain("registration-token");
+      expect(runner.calls()).not.toMatch(/docker network (create|inspect)/);
+      writePeers(runner.peers, []);
+      expect(await runner.ended()).toBe(0);
+      const lines = runner.calls().split("\n");
+      expect(lines.filter((call) => call.includes("registration-token"))).toHaveLength(1);
+      expect(lines.indexOf("docker ps --filter name=herdr-ci-" + host + "- --format {{.Names}}")).toBeGreaterThanOrEqual(0);
+      expect(lines.findIndex((call) => call.includes("registration-token"))).toBeGreaterThan(lines.lastIndexOf("docker ps --filter name=herdr-ci-" + host + "- --format {{.Names}}"));
+      expect(runnerRuns(runner.calls())).toHaveLength(1);
     }, HUNG_RUN_MS);
 
     it("skips the pressure condition where the kernel has no /proc/pressure, and says so once", () => {
@@ -2531,18 +2358,12 @@ describe.skipIf(process.platform === "win32")("self-hosted runner job-started ho
       expect(result.stdout).toContain("next step ran");
     }
   });
-
-  it("runs a merge queue group with no list where its launcher's policy file says the cloud VMs rely on pr-merge", () => {
-    const result = runJobStarted("merge_group", { merge_group: { head_sha: "a".repeat(40) } }, null, "pr-merge\n");
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("next step ran");
-  });
 });
 
 const isolation = probeIsolation();
 if (!isolation.ok) console.warn(`job-started hook kill tests skipped, as they run only in a PID namespace of their own or a container of an image that carries the marker (hook-test.Dockerfile): ${isolation.reason}`);
 
-// The runner image is Linux, where the hook proves its parent through /proc; the Mac runner (README "Mac runner")
+// The runner image is Linux, where the hook proves its parent through /proc; a Mac as a runner
 // runs the same file, which asks ps there: the copies with { ps } run that path here, on Linux.
 describe.skipIf(!isolation.ok)("self-hosted runner job-started hook, isolated", () => {
   const mode = isolation.ok ? isolation.mode : "namespace";
@@ -3039,831 +2860,6 @@ PATH="\${PATH#*:}" exec stat "$@"
   });
 });
 
-// Linux only: the supervisor reads the script it runs from /proc
-describe.skipIf(process.platform !== "linux")("cloud VM runner refresh", () => {
-  const vmRunner = fileURLToPath(new URL("./self-hosted-runner/vm-runner.sh", import.meta.url));
-  const which = (name: string) => spawnSync("bash", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
-  const realGit = which("git"), realReadlink = which("readlink"), realSleep = which("sleep"), realTimeout = which("timeout"), realBun = process.execPath;
-  const OLD = "a".repeat(40);
-  const git = (cwd: string, ...args: string[]) => {
-    const result = spawnSync(realGit, ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
-    expect(result.status).toBe(0);
-    return result.stdout.trim();
-  };
-  const fake = (lines: string[]) => ["#!/bin/bash", ...lines, ""].join("\n");
-  // sudo runs docker, starts the hook proxy, runs the reading commands for real and the writing ones too but only on
-  // paths in the test's own directory (the hook root, OVIS_VM_HOOK_ROOT) or /proc, root's install options left out; it
-  // only records the rest
-  // (the loop filesystem, iptables, where a refresh may try to replace the script through the refresh lock, as one
-  // does). docker records its calls and keeps each image in a file, its org.ovis.runner-tree label and the build that
-  // made it, which is its id, so a rebuild under the same tag gets another id and a tag the same one; its containers'
-  // users of an image are the ids listed in the file users; its job container records whether the refresh lock was
-  // held when it was created, or never answers, as can its rm; the bun it installs is the real one. timeout gives a
-  // create or an rm two seconds. git is the real one, which can move main once ls-remote answered; readlink can replace
-  // the script just after bash opened it; sleep waits out the script's own sub-second polls, and otherwise records
-  // whether the refresh lock was held and ends the supervisor that called it, so a supervisor run ends at its first wait.
-  const SUDO = fake([
-    '[ "$1" = -n ] && shift',
-    '[ "$1" = docker ] && exec "$@"',
-    'echo "sudo $*" >> "$FAKE_DIR/calls"',
-    'if [ "$1" = iptables ] && [ -e "$FAKE_DIR/swap-on-firewall" ]; then',
-    '  if flock -n "$HOME/.ovis-ci/refresh.lock" mv -f "$FAKE_DIR/swap-on-firewall" "$HOME/vm-runner.sh"; then echo "refresh replaced the script" >> "$FAKE_DIR/calls"',
-    '  else rm "$FAKE_DIR/swap-on-firewall"; echo "refresh waited" >> "$FAKE_DIR/calls"; fi',
-    'fi',
-    // no firewall rule is there yet: a check (-C) finds none, so each is added once
-    '[ "$1 $2" = "iptables -C" ] && exit 1',
-    // the hook proxy outlives the run by design: it lets go of the run's lock (fd 19), which every other process holds
-    '[ "$1" = setsid ] && exec "$@" 19>&-',
-    'case "$1" in cat | tr | test | find | mkdir | install | rm | mv | kill | chmod) ;; *) exit 0 ;; esac',
-    'args=(); skip=0',
-    'for a in "$@"; do',
-    '  if (( skip )); then skip=0; continue; fi',
-    '  [ "$1" = install ] && { [ "$a" = -o ] || [ "$a" = -g ]; } && { skip=1; continue; }',
-    '  case "$1:$a" in cat:* | tr:* | test:* | find:* | *:"$FAKE_DIR"/* | *:/proc/*) ;; *:/*) echo "sudo refused $a" >> "$FAKE_DIR/calls"; exit 0 ;; esac',
-    '  args+=("$a")',
-    'done',
-    'exec "${args[@]}"',
-  ]);
-  const DOCKER = fake([
-    // a listener's start that answers only once the supervisor that ran it has ended (its lock let go), as on a loaded host;
-    // a lock never let go fails the start, unrecorded
-    'if [ "$1" = start ] && [ -e "$FAKE_DIR/late-start" ]; then flock -w 10 "$HOME/.ovis-ci/supervise.lock" true || exit 1; fi',
-    'echo "$*" >> "$FAKE_DIR/calls"',
-    'img() { echo "$FAKE_DIR/images/${1//[:\\/]/_}"; }',
-    'case "$1" in',
-    '  wait) [ -e "$FAKE_DIR/swap-on-wait" ] && mv -f "$FAKE_DIR/swap-on-wait" "$HOME/vm-runner.sh"; exit 0 ;;',
-    '  image) [ "$3" = -f ] && { fmt=$4; shift 4; } || { fmt=; shift 2; }; rc=0',
-    '    for tag; do f=$(img "$tag"); if [ ! -f "$f" ] || grep -qsx "$tag" "$FAKE_DIR/uninspectable" || { [[ $fmt == *"{{.Id}}"* ]] && [ -e "$FAKE_DIR/no-ids" ]; }; then rc=1',
-    '      elif [[ $fmt == *"{{.Id}}"* ]]; then echo "sha256:img-$(sed -n 2p "$f")"; elif [ -n "$fmt" ]; then sed -n 1p "$f"; else echo "[{}]"; fi; done',
-    '    exit $rc ;;',
-    '  images) if [ "$2" = -q ]; then [ -f "$(img "$3")" ] && echo "img-$(sed -n 2p "$(img "$3")")"',
-    '    elif [[ $* == *"{{.Tag}}"* ]]; then ls "$FAKE_DIR/images" | sed -n "s/^${@: -1}_//p"; else ls "$FAKE_DIR/images" | sed "s/_/:/"; fi ;;',
-    '  build) shift; label=; tag=; file=',
-    '    while [ $# -gt 0 ]; do case "$1" in --label) label=${2#org.ovis.runner-tree=}; shift ;; -t) tag=$2; shift ;; -f) file=$2; shift ;; esac; shift; done',
-    '    [[ $file == *hook-test* && -e $FAKE_DIR/fail-hook ]] && exit 1',
-    '    n=$(( $(cat "$FAKE_DIR/builds" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_DIR/builds"',
-    '    printf "%s\\nbuild%s\\n" "$label" "$n" > "$(img "$tag")" ;;',
-    '  tag) [ -e "$FAKE_DIR/hang-tag" ] && exec "$REAL_SLEEP" 25; [ -e "$FAKE_DIR/fail-tag" ] && exit 1; cp "$(img "$2")" "$(img "$3")" ;;',
-    '  rm) [ -e "$FAKE_DIR/hang-rm" ] && [ "$2" = ovis-vm-job ] && exec "$REAL_SLEEP" 25 ;;',
-    '  rmi) shift; for tag; do rm -f "$(img "$tag")"; done ;;',
-    '  ps) all="$*"; [[ $all == *ancestor=* ]] && grep -qx "${all##*ancestor=}" "$FAKE_DIR/users" 2>/dev/null && echo c0ffee ;;',
-    '  container) echo "Error response from daemon: No such container: ovis-vm-job" >&2; exit 1 ;;',
-    '  create) [ -e "$FAKE_DIR/hang-create" ] && exec "$REAL_SLEEP" 25',
-    '    flock -n "$HOME/.ovis-ci/refresh.lock" true && echo "listener with the lock free" >> "$FAKE_DIR/calls" || echo "listener with the lock held" >> "$FAKE_DIR/calls" ;;',
-    '  run) case "$*" in',
-    '      *"--entrypoint awk"*) echo 192.0.2.53 ;;',
-    '      *ovis-hook-test*) [ -e "$FAKE_DIR/fail-bun" ] && exit 1; [ -e "$FAKE_DIR/hang-bun" ] && exec "$REAL_SLEEP" 25',
-    '        out=; prev=; for a; do [ "$prev" = -v ] && [[ $a == *:/out ]] && out=${a%:/out}; prev=$a; done',
-    '        [ -n "$out" ] && ln -sf "$REAL_BUN" "$out/bun" ;;',
-    '    esac ;;',
-    'esac',
-    'exit 0',
-  ]);
-  const GIT = fake([
-    '"$REAL_GIT" "$@"; rc=$?',
-    'if [ "$1" = ls-remote ] && [ -e "$FAKE_DIR/move-after-ls-remote" ]; then',
-    '  rm "$FAKE_DIR/move-after-ls-remote"; "$REAL_GIT" -C "$FAKE_DIR/work" push -q "$FAKE_DIR/main.git" moved:main 2>/dev/null',
-    'fi',
-    'exit $rc',
-  ]);
-  // curl answers the public API, recording the URL: the commit's ci.yml push runs (workflow run 7, check suite 99) and
-  // that suite's `CI verdict` check runs. A passed verdict unless the file verdict says failure, pending, none (no run
-  // yet) or rate-limited (an error answer); runs.json or checks.json, when there, is the answer as written (@SHA@ is
-  // the commit asked about)
-  const CURL = fake([
-    String.raw`url=${"$"}{@: -1}; echo "curl $url" >> "$FAKE_DIR/calls"`,
-    String.raw`case $url in *head_sha=*) sha=${"$"}{url##*head_sha=}; sha=${"$"}{sha%%&*}; echo "$sha" > "$FAKE_DIR/sha"; kind=runs ;; *) sha=$(cat "$FAKE_DIR/sha"); kind=checks ;; esac`,
-    String.raw`state=$(cat "$FAKE_DIR/verdict" 2>/dev/null || echo success)`,
-    String.raw`[ "$state" = rate-limited ] && { echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; }`,
-    String.raw`[ -f "$FAKE_DIR/$kind.json" ] && exec sed "s/@SHA@/$sha/g" "$FAKE_DIR/$kind.json"`,
-    String.raw`status=completed conclusion="\"$state\""; [ "$state" = pending ] && status=in_progress conclusion=null`,
-    String.raw`if [ "$kind" = runs ]; then`,
-    String.raw`  [ "$state" = none ] && { echo '{"total_count":0,"workflow_runs":[]}'; exit 0; }`,
-    String.raw`  printf '{"total_count":1,"workflow_runs":[{"id":7,"path":".github/workflows/ci.yml","event":"push","head_branch":"main","head_sha":"%s","status":"%s","conclusion":%s,"run_attempt":1,"check_suite_id":99}]}\n' "$sha" "$status" "$conclusion"`,
-    String.raw`else`,
-    String.raw`  printf '{"total_count":1,"check_runs":[{"name":"CI verdict","head_sha":"%s","status":"%s","conclusion":%s,"app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":99}}]}\n' "$sha" "$status" "$conclusion"`,
-    String.raw`fi`,
-  ]);
-  const READLINK = fake(['[ -e "$FAKE_DIR/swap-on-readlink" ] && mv -f "$FAKE_DIR/swap-on-readlink" "$HOME/vm-runner.sh"', 'exec "$REAL_READLINK" "$@"']);
-  const TIMEOUT = fake(['case "$*" in *" docker create "* | *" docker rm "* | *" docker tag "* | *" docker run "*/out/bun*) shift; set -- 2 "$@" ;; esac', 'exec "$REAL_TIMEOUT" "$@"']);
-  const SLEEP = fake([
-    'case "$1" in 0.*) exec "$REAL_SLEEP" "$1" ;; esac',
-    'flock -n "$HOME/.ovis-ci/refresh.lock" true && echo "slept with the refresh lock free" >> "$FAKE_DIR/calls" || echo "slept with the refresh lock held" >> "$FAKE_DIR/calls"',
-    "kill -TERM $PPID",
-  ]);
-
-  // A VM in a temp dir: ~/vm-runner.sh is this vm-runner.sh, and github's ovis repository is, through git's insteadOf, a
-  // local bare repository whose main holds the same copy. gen: a complete generation of an older tree, or of main's.
-  function vm(options: { gen?: "old" | "current"; ciOnly?: boolean } = {}) {
-    const dir = mkdtempSync(join(tmpdir(), "ovis-vm-runner-refresh-"));
-    const home = join(dir, "home"), bin = join(dir, "bin"), work = join(dir, "work"), folder = join(work, "scripts/self-hosted-runner");
-    // root: where the hook test's root-owned paths go (no /opt/ovis-hook-proxy yet, as on a VM that never held one)
-    const root = join(dir, "root"), opt = join(root, "opt/ovis-hook-proxy");
-    for (const path of [join(home, ".ovis-ci"), bin, folder, join(dir, "images"), join(home, "ovis-remote"), join(root, "var/lib"), join(root, "run")]) mkdirSync(path, { recursive: true });
-    copyFileSync(vmRunner, join(home, "vm-runner.sh"));
-    copyFileSync(vmRunner, join(folder, "vm-runner.sh"));
-    for (const file of ["Dockerfile", "hook-test.Dockerfile"]) writeFileSync(join(folder, file), "main\n");
-    // the proxy, as far as the supervisor can tell: it listens on its socket until it is ended
-    writeFileSync(join(folder, "hook-docker-proxy.ts"), 'require("node:net").createServer().listen(process.argv[process.argv.indexOf("--listen") + 1]);\n');
-    if (options.ciOnly) writeFileSync(join(home, "ovis-remote/ci-only"), "");
-    git(dir, "init", "-q", "-b", "main", work);
-    git(work, "add", "-A");
-    git(work, "commit", "-qm", "main");
-    git(dir, "clone", "-q", "--bare", work, join(dir, "main.git"));
-    git(join(dir, "main.git"), "config", "uploadpack.allowFilter", "true");
-    git(join(dir, "main.git"), "config", "uploadpack.allowAnySHA1InWant", "true");
-    const tree = (commit = "main") => git(join(dir, "main.git"), "rev-parse", `${commit}:scripts/self-hosted-runner`);
-    const head = () => git(join(dir, "main.git"), "rev-parse", "main");
-    // a commit on branch, pushed to the bare repository under the same name
-    const commit = (file: string, text: string, branch = "main") => {
-      git(work, "checkout", "-q", "-B", branch, "main");
-      writeFileSync(join(folder, file), text);
-      git(work, "commit", "-qam", branch);
-      git(work, "push", "-q", join(dir, "main.git"), `${branch}:${branch}`);
-      git(work, "checkout", "-q", "main");
-    };
-    const imageFile = (tag: string) => join(dir, "images", tag.replace(/[:/]/g, "_"));
-    // a complete generation of tree t, id <t>-1, as a refresh (or an earlier version's setup, herdr-ci-runner:local)
-    // leaves it
-    const publish = (t: string) => {
-      writeFileSync(imageFile(`herdr-ci-runner:gen-${t}-1`), `${t}\npublished-runner\n`);
-      writeFileSync(imageFile("herdr-ci-runner:local"), `${t}\npublished-runner\n`);
-      if (options.ciOnly) {
-        writeFileSync(imageFile(`ovis-hook-test:gen-${t}-1`), "\npublished-hook\n");
-        mkdirSync(join(opt, `gen-${t}-1`), { recursive: true });
-        copyFileSync(join(folder, "hook-docker-proxy.ts"), join(opt, `gen-${t}-1/hook-docker-proxy.ts`));
-        symlinkSync(realBun, join(opt, `gen-${t}-1/bun`));
-      }
-      writeFileSync(join(home, ".ovis-ci/generation"), `${t}-1\n`);
-    };
-    if (options.gen) publish(options.gen === "old" ? OLD : tree());
-    for (const [name, text] of Object.entries({ sudo: SUDO, docker: DOCKER, git: GIT, curl: CURL, readlink: READLINK, timeout: TIMEOUT, sleep: SLEEP })) {
-      writeFileSync(join(bin, name), text);
-      chmodSync(join(bin, name), 0o755);
-    }
-    const calls = join(dir, "calls");
-    const text = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").trim() : "");
-    // inline: bash reads the script from -c, so there is no file it runs from
-    const run = (args: string[], { source = join(dir, "main.git"), inline = false } = {}) => {
-      const script = join(home, "vm-runner.sh");
-      const argv = inline ? ["-c", readFileSync(script, "utf8"), script, ...args] : [script, ...args];
-      // the run holds a lock on fd 19 that each process it starts inherits; the calls are read once the last of them
-      // (a listener's start in the background of a supervisor its first wait ended, say) has ended and let it go
-      const lock = join(dir, "run.lock");
-      const result = spawnSync("bash", ["-c", 'exec 19>"$0" && flock 19 && exec bash "$@"', lock, ...argv], {
-        encoding: "utf8",
-        timeout: 30_000,
-        env: {
-          PATH: [bin, process.env.PATH].join(delimiter), HOME: home, TMPDIR: dir, FAKE_DIR: dir,
-          REAL_GIT: realGit, REAL_READLINK: realReadlink, REAL_SLEEP: realSleep, REAL_TIMEOUT: realTimeout, REAL_BUN: realBun, OVIS_VM_HOOK_ROOT: root,
-          GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.file://${source}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/ovis-sh/ovis.git",
-        },
-      });
-      expect(spawnSync("flock", ["-w", "20", lock, "true"]).status).toBe(0);
-      const all = (existsSync(calls) ? readFileSync(calls, "utf8").split("\n") : []).filter(Boolean);
-      writeFileSync(calls, "");
-      return {
-        status: result.status,
-        all,
-        calls: all.filter((line) => !/^(info|wait|image inspect|images|ps|container)\b/.test(line)),
-        log: text(join(home, ".ovis-ci/runner.log")),
-        generation: text(join(home, ".ovis-ci/generation")),
-      };
-    };
-    const refresh = (source?: string) => run(["refresh"], { source });
-    const generation = () => text(join(home, ".ovis-ci/generation"));
-    const image = (tag: string) => (existsSync(imageFile(tag)) ? readFileSync(imageFile(tag), "utf8") : undefined);
-    const label = (tag: string) => image(tag)?.split("\n")[0];
-    // the id the fake daemon gives an image
-    const idOf = (tag: string) => `sha256:img-${image(tag)?.split("\n")[1]}`;
-    // main's vm-runner.sh with a first line that, as supervise, records that it runs and whether it got the refresh lock
-    // with it (it must not), and ends
-    const marked = () => {
-      const [shebang, ...rest] = readFileSync(vmRunner, "utf8").split("\n");
-      const line = '[ "${1:-}" = supervise ] && { flock -n "$HOME/.ovis-ci/refresh.lock" true && echo free > "$HOME/new-copy-supervises" || echo held > "$HOME/new-copy-supervises"; exit 0; }';
-      return [shebang, line, ...rest].join("\n");
-    };
-    // the hook proxy a supervisor started, ended if it still runs
-    const endProxy = () => {
-      const pid = Number(text(join(root, "run/ovis-hook-docker/proxy.pid")));
-      if (pid) try { process.kill(pid); } catch { /* already ended */ }
-    };
-    // ~/.ovis-ci/applied.tsv, one row of fields per applied generation
-    const applied = () => text(join(home, ".ovis-ci/applied.tsv")).split("\n").filter(Boolean).map((row) => row.split("\t"));
-    const pin = (content: string) => writeFileSync(join(home, ".ovis-runner-pin"), content);
-    const verdict = (state: string) => writeFileSync(join(dir, "verdict"), state);
-    // the API's answer as written, or the fake's own again (undefined); and the verdict the VM cached
-    const answer = (kind: "runs" | "checks", body?: string) => (body === undefined ? rmSync(join(dir, `${kind}.json`), { force: true }) : writeFileSync(join(dir, `${kind}.json`), body));
-    const cached = () => text(join(home, ".ovis-ci/main-verdict"));
-    return { dir, home, root, opt, tree, head, commit, publish, run, refresh, generation, image, label, idOf, marked, applied, pin, verdict, answer, cached, cleanup: () => { endProxy(); rmSync(dir, { recursive: true, force: true }); } };
-  }
-  const builds = (calls: string[]) => calls.filter((call) => call.startsWith("build "));
-  const verdictCalls = (calls: string[]) => calls.filter((call) => call.startsWith("curl "));
-  // the two calls of a verdict: the commit's ci.yml push runs on main, then the CI verdict runs of the newest one's suite
-  const verdictLookup = (sha: string) => [
-    `curl https://api.github.com/repos/ovis-sh/ovis/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`,
-    "curl https://api.github.com/repos/ovis-sh/ovis/check-suites/99/check-runs?check_name=CI%20verdict&filter=latest&per_page=100",
-  ];
-  // an answer like the fake's own passed one, with these fields changed (undefined drops one) or another total
-  const runsJson = (run: Record<string, unknown> = {}, total = 1) =>
-    JSON.stringify({ total_count: total, workflow_runs: [{ id: 7, path: ".github/workflows/ci.yml", event: "push", head_branch: "main", head_sha: "@SHA@", status: "completed", conclusion: "success", run_attempt: 1, check_suite_id: 99, ...run }] });
-  const checksJson = (check: Record<string, unknown> = {}, total = 1) =>
-    JSON.stringify({ total_count: total, check_runs: [{ name: "CI verdict", head_sha: "@SHA@", status: "completed", conclusion: "success", app: { id: 15368, slug: "github-actions" }, check_suite: { id: 99 }, ...check }] });
-  // each answer leaves the VM on its old generation with the verdict cached as unreadable (or as said)
-  const refusesEach = (v: ReturnType<typeof vm>, answers: ["runs" | "checks", string][], said = "unreadable") => {
-    for (const [kind, body] of answers) {
-      rmSync(join(v.home, ".ovis-ci/main-verdict"), { force: true });
-      v.answer("runs");
-      v.answer("checks");
-      v.answer(kind, body);
-      const run = v.refresh();
-      expect({ body, status: run.status, builds: builds(run.calls), generation: run.generation, cached: v.cached() })
-        .toEqual({ body, status: 0, builds: [], generation: `${OLD}-1`, cached: `${v.head()} ${said}` });
-    }
-  };
-  const treeOf = (generation: string) => generation.replace(/-\d+$/, "");
-
-  it("builds nothing while a job holds the VM", () => {
-    const v = vm({ gen: "old" });
-    try {
-      writeFileSync(join(v.home, ".ovis-ci/busy"), "");
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(run.calls).toEqual([]);
-      expect(run.generation).toBe(`${OLD}-1`);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("does nothing when main's tree is the complete generation", () => {
-    const v = vm({ gen: "current" });
-    try {
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(run.calls).toEqual([]);
-      expect(run.log).toBe("");
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("builds main's new tree as the next listener's generation without stopping the one that waits", () => {
-    const v = vm({ gen: "old" });
-    try {
-      writeFileSync(join(v.home, ".ovis-ci/job.out"), "Listening for Jobs\n");
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(run.calls.filter((call) => /\b(rm|stop|kill)\b/.test(call))).toEqual([]);
-      expect(builds(run.calls)).toEqual([expect.stringContaining(`--label org.ovis.runner-tree=${v.tree()} -t herdr-ci-runner:gen-${run.generation} `)]);
-      expect(treeOf(run.generation)).toBe(v.tree());
-      expect(v.label(`herdr-ci-runner:gen-${run.generation}`)).toBe(v.tree());
-      expect(v.refresh().calls).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("builds the commit ls-remote named, though main moved since and the default branch is another", () => {
-    const v = vm({ gen: "old" });
-    try {
-      v.commit("vm-runner.sh", "#!/bin/bash\necho other branch\n", "other");
-      git(join(v.dir, "main.git"), "symbolic-ref", "HEAD", "refs/heads/other");
-      v.commit("Dockerfile", "moved\n", "moved");
-      writeFileSync(join(v.dir, "move-after-ls-remote"), "");
-      const named = v.tree();
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(v.tree()).not.toBe(named);
-      expect(treeOf(run.generation)).toBe(named);
-      expect(v.label(`herdr-ci-runner:gen-${run.generation}`)).toBe(named);
-      expect(readFileSync(join(v.home, "vm-runner.sh"), "utf8")).toBe(readFileSync(vmRunner, "utf8"));
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("applies main's commit only when its CI verdict passed, and logs it in applied.tsv", () => {
-    const v = vm({ gen: "old" });
-    try {
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(verdictCalls(run.calls)).toEqual(verdictLookup(v.head()));
-      expect(treeOf(run.generation)).toBe(v.tree());
-      expect(v.applied()).toEqual([[expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/), v.head(), v.tree(), run.generation]]);
-      // up to date: no second call
-      expect(verdictCalls(v.refresh().calls)).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("does not apply main's commit whose CI verdict failed", () => {
-    const v = vm({ gen: "old" });
-    try {
-      v.verdict("failure");
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      // the push run failed: its suite is not asked
-      expect(verdictCalls(run.calls)).toEqual(verdictLookup(v.head()).slice(0, 1));
-      expect(builds(run.calls)).toEqual([]);
-      expect(run.generation).toBe(`${OLD}-1`);
-      expect(run.log).toContain(`main ${v.head().slice(0, 9)}'s CI verdict is failed`);
-      expect(v.applied()).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("refuses a CI verdict that another app or another workflow's run reported", () => {
-    const v = vm({ gen: "old" });
-    try {
-      refusesEach(v, [
-        ["checks", checksJson({ app: { id: 1, slug: "imitator" } })],
-        ["checks", checksJson({ app: { id: 15368, slug: "imitator" } })],
-        ["checks", checksJson({ check_suite: { id: 5 } })],
-        ["runs", runsJson({ path: ".github/workflows/other.yml" })],
-        ["runs", runsJson({ event: "merge_group" })],
-        ["runs", runsJson({ head_branch: "other" })],
-      ]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("applies nothing from a push run that is not completed with success, whatever verdict its suite shows", () => {
-    const v = vm({ gen: "old" });
-    try {
-      // re-running after an earlier success, whose passed verdict is still listed
-      refusesEach(v, [["runs", runsJson({ status: "in_progress", conclusion: null, run_attempt: 2 })]], "pending");
-      // cancelled (or superseded) with an old passed verdict
-      refusesEach(v, [["runs", runsJson({ conclusion: "cancelled" })]], "failed");
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("treats a partial or malformed answer as unreadable, never as a pass", () => {
-    const v = vm({ gen: "old" });
-    try {
-      refusesEach(v, [
-        ["checks", checksJson({}, 2)],
-        ["runs", runsJson({}, 101)],
-        ["checks", checksJson({ conclusion: undefined })],
-        ["checks", checksJson({ status: undefined })],
-        ["checks", checksJson({ app: undefined })],
-        ["checks", checksJson({ head_sha: OLD })],
-        ["runs", runsJson({ head_sha: OLD })],
-        ["runs", runsJson({ check_suite_id: undefined })],
-        ["runs", runsJson({ status: "" })],
-        ["runs", runsJson({ conclusion: undefined })],
-        ["checks", checksJson({ status: "" })],
-        ["checks", checksJson({ status: "done" })],
-        ["checks", '{"total_count":1,"check_runs":[{"name":"CI verdict","status":"completed","conclusion":"success"'],
-      ]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("waits for a pending or unreadable CI verdict, asking again only after ten minutes, then applies it once green", () => {
-    const v = vm({ gen: "old" });
-    try {
-      for (const [state, said] of [["pending", "pending"], ["none", "pending"], ["rate-limited", "unreadable"]]) {
-        rmSync(join(v.home, ".ovis-ci/main-verdict"), { force: true });
-        v.verdict(state);
-        const run = v.refresh();
-        expect(run.status).toBe(0);
-        expect(builds(run.calls)).toEqual([]);
-        expect(run.generation).toBe(`${OLD}-1`);
-        expect(run.log).toContain(`CI verdict is ${said}`);
-      }
-      // the same answer within ten minutes: no call, and nothing logged again
-      const before = readFileSync(join(v.home, ".ovis-ci/runner.log"), "utf8");
-      v.verdict("success");
-      const quiet = v.refresh();
-      expect(verdictCalls(quiet.calls)).toEqual([]);
-      expect(quiet.log).toBe(before.trim());
-      expect(quiet.generation).toBe(`${OLD}-1`);
-      const past = new Date(Date.now() - 11 * 60_000);
-      utimesSync(join(v.home, ".ovis-ci/main-verdict"), past, past);
-      const green = v.refresh();
-      expect(verdictCalls(green.calls)).toEqual(verdictLookup(v.head()));
-      expect(treeOf(green.generation)).toBe(v.tree());
-      expect(v.applied().map((row) => row[1])).toEqual([v.head()]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("builds the pinned commit even when main moved, without asking for main's verdict", () => {
-    const v = vm({ gen: "old" });
-    try {
-      v.commit("Dockerfile", "pinned\n");
-      const pinned = v.head(), pinnedTree = v.tree();
-      v.commit("Dockerfile", "moved\n");
-      v.verdict("failure");
-      v.pin(`${pinned}\n`);
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(verdictCalls(run.calls)).toEqual([]);
-      expect(v.tree()).not.toBe(pinnedTree);
-      expect(treeOf(run.generation)).toBe(pinnedTree);
-      expect(v.tree(pinned)).toBe(pinnedTree);
-      expect(v.applied().map((row) => row.slice(1))).toEqual([[pinned, pinnedTree, run.generation]]);
-      expect(builds(v.refresh().calls)).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("keeps this script when the pinned commit's copy does not know the pin, and builds the rest of that commit", () => {
-    const v = vm({ gen: "old" });
-    try {
-      v.commit("vm-runner.sh", "#!/bin/bash\necho a copy that follows main\n");
-      const pinned = v.head(), pinnedTree = v.tree();
-      v.commit("Dockerfile", "moved\n");
-      v.pin(`${pinned}\n`);
-      const script = readFileSync(join(v.home, "vm-runner.sh"), "utf8");
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(readFileSync(join(v.home, "vm-runner.sh"), "utf8")).toBe(script);
-      expect(treeOf(run.generation)).toBe(pinnedTree);
-      expect(run.log).toContain("does not know the pin");
-      expect(builds(v.refresh().calls)).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("pauses on a pin file that is anything but one sha with at most one newline", () => {
-    const v = vm({ gen: "old" });
-    try {
-      v.commit("Dockerfile", "pinned\n");
-      const pinned = v.head();
-      for (const content of [`${pinned.slice(0, 20)}\n${pinned.slice(20)}\n`, `${pinned} \n`, `${pinned}\n\n`, `\n${pinned}`, ` ${pinned}`, `${pinned}\r\n`]) {
-        v.pin(content);
-        const run = v.refresh();
-        expect({ content, status: run.status, builds: builds(run.calls), generation: run.generation }).toEqual({ content, status: 0, builds: [], generation: `${OLD}-1` });
-      }
-      v.pin(pinned);
-      expect(treeOf(v.refresh().generation)).toBe(v.tree(pinned));
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("publishes no generation whose applied.tsv line could not be written", () => {
-    const v = vm({ gen: "old" });
-    try {
-      mkdirSync(join(v.home, ".ovis-ci/applied.tsv"));
-      const run = v.refresh();
-      expect(run.status).toBe(1);
-      expect(run.generation).toBe(`${OLD}-1`);
-      expect(run.log).toContain("could not be logged");
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("pauses every refresh while the pin file holds no commit, logging why once", () => {
-    const v = vm({ gen: "old" });
-    try {
-      v.pin("");
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(run.calls).toEqual([]);
-      expect(run.generation).toBe(`${OLD}-1`);
-      expect(run.log).toContain(".ovis-runner-pin holds no commit");
-      expect(v.refresh().log).toBe(run.log);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("resumes following main's green commits once the pin file is removed", () => {
-    const v = vm({ gen: "old" });
-    try {
-      v.pin("");
-      expect(builds(v.refresh().calls)).toEqual([]);
-      rmSync(join(v.home, ".ovis-runner-pin"));
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(verdictCalls(run.calls)).toEqual(verdictLookup(v.head()));
-      expect(treeOf(run.generation)).toBe(v.tree());
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("logs a failed read of main and builds nothing", () => {
-    const v = vm({ gen: "old" });
-    try {
-      const run = v.refresh(join(v.dir, "gone"));
-      expect(run.status).toBe(1);
-      expect(run.calls).toEqual([]);
-      expect(run.generation).toBe(`${OLD}-1`);
-      expect(run.log).toContain("refresh: could not read main");
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("keeps the previous generation when a CI-only VM's hook step fails, and finishes it on a later check", () => {
-    const v = vm({ gen: "old", ciOnly: true });
-    try {
-      writeFileSync(join(v.dir, "fail-hook"), "");
-      const failed = v.refresh();
-      expect(failed.status).toBe(1);
-      expect(failed.generation).toBe(`${OLD}-1`);
-      // tried again once the 30 minutes have passed, then complete
-      rmSync(join(v.dir, "fail-hook"));
-      const past = new Date(Date.now() - 31 * 60_000);
-      utimesSync(join(v.home, ".ovis-ci/refresh-failed"), past, past);
-      const retried = v.refresh();
-      expect(retried.status).toBe(0);
-      expect(builds(retried.calls)).toHaveLength(2);
-      expect(v.image(`ovis-hook-test:gen-${retried.generation}`)).toBeDefined();
-      expect(treeOf(retried.generation)).toBe(v.tree());
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("leaves a generation's parts as they were when a forced rebuild of it fails", () => {
-    const v = vm({ ciOnly: true });
-    try {
-      expect(v.refresh().status).toBe(0);
-      const live = v.generation();
-      const parts = () => [v.image(`herdr-ci-runner:gen-${live}`), v.image(`ovis-hook-test:gen-${live}`)];
-      const before = parts();
-      writeFileSync(join(v.dir, "fail-hook"), "");
-      const forced = v.run(["refresh", "force"]);
-      expect(forced.status).toBe(1);
-      expect(builds(forced.calls)).not.toEqual([]);
-      expect(forced.generation).toBe(live);
-      expect(parts()).toEqual(before);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("starts a listener on one generation for every part when the update failed after its runner part", () => {
-    const v = vm({ gen: "old", ciOnly: true });
-    try {
-      writeFileSync(join(v.dir, "fail-bun"), "");
-      writeFileSync(join(v.dir, "late-start"), "");
-      const run = v.run(["supervise"]);
-      const fresh = v.tree();
-      // the runner part of main's tree was built, the rest failed: the generation is still the old one
-      expect(builds(run.all)).toContainEqual(expect.stringContaining(` -t herdr-ci-runner:gen-${fresh}-`));
-      expect(run.generation).toBe(`${OLD}-1`);
-      // and the listener takes both its parts from it, by id
-      expect(run.all).toContain(`image inspect -f {{.Id}} herdr-ci-runner:gen-${OLD}-1`);
-      expect(run.all).toContain(`image inspect -f {{.Id}} ovis-hook-test:gen-${OLD}-1`);
-      const proxy = run.all.find((call) => call.startsWith("sudo setsid "));
-      expect(proxy).toContain(`${v.opt}/gen-${OLD}-1/bun`);
-      expect(proxy).toContain("sha256:img-published-hook");
-      // the proxy answered, and the listener was created on the old generation's runner image, then started
-      const create = run.all.find((call) => call.startsWith("create "));
-      expect(create).toContain(" sha256:img-published-runner -c ");
-      expect(create).toContain(`HOOK_DOCKER_HOST=unix://${v.root}/run/ovis-hook-docker/docker.sock`);
-      expect(run.all).toContain("start -a ovis-vm-job");
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("rebuilds a CI-only VM's generation whose hook image is gone, rather than calling it current", () => {
-    const v = vm({ gen: "current", ciOnly: true });
-    try {
-      rmSync(join(v.dir, "images", `ovis-hook-test_gen-${v.tree()}-1`));
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(builds(run.calls)).toHaveLength(2);
-      expect(run.generation).not.toBe(`${v.tree()}-1`);
-      expect(v.image(`ovis-hook-test:gen-${run.generation}`)).toBeDefined();
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("names herdr-ci-runner:local on a later refresh when the build could not", () => {
-    const v = vm({ gen: "old" });
-    try {
-      writeFileSync(join(v.dir, "fail-tag"), "");
-      const built = v.refresh();
-      expect(builds(built.calls)).toHaveLength(1);
-      expect(treeOf(built.generation)).toBe(v.tree());
-      expect(built.log).toContain("could not be named herdr-ci-runner:local");
-      expect(v.label("herdr-ci-runner:local")).toBe(OLD);
-      rmSync(join(v.dir, "fail-tag"));
-      const repaired = v.refresh();
-      expect(repaired.status).toBe(0);
-      expect(builds(repaired.calls)).toEqual([]);
-      expect(repaired.calls).toContain(`tag herdr-ci-runner:gen-${built.generation} herdr-ci-runner:local`);
-      expect(v.idOf("herdr-ci-runner:local")).toBe(v.idOf(`herdr-ci-runner:gen-${built.generation}`));
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("removes only the older generations nothing uses, by image id and proxy path", () => {
-    const v = vm();
-    const gens: string[] = [];
-    let proxy: ReturnType<typeof Bun.spawn> | undefined;
-    try {
-      for (const text of ["a", "b", "d", "c"]) {
-        v.commit("Dockerfile", `${text}\n`);
-        expect(v.refresh().status).toBe(0);
-        gens.push(v.generation());
-      }
-      const [byContainer, byProxy, unused, live] = gens;
-      // a container (created, running or stopped) of the first one's runner image, and a proxy run from the second's
-      writeFileSync(join(v.dir, "users"), `${v.idOf(`herdr-ci-runner:gen-${byContainer}`)}\n`);
-      proxy = Bun.spawn(["bash", "-c", `exec -a ${v.opt}/gen-${byProxy}/bun ${realSleep} 60`], { stdout: "ignore", stderr: "ignore" });
-      const run = v.run(["supervise"]);
-      expect(run.generation).toBe(live);
-      const removed = run.all.filter((call) => call.startsWith("rmi ") || /^sudo (rm|find) /.test(call)).join("\n");
-      expect(removed).toContain(`herdr-ci-runner:gen-${unused}`);
-      expect(removed).not.toContain(byContainer);
-      expect(removed).not.toContain(byProxy);
-      expect(removed).not.toContain("-exec rm");
-      expect(v.image(`herdr-ci-runner:gen-${byContainer}`)).toBeDefined();
-      expect(v.image(`herdr-ci-runner:gen-${byProxy}`)).toBeDefined();
-    } finally {
-      proxy?.kill();
-      v.cleanup();
-    }
-  });
-
-  it("lets the refresh lock go when naming the new generation herdr-ci-runner:local does not answer", () => {
-    const v = vm({ gen: "old" });
-    try {
-      writeFileSync(join(v.dir, "hang-tag"), "");
-      const run = v.refresh();
-      expect(run.status).toBe(1);
-      expect(treeOf(run.generation)).toBe(v.tree());
-      expect(run.log).toContain("could not be named herdr-ci-runner:local");
-    } finally {
-      v.cleanup();
-    }
-  }, 20_000);
-
-  it("lets the refresh lock go and keeps the previous generation when copying the hook test's bun does not answer", () => {
-    const v = vm({ gen: "old", ciOnly: true });
-    try {
-      writeFileSync(join(v.dir, "hang-bun"), "");
-      const run = v.refresh();
-      expect(run.status).toBe(1);
-      expect(run.generation).toBe(`${OLD}-1`);
-      expect(run.log).toContain("hook test's image, proxy or bun");
-    } finally {
-      v.cleanup();
-    }
-  }, 20_000);
-
-  it("reports, rather than trusts, an alias check whose image ids cannot be read", () => {
-    const v = vm({ gen: "current" });
-    try {
-      rmSync(join(v.dir, "images/herdr-ci-runner_local"));
-      writeFileSync(join(v.dir, "no-ids"), "");
-      const unread = v.refresh();
-      expect(unread.status).toBe(1);
-      expect(unread.log).toContain("could not read the image id of generation");
-      expect(v.image("herdr-ci-runner:local")).toBeUndefined();
-      rmSync(join(v.dir, "no-ids"));
-      const repaired = v.refresh();
-      expect(repaired.status).toBe(0);
-      expect(repaired.calls).toContain(`tag herdr-ci-runner:gen-${v.tree()}-1 herdr-ci-runner:local`);
-      expect(v.idOf("herdr-ci-runner:local")).toBe(v.idOf(`herdr-ci-runner:gen-${v.tree()}-1`));
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("keeps an older generation whose listed image cannot be inspected", () => {
-    const v = vm();
-    try {
-      const gens: string[] = [];
-      for (const text of ["a", "b", "c"]) {
-        v.commit("Dockerfile", `${text}\n`);
-        expect(v.refresh().status).toBe(0);
-        gens.push(v.generation());
-      }
-      const [uninspectable, unused, live] = gens;
-      writeFileSync(join(v.dir, "uninspectable"), `herdr-ci-runner:gen-${uninspectable}\n`);
-      const run = v.run(["supervise"]);
-      expect(run.generation).toBe(live);
-      const removed = run.all.filter((call) => call.startsWith("rmi ")).join("\n");
-      expect(removed).toContain(`herdr-ci-runner:gen-${unused}`);
-      expect(removed).not.toContain(uninspectable);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("lets the refresh lock go when removing the last job container does not answer", () => {
-    const v = vm({ gen: "current" });
-    try {
-      writeFileSync(join(v.dir, "hang-rm"), "");
-      const run = v.run(["supervise"]);
-      expect(run.log).toContain("removing the last job container ran out of time");
-      expect(run.all).toContain("slept with the refresh lock free");
-      expect(run.all.filter((call) => call.startsWith("create "))).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  }, 20_000);
-
-  it("lets the refresh lock go when the listener's container is not created in time", () => {
-    const v = vm({ gen: "current" });
-    try {
-      writeFileSync(join(v.dir, "hang-create"), "");
-      const run = v.run(["supervise"]);
-      expect(run.log).toContain("could not be created in time");
-      expect(run.all).toContain("slept with the refresh lock free");
-    } finally {
-      v.cleanup();
-    }
-  }, 20_000);
-
-  it("swaps in main's vm-runner.sh and runs it to build", () => {
-    const v = vm({ gen: "current" });
-    try {
-      const newer = readFileSync(vmRunner, "utf8") + "# a newer copy\n";
-      v.commit("vm-runner.sh", newer);
-      const run = v.refresh();
-      expect(run.status).toBe(0);
-      expect(readFileSync(join(v.home, "vm-runner.sh"), "utf8")).toBe(newer);
-      expect(existsSync(join(v.home, "vm-runner.sh.new"))).toBe(false);
-      expect(builds(run.calls)).toHaveLength(1);
-      expect(treeOf(run.generation)).toBe(v.tree());
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("has a supervisor whose file a manual refresh replaced run the new copy before its next listener", () => {
-    const v = vm();
-    try {
-      v.commit("vm-runner.sh", v.marked());
-      v.publish(v.tree());
-      // the refresh replaces the file while this supervisor waits out a container
-      writeFileSync(join(v.dir, "swap-on-wait"), v.marked(), { mode: 0o755 });
-      const run = v.run(["supervise"]);
-      // the new copy runs, and without the refresh lock
-      expect(readFileSync(join(v.home, "new-copy-supervises"), "utf8").trim()).toBe("free");
-      expect(run.status).toBe(0);
-      expect(builds(run.calls)).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("has a refresh that comes while the supervisor starts a listener wait until that listener started", () => {
-    const v = vm({ gen: "current" });
-    try {
-      writeFileSync(join(v.dir, "swap-on-firewall"), v.marked(), { mode: 0o755 });
-      const run = v.run(["supervise"]);
-      expect(run.all).toContain("refresh waited");
-      expect(run.all).not.toContain("refresh replaced the script");
-      expect(run.all).toContain("listener with the lock held");
-      expect(run.all).toContainEqual(expect.stringContaining(" sha256:img-published-runner -c "));
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("has a supervisor whose file was replaced while it started run the new copy", () => {
-    const v = vm();
-    try {
-      v.commit("vm-runner.sh", v.marked());
-      v.publish(v.tree());
-      // replaced after bash opened this copy and before the script read its own path
-      writeFileSync(join(v.dir, "swap-on-readlink"), v.marked(), { mode: 0o755 });
-      const run = v.run(["supervise"]);
-      expect(existsSync(join(v.home, "new-copy-supervises"))).toBe(true);
-      expect(run.status).toBe(0);
-    } finally {
-      v.cleanup();
-    }
-  });
-
-  it("does not supervise when the script bash runs cannot be read", () => {
-    const v = vm({ gen: "current" });
-    try {
-      const run = v.run(["supervise"], { inline: true });
-      expect(run.status).toBe(1);
-      expect(run.log).toContain("cannot read the script bash runs");
-      expect(run.all.filter((call) => call.startsWith("create "))).toEqual([]);
-    } finally {
-      v.cleanup();
-    }
-  });
-});
-
 describe("self-hosted runner image", () => {
   // Self-hosted jobs never download a browser (scripts/ci-chromium.sh): the lockfile's playwright-core finds its
   // Chromium only if the image installed that version's.
@@ -3874,5 +2870,64 @@ describe("self-hosted runner image", () => {
     const lockVersion = lock.match(/"playwright-core": \["playwright-core@([^"]+)"/)?.[1];
     expect(lockVersion).toBeDefined();
     expect(imageVersions).toContain(lockVersion);
+  });
+
+  // Self-hosted jobs never download Bun either (scripts/ci-preinstalled-tools.sh): setup-ci's bun-version is the
+  // image's own Bun or one of the others it carries, each pinned by the checksum of its release archive.
+  it("carries the Bun setup-ci asks for", () => {
+    const dockerfile = readFileSync(fileURLToPath(new URL("./self-hosted-runner/Dockerfile", import.meta.url)), "utf8");
+    const setupCi = readFileSync(fileURLToPath(new URL("../.github/actions/setup-ci/action.yml", import.meta.url)), "utf8");
+    const own = dockerfile.match(/^ARG BUN_VERSION=(\S+)$/m)?.[1];
+    const more = dockerfile.match(/^ARG BUN_MORE_VERSIONS="([^"]*)"$/m)?.[1].split(" ").filter(Boolean);
+    const asked = setupCi.match(/bun-version:\n(?: {4}.*\n)*? {4}default: '([^']+)'/)?.[1];
+    expect(own).toBeDefined();
+    expect(more).toBeDefined();
+    for (const pin of more!) expect(pin).toMatch(/^\d+\.\d+\.\d+:[0-9a-f]{64}$/);
+    expect(more!.map((pin) => pin.split(":")[0])).not.toContain(own);
+    expect(asked).toBeDefined();
+    expect([own, ...more!.map((pin) => pin.split(":")[0])]).toContain(asked);
+  });
+
+  // a bash script, with POSIX executables for its fake Bun, as on the Linux runners it serves
+  describe.skipIf(process.platform === "win32")("ci-preinstalled-tools.sh's Bun", () => {
+    const script = fileURLToPath(new URL("./ci-preinstalled-tools.sh", import.meta.url));
+    const fakeBun = (dir: string, version: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "bun"), `#!/bin/sh\necho ${version}\n`);
+      chmodSync(join(dir, "bun"), 0o755);
+    };
+    const run = (expected: string, more: Record<string, string>) => {
+      const root = mkdtempSync(join(tmpdir(), "ci-tools-"));
+      try {
+        fakeBun(join(root, "bin"), "1.4.4");
+        for (const [folder, version] of Object.entries(more)) fakeBun(join(root, "more", folder), version);
+        const githubPath = join(root, "github-path");
+        writeFileSync(githubPath, "");
+        const result = spawnSync("bash", [script], {
+          encoding: "utf8",
+          env: { PATH: `${join(root, "bin")}${delimiter}/usr/bin${delimiter}/bin`, RUNNER_OS: "Linux", RUNNER_ARCH: "X64", EXPECTED_BUN_VERSION: expected, CI_MORE_BUN_DIR: join(root, "more"), GITHUB_PATH: githubPath },
+        });
+        return { status: result.status, stderr: result.stderr, path: readFileSync(githubPath, "utf8").replaceAll(root, "<root>") };
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+
+    it("takes the image's own Bun as it is", () => {
+      expect(run("1.4.4", { "1.4.5": "1.4.5" })).toEqual({ status: 0, stderr: "", path: "" });
+    });
+
+    it("puts another Bun the image carries first on PATH", () => {
+      expect(run("1.4.5", { "1.4.5": "1.4.5" })).toEqual({ status: 0, stderr: "", path: "<root>/more/1.4.5\n" });
+    });
+
+    it("refuses a Bun the image does not carry, or one that says another version", () => {
+      for (const more of [{}, { "1.4.5": "1.4.6" }]) {
+        const result = run("1.4.5", more);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("The runner image must provide Bun 1.4.5.");
+        expect(result.path).toBe("");
+      }
+    });
   });
 });

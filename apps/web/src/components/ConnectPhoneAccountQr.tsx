@@ -10,6 +10,7 @@ import { ApiError, type RelayOffer } from "@ovis/sdk/host";
 import { endPairing, fetchDevices, revokeAllDevices, revokeDevice } from "../lib/api.ts";
 import { apiFetch } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
+import { useIntervalRead } from "../lib/useIntervalRead.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { failureText, announceQrCodeEnded, DEVICES_CHANGED_EVENT, PAIRING_CODE_EVENT, tellOtherWindowsQrCodeEnded, type RelayState } from "../lib/useRelay.ts";
 import type { PairingCode } from "../../../../packages/protocol/protocol.ts";
@@ -23,13 +24,8 @@ export const ACCOUNT_QR_MAX_MS = 30 * 60_000;
 export const ACCOUNT_QR_HIDDEN_MS = 60_000;
 
 /**
- * Takes a QR code that is no longer shown out of use: the six-digit code it carried (`code`, when its offer came) is
- * ended on the PC, only if it is still the one pending, and the typed code bound to it goes with it (apps/host/services/access/devices.ts
- * `endPairing`). A code that was not pending any more (used up, or replaced by another window's) ends nothing: the
- * typed code showing on the PC then is not this QR code's.
- * Before the offer came there is nothing to end: this QR code makes no typed code, and the typed code the PC may hold
- * is another place's (the setup guide's), which stays. True when the PC answered: from then on nothing this QR code
- * showed pairs.
+ * End only the six-digit code in the offer this QR actually showed. Before the offer
+ * arrives, or when another window has replaced it, leave the PC's current pairing alone.
  */
 async function endShownCode(code: string | null): Promise<boolean> {
   if (code === null) return true;
@@ -127,20 +123,12 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pr
   /** the PC is in an account whose first member has not finished enrolling it: it does not read as done */
   const [enrolling, setEnrolling] = useState(false);
   const touch = useMediaQuery(TOUCH_QUERY);
-  useEffect(() => {
-    if (!enrolling) return;
-    let live = true;
-    const timer = setInterval(() => {
-      pcAccountStatus(apiFetch).then((status) => {
-        if (!live) return;
-        onPcStatus?.(status);
-        // the PC's account as read now: one that left it while enrolling is in no account again, and offers the add once more
-        onPcAccount(status.account);
-        setEnrolling(status.account !== null && status.enrolling === true);
-      }, () => undefined);
-    }, ACCOUNT_QR_POLL_MS);
-    return () => { live = false; clearInterval(timer); };
-  }, [enrolling, onPcAccount, onPcStatus]);
+  useIntervalRead(enrolling ? () => pcAccountStatus(apiFetch) : null, ACCOUNT_QR_POLL_MS, (status) => {
+    onPcStatus?.(status);
+    // the PC's account as read now: one that left it while enrolling is in no account again, and offers the add once more
+    onPcAccount(status.account);
+    setEnrolling(status.account !== null && status.enrolling === true);
+  });
   const before = useRef<AccountQrBaseline | null>(null);
   const run = useRef(0);
   /** the account this tab showed when Phone QR code was pressed: its codes' PC is listed there or nowhere */
@@ -464,7 +452,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pr
     </>
   );
   const checkingLine = checking.length > 0 && <p className="settings-description" data-testid="connect-account-checking">{t("Checking a device that just paired: {devices}.", { devices: names(checking) })}</p>;
-  const revokeEvery = <button type="button" className="btn btn-danger" onClick={() => setConfirming(true)}>{t("Not me: revoke every device")}</button>;
+  const revokeEvery = <button type="button" className="btn" onClick={() => setConfirming(true)}>{t("Not me: revoke every device")}</button>;
   const relayState = relay.status !== null && !(connecting && relayControls !== null) && <p className="settings-hint" role="status">{statusText(t, relay.status)}</p>;
   // standing in another account than this page's, nothing is said: the tab above is its sign-in buttons (owner #25)
   const standingLabel = standing && signedIn && here !== "other";

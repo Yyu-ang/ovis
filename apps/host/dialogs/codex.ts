@@ -1,6 +1,6 @@
 import type { DialogReader } from "./registry.ts";
 import { type InteractivePrompt } from "../../../packages/protocol/protocol.ts";
-import { dialogReader, plainLines, type AnswerStep, KEY, NUMBERED_OPTION_RE, type ParsedPrompt, cleanLine, findLastIndex, finishPrompt, isDivider, own, keySteps, listNames, listRows, menuRows, navigationKeys, nearestQuestion, normalizeText, parseNumberedRows, sequentialRows, wrapped } from "./shared.ts";
+import { dialogReader, plainLines, type AnswerStep, KEY, NUMBERED_OPTION_RE, type ParsedPrompt, cleanLine, findLastIndex, finishPrompt, isDivider, joinWrapped, own, keySteps, listNames, listRows, menuRows, navigationKeys, nearestQuestion, normalizeText, parseNumberedRows, screenWidth, sequentialRows, wrapped } from "./shared.ts";
 import { stepsPickerInteraction } from "./interaction-plan.ts";
 
 // the last of several questions submits them all
@@ -53,26 +53,68 @@ function parseCodexContinueMenu(screen: string): ParsedPrompt | null {
   });
 }
 
-function parseCodexQuestion(screen: string): ParsedPrompt | null {
-  const lines = plainLines(screen);
-  const hintIndex = findLastIndex(lines, (_, index) => CODEX_ASK_HINT_RE.test(wrapped(lines, index)));
-  return readCodexQuestion(lines, hintIndex, CODEX_NAVIGATE_RE.test(wrapped(lines, hintIndex)));
+const QUESTION_PROGRESS = /^Question (\d+)\/(\d+)(?=$| \(\d+ unanswered\)| · )/;
+const QUESTION_PAGE = /(?:^| · )page (\d+)\/(\d+)\b/;
+
+function progressRow(lines: string[], before: number): number {
+  let progress = -1;
+  for (let i = before - 1; i >= Math.max(0, before - 48); i--) {
+    const line = cleanLine(lines[i]!);
+    // A question can itself quote a progress row. Never let it hide the page indicator.
+    const question = QUESTION_PROGRESS.test(line);
+    if ((question || line.startsWith("page ")) && QUESTION_PAGE.test(line)) return i;
+    if (progress < 0 && question) progress = i;
+  }
+  return progress;
 }
 
-function readCodexQuestion(lines: string[], hintIndex: number, canNavigate: boolean): ParsedPrompt | null {
+// Codex 0.179 moves the page number to the start of the progress row on narrow screens.
+// An editor can show a page too. Its generic fallback keys must stay in Terminal.
+export function codexPagedQuestionOpen(screen: string): boolean {
+  if (!screen.includes("page ")) return false;
+  const lines = plainLines(screen.trimEnd());
+  const header = progressRow(lines, lines.length);
+  if (header < 0 || !QUESTION_PAGE.test(cleanLine(lines[header]!))) return false;
+  const footer = lines.slice(-4).map(cleanLine).join(" ");
+  return /to submit (?:answer|all)/i.test(footer) && /(?:to interrupt|to submit (?:answer|all)|to navigate questions|change question)$/i.test(footer);
+}
+
+interface PagedChoice { question: string; isOther: boolean }
+
+export function parseCodexQuestion(screen: string, whole?: PagedChoice): ParsedPrompt | null {
+  const lines = plainLines(screen.trimEnd());
+  if (whole !== undefined && !CODEX_ASK_HINT_RE.test(lines.slice(-3).map(cleanLine).join(" "))) return null;
+  const hintIndex = findLastIndex(lines, (_, index) => CODEX_ASK_HINT_RE.test(wrapped(lines, index)));
+  return readCodexQuestion(lines, hintIndex, CODEX_NAVIGATE_RE.test(wrapped(lines, hintIndex)), whole);
+}
+
+function readCodexQuestion(lines: string[], hintIndex: number, canNavigate: boolean, whole?: PagedChoice): ParsedPrompt | null {
   if (hintIndex < 0) return null;
   const rows = menuRows(lines, Math.max(0, hintIndex - 48), hintIndex);
   if (!sequentialRows(rows) || rows.filter((row) => row.selected).length !== 1) return null;
   const customIndex = rows.findIndex((row) => /^None of the above\b/i.test(row.label));
-  if (customIndex !== rows.length - 1 || customIndex < 1) return null;
-  const question = nearestQuestion(lines, rows[0]!.lineIndex);
-  if (!question) return null;
-  const options = rows.slice(0, customIndex).map((row) => {
+  if (whole?.isOther === false ? customIndex !== -1 : customIndex !== rows.length - 1 || customIndex < 1) return null;
+  const first = rows[0]!.lineIndex;
+  const header = progressRow(lines, first);
+  const line = cleanLine(lines[header] ?? "");
+  const progress = QUESTION_PROGRESS.exec(line);
+  const page = QUESTION_PAGE.exec(line);
+  const visible = header < 0 ? nearestQuestion(lines, first) : joinWrapped(lines.slice(header + 1, first), screenWidth(lines));
+  if (!visible) return null;
+  if (page) {
+    if (!whole || !/^(?:Question 1\/1\b|page \d+\/\d+ · Q1\/1$)/.test(line)) return null;
+    const at = Number(page[1]), count = Number(page[2]);
+    const text = normalizeText(whole.question);
+    if (count < 2 || at < 1 || at > count || text.length <= visible.length) return null;
+    const start = text.indexOf(visible);
+    if (start < 0 || start !== text.lastIndexOf(visible)
+      || (start === 0) !== (at === 1) || text.endsWith(visible) !== (at === count)) return null;
+  } else if (whole !== undefined) return null;
+  const question = whole?.question ?? visible;
+  const options = rows.slice(0, customIndex < 0 ? rows.length : customIndex).map((row) => {
     const [label, ...description] = row.label.split(/\s{2,}/);
     return { label: label!, description: description.length ? description.join(" ") : null };
   });
-  const progress = lines.slice(Math.max(0, rows[0]!.lineIndex - 6), rows[0]!.lineIndex)
-    .map(cleanLine).map((line) => line.match(/^Question (\d+)\/(\d+)/)).find(Boolean);
   const title = progress && progress[2] !== "1" ? own("Question {n} of {total}", { n: progress[1]!, total: progress[2]! }) : own("Question");
   // several questions, and the hint says ←/→ move between them without answering: the card's Back and Next
   const at = progress ? Number(progress[1]) - 1 : 0;
@@ -80,12 +122,12 @@ function readCodexQuestion(lines: string[], hintIndex: number, canNavigate: bool
   const navigates = canNavigate && total > 1 && at < total;
   return finishPrompt("codex", {
     kind: "question", title, question, body: null, options,
-    multi_select: false, custom_option_index: options.length,
+    multi_select: false, custom_option_index: page ? null : options.length,
     ...(navigates ? { can_step_back: at > 0, can_step_next: at < total - 1 } : {}),
   }, {
     ...(navigates ? { nativeSteps: { identity: `codex:${total}`, index: at, count: total, next: KEY.right, previous: KEY.left } } : {}),
     responder: "codex-question", menuLabels: rows.map((row) => row.label),
-    selectedIndex: rows.findIndex((row) => row.selected), customMenuIndex: customIndex,
+    selectedIndex: rows.findIndex((row) => row.selected), customMenuIndex: page ? null : customIndex,
   }, { can_step_back: undefined, can_step_next: undefined });
 }
 
@@ -125,13 +167,31 @@ export function parseCodexNotes(screen: string, answer?: string): ParsedPrompt |
 }
 
 /**
+ * what a person (or Ovis) typed into a queued question's field, read off its rows: the first row from
+ * `skip` letters on (its number or inset), then each row under it at the field's column (`indent`), a blank row a blank
+ * line; blank rows at its end are the panel's. Null where a row stands elsewhere, or reads as a menu's row (a number and
+ * a dot, or the cursor): no guess whether a row Codex wrapped was typed as one line, or is the menu's own, so an answer
+ * it wrapped never reads as itself, and is refused, not sent.
+ */
+export const CODEX_MENU_ROW_LIKE = /^\s*(?:›\s*)?\d+\.\s/u;
+
+function typedRows([first]: [string], below: readonly string[], indent: string, skip = indent.length): string | null {
+  const rest = below.map((line) => line.trimEnd());
+  while (rest.length > 0 && rest.at(-1) === "") rest.pop();
+  if (!rest.every((line) => line === "" || line.startsWith(indent))) return null;
+  const lines = rest.map((line) => line.slice(indent.length));
+  if (lines.some((line) => CODEX_MENU_ROW_LIKE.test(line))) return null;
+  return [first.slice(skip), ...lines].join("\n");
+}
+
+/**
  * A question from Codex's queue, open: under the queue header, an optional "1 of 2", the
  * question (wrapped over as many lines as the pane needs), then its options and a last
  * row that takes a typed answer ("Other", or what was typed there). A free-form question
  * has no options, only that answer line ("Type your answer").
  */
-function parseCodexAsyncQuestion(screen: string, answer?: string): ParsedPrompt | null {
-  const lines = plainLines(screen);
+/** where an open queued question stands on `lines`: its hint row, its header's, the first row under it, its menu rows */
+function asyncLayout(lines: string[], answer?: string) {
   const hintIndex = findLastIndex(lines, (line, index) => CODEX_ASYNC_ASK_HINT_RE.test(wrapped(lines, index))
     && (answer === undefined || /^(?:enter|return)\s+submit\b/i.test(cleanLine(line))));
   if (hintIndex < 0) return null;
@@ -139,7 +199,33 @@ function parseCodexAsyncQuestion(screen: string, answer?: string): ParsedPrompt 
     && !/^(?:\S+ (?:skip|main prompt|prev question|next question|queued messages)|option \d+\/\d+)(?:\s|$)/i.test(line))) return null;
   const header = findLastIndex(lines.slice(Math.max(0, hintIndex - 48), hintIndex), (line) => CODEX_QUEUE_HEADER_RE.test(cleanLine(line)));
   const top = header < 0 ? Math.max(0, hintIndex - 48) : Math.max(0, hintIndex - 48) + header + 1;
-  const rows = menuRows(lines, top, hintIndex);
+  return { hintIndex, header, top, rows: menuRows(lines, top, hintIndex) };
+}
+
+/**
+ * the column an open queued question's field begins in, as drawn (the last row's text after its
+ * number; a free-form question's, the question's own column): null where it cannot be told.
+ */
+export function codexAsyncFieldColumn(screen: string): number | null {
+  const lines = plainLines(screen);
+  const layout = asyncLayout(lines);
+  if (layout === null) return null;
+  const last = layout.rows.at(-1);
+  if (last !== undefined) {
+    // selected or not, the row's number ends at the same column (the cursor stands in spaces otherwise)
+    const number = /^(\s*(?:› *)?\d+\. )/u.exec(lines[last.lineIndex] ?? "");
+    return number ? Bun.stringWidth(number[1]!) : null;
+  }
+  if (layout.header < 0) return null;
+  const question = lines.slice(layout.top, layout.hintIndex).find((line) => line.trim() !== "");
+  return question === undefined ? null : Bun.stringWidth(/^[ \t]*/u.exec(question)![0]);
+}
+
+function parseCodexAsyncQuestion(screen: string, answer?: string): ParsedPrompt | null {
+  const lines = plainLines(screen);
+  const layout = asyncLayout(lines, answer);
+  if (layout === null) return null;
+  const { hintIndex, header, top, rows } = layout;
   const text = (from: number, to: number) => lines.slice(from, to).map(cleanLine).filter((line) => line && !isDivider(line));
   let position: RegExpMatchArray | null = null;
   const questionLines = (to: number): string[] => {
@@ -156,23 +242,31 @@ function parseCodexAsyncQuestion(screen: string, answer?: string): ParsedPrompt 
     if (header < 0) return null;
     const answerLine = findLastIndex(lines.slice(0, hintIndex), (line) => Boolean(cleanLine(line)) && !isDivider(line));
     if (answerLine < top) return null;
+    // an answer of several lines takes as many rows, its last on the answer line
+    const answerStart = answer === undefined ? answerLine : answerLine - (answer.split("\n").length - 1);
     if (answer !== undefined) {
       // The free-form input and the question start in the same column. Remove
       // that inset, not spaces a person may have typed into the field.
-      const firstQuestionRow = lines.slice(top, answerLine).find((line) => line.trim() !== "");
+      const firstQuestionRow = lines.slice(top, answerStart).find((line) => line.trim() !== "");
       const inset = firstQuestionRow?.match(/^[ \t]*/u)?.[0];
-      if (inset === undefined || answer === "Type your answer" || lines[answerLine]?.trimEnd() !== inset + answer) return null;
+      const first = lines[answerStart]?.trimEnd() ?? "";
+      // a rule around the field may be Codex's own or a line typed of the same letters: either way the rows it stands
+      // between cannot be told to be all of the answer
+      if (inset === undefined || answer === "Type your answer" || answerStart <= top || !first.startsWith(inset)
+        || lines.slice(top, hintIndex).some((line) => isDivider(line))
+        || typedRows([first], lines.slice(answerStart + 1, answerLine + 1), inset) !== answer) return null;
     }
-    question = normalizeText(questionLines(answerLine).join(" ")) || null;
+    question = normalizeText(questionLines(answerStart).join(" ")) || null;
     options = [];
     menuLabels = [];
     selectedIndex = 0;
   } else {
     if (!sequentialRows(rows) || rows.length < 2 || rows.filter((row) => row.selected).length !== 1) return null;
     const lastRow = rows.at(-1)!;
-    if (answer !== undefined && (!lastRow.selected || answer === "Other" || answer === "Other (write an answer)"
-      || lines[lastRow.lineIndex]?.trimEnd().replace(/^\s*› *\d+\. /u, "") !== answer
-      || text(lastRow.lineIndex + 1, hintIndex).length !== 0)) return null;
+    // an answer of several lines goes on under its first, each line at the column its first begins in
+    const typedFirst = /^(\s*› *\d+\. )(.*)$/u.exec(lines[lastRow.lineIndex]?.trimEnd() ?? "");
+    if (answer !== undefined && (!lastRow.selected || answer === "Other" || answer === "Other (write an answer)" || !typedFirst
+      || typedRows([typedFirst[0]], lines.slice(lastRow.lineIndex + 1, hintIndex), " ".repeat(typedFirst[1]!.length), typedFirst[1]!.length) !== answer)) return null;
     // an old layout without the header must still end in its "Other" row, until an answer is typed there
     if (header < 0 && answer === undefined && !/^Other\b/i.test(rows.at(-1)!.label)) return null;
     // a wrapped option continues on the lines under it: these rows carry no descriptions
@@ -195,7 +289,12 @@ function parseCodexAsyncQuestion(screen: string, answer?: string): ParsedPrompt 
 }
 
 export function codexAsyncAnswerMatches(screen: string, expected: ParsedPrompt, answer: string): boolean {
-  return parseCodexAsyncQuestion(screen, answer)?.id === expected.id;
+  return codexAsyncAnswered(screen, answer)?.id === expected.id;
+}
+
+/** the queued question on `screen` read with `answer` in its field (its rows are no part of the question) */
+export function codexAsyncAnswered(screen: string, answer: string): ParsedPrompt | null {
+  return parseCodexAsyncQuestion(screen, answer);
 }
 
 /** The dialogs of an approval Codex asks a client on its app server (apps/host/approvals/codex.ts holds them), by kind. */
@@ -429,6 +528,7 @@ const CODEX_FOOTER_ROWS = 3;
  * status line under it.
  */
 export function codexOwnScreenOpen(screen: string): boolean {
+  if (codexPagedQuestionOpen(screen)) return true;
   const rows = plainLines(screen, true);
   const filled = rows.map((row, at) => ({ text: row.trim(), at })).filter(({ text }) => text !== "");
   if (filled.length === 0) return false;
@@ -458,6 +558,25 @@ export function codexOwnScreenOpen(screen: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Whether Codex's own input box is what the live screen ends with: the last row it marks `›` (`»` at Ultra effort), no
+ * choice of a list, with nothing below it but rows Codex indents (the draft's next lines, its suggestions, its status line
+ * and hints) and, on Herdr 1 for Windows, the rule it draws both over the box and under it. A program Codex opened in the
+ * same terminal, as the editor of Ctrl+G, draws its own rows from the first column: vim's `~` and message line, nano's
+ * keys. Many draw a `!` there: a box marked so, for a shell command, is Codex's only with its "Shell mode" below (0.179.0
+ * leaves that out in a side conversation, and while its last row says something else for a moment).
+ */
+export function codexBoxShown(screen: string): boolean {
+  if (codexOwnScreenOpen(screen)) return false;
+  const rows = plainLines(screen, true);
+  const marked = findLastIndex(rows, (row) => /^[›»!](?:\s|$)/.test(row));
+  if (marked < 0 || /^[›»]\s+\d+\./.test(rows[marked]!)) return false;
+  const under = rows.slice(marked + 1);
+  if (rows[marked]!.startsWith("!") && !under.some((row) => /^ {2,}(?:\S.* )?Shell mode(?: ·|$)/.test(row))) return false;
+  const over = rows[marked - 1] ?? "", frame = /^─{10,}$/.test(over) ? over : null;
+  return under.every((row) => row === "" || /^ {2}/.test(row) || row === frame);
 }
 
 function parseCodexModel(screen: string): ParsedPrompt | null {
@@ -501,7 +620,7 @@ function parseCodexModel(screen: string): ParsedPrompt | null {
 
 export const readers: readonly DialogReader[] = [
   dialogReader("codex-menu", ["codex"], 10, parseCodexContinueMenu),
-  dialogReader("codex-question", ["codex"], 20, parseCodexQuestion),
+  dialogReader("codex-question", ["codex"], 20, (screen) => parseCodexQuestion(screen)),
   dialogReader("codex-async-question", ["codex"], 30, (screen) => parseCodexAsyncQuestion(screen)),
   dialogReader("codex-approval", ["codex"], 40, parseCodexApproval),
   dialogReader("codex-model", ["codex"], 50, parseCodexModel, {

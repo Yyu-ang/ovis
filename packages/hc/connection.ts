@@ -13,6 +13,7 @@
 
 import type { HcMethod, HcMethods } from "./hc-api.generated.ts";
 import { isRecord } from "./record.ts";
+import { HC_UPDATE_REQUIRED, supportedHcVersion } from "../protocol/hc-version.ts";
 import { logoutWarning } from "../protocol/logout-warning.ts";
 
 export type HcStreamMethod = "terminal.attach" | "events.subscribe";
@@ -21,6 +22,9 @@ export const HC_GENERATION = 1;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const HELLO_TIMEOUT_MS = 10_000;
 const HEADER_BYTES = 9;
+/** Auto-credit batching threshold (quarter of hc's 256 KiB window) and quiet timer. */
+export const AUTO_CREDIT_BATCH_BYTES = 64 * 1024;
+export const AUTO_CREDIT_QUIET_MS = 100;
 /** hc's own ceiling for one frame's payload, and for the plain hello line before framing */
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 
@@ -231,8 +235,8 @@ export interface Channel {
 interface PendingCall {
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
-  /** armed once the transport is ready (HcTransport.ready) */
-  timer: ReturnType<typeof setTimeout> | undefined;
+  /** stops its timeout, which is armed once the transport is ready (HcTransport.ready) */
+  disarm: (() => void) | undefined;
   channel?: ChannelHandlers;
   requireResizeNotifications?: boolean;
 }
@@ -241,6 +245,9 @@ interface OpenChannel {
   handlers: ChannelHandlers;
   /** this side sent CLOSE: hc's answering CLOSE settles it, and the stream's last bytes go unheard */
   closing?: () => void;
+  /** auto-credit bytes owed to hc for this channel */
+  owedCredit: number;
+  cancelCredit?: (() => void) | undefined;
 }
 
 export interface HcTransport {
@@ -270,6 +277,18 @@ interface Line {
 /** What the core answered hello with: what it can do is read from `methods` and `features`, never from `version`. */
 export interface HelloInfo { version: string; core: { id: string; name: string }; methods: string[]; features: string[]; logoutWarning?: import("../protocol/protocol.ts").LogoutWarning }
 
+/** The connection's time; `after` returns what cancels it, and an `idle` one keeps no process alive. formal/hc-connection.tla.ts gives its own. */
+export interface HcClock { now(): number; after(ms: number, run: () => void, idle?: boolean): () => void }
+
+const realClock: HcClock = {
+  now: () => performance.now(),
+  after: (ms, run, idle = false) => {
+    const timer = setTimeout(run, ms);
+    if (idle) timer.unref?.();
+    return () => clearTimeout(timer);
+  },
+};
+
 /** What an HcConnection may be told beyond its transport; without them it keeps its defaults. */
 export interface HcConnectionOptions {
   /** how long hello, each call and each CLOSE wait for hc (default 10 s); a call's own `timeoutMs` still wins */
@@ -279,6 +298,7 @@ export interface HcConnectionOptions {
    * `bad_frame`, `bad_hello`), before its waiting calls are failed and its channels hear `connection_lost`
    */
   onEnd?: (kind: string, message: string) => void;
+  clock?: HcClock;
 }
 
 export class HcConnection {
@@ -288,12 +308,14 @@ export class HcConnection {
   private readonly timeoutMs: number;
   private readonly helloTimeoutMs: number;
   private readonly onEnd: ((kind: string, message: string) => void) | undefined;
+  private readonly clock: HcClock;
 
   constructor(spawn: () => HcTransport, options: HcConnectionOptions = {}) {
     this.spawn = spawn;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.helloTimeoutMs = options.timeoutMs ?? HELLO_TIMEOUT_MS;
     this.onEnd = options.onEnd;
+    this.clock = options.clock ?? realClock;
   }
 
   async hello(): Promise<HelloInfo> {
@@ -320,13 +342,13 @@ export class HcConnection {
     const live = () => !line.dead && opened !== undefined && line.channels.get(id) === opened && opened.closing === undefined;
     const attached = "terminal" in result ? result.terminal : null;
     const features = (await line.hello).features;
-    const automaticInput = features.includes(AUTOMATIC_INPUT_FEATURE) && (result as { automatic_input?: unknown }).automatic_input === true;
+    const automaticInput = features.includes(AUTOMATIC_INPUT_FEATURE) && "automatic_input" in result && result.automatic_input === true;
     return {
       result,
       channel: {
         id,
         automaticInput,
-        // hc 0.1.17/18/23 read_frames calls viewer_input synchronously before reading the next RPC.
+        // hc reads viewer input synchronously before reading the next RPC.
         // Its answer fences DATA at hc, not at the program. Never ask a reconnected line for this proof.
         confirmInput: async () => {
           if (!target || !attached || !live()) return false;
@@ -369,8 +391,9 @@ export class HcConnection {
             return promise;
           }
           const { promise, resolve } = Promise.withResolvers<void>();
-          const timer = setTimeout(() => this.end(line, "timeout", "hc did not answer a CLOSE"), this.timeoutMs);
-          open.closing = () => { clearTimeout(timer); resolve(); };
+          this.flushChannelCredit(line, id, open);
+          const disarm = this.clock.after(this.timeoutMs, () => this.end(line, "timeout", "hc did not answer a CLOSE"));
+          open.closing = () => { disarm(); resolve(); };
           line.transport.write(encodeFrame(id, FRAME_CLOSE, new Uint8Array(0)));
           return promise;
         },
@@ -390,10 +413,11 @@ export class HcConnection {
     let sentAt = Number.POSITIVE_INFINITY;
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     let waitingHello = true;
-    const pending: PendingCall = { resolve: resolve as (result: unknown) => void, reject, timer: undefined, ...(channel ? { channel } : {}) };
+    const pending: PendingCall = { resolve: resolve as (result: unknown) => void, reject, disarm: undefined, ...(channel ? { channel } : {}) };
     if (method === "terminal.attach" && params["observe"] === true && params["resize_notifications"] === true) pending.requireResizeNotifications = true;
     const expire = () => {
-      if (waitingHello) {
+      // the last one to wait gives the line up, so that the next call connects anew; others have limits of their own
+      if (waitingHello && line.pending.size === 1) {
         this.end(line, "timeout", `hc hello timed out after ${timeoutMs}ms`);
         return;
       }
@@ -403,7 +427,7 @@ export class HcConnection {
       if (sentAt !== Number.POSITIVE_INFINITY && line.heardAt < sentAt) this.end(line, "timeout", "hc stopped answering");
     };
     line.pending.set(id, pending);
-    const arm = () => { if (line.pending.get(id) === pending) pending.timer = setTimeout(expire, timeoutMs); };
+    const arm = () => { if (line.pending.get(id) === pending) pending.disarm = this.clock.after(timeoutMs, expire); };
     if (line.transport.ready) void line.transport.ready.then(arm, () => {});
     else arm();
     const cancelAtHc = () => {
@@ -422,16 +446,16 @@ export class HcConnection {
       if (line.dead || !line.pending.has(id)) return;
       if (cancel?.aborted) {
         line.pending.delete(id);
-        clearTimeout(pending.timer);
+        pending.disarm?.();
         reject(new HcError("cancelled", `hc ${method} was cancelled before it was sent`));
         return;
       }
       beforeWrite?.();
-      sentAt = performance.now();
+      sentAt = this.clock.now();
       line.transport.write(encodeFrame(0, FRAME_DATA, JSON.stringify({ jsonrpc: "2.0", id, method, params })));
     }).catch((error: unknown) => {
       line.pending.delete(id);
-      clearTimeout(pending.timer);
+      pending.disarm?.();
       reject(error);
     });
     return promise;
@@ -443,22 +467,26 @@ export class HcConnection {
     const { promise: hello, resolve: helloDone, reject: helloFailed } = Promise.withResolvers<HelloInfo>();
     // a hello nobody awaited yet must not surface as an unhandled rejection
     hello.catch(() => {});
-    const line: Line = { transport, hello, pending: new Map(), channels: new Map(), early: new Map(), abandoned: new Set(), heardAt: performance.now(), dead: false };
+    const line: Line = { transport, hello, pending: new Map(), channels: new Map(), early: new Map(), abandoned: new Set(), heardAt: this.clock.now(), dead: false };
     this.line = line;
     const fail = (kind: string, message: string) => {
       helloFailed(new HcError(kind, message));
       this.end(line, kind, message);
     };
-    let helloTimer: ReturnType<typeof setTimeout> | undefined;
+    let disarmHello: (() => void) | undefined;
     let helloSettled = false;
     const armHello = () => {
-      if (!line.dead && !helloSettled) helloTimer = setTimeout(() => fail("timeout", `hc connect did not answer hello within ${this.helloTimeoutMs}ms`), this.helloTimeoutMs);
+      if (!line.dead && !helloSettled) disarmHello = this.clock.after(this.helloTimeoutMs, () => fail("timeout", `hc connect did not answer hello within ${this.helloTimeoutMs}ms`));
     };
     if (transport.ready) void transport.ready.then(armHello, () => {});
     else armHello();
-    const settled = () => { helloSettled = true; clearTimeout(helloTimer); };
+    const settled = () => { helloSettled = true; disarmHello?.(); };
     void hello.then(settled, settled);
-    const readFrame = makeFrameReader((frame) => this.onFrame(line, frame), (reason) => this.end(line, "bad_frame", `hc sent an invalid frame (${reason})`));
+    const readFrame = makeFrameReader((frame) => {
+      this.onFrame(line, frame);
+      // with no call waiting for a channel nobody will ask for these: the second CLOSE of a stream both sides closed at once
+      if (line.early.size > 0 && ![...line.pending.values()].some((call) => call.channel)) line.early.clear();
+    }, (reason) => this.end(line, "bad_frame", `hc sent an invalid frame (${reason})`));
     void (async () => {
       const reader = transport.readable.getReader();
       const decoder = new TextDecoder();
@@ -468,7 +496,7 @@ export class HcConnection {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          line.heardAt = performance.now();
+          line.heardAt = this.clock.now();
           if (framed) { readFrame(value); continue; }
           // the hello's answer is the one plain line; every byte after its newline is framed
           const end = value.indexOf(0x0a);
@@ -511,13 +539,14 @@ export class HcConnection {
     if (frame.kind === FRAME_DATA) {
       // credit back what was taken: hc holds a stream at 256 KiB unacknowledged
       if (!open.closing) {
-        if (open.handlers.credit !== "manual") line.transport.write(encodeFrame(frame.channel, FRAME_CREDIT, credit(frame.payload.length)));
+        if (open.handlers.credit !== "manual") this.queueChannelCredit(line, frame.channel, open, frame.payload.length);
         open.handlers.onData(frame.payload);
       }
     } else if (frame.kind === FRAME_RESIZE && !open.closing && frame.payload.length === 4) {
       const grid = new DataView(frame.payload.buffer, frame.payload.byteOffset, 4);
       open.handlers.onResize?.(grid.getUint16(0, true), grid.getUint16(2, true));
     } else if (frame.kind === FRAME_CLOSE) {
+      this.clearChannelCredit(open);
       line.channels.delete(frame.channel);
       open.closing?.();
       open.handlers.onClose(parseReason(frame.payload));
@@ -539,7 +568,7 @@ export class HcConnection {
     const channel = reply?.["channel"];
     if (call) {
       line.pending.delete(message.id);
-      clearTimeout(call.timer);
+      call.disarm?.();
     }
     if (!call || (call.requireResizeNotifications && typeof channel === "number" && reply?.["resize_notifications"] !== true)) {
       call?.reject(new HcError("unavailable", "hc did not grant observer resize notifications"));
@@ -558,7 +587,7 @@ export class HcConnection {
       return;
     }
     if (call.channel && typeof channel === "number") {
-      line.channels.set(channel, { handlers: call.channel });
+      line.channels.set(channel, { handlers: call.channel, owedCredit: 0 });
       const early = line.early.get(channel) ?? [];
       line.early.delete(channel);
       for (const frame of early) this.onFrame(line, frame);
@@ -575,7 +604,7 @@ export class HcConnection {
     } finally {
       if (this.line === line) this.line = null;
       for (const call of line.pending.values()) {
-        clearTimeout(call.timer);
+        call.disarm?.();
         call.reject(new HcError(kind, message));
       }
       line.pending.clear();
@@ -584,11 +613,43 @@ export class HcConnection {
       const channels = [...line.channels.values()];
       line.channels.clear();
       for (const open of channels) {
+        this.clearChannelCredit(open);
         open.closing?.();
         open.handlers.onClose({ reason: "connection_lost" });
       }
       try { line.transport.kill(); } catch { }
     }
+  }
+
+  private clearChannelCredit(open: OpenChannel): void {
+    open.cancelCredit?.();
+    open.cancelCredit = undefined;
+    open.owedCredit = 0;
+  }
+
+  private flushChannelCredit(line: Line, id: number, open: OpenChannel): void {
+    open.cancelCredit?.();
+    open.cancelCredit = undefined;
+    if (line.dead || open.closing || open.owedCredit === 0) {
+      open.owedCredit = 0;
+      return;
+    }
+    const bytes = open.owedCredit;
+    open.owedCredit = 0;
+    line.transport.write(encodeFrame(id, FRAME_CREDIT, credit(bytes)));
+  }
+
+  private queueChannelCredit(line: Line, id: number, open: OpenChannel, bytes: number): void {
+    if (bytes <= 0) return;
+    open.owedCredit += bytes;
+    if (open.owedCredit >= AUTO_CREDIT_BATCH_BYTES) {
+      this.flushChannelCredit(line, id, open);
+      return;
+    }
+    open.cancelCredit ??= this.clock.after(AUTO_CREDIT_QUIET_MS, () => {
+      open.cancelCredit = undefined;
+      if (line.channels.get(id) === open) this.flushChannelCredit(line, id, open);
+    }, true);
   }
 }
 
@@ -620,6 +681,8 @@ export function parseHello(text: string): HelloInfo | string {
   if (result?.generation !== HC_GENERATION) return `hc speaks protocol generation ${String(result?.generation)}; Ovis speaks ${HC_GENERATION}`;
   if (result.framed !== true) return "hc did not switch the connection to framed mode";
   if (typeof result.version !== "string" || typeof result.core?.id !== "string" || typeof result.core.name !== "string") return "hc's hello is missing its version or core";
+  // Check every line before any queued call or attach, including after the core restarts.
+  if (!supportedHcVersion(result.version)) return HC_UPDATE_REQUIRED;
   const strings = (list: unknown): string[] => (Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : []);
   const warning = logoutWarning(result);
   return { version: result.version, core: { id: result.core.id, name: result.core.name }, methods: strings(result.methods), features: strings(result.features), ...(warning ? { logoutWarning: warning } : {}) };

@@ -33,6 +33,17 @@ async function signedIn(account = "acct_1", clock: () => number = Date.now) {
 }
 
 describe("deleting the account", () => {
+  it.each([false, true])("forgets only the deleted browser sign-in if the account key is unreadable (replaced=%s)", async replaced => {
+    const { store, session, service } = await signedIn();
+    const sign_in_id = replaced ? "replacement" : session.sign_in_id!;
+    const accountStore: AccountStore = { ...store, key: async () => {
+      if (replaced) await store.set("session", { ...session, sign_in_id, refresh_token: "replacement" });
+      throw new Error("unreadable key");
+    } };
+    await deleteAccount({ service, accountStore, session });
+    expect((await store.get("session"))?.sign_in_id).toBe(replaced ? sign_in_id : undefined);
+  });
+
   it("erases the account at the service, ends the sign-in here and forgets the account key", async () => {
     const { fake, store, session, service } = await signedIn();
     await listPc(service);

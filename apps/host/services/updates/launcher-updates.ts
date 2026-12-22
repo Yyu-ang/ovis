@@ -14,6 +14,7 @@ import { DEFAULT_PORT } from "../../../../packages/protocol/protocol.ts";
 import { readUpdateIpcRequest } from "../../../../packages/protocol/update.ts";
 import { installedBinaryUpdates } from "./binary-updates.ts";
 import { COMPILED, ROOT } from "../../platform/entries.ts";
+import { stoppedAt } from "../../platform/shown-failure.ts";
 import { installMissingRustHost } from "./rust-host-install.ts";
 import type { SupervisorChannel } from "./update-api.ts";
 import { defaultStateDir, updateStateDir } from "../../platform/update-state.ts";
@@ -22,6 +23,18 @@ import { installedBinaryAt, pluginBinaryOf, updateChannel, Updater, type Release
 type Env = Record<string, string | undefined>;
 /** current.json as an update under the launcher records it: the release, and the one that ran before it, which stays */
 type Recorded = Release & { previous_directory?: string };
+
+/** the first launcher protocol whose notices name no path (crates/ovis-launcher PROTOCOL) */
+const SHOWN_NOTICE_PROTOCOL = 3;
+/** all an earlier launcher says of an update taken back that names none */
+const EARLIER_NOTICE = /^The (?:new bridge failed its startup health check|update stopped \d+ times within \d+ minutes of starting)\. Previous version restored\.$/;
+
+/** Why the launcher took an update back (OVIS_UPDATE_NOTICE), in words for every device (shown-failure.ts): its own log has the rest. */
+export function launcherNotice(env: Env): string | undefined {
+  const notice = env["OVIS_UPDATE_NOTICE"] || undefined;
+  if (notice === undefined || Number(env["OVIS_LAUNCHER_PROTOCOL"]) >= SHOWN_NOTICE_PROTOCOL || EARLIER_NOTICE.test(notice)) return notice;
+  return `${stoppedAt("restart")} Previous version restored.`;
+}
 
 /** Asks the launcher to run `release`: settles only when it refuses, since a launcher that takes it stops this server. */
 export function handOver(release: Recorded): Promise<void> {
@@ -66,21 +79,28 @@ export function launcherUpdates(env: Env = process.env): SupervisorChannel {
   const stateDir = updateStateDir(root, port, appStateDir);
   const listeners: ((message: unknown) => void)[] = [];
   const publish = () => {
-    if (updater.status.phase === "error") console.error(`Update failed: ${updater.status.error}`);
+    if (updater.status.phase === "error") console.error(`Update failed: ${updater.failureDetail ?? updater.status.error}`);
     const message = { type: "update-status", status: { ...updater.status, revision_bound_install: true }, notes: updater.notes, installed: updater.installed };
     for (const listener of listeners) listener(message);
   };
   const pluginRoot = env["HERDR_PLUGIN_ROOT"];
   const binary = installedBinaryUpdates(env);
+  // the saved release the launcher found still starting at its deadline (crates/ovis-launcher run): this server runs
+  // the checkout in its place for now, and current.json keeps that release for the next start (#6980)
+  const kept = env["OVIS_KEPT_RELEASE"] || undefined;
   const updater = new Updater({ root, stateDir, autoUpdate: env["OVIS_AUTO_UPDATE"] === "1", publish,
     channel: () => updateChannel(env, appStateDir),
     pluginCheckout: pluginRoot !== undefined && resolve(pluginRoot) === root,
     pluginBinary: pluginBinaryOf(env["OVIS_PLUGIN_CHECKOUT"], COMPILED),
     installedBinary: binary === undefined && installedBinaryAt(root, COMPILED),
     binary,
-    notice: env["OVIS_UPDATE_NOTICE"] || undefined,
-    // an installed binary's release before the update stays as its installer keeps it (scripts/server-install.ts)
-    activate: (next) => handOver({ ...next, ...(binary === undefined && updater.release && updater.release.directory !== root ? { previous_directory: updater.release.directory } : {}) }),
+    notice: launcherNotice(env),
+    // an installed binary's release before the update stays as its installer keeps it (scripts/server-install.ts); a
+    // kept release stays too, since the record a rollback puts back names it
+    activate: (next) => {
+      const previous = updater.release && updater.release.directory !== root ? updater.release.directory : kept;
+      return handOver({ ...next, ...(binary === undefined && previous !== undefined ? { previous_directory: previous } : {}) });
+    },
   });
   // the launcher accepts this server once its health check passed: an install before then would stop it under the check
   const accepted = Promise.withResolvers<void>();
@@ -93,11 +113,11 @@ export function launcherUpdates(env: Env = process.env): SupervisorChannel {
   for (const event of ["SIGTERM", "SIGINT", "disconnect"] as const) process.once(event, stop);
   // read only once accepted: an update's current.json is written then (crates/ovis-launcher activate), and before it
   // this server would take the release it runs for an old one and remove it
-  const ready = accepted.promise.then(() => updater.initialize()).then((active) => {
+  const ready = accepted.promise.then(() => updater.initialize(kept === undefined)).then((active) => {
     // the folder this server runs from is kept whatever current.json says now (the checkout may have moved since the plan)
     // and the release a launcher that took over from an older checkout runs from (apps/cli/plugin.ts launcherHandover):
-    // its launch plan answers the launcher's restore-runtime
-    if (updater.status.managed) dropOtherReleases(stateDir, [resolve(process.cwd()), active?.directory, (active as Recorded | null)?.previous_directory, env["OVIS_LAUNCHER_RELEASE"]]);
+    // its launch plan answers the launcher's restore-runtime; and a kept release, which the next start runs
+    if (updater.status.managed) dropOtherReleases(stateDir, [resolve(process.cwd()), active?.directory, (active as Recorded | null)?.previous_directory, env["OVIS_LAUNCHER_RELEASE"], kept]);
     // started again after an update failed to start: the status says so as the supervisor's failed install did
     if (env["OVIS_UPDATE_NOTICE"]) { updater.status = { ...updater.status, phase: "error" }; publish(); }
     updater.start();

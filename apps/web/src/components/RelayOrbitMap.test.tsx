@@ -88,25 +88,14 @@ function resolveCssInt(value: string): number {
   return Number.NaN;
 }
 
-const DOM_GLOBALS = ["Element", "HTMLElement", "SVGElement", "requestAnimationFrame"] as const;
 let page: Page;
-let savedGlobals: Map<string, PropertyDescriptor | undefined>;
 
 beforeEach(() => {
   page = openPage();
-  savedGlobals = new Map(DOM_GLOBALS.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  for (const name of DOM_GLOBALS) {
-    const value = name === "requestAnimationFrame" ? page.window.requestAnimationFrame.bind(page.window) : page.window[name];
-    Object.defineProperty(globalThis, name, { configurable: true, value });
-  }
 });
 
 afterEach(async () => {
   await page.close();
-  for (const [name, descriptor] of savedGlobals) {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-    else Reflect.deleteProperty(globalThis, name);
-  }
 });
 
 // the drawing's chunk is in before any test draws the map, as it is on a page drawn a second time: each test then sees
@@ -122,9 +111,27 @@ const map = ({ devices = [iphone], ...props }: MapProps & { readonly devices?: r
   return <RelayOrbitMap machines={[localPc, gpuPc]} devices={list} relayStatus={relayStatus} watching={false} guest={false} selectedTarget={null} onSelectTarget={select} {...props} />;
 };
 const signedIn = (props: Parameters<typeof map>[0]) => <SettingsProvider><PagePcs shown watching
-  accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }), admit: async () => {} }}>
+  accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }) }}>
   {map({ ...props, machines: [localPc] })}</PagePcs></SettingsProvider>;
 const registered = { key: "viewer-key", no: 1, label: "Account phone", current: true, lastUse: null, os: null };
+
+it("draws the current device's own sidebar route and removes the line when its carrier goes away", async () => {
+  const server = "b".repeat(32);
+  const peer: Machine = { ...gpuPc, id: `shell-pc-${server}`, kind: "relay", state: "connected", server_id: server,
+    relay: { server_id: server, relay: SEOUL_RELAY }, route: "relay" };
+  const show = (machine: Machine) => page.render(<SettingsProvider>{map({ machines: [localPc, machine], devices: [], relayStatus: { ...relayStatus, sessions: 0 } })}</SettingsProvider>);
+  await show(peer);
+  expect(node("viewer").textContent).toContain("This device");
+  expect(summary()).toBe("1 of 1 PC on · 1 of 1 device on");
+  expect(node(`machine:${peer.id}`).textContent).toContain("Relay");
+  expect(page.one(`[data-from="viewer"][data-to="machine:${peer.id}"] .is-relay`)).toBeDefined();
+  expect(page.container.querySelector("[data-orbit-relay-hub]")).toBeNull();
+  await show({ ...peer, route: "direct", direct_via: "tailscale" });
+  expect(page.one('[data-from="viewer"] .is-direct')).toBeDefined();
+  expect(node(`machine:${peer.id}`).textContent).toContain("Tailscale");
+  await show({ ...peer, state: "reconnecting" });
+  expect(page.container.querySelector('[data-from="viewer"]')).toBeNull();
+});
 
 it("retains the host device row when the signed-in account directory is unavailable or has no match", async () => {
   const paired = { ...lanPhone, current: false, through_account: true as const, account_device_key: "foreign" };
@@ -172,7 +179,7 @@ it("counts in its head exactly the green dots it draws, this PC's own satellites
   const ssh = (id: string): Machine => ({ ...localPc, id, kind: "ssh", name: id, target: { destination: `me@${id}.lan` } } as Machine);
   const list = createDeviceListStore();
   list.set([]);
-  await page.render(<SettingsProvider><PagePcs shown watching accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }), admit: async () => {} }}>
+  await page.render(<SettingsProvider><PagePcs shown watching accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }) }}>
     <RelayOrbitMap machines={[localPc, ssh("build"), ssh("lab"), ssh("nas")]} devices={list} accountDevices={[registered]} relayStatus={relayStatus} watching={false} guest={false} selectedTarget={null} onSelectTarget={select} />
   </PagePcs></SettingsProvider>);
   const green = card()!.querySelectorAll('svg .relay-orbit-status[data-state="ready"]').length;
@@ -199,7 +206,7 @@ it("says in each card's head exactly the green dots that card draws, on the phon
   const size = spyOn(page.window.HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() =>
     ({ ...box, x: 0, y: 0, top: 0, left: 0, right: box.width, bottom: box.height, toJSON: () => ({}) }) as unknown as ReturnType<typeof page.window.HTMLElement.prototype.getBoundingClientRect>);
   try {
-    await page.render(<SettingsProvider><PagePcs shown watching accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }), admit: async () => {} }}>
+    await page.render(<SettingsProvider><PagePcs shown watching accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }) }}>
       <RelayOrbitMap machines={roster} devices={list} accountDevices={accountDevices} relayStatus={relayStatus} watching={false} guest={false} selectedTarget={null} onSelectTarget={select} />
     </PagePcs></SettingsProvider>);
     // a PC of the account has the phone connected now: its dot is green by the union
@@ -233,7 +240,7 @@ it("keeps the PCs that are on among more satellites than it draws, folds the fai
   list.set([]);
   // listed failed first: an order that would draw them if the fold went by the list
   const roster = [localPc, ssh("a-down", false), ssh("b-down", false), ssh("c-on"), ssh("d-on"), ssh("e-on"), ssh("f-on")];
-  await page.render(<SettingsProvider><PagePcs shown watching accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }), admit: async () => {} }}>
+  await page.render(<SettingsProvider><PagePcs shown watching accountSource={{ account: async () => "viewer", list: async () => ({ account: "viewer", pcs: [] }) }}>
     <RelayOrbitMap machines={roster} devices={list} accountDevices={[registered]} relayStatus={relayStatus} watching={false} guest={false} selectedTarget={null} onSelectTarget={select} />
   </PagePcs></SettingsProvider>);
   const drawn = [...card()!.querySelectorAll("[data-orbit-satellite]")];

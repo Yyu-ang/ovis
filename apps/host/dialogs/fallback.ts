@@ -1,7 +1,7 @@
 import type { DialogReader } from "./registry.ts";
 import { type InteractivePrompt } from "../../../packages/protocol/protocol.ts";
 import { createHash } from "node:crypto";
-import { ANSI_RE, type AnswerStep, type CardWords, KEY, type MenuRow, NUMBERED_OPTION_RE, type NumberedRow, type ParsedPrompt, SELECTED_RE, cleanLine, englishOf, findLastIndex, finishPrompt, isDivider, keySteps, navigationKeys, normalizeText, own, parseNumberedRows, publicPrompt, sequentialRows, parsedByPublicPrompt } from "./shared.ts";
+import { type AnswerStep, type CardWords, KEY, type MenuRow, NUMBERED_OPTION_RE, type NumberedRow, type ParsedPrompt, SELECTED_RE, cleanLine, englishOf, findLastIndex, finishPrompt, isDivider, keySteps, navigationKeys, normalizeText, own, parseNumberedRows, plainLines, publicPrompt, sequentialRows, parsedByPublicPrompt } from "./shared.ts";
 
 const ASKED_RE = /\?\s*(?:[([][^)\]]*[)\]])?\s*$/;
 
@@ -18,6 +18,20 @@ const ESCAPE_REFUSAL_ROW_RE: Readonly<Record<string, RegExp>> = {
   copilot: /^No, and tell Copilot what to do differently\b/,
   letta: /^No, and tell Letta Code what to do differently$/,
 };
+
+/**
+ * Letta's approval ends a longer command's preview "… output clipped" or "… +3 more lines" (0.34.23): a card would ask
+ * to run a command no one sees whole, so the terminal answers it. The approval's heading and a cut row anywhere on the
+ * screen are enough: the agent's own text can draw whatever would tell an open approval from an old one. An old one
+ * still in view therefore leaves the next prompt to the terminal too.
+ */
+const LETTA_APPROVAL_RE = /^Run this command\?$/u;
+const LETTA_CUT_RE = /^… (?:output clipped|\+\d+ more lines?)$/u;
+
+export function lettaCommandCut(screen: string): boolean {
+  const rows = plainLines(screen).map(cleanLine);
+  return rows.some((row) => LETTA_APPROVAL_RE.test(row)) && rows.some((row) => LETTA_CUT_RE.test(row));
+}
 
 /**
  * Grok's permission panel row that refuses, its number the key that picks it (Grok 1.0.92): "┃  4 (○) No, reject (type
@@ -190,7 +204,7 @@ interface SteadyReader {
 }
 
 export function parseFallbackPrompt(agent: string, screen: string): InteractivePrompt {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = Bun.stripANSI(screen).split(/\r?\n/);
   const shown = lines.flatMap((line, index) => cleanLine(line) && !isDivider(line) ? [index] : []);
   const steady = steadyReader(agent, shown.map((index) => cleanLine(lines[index]!)));
   // GJC's exact selector first: a label of its that starts with a number is still moved to, never typed
@@ -423,7 +437,7 @@ const PICKER_CURSOR_ROW_RE = /^[❯›>❭]\s*\S/;
 
 /** The unchanged rules around Devin's composer distinguish its pasted text from the rows of a picker. */
 export function withoutEchoedDevinDraft(before: string, after: string, draft: string): string {
-  const rows = (screen: string): string[] => screen.replace(ANSI_RE, "").split(/\r?\n/).map((row) => row.trimEnd());
+  const rows = (screen: string): string[] => Bun.stripANSI(screen).split(/\r?\n/).map((row) => row.trimEnd());
   const earlier = rows(before);
   const prompt = findLastIndex(earlier, (row) => /^❭(?: Ask Devin\b.*)?$/.test(row));
   const rule = earlier[prompt - 1];
@@ -448,7 +462,7 @@ export function withoutEchoedDevinDraft(before: string, after: string, draft: st
  * A narrow pane wraps the hint onto a second row, so two rows joined (where the wrap fell inside a word or not) count too.
  */
 export function agentPickerOwnsScreen(screen: string): boolean {
-  const shown = screen.replace(ANSI_RE, "").split(/\r?\n/).filter((line) => cleanLine(line) && !isDivider(line)).map(cleanLine);
+  const shown = Bun.stripANSI(screen).split(/\r?\n/).filter((line) => cleanLine(line) && !isDivider(line)).map(cleanLine);
   const isHint = (line: string): boolean => PICKER_MOVE_RE.test(line) && PICKER_CHOOSE_RE.test(line);
   const starts = [shown.length - 2, shown.length - 1].filter((start) => start >= 0 && isHint(shown[start]!));
   for (const start of [shown.length - 2, shown.length - 3]) {
@@ -475,7 +489,7 @@ export function gjcCustomEditorMatches(screen: string, expected: ParsedPrompt, d
   if (expected.responder !== "fallback-gjc-menu" || expected.customMenuIndex === null) return false;
   const identity = gjcMenuIdentities.get(expected);
   if (!identity || /[\r\n]/.test(draft)) return false;
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = Bun.stripANSI(screen).split(/\r?\n/);
   const shown = lines.flatMap((line, index) => cleanLine(line) && !isDivider(line) ? [index] : []);
   const footer = "enter submit esc back to options ctrl+g external editor PgUp/PgDn: question · Wheel: transcript";
   let footerStart = -1;

@@ -1,4 +1,4 @@
-import { isCodexExecutable } from "./codex-executable.ts";
+import { isCodexExecutable } from "../../herdr-core/codex-executable.ts";
 import { UUID } from "./codex-transcript-parser.ts";
 
 /** Unverified OSC 7577 output. A side conversation can retain its parent's recovery command. */
@@ -41,7 +41,8 @@ function parse(body: string): CodexResumeHint | CodexClear | null {
   return Object.freeze({ pid, time, threadId: threadId.toLowerCase() });
 }
 
-export function codexResumeHint(paneId: string, terminalId: string): CodexResumeHint | null {
+export function codexResumeHint(paneId: string, terminalId = active.get(paneId)?.terminalId): CodexResumeHint | null {
+  if (!terminalId) return null;
   const report = codexResumeObservation(paneId, terminalId);
   return report?.threadId ? report : null;
 }

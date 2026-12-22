@@ -3,12 +3,13 @@
  * chats and statuses, and the machine events and socket fan-out that report a change.
  */
 import type { AgentIntegration, AgentStatus, ConversationTurn, Machine, MachineEvent, OmoTask, PaneBackgroundAgentDetail, PlanStep, SecuritySummary, ServerMessage, SessionSnapshot, WorkspaceInfo, WorktreeEntry } from "../../../../packages/protocol/protocol.ts";
+import { deriveServerId } from "../../../../packages/crypto/relay-server-proof.ts";
 import { OVIS_CLAUDE_SOURCE } from "../../../../packages/protocol/live-session.ts";
 import { nextTabLabels, normalizeThemeChange, preferencesConflict, preferencesPutBody, type SharedPreferences } from "../../../../packages/protocol/preferences.ts";
 import { closeLayoutPane, splitLayout } from "../../src/lib/layoutTree.ts";
 import { rollupStatus } from "../../src/lib/status.ts";
 import { movedTabOrder } from "../../src/lib/tabOrder.ts";
-import { CHATS, DEMO_IMPORTED_THEME, PROMPT, SPECS, type DemoSpec } from "./fixtures.ts";
+import { CHATS, DEMO_HC_VERSION, DEMO_IMPORTED_THEME, PROMPT, SPECS, type DemoSpec } from "./fixtures.ts";
 import { DemoHistory } from "./history.ts";
 import machinesFixture from "./fixtures/machines.json";
 import panesFixture from "./fixtures/panes.json";
@@ -18,7 +19,7 @@ import type { DemoSocket } from "./socket.ts";
 export const STREAM_DEMO = new URLSearchParams(location.search).get("streamDemo") === "1";
 const DEMO_RUNTIME = { serving: "herdr" as const, source: "detected" as const, tui: { installed: true, running: true }, locked: null, default_runtime: "herdr-core" as const };
 export const DEMO_RUNTIME_FACTS = new URLSearchParams(location.search).get("demo_runtime") === "both"
-  ? { herdr_runtime: { ...DEMO_RUNTIME, app_installed: true, switch_to: "herdr-core" as const }, herdr_core: { version: "0.1.17", session: "default", running: true } }
+  ? { herdr_runtime: { ...DEMO_RUNTIME, app_installed: true, switch_to: "herdr-core" as const }, herdr_core: { version: DEMO_HC_VERSION, session: "default", running: true } }
   : { herdr_runtime: { ...DEMO_RUNTIME, app_installed: false, switch_to: null } };
 const DEMO_SECURITY_AT_LOAD = new URLSearchParams(location.search).get("demo_security") ?? "known";
 export const demoSecurity = (): string => {
@@ -59,7 +60,17 @@ export type Pane = SessionSnapshot["panes"][number];
 export type SseListener = (event: MessageEvent) => void;
 
 
+const DEMO_USAGE_MODE = new URLSearchParams(location.search).get("demo_usage");
+const DEMO_LANG = new URLSearchParams(location.search).get("demo_lang");
+
 export const machines: Machine[] = structuredClone(machinesFixture.machines as Machine[]);
+if (DEMO_USAGE_MODE === "multi-pc") {
+  machines[0]!.name = "macbook-pro";
+  machines.push(
+    { id: "home-server", name: "home-server", kind: "ssh", server_id: "11111111111111111111111111111111", enabled: true, state: "connected", error: null, snapshot: null },
+    { id: "winvm", name: "winvm", kind: "ssh", server_id: "22222222222222222222222222222222", enabled: true, state: "disconnected", error: null, snapshot: null },
+  );
+}
 export const local = machines[0]!;
 export const snapshot = (): SessionSnapshot => local.snapshot!;
 const FINISH_EPOCH = new URLSearchParams(location.search).get("demo_finish_epoch");
@@ -298,7 +309,9 @@ export function emitSse(event: MachineEvent): void {
 const DEMO_THEME = new URLSearchParams(location.search).get("demo_theme");
 export let preferences: SharedPreferences = DEMO_THEME === "imported"
   ? { revision: 1, settings: { customThemes: DEMO_IMPORTED_THEME }, muted_panes: [] }
-  : { revision: 0, settings: {}, muted_panes: [] };
+  : DEMO_USAGE_MODE === "multi-pc"
+    ? { revision: 1, settings: { showUsage: true, usageCount: "left", usageSort: "remaining", usageSource: "*", ...(DEMO_LANG ? { language: DEMO_LANG } : {}) }, muted_panes: [] }
+    : { revision: 0, settings: {}, muted_panes: [] };
 
 export function changePreferences(raw: unknown): Response {
   const change = preferencesPutBody(raw);
@@ -329,8 +342,12 @@ export function setStatus(paneId: string, status: AgentStatus, failed = false): 
   // as herdr does, every state change bumps the session's counter on the pane's agent
   const agent = snapshot().agents.find((entry) => entry.pane_id === paneId);
   if (agent) Object.assign(agent, { agent_status: status, state_change_seq: nextStateSeq() });
-  for (const workspace of snapshot().workspaces) if (workspace.workspace_id === pane.workspace_id) workspace.agent_status = status;
-  for (const tab of snapshot().tabs) if (tab.tab_id === pane.tab_id) tab.agent_status = status;
+  const snap = snapshot();
+  const own = snap.panes.filter(other => other.workspace_id === pane.workspace_id);
+  const workspace = snap.workspaces.find(row => row.workspace_id === pane.workspace_id);
+  const tab = snap.tabs.find(row => row.tab_id === pane.tab_id);
+  if (workspace) workspace.agent_status = rollupStatus(own.map(other => other.agent_status));
+  if (tab) tab.agent_status = rollupStatus(own.filter(other => other.tab_id === pane.tab_id).map(other => other.agent_status));
   const message: ServerMessage = { type: "pane-status", pane_id: paneId, agent_status: status, finish_id: pane.finish_id, finish_epoch: snapshot().finish_epoch, ...(failed ? { turn_failed: true as const } : {}) };
   emitSse({ type: "machine-message", machine_id: local.id, message });
   for (const socket of sockets) socket.push(message);
@@ -346,7 +363,7 @@ export function conversationDelta(paneId: string, frame: Omit<Extract<ServerMess
   for (const socket of sockets) socket.push({ type: "conversation-delta", pane_id: paneId, ...frame });
 }
 
-export const DELTA_STREAM_AGENTS = new Set(["codex", "gemini", "opencode", "gjc", "copilot", "agy", "kimi", "kiro", "qwen", "prime-agent"]);
+export const DELTA_STREAM_AGENTS = new Set(["codex", "gemini", "opencode", "gjc", "copilot", "agy", "kimi", "kiro", "qwen"]);
 
 export function demoAnswerText(agent: string, userText: string): string {
   const base = `This is the demo, so nothing ran. In the real app that message went to ${agent} in this pane, and its answer would be written here as it arrives, with its commands and edits folded above it.`;
@@ -586,9 +603,15 @@ export function agentOf(paneId: string): string {
   return SPECS.find((spec) => spec.key === key)?.agent ?? paneOf(paneId)?.agent ?? "the agent";
 }
 
-let demoRelayIdentities = 1;
-export const demoRelayServerId = (): string => `${demoRelayIdentities.toString(16).padStart(4, "0")}5e1f1d0ff3ab1e0ff3ab1e5e1f1d`;
+// Keep the roster, owner status and QR offer on one identity, including after a reset.
+function demoIdentity() {
+  const publicKey = crypto.getRandomValues(new Uint8Array(32));
+  return { id: deriveServerId(publicKey), key: btoa(String.fromCharCode(...publicKey)) };
+}
+let identity = demoIdentity();
+export const demoRelayServerId = (): string => identity.id;
+export const demoRelayPublicKey = (): string => identity.key;
 /** The next number for a new workspace's or pane's ID, from the one counter layOutRoster starts. */
 export function takeWorkspaceNumber(): number { return nextWorkspace++; }
 /** A new relay identity for this PC, as a reset gives it. */
-export function rotateRelayIdentity(): void { demoRelayIdentities += 1; }
+export function rotateRelayIdentity(): void { identity = demoIdentity(); }

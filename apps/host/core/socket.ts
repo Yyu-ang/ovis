@@ -1,6 +1,5 @@
 import type { WebSocketHandler } from "bun";
 import { ACCOUNT_OPENS_ALL_CAPABILITY, accountOpensAll, OVIS_ACCOUNT_OPENS_ALL } from "../../../packages/protocol/account-devices-api.ts";
-import { refuseBlock } from "../account/block-receipt.ts";
 import type { ClientMessage, ClientRole, ServerFeature, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { ConnectionDiagnostics } from "../platform/connection-diagnostics.ts";
 import { faultOf, HerdrError, type HerdrFailureView, LARGE_REPLY_BYTES } from "../herdr/client.ts";
@@ -14,7 +13,7 @@ import type { Delegation } from "../../../packages/protocol/delegation.ts";
 import { hostConnection } from "./connection-kinds.ts";
 import { connectionAudit } from "../services/access/audit-log.ts";
 
-const SERVER_FEATURES: ServerFeature[] = ["submit", "pending-input", "pending-hold", "secret-input", "input-ready", "take-over", "watch", "conversation-watch", "ping", "terminal-insert", "agent-only", "session-target", "pending-target", "input-receipt", "keys-receipt", "conversation-search", "conversation-watch-detached", "prompt-watch", "secret-prompts-2", "secret-prompts-3", "input-ledger"];
+const SERVER_FEATURES: ServerFeature[] = ["submit", "pending-input", "pending-hold", "secret-input", "input-ready", "take-over", "watch", "conversation-watch", "ping", "terminal-insert", "agent-only", "session-target", "codex-text-paths", "pending-target", "input-receipt", "keys-receipt", "conversation-search", "conversation-watch-detached", "prompt-watch", "secret-prompts-2", "secret-prompts-3", "input-ledger", "withheld-enter"];
 
 type Frame<K extends ClientMessage["type"]> = Extract<ClientMessage, { type: K }>;
 
@@ -171,6 +170,8 @@ export function createSocket({ typingLease = () => false, clients, present, stop
   };
 
   return {
+    // Terminal output already uses stream-level zstd, and control frames are tiny: avoid per-message deflate overhead.
+    perMessageDeflate: false,
     // Only a last guard: send() holds each client to OUTPUT_HARD_BYTES itself, past which Bun would drop
     // the next frame, and the queue may also hold larger frames (connections.ts `backlog`), a snapshot among
     // them, as large as herdr's largest reply together (#2566, #2573).
@@ -220,14 +221,6 @@ export function createSocket({ typingLease = () => false, clients, present, stop
         }
         // JSON that is no object (null, a list, a number) is a frame of no known type: nothing to do
         if (typeof message !== "object" || message === null || Array.isArray(message)) return;
-        // an older app's acknowledgement of a notice: this PC keeps no notices, so it decides and records nothing
-        if (message.type === "notice-seen") return;
-        if (message.type === "notice-answer") {
-          // An older app may acknowledge a retired notification. Only Not me needs a final named receipt.
-          if (typeof message.id !== "string" || message.answer !== "not_me" || !Array.isArray(message.blocks) || message.blocks.length > 2) return;
-          send(client, { type: "notice-answer-result", id: message.id, receipts: message.blocks.map(refuseBlock) });
-          return;
-        }
         try {
           const frame = typeof message.type === "string" && Object.hasOwn(handlers, message.type)
             ? handlers[message.type as keyof FrameHandlers] as (client: Client, message: ClientMessage) => void | Promise<void> : undefined;

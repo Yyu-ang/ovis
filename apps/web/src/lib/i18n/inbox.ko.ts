@@ -37,4 +37,5 @@
   "The original AI session has ended; opened its workspace instead.": "원래 AI 세션이 종료되어 작업 공간을 열었습니다.",
   "Check you are signed in, then retry.": "로그인 상태를 확인한 뒤 다시 시도하세요.",
   "AI reports sent with ovis report will appear here.": "ovis report로 보낸 AI 보고가 여기에 표시됩니다.",
+  "Open requirement": "요구사항 열기",
 };

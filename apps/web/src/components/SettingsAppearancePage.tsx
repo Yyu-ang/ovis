@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ALargeSmall, ArrowDownUp, ChevronLeft, ChevronRight, CircleDot, FileText, Filter, Gauge, Languages, Layers, ListTree, MessageSquare, MousePointer2, Palette, PanelLeft, PanelTop, Rows3, Search, Shapes, Smartphone, Sparkles, SquareTerminal, SunMoon, Tag, Type } from "lucide-react";
+import { ALargeSmall, ArrowDownUp, ChevronLeft, ChevronRight, CircleDot, FileText, Filter, Gauge, Languages, Layers, ListTree, MessageSquare, MousePointer2, MoveVertical, Palette, PanelLeft, PanelTop, Rows3, Search, Shapes, Smartphone, Sparkles, SquareTerminal, SunMoon, Tag, Type } from "lucide-react";
 
 import { Markdown } from "./Markdown.tsx";
-import { chatFontSize, MARKDOWN_STYLES, useSettings, uiFontSize, type MarkdownStyle } from "../lib/settings.ts";
+import { chatFontSize, MARKDOWN_STYLES, MOBILE_TERMINAL_QUERY, terminalFontSize, terminalLineHeightSetting, useSettings, uiFontSize, type MarkdownStyle } from "../lib/settings.ts";
 import { DEFAULT_SETTINGS, WORKING_STYLES, type WorkingStyle } from "../lib/settings-model.ts";
-import { CHAT_FONT_MAX, CHAT_FONT_MIN, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../lib/settings-sanitize.ts";
+import { CHAT_FONT_MAX, CHAT_FONT_MIN, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, TERMINAL_LINE_HEIGHT_MAX, TERMINAL_LINE_HEIGHT_MIN, TERMINAL_LINE_HEIGHT_STEP } from "../lib/settings-sanitize.ts";
 import { WorkingSpark, WorkingWool } from "./WorkingSpark.tsx";
 import { isThemeId, pickTheme, rowFor, THEME_IDS, type Mode, type ThemeId } from "../lib/themes.ts";
 import { chosenTheme, customRow, customRowId, type CustomTheme } from "../lib/customThemes.ts";
@@ -24,6 +24,8 @@ import { useVisibleAnimation } from "../lib/visibleAnimation.ts";
 const FONT_LIST_LIMIT = 150;
 const FONT_FAMILY_PLACEHOLDER = 'D2Coding, "Cascadia Mono"';
 const UI_FONT_PLACEHOLDER = '"Noto Sans JP", "Segoe UI"';
+const TERMINAL_LINE_HEIGHT_STEPS = Math.round(1 / TERMINAL_LINE_HEIGHT_STEP);
+const formatLineHeight = (value: number): string => `${value.toFixed(2).replace(/(\.\d)0$/, "$1")}×`;
 
 /**
  * A font family list, saved when the field is left, on Enter or when the dialog closes: saving
@@ -113,7 +115,7 @@ function FontFamilyInput({ value, label, onCommit, placeholder = FONT_FAMILY_PLA
       </div>
       {unavailable && <p className="settings-font-note m-0 px-2 py-1 text-text-dim text-xs" role="status">{t("Installed fonts could not be listed. Type the name instead.")}</p>}
       {browsing && families !== null && (
-        <div className="settings-font-picker box-border flex min-w-0 flex-col gap-2 p-2 bg-elevated border border-border rounded-md">
+        <div className="settings-font-picker box-border flex min-w-0 flex-col gap-2 p-2 bg-surface-well border border-border-hairline rounded-md">
           <input
             className="input settings-font-search box-border min-w-0"
             type="search"
@@ -251,8 +253,8 @@ function ThemePicker() {
             {others.length > 0 && <span className="theme-cards-rule flex-none self-stretch w-[var(--hairline)] mt-[var(--space-1-5)] mb-5 bg-border-strong" aria-hidden="true" />}
             {others.map(card)}
           </div>
-          {!ends.start && <Button variant="icon" className="theme-strip-arrow is-start absolute top-[30px] -left-2 -translate-y-1/2 w-[28px] h-[28px] border-border-strong rounded-pill bg-elevated shadow-card [@media(hover:none)]:hidden" aria-label={t("Earlier themes")} title={t("Earlier themes")} tabIndex={-1} onClick={() => scroll(-1)}><ChevronLeft aria-hidden="true" /></Button>}
-          {!ends.end && <Button variant="icon" className="theme-strip-arrow is-end absolute top-[30px] -right-2 -translate-y-1/2 w-[28px] h-[28px] border-border-strong rounded-pill bg-elevated shadow-card [@media(hover:none)]:hidden" aria-label={t("Later themes")} title={t("Later themes")} tabIndex={-1} onClick={() => scroll(1)}><ChevronRight aria-hidden="true" /></Button>}
+          {!ends.start && <Button variant="icon" size="bar" className="theme-strip-arrow is-start absolute top-[calc(var(--bar-control-h)+var(--space-half))] -left-2 -translate-y-1/2 border-border-hairline-active rounded-pill bg-surface-overlay shadow-card [@media(hover:none)]:hidden" aria-label={t("Earlier themes")} title={t("Earlier themes")} tabIndex={-1} onClick={() => scroll(-1)}><ChevronLeft aria-hidden="true" /></Button>}
+          {!ends.end && <Button variant="icon" size="bar" className="theme-strip-arrow is-end absolute top-[calc(var(--bar-control-h)+var(--space-half))] -right-2 -translate-y-1/2 border-border-hairline-active rounded-pill bg-surface-overlay shadow-card [@media(hover:none)]:hidden" aria-label={t("Later themes")} title={t("Later themes")} tabIndex={-1} onClick={() => scroll(1)}><ChevronRight aria-hidden="true" /></Button>}
         </div>
       </div>
       {/* the side drawn now when the theme has it, so the change shows; its only side otherwise */}
@@ -314,7 +316,7 @@ function MarkdownStylePicker() {
       </SettingsRow>
       {/* Chat's markdown rules read data-markdown-style on <html>, so the sample is the style in use */}
       <div className="settings-item markdown-style-sample border-t-0 pt-0" data-testid="markdown-style-sample">
-        <div className="chat-turn-agent px-3 py-2 border border-border rounded-md bg-bg"><Markdown>{sample}</Markdown></div>
+        <div className="chat-turn-agent px-3 py-2 border border-border-hairline rounded-md bg-surface-well"><Markdown>{sample}</Markdown></div>
       </div>
     </>
   );
@@ -324,6 +326,9 @@ export function AppearancePage() {
   const { settings, update } = useSettings();
   const t = useT();
   const phone = useTouchPhone();
+  const mobileTerminal = useMediaQuery(MOBILE_TERMINAL_QUERY);
+  const resolvedTerminalFontSize = terminalFontSize(settings, mobileTerminal);
+  const resolvedTerminalLineHeight = terminalLineHeightSetting(settings, mobileTerminal);
   // the Language select's choices by the names they show: a search finds the row by a language's own name too
   const languages = LANGUAGE_SETTINGS.map((language) => ({ language, name: language === "system" ? t("System") : LANGUAGE_NAMES[language] }));
   return (
@@ -336,7 +341,7 @@ export function AppearancePage() {
       <MarkdownStylePicker />
     </SettingsGroup>
 
-    <SettingsGroup title={t("Typography")} section="typography">
+    <SettingsGroup title={t("Typography")} section="typography" heading>
       <SettingsRow icon={ALargeSmall} label={t("Interface font size")} description={t("The text size of menus, lists, dialogs and the sidebar. The chat follows it until Chat font is given a size of its own, and the terminal keeps its own.")} reset={["uiFontSize"]}>
         <Stepper label={t("Interface font size")} value={uiFontSize(settings)} text={`${uiFontSize(settings)}px`} min={UI_FONT_MIN} max={UI_FONT_MAX} decreaseLabel={t("Decrease interface font size")} increaseLabel={t("Increase interface font size")} onChange={(size) => update({ uiFontSize: size })} />
       </SettingsRow>
@@ -344,8 +349,20 @@ export function AppearancePage() {
       <SettingsRow icon={SquareTerminal} label={t("Terminal font")} description={t("The font and text size of every terminal pane. Type fixed-width (monospace) font names separated by commas: the first one this device has is used.")} keywords={`${t("Terminal font size")} ${t("Applied to every terminal pane")}`} wide reset={["terminalFontFamily", "terminalFontSize"]}>
         <span className="settings-font-size flex flex-wrap justify-end items-center gap-2 min-w-0 flex-[0_1_auto]">
           <FontFamilyInput value={settings.terminalFontFamily} label={t("Terminal font")} fixedWidthFor="terminal" onCommit={(terminalFontFamily) => update({ terminalFontFamily })} />
-          <Stepper label={t("Terminal font size")} value={settings.terminalFontSize} text={`${settings.terminalFontSize}px`} min={TERMINAL_FONT_MIN} max={TERMINAL_FONT_MAX} decreaseLabel={t("Decrease terminal font size")} increaseLabel={t("Increase terminal font size")} onChange={(terminalFontSize) => update({ terminalFontSize })} unit="px" range={t("Enter {min}–{max}px", { min: TERMINAL_FONT_MIN, max: TERMINAL_FONT_MAX })} />
+          <Stepper label={t("Terminal font size")} value={resolvedTerminalFontSize} text={`${resolvedTerminalFontSize}px`} min={TERMINAL_FONT_MIN} max={TERMINAL_FONT_MAX} decreaseLabel={t("Decrease terminal font size")} increaseLabel={t("Increase terminal font size")} onChange={(size) => update({ terminalFontSize: size })} unit="px" range={t("Enter {min}–{max}px", { min: TERMINAL_FONT_MIN, max: TERMINAL_FONT_MAX })} commitSame={settings.terminalFontSize === null} />
         </span>
+      </SettingsRow>
+      <SettingsRow icon={MoveVertical} label={t("Terminal line height")} description={t("Vertical spacing between rows in every terminal pane on this device. Higher values add breathing room between lines.")} keywords={t("line height spacing leading rows terminal")} reset={["terminalLineHeight"]}>
+        <Stepper
+          label={t("Terminal line height")}
+          value={Math.round(resolvedTerminalLineHeight * TERMINAL_LINE_HEIGHT_STEPS)}
+          text={formatLineHeight(resolvedTerminalLineHeight)}
+          min={Math.round(TERMINAL_LINE_HEIGHT_MIN * TERMINAL_LINE_HEIGHT_STEPS)}
+          max={Math.round(TERMINAL_LINE_HEIGHT_MAX * TERMINAL_LINE_HEIGHT_STEPS)}
+          decreaseLabel={t("Decrease terminal line height")}
+          increaseLabel={t("Increase terminal line height")}
+          onChange={(step) => update({ terminalLineHeight: step / TERMINAL_LINE_HEIGHT_STEPS })}
+        />
       </SettingsRow>
       <SettingsRow icon={MessageSquare} label={t("Chat font")} description={t("The font and text size of chat messages and the message box; code keeps its monospace font. Names are separated by commas and the first one this device has is used.")} keywords={`${t("Chat font size")} ${t("Messages, code, prompt cards and the message box in the chat view")}`} wide reset={["chatFontFamily", "chatFontSize"]}>
         <span className="settings-font-size flex flex-wrap justify-end items-center gap-2 min-w-0 flex-[0_1_auto]">
@@ -370,7 +387,7 @@ export function AppearancePage() {
       </SettingsRow>
     </SettingsGroup>
 
-    <SettingsGroup title={t("Sidebar")} section="sidebar">
+    <SettingsGroup title={t("Sidebar")} section="sidebar" heading>
       <SettingsRow icon={PanelLeft} preview={<SidebarRowsPreview rows={settings.sidebarRows} />} label={t("Sidebar rows")} description={t("One line gives each workspace and each agent in the sidebar a single line with its name; Two lines add a second line: under a workspace's name, what its pane is on, and in the Agents list, under an agent's task, its workspace. The choice applies on every device.")} wide reset={["sidebarRows"]}>
         <Segmented label={t("Sidebar rows")} value={settings.sidebarRows} onChange={(sidebarRows) => update({ sidebarRows })} options={[{ value: "one", label: t("One line") }, { value: "two", label: t("Two lines") }]} />
       </SettingsRow>
@@ -385,7 +402,7 @@ export function AppearancePage() {
     </SettingsGroup>
 
     <SettingsFold kind="more" keys={["autoTabNames", "sidebarFilter", ...(phone ? [] : ["sidebarPeek"] as const), "sidebarBackgroundWorkspaces", "sidebarContext", "sidebarAgentTree", ...(settings.sidebarAgentTree ? ["sidebarHideAgentsList"] as const : []), ...(settings.sidebarAgentTree && settings.sidebarHideAgentsList ? [] : ["sidebarListSwitch"] as const), "foldHelpers", "agentMarks", "statusIndicators", "fileFontSize", "workingStyle"]}>
-      <SettingsGroup title={t("Sidebar")} section="sidebar-more">
+      <SettingsGroup title={t("Sidebar")} section="sidebar-more" heading>
         <SettingsRow icon={Tag} label={t("Name tabs from the first message")} description={t("On every device, a tab that has only a number shows the first few words of the first message sent in it. A name you gave a tab is never replaced.")} reset={["autoTabNames"]}>
           <Toggle label={t("Name tabs from the first message")} checked={settings.autoTabNames} onChange={(autoTabNames) => update({ autoTabNames })} />
         </SettingsRow>
@@ -419,10 +436,10 @@ export function AppearancePage() {
           <Segmented label={t("Status indicators")} value={settings.statusIndicators} onChange={(statusIndicators) => update({ statusIndicators })} options={[{ value: "classic", label: t("Classic") }, { value: "dots", label: t("Dots") }, { value: "symbols", label: t("Symbols") }]} />
         </SettingsRow>
       </SettingsGroup>
-      <SettingsGroup title={t("Typography")} section="typography-more">
+      <SettingsGroup title={t("Typography")} section="typography-more" heading>
         <FileTextSizeRow />
       </SettingsGroup>
-      <SettingsGroup title={t("Chat")} section="chat-more">
+      <SettingsGroup title={t("Chat")} section="chat-more" heading>
         <SettingsRow icon={Sparkles} preview={<WorkingStylePreview style={settings.workingStyle} />} label={t("Working indicator")} description={t("How an active turn shows it is working in Chat, on this device. Wool uses a bouncy cloud-like fleece puff; Spark uses a turning sunburst; Minimal shows only the text, with nothing moving; Dot keeps the quiet blinking dot.")} keywords={t("working indicator animation wool fleece spark minimal dot progress motion")} wide reset={["workingStyle"]}>
           <Segmented label={t("Working indicator")} value={settings.workingStyle} onChange={(workingStyle) => update({ workingStyle })} options={WORKING_STYLES.map((style) => ({ value: style, label: workingStyleName(t, style) }))} />
         </SettingsRow>

@@ -2,6 +2,7 @@
 // Adapted for Ovis.
 
 import { handlePasteEvent, moveTextAreaUnderMouseCursor, paste, rightClickHandler } from "./clipboard.ts";
+import { trimCopiedText } from "../trimCopiedText.ts";
 import { CompositionHelper } from "./composition.ts";
 import { C0 } from "./controls.ts";
 import { evaluateKeyboardEvent, KeyboardResultType } from "./keyboard.ts";
@@ -100,7 +101,7 @@ export function withHeld(guesses: PredictionPatch, held: ReturnType<CompositionH
   return { rows: new Map([...guesses.rows, [held.y, row]]), cursor: held.cursor };
 }
 
-export type TerminalWheelHandler = (event: WheelEvent) => false | { readonly speed: number; readonly maxReports: number } | undefined;
+export type TerminalWheelHandler = (event: WheelEvent) => false | { readonly speed: number; readonly maxReports: number; readonly onReport?: ((delta: number) => void) | undefined } | undefined;
 
 export interface InputSubscription { dispose(): void }
 export interface TerminalKeyEvent { readonly key: string; readonly domEvent: KeyboardEvent }
@@ -171,7 +172,8 @@ export class TerminalInput {
     const viewStyle = { display: "none", position: "absolute", whiteSpace: "nowrap", zIndex: "1", justifyContent: "flex-end" };
     const view = doc.createElement("div");
     view.className = "composition-view";
-    Object.assign(view.style, { background: "#000", color: "#fff", ...viewStyle });
+    // its colours are the rows' (PaneTerminal.css): an inline white on black outranked them, and each syllable changed look as it committed
+    Object.assign(view.style, viewStyle);
     // a commit waiting for the pty's echo where the rows' renderer is hidden (folded rows): CompositionHelper draws it
     // in the renderer's own rows otherwise
     const echo = doc.createElement("div");
@@ -262,14 +264,14 @@ export class TerminalInput {
   public predictTyped(data: string, predictable: boolean): void { this.predictor.typed(data, predictable); }
   /**
    * the frame being drawn: what typing it draws ahead of the echo, judged against the screen it shows, and the committed
-   * text still waiting for its echo (CompositionHelper.heldCells). Held cells take their columns and the cursor; a guess
-   * keeps every other column.
+   * text still waiting for its echo with the preedit after it (CompositionHelper.heldCells). Held cells take their
+   * columns and the cursor; a guess keeps every other column.
    */
   public predictFrame(): PredictionPatch {
     const guesses = this.predictor.frame();
     // drawn on the live screen only, as guesses are: not over a view scrolled back by part of a row
     const live = this.host.predictionCursor ? this.host.predictionCursor() : this.host.cursor();
-    return live ? withHeld(guesses, this._composition.heldCells()) : guesses;
+    return withHeld(guesses, this._composition.heldCells(live !== null));
   }
   /** a new attach or size: typing drawn ahead of its echo goes, and the next key waits for its echo */
   public dropPredictions(): void { this.predictor.drop(); }
@@ -385,7 +387,7 @@ export class TerminalInput {
 
     element.addEventListener("copy", (ev) => {
       if (!this.host.hasSelection?.() || !this.host.selectionText) return;
-      ev.clipboardData?.setData("text/plain", this.host.selectionText());
+      ev.clipboardData?.setData("text/plain", trimCopiedText(this.host.selectionText()));
       ev.preventDefault();
     }, { signal });
     const onPaste = (ev: ClipboardEvent) => {
@@ -396,7 +398,7 @@ export class TerminalInput {
     element.addEventListener("paste", onPaste, { signal });
 
     const rightClick = (ev: MouseEvent) => {
-      rightClickHandler(ev, textarea, screen, () => this.host.selectionText?.() ?? "", (event) => {
+      rightClickHandler(ev, textarea, screen, () => trimCopiedText(this.host.selectionText?.() ?? ""), (event) => {
         if (this.host.rightClickSelectsWord ?? this.platform.isMac) this.host.selectWordAt?.(event);
       });
       this._composition.stageSelection();

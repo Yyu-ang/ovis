@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest, spyOn } from "bun:test";
+import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -111,17 +112,14 @@ describe("push state", () => {
     expect(statSync(join(stateDir, "vapid.json")).mode & 0o777).toBe(0o600);
   });
 
-  it.skipIf(process.platform === "win32")("regression: takes others' write access away from the key pair before it is read", () => {
-    const dir = mkdtempSync(join(tmpdir(), "push-untrusted-"));
-    try {
-      chmodSync(dir, 0o777);
-      const key = createPushService({ loopbackHttp: true, stateDir: dir }).publicKey();
-      expect(statSync(dir).mode & 0o777).toBe(0o755);
-      chmodSync(join(dir, "vapid.json"), 0o666);
-      expect(createPushService({ loopbackHttp: true, stateDir: dir }).publicKey()).toBe(key);
-      expect(statSync(join(dir, "vapid.json")).mode & 0o777).toBe(0o644);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+  it.skipIf(process.platform === "win32")("regression: takes others' write access away from the key pair before it is read", () => withTempDir("push-untrusted-", (dir) => {
+    chmodSync(dir, 0o777);
+    const key = createPushService({ loopbackHttp: true, stateDir: dir }).publicKey();
+    expect(statSync(dir).mode & 0o777).toBe(0o755);
+    chmodSync(join(dir, "vapid.json"), 0o666);
+    expect(createPushService({ loopbackHttp: true, stateDir: dir }).publicKey()).toBe(key);
+    expect(statSync(join(dir, "vapid.json")).mode & 0o777).toBe(0o644);
+  }));
 
   it("refuses a malformed key file instead of rotating the key under every device", () => {
     writeFileSync(join(stateDir, "vapid.json"), "{}\n");
@@ -508,9 +506,15 @@ describe("push delivery", () => {
   it("keeps refusing, and forgets on goodbye, an endpoint retired under the spelling it was handed over", async () => {
     const legacy = `${fake.subscription.endpoint}#legacy`;
     const raw = createHash("sha256").update(legacy).digest("base64url");
-    writeFileSync(join(stateDir, "push-retired.json"), JSON.stringify([{ hash: raw, at: 1, owner: "owner" }]));
+    const endpoint = "https://push.example/notice/123";
+    const hash = createHash("sha256").update(endpoint).digest("base64url");
+    writeFileSync(join(stateDir, "push-retired.json"), JSON.stringify([{ hash: raw, at: 1, owner: "owner" }, { hash, at: 1 }]));
     writeFileSync(join(stateDir, "push-delivery.json"), JSON.stringify([{ hash: raw, owner: "owner", keys: "k", success_at: null, failure_at: Date.now(), failure: "gone", at: Date.now() }]));
     const push = createPushService({ loopbackHttp: true, stateDir });
+    // Old records without an owner survive reload and compare the canonical resource (#2140).
+    expect(push.retired(endpoint)).toBe(true);
+    expect(push.retired("HTTPS://PUSH.EXAMPLE:443/notice/ignored/../123#fragment")).toBe(true);
+    expect(push.retired(`${endpoint}/other`)).toBe(false);
     const request = (method: string, path: string, body: unknown) => handlePushRequest(new Request(`http://localhost${path}`, {
       method, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     }), path, push, "watch");
@@ -1236,13 +1240,11 @@ describe("push delivery health (#1039)", () => {
     expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: false, status: 410, gone: true });
     rmSync(join(stateDir, "push-retired.json"));
     mkdirSync(join(stateDir, "push-retired.json"));
-    const quiet = spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      push.revokeDevice("device-a");
-      expect(push.retired(fake.subscription.endpoint)).toBe(false);
-      expect(push.status(fake.subscription, "device-a")).toBeNull();
-      expect(JSON.parse(readFileSync(join(stateDir, "push-delivery.json"), "utf8"))).toEqual([]);
-    } finally { quiet.mockRestore(); }
+    using _quiet = spyOn(console, "error").mockImplementation(() => undefined);
+    push.revokeDevice("device-a");
+    expect(push.retired(fake.subscription.endpoint)).toBe(false);
+    expect(push.status(fake.subscription, "device-a")).toBeNull();
+    expect(JSON.parse(readFileSync(join(stateDir, "push-delivery.json"), "utf8"))).toEqual([]);
   });
 
   it("foreign and unknown health are indistinguishable", async () => {
@@ -1378,38 +1380,34 @@ describe("push delivery health (#1039)", () => {
 
   it("forgets a retired subscription when the retired list cannot be written, and keeps the mark in memory", async () => {
     mkdirSync(join(stateDir, "push-retired.json"));
-    const quiet = spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      const push = createPushService({ loopbackHttp: true, stateDir });
-      push.subscribe(fake.subscription, undefined, null);
-      fake.answerWith(410);
-      expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: false, status: 410, gone: true });
-      expect(JSON.parse(readFileSync(join(stateDir, "push-subscriptions.json"), "utf8"))).toEqual([]);
-      expect(await push.sendTest(fake.subscription.endpoint)).toBeNull();
-      expect(push.retired(fake.subscription.endpoint)).toBe(true);
-      // the browser handing it over again is still told to subscribe anew
-      const response = await handlePushRequest(new Request("http://localhost/api/push/subscribe", {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ subscription: fake.subscription }),
-      }), "/api/push/subscribe", push, null);
-      expect(response?.status).toBe(410);
-      expect(quiet.mock.calls.some(([line]) => String(line).includes("push-retired.json"))).toBe(true);
-    } finally { quiet.mockRestore(); }
+    using quiet = spyOn(console, "error").mockImplementation(() => undefined);
+    const push = createPushService({ loopbackHttp: true, stateDir });
+    push.subscribe(fake.subscription, undefined, null);
+    fake.answerWith(410);
+    expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: false, status: 410, gone: true });
+    expect(JSON.parse(readFileSync(join(stateDir, "push-subscriptions.json"), "utf8"))).toEqual([]);
+    expect(await push.sendTest(fake.subscription.endpoint)).toBeNull();
+    expect(push.retired(fake.subscription.endpoint)).toBe(true);
+    // the browser handing it over again is still told to subscribe anew
+    const response = await handlePushRequest(new Request("http://localhost/api/push/subscribe", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ subscription: fake.subscription }),
+    }), "/api/push/subscribe", push, null);
+    expect(response?.status).toBe(410);
+    expect(quiet.mock.calls.some(([line]) => String(line).includes("push-retired.json"))).toBe(true);
   });
 
   it("counts a push's outcome, a retirement included, when its record cannot be written", async () => {
     mkdirSync(join(stateDir, "push-delivery.json"));
-    const quiet = spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      const push = createPushService({ loopbackHttp: true, stateDir });
-      push.subscribe(fake.subscription, undefined, null);
-      expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: true });
-      expect(push.status(fake.subscription, null)?.last_success_at).not.toBeNull();
-      fake.answerWith(410);
-      expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: false, status: 410, gone: true });
-      expect(push.retired(fake.subscription.endpoint)).toBe(true);
-      expect(push.status(fake.subscription, null)).toMatchObject({ registered: false, last_failure: "gone" });
-      expect(quiet.mock.calls.some(([line]) => String(line).includes("push-delivery.json"))).toBe(true);
-    } finally { quiet.mockRestore(); }
+    using quiet = spyOn(console, "error").mockImplementation(() => undefined);
+    const push = createPushService({ loopbackHttp: true, stateDir });
+    push.subscribe(fake.subscription, undefined, null);
+    expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: true });
+    expect(push.status(fake.subscription, null)?.last_success_at).not.toBeNull();
+    fake.answerWith(410);
+    expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: false, status: 410, gone: true });
+    expect(push.retired(fake.subscription.endpoint)).toBe(true);
+    expect(push.status(fake.subscription, null)).toMatchObject({ registered: false, last_failure: "gone" });
+    expect(quiet.mock.calls.some(([line]) => String(line).includes("push-delivery.json"))).toBe(true);
   });
 });
 
@@ -1597,6 +1595,44 @@ describe("push resync after lost status events", () => {
     await push.onStatus("w1:p2", "working");
     await push.onStatus("w1:p2", "done");
     expect(fake.received.length).toBe(sent + 2);
+  });
+});
+
+describe("another conversation in the pane", () => {
+  const next = (status: AgentStatus) => ({ ...pane("w1:p1", status, "the new one"), cwd: "/work/shop" });
+
+  it.each([["waiting", 50], ["under way", 0]] as const)("names a finish that is %s by its place and window", async (_name, short) => {
+    const asked = Promise.withResolvers<void>();
+    const looked = Promise.withResolvers<void>();
+    const push = createPushService({ loopbackHttp: true, stateDir, timing: { short, long: short, longTurn: 0 },
+      lookupPane: async () => { asked.resolve(); await looked.promise; return { title: "the new one" }; } });
+    push.subscribe(fake.subscription);
+    push.seed([pane("w1:p1", "working", "the old one")], "local", undefined, undefined, { tabs: [{ tab_id: "t1", workspace_id: "w1", label: "tests", number: 7 }] });
+    await push.onStatus("w1:p1", "done");
+    if (short === 0) await asked.promise;
+    push.newConversation(next("idle"));
+    looked.resolve();
+    await push.settled();
+    expect(fake.received.map(({ payload }) => [payload.title, payload.body])).toEqual([["shop · tests", "work finished"]]);
+  });
+
+  it("calls off a question unless the pane asks now, and leaves a finish already under way", async () => {
+    for (const [now, sent] of [["idle", ["done"]], ["blocked", ["done", "input"]]] as const) {
+      fake.received.length = 0;
+      const asked = Promise.withResolvers<void>();
+      const looked = Promise.withResolvers<void>();
+      const push = createPushService({ loopbackHttp: true, stateDir, timing: { short: 0, long: 0, longTurn: 0 },
+        lookupPane: async () => { asked.resolve(); await looked.promise; return { title: "claude" }; } });
+      push.subscribe(fake.subscription);
+      push.seed([pane("w1:p1", "working", "claude")]);
+      await push.onStatus("w1:p1", "done");
+      await asked.promise;
+      await push.onStatus("w1:p1", "blocked");
+      push.newConversation(next(now));
+      looked.resolve();
+      await push.settled();
+      expect(fake.received.map(({ payload }) => payload.kind as string).sort()).toEqual([...sent]);
+    }
   });
 });
 
@@ -1827,6 +1863,66 @@ describe("answer buttons on a question's alert (#2916)", () => {
     slow.resolve();
     await push.settled();
     expect(fake.received.map((r) => r.payload.body)).toEqual(["work finished"]);
+  });
+
+  describe("another conversation that asks in the pane now", () => {
+    const former = prompt({ id: "former" });
+    const own = prompt({ id: "own", kind: "question", title: "Pick one", question: "Ship it?", options: [{ label: "Yes", description: null }, { label: "No", description: null }] });
+    const asks = { ...pane("w1:p1", "blocked", "the new one"), cwd: "/work/shop" };
+
+    /** The former one's question, its pane and prompt read as of before the switch until `finish`; every later read is of the new one. */
+    async function formerAsks(short: number) {
+      fake.received.length = 0;
+      const started = deferred();
+      const slow = deferred();
+      const hooks: string[] = [];
+      let switched = false;
+      const read = async <T>(before: T, after: T): Promise<T> => {
+        if (switched) return after;
+        started.resolve();
+        await slow.promise;
+        return before;
+      };
+      const push = createPushService({ loopbackHttp: true, stateDir, timing: { short, long: short, longTurn: 0 },
+        lookupPane: () => read({ title: "the old one" }, { title: "the new one" }), lookupPrompt: () => read(onScreen(former), onScreen(own)),
+        webhook: { prefs: () => ({ input: true, done: "always" }), wants: () => true, generation: () => 0, send: ({ title }) => { hooks.push(title); } } });
+      push.subscribe(fake.subscription);
+      push.seed([pane("w1:p1", "working", "the old one")]);
+      await push.onStatus("w1:p1", "blocked");
+      return { push, hooks, started: started.promise, finish: slow.resolve, switch: () => { switched = true; push.newConversation(asks); } };
+    }
+    const ownAlert = [["the new one", "own", "Pick one\nShip it?", ["Yes", "No"]]];
+    const alerts = () => fake.received.map(({ payload }) => [payload.title, payload.prompt_id, payload.body, payload.actions?.map(({ label }) => label)]);
+
+    it.each(["before", "after"])("is alerted for once, with its own words and buttons, when the former one's were being read and arrive %s its own", async (order) => {
+      const h = await formerAsks(0);
+      await h.started;
+      h.switch();
+      if (order === "after") await fake.waitFor(({ payload }) => payload.prompt_id === "own", "the new one's question", 5_000);
+      h.finish();
+      await h.push.settled();
+      expect(alerts()).toEqual(ownAlert);
+      expect(h.hooks).toEqual(["the new one"]);
+    });
+
+    it("is alerted for once when the former one's alert was still waiting", async () => {
+      const h = await formerAsks(30);
+      h.switch();
+      await h.push.settled();
+      expect(alerts()).toEqual(ownAlert);
+      expect(h.hooks).toEqual(["the new one"]);
+    });
+
+    it("is not alerted for again when the question already went out, which may be its own", async () => {
+      fake.received.length = 0;
+      let sent = 0;
+      const push: PushService = subscribed({ lookupPrompt: async () => onScreen(own), onAlertDelivered: () => { if (++sent === 1) push.newConversation(asks); } });
+      push.seed([pane("w1:p1", "working", "claude")]);
+      await push.onStatus("w1:p1", "blocked");
+      push.newConversation(asks);
+      await push.settled();
+      expect(fake.received.map(({ payload }) => payload.prompt_id)).toEqual(["own"]);
+    });
   });
 
   it("offers buttons only for what the screen shows whole, verbatim, whichever reader read it", async () => {

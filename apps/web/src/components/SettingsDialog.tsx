@@ -1,5 +1,4 @@
-import { Dialog } from "@base-ui/react/dialog";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { ArrowLeft, ChevronRight, Search, X, type LucideIcon } from "lucide-react";
 
 import "./SettingsDialog.css";
@@ -7,7 +6,6 @@ import "./AccountMethods.css";
 
 import type { AppActions } from "../lib/actions.ts";
 import { useT } from "../lib/i18n.ts";
-import { focusInOtherModal, nativeModalOver, useFocusTrap } from "../lib/useFocusTrap.ts";
 import { KeyBarSettings } from "./KeyBarSettings.tsx";
 import { onSettingsHistory, recordSettings, settingsEntry, settingsLevels, type SettingsLevel } from "../lib/settingsHistory.ts";
 import { foldSettingsText, SettingsQuery, settingsQueryWords } from "./SettingsControls.tsx";
@@ -24,13 +22,13 @@ import { ChatPage } from "./SettingsChatPage.tsx";
 import { TerminalPage } from "./SettingsTerminalPage.tsx";
 import { AlertsPage } from "./SettingsAlertsPage.tsx";
 import { ExperimentalPage } from "./SettingsExperimentalPage.tsx";
+import { GitHubPage } from "./SettingsGitHubPage.tsx";
 import { ShortcutsPage } from "./SettingsShortcutsPage.tsx";
 import { DEVICES_SECTION, DevicesPage } from "./SettingsDevicesPage.tsx";
 import { AboutPage } from "./SettingsAboutPage.tsx";
 import { ThisPcRuntime } from "./SettingsEnvironmentsPage.tsx";
 import { ModelsPage, PermissionsPage, UsagePage } from "./SettingsAgentTopics.tsx";
 import { SETTINGS_PAGES as PAGES, useSettingsPages, type PageGroup, type SettingsPage } from "../lib/settingsPages.ts";
-import { useSheetSwipe } from "../lib/sheets.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { CrashProbe, RegionCrash } from "./AppCrash.tsx";
 import { RenderBoundary } from "./RenderBoundary.tsx";
@@ -38,7 +36,7 @@ import { requestedSettingsPage, requestSettingsPage } from "../lib/paletteSettin
 import { currentSettingsPage } from "../lib/deepLink.ts";
 import { Button } from "./ui/Button.tsx";
 import { cn } from "./ui/cn.ts";
-import { UiDialogHeader } from "./ui/Dialog.tsx";
+import { UiDialog, UiDialogHeader, type UiDialogProps } from "./ui/Dialog.tsx";
 import { UiTabs, UiTabsList, UiTabsPanel, UiTabsTab } from "./ui/Tabs.tsx";
 
 export interface SettingsDialogProps {
@@ -128,87 +126,36 @@ export function SettingsDialog(props: SettingsDialogProps) {
 }
 
 /**
- * Base UI's non-modal FloatingPortal disables tabbability on its descendants on focusout so
- * external Tab order skips the portal. SettingsDialog owns Tab order via useFocusTrap (which
- * cycles between the dialog and external .relay-pairing-prompt overlays), so keep every tab
- * stop inside the portal reachable when focus moves out to an overlay.
+ * Settings' own place in the document, under the dialogs mounted after it (FilesDialog), and its history entries
+ * (lib/settingsHistory.ts) in place of the shared dialog's. A press on the backdrop closes it as the button goes down.
  */
-function useKeepPortalTabStops(): (node: HTMLDivElement | null) => void {
-  const [portal, setPortal] = useState<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!portal) return;
-    const restore = (): void => {
-      for (const el of portal.querySelectorAll<HTMLElement>("[data-tabindex]")) {
-        const prev = el.dataset["tabindex"];
-        delete el.dataset["tabindex"];
-        if (prev) el.setAttribute("tabindex", prev);
-        else el.removeAttribute("tabindex");
-      }
-    };
-    restore();
-    portal.addEventListener("focusout", restore);
-    return () => { portal.removeEventListener("focusout", restore); };
-  }, [portal]);
-  return setPortal;
+function SettingsSurface({ overPreview, ...props }: Pick<UiDialogProps, "onClose" | "onEscape" | "initialFocus" | "render" | "aria-label" | "className" | "children"> & { overPreview: boolean }) {
+  const [host, setHost] = useState<HTMLDivElement | null>(null);
+  return (
+    <div ref={setHost} className="contents">
+      <UiDialog
+        {...props}
+        container={host}
+        overModal={overPreview}
+        zIndex={overPreview ? "z-[calc(var(--z-modal)+2)]" : undefined}
+        manageBack={false}
+        sheetGrip={false}
+        disablePointerDismissal
+        scrimProps={{ onMouseDown: (event) => { if (event.target === event.currentTarget) props.onClose(); } }}
+        scrimClassName={cn("[@media(max-width:640px)]:items-end [@media(max-width:640px)]:p-0", overPreview && "settings-over-preview")}
+      />
+    </div>
+  );
 }
 
 function SettingsCrash({ onClose, overPreview }: { onClose: () => void; overPreview: boolean }) {
   const t = useT();
   useEffect(() => { recordSettings([{ page: null, keyBar: false }]); }, []);
   const closeRef = useRef<HTMLButtonElement>(null);
-  const [host, setHost] = useState<HTMLDivElement | null>(null);
-  const [mounted, setMounted] = useState(false);
-  const surface = useFocusTrap<HTMLDivElement>(true, { initialFocus: closeRef, paused: !mounted });
-  const setSurface = useCallback((node: HTMLDivElement | null) => {
-    surface.current = node;
-    setMounted(node !== null);
-  }, [surface]);
-  const setPortal = useKeepPortalTabStops();
-  useSheetSwipe(surface, onClose);
   return (
-    <div ref={setHost} className="contents">
-    <Dialog.Root
-      open
-      modal={false}
-      disablePointerDismissal
-      onOpenChange={(nextOpen, details) => {
-        if (nextOpen) return;
-        if (details.reason === "escape-key") {
-          const event = details.event as KeyboardEvent;
-          if (event.isComposing || event.keyCode === 229 || focusInOtherModal(surface.current) || nativeModalOver(surface.current)) {
-            details.cancel();
-            details.allowPropagation();
-            return;
-          }
-          event.stopPropagation();
-        }
-        onClose();
-      }}
-    >
-      <Dialog.Portal container={host} ref={setPortal}>
-        <Dialog.Viewport
-          className={cn(
-            "modal-scrim fixed inset-0 flex items-center justify-center bg-scrim [@media(max-width:640px)]:items-end [@media(max-width:640px)]:p-0",
-            overPreview ? "settings-over-preview z-[calc(var(--z-modal)+2)]" : "z-[var(--z-modal)]",
-          )}
-          onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}
-        >
-          <Dialog.Popup
-            ref={setSurface}
-            role="dialog"
-            aria-modal="true"
-            aria-label={t("Settings")}
-            tabIndex={-1}
-            initialFocus={false}
-            finalFocus={false}
-            className="modal flex flex-col overflow-hidden rounded-xl border border-border bg-panel shadow-menu [@media(max-width:640px)]:rounded-b-none"
-          >
-            <RegionCrash message={t("Settings can't be shown.")} retry={onClose} retryLabel={t("Close")} buttonRef={closeRef} />
-          </Dialog.Popup>
-        </Dialog.Viewport>
-      </Dialog.Portal>
-    </Dialog.Root>
-    </div>
+    <SettingsSurface onClose={onClose} overPreview={overPreview} initialFocus={closeRef} aria-label={t("Settings")} className="[@media(max-width:640px)]:rounded-b-none">
+      <RegionCrash message={t("Settings can't be shown.")} retry={onClose} retryLabel={t("Close")} buttonRef={closeRef} />
+    </SettingsSurface>
   );
 }
 
@@ -394,16 +341,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
   const tabsRef = useRef<HTMLDivElement>(null);
   const settingsBodyRef = useRef<HTMLDivElement>(null);
   const settingsScrollRef = useRef(0);
-  const [host, setHost] = useState<HTMLDivElement | null>(null);
-  const [mounted, setMounted] = useState(false);
-  const surface = useFocusTrap<HTMLElement>(true, { initialFocus: backRef, paused: !mounted });
-  const setSurface = useCallback((node: HTMLElement | null) => {
-    surface.current = node;
-    setMounted(node !== null);
-  }, [surface]);
-  const setPortal = useKeepPortalTabStops();
-  useSheetSwipe(surface, onClose);
-  const label = (id: SettingsPage): string => t(id === "appearance" ? "Appearance" : id === "chat" ? "Chat" : id === "terminal" ? "Terminal" : id === "alerts" ? "Alerts" : id === "agents" ? "Agents" : id === "shortcuts" ? "Shortcuts" : id === "runtime" ? "Runtime" : id === "environments" ? "PCs & devices" : id === "permissions" ? "Permissions" : id === "models" ? "Models" : id === "usage" ? "Usage" : id === "experimental" ? "Experimental" : "About");
+  const label = (id: SettingsPage): string => t(id === "appearance" ? "Appearance" : id === "chat" ? "Chat" : id === "terminal" ? "Terminal" : id === "alerts" ? "Alerts" : id === "agents" ? "Agents" : id === "shortcuts" ? "Shortcuts" : id === "runtime" ? "Runtime" : id === "environments" ? "PCs & devices" : id === "github" ? "GitHub" : id === "permissions" ? "Permissions" : id === "models" ? "Models" : id === "usage" ? "Usage" : id === "experimental" ? "Experimental" : "About");
   const openPage = (id: SettingsPage): void => { setKeyBarOpen(false); setChosen(id); };
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -466,11 +404,12 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
         onShowDevicesFromSearch={() => openFromSearch("environments", [DEVICES_SECTION])}
         machines={machines} pcSettings={pcSettings} pcSettingsError={pcSettingsError} onPcSettings={(patch) => void updatePcSettings(patch)} />;
       case "permissions": return <PermissionsPage watching={auth?.role === "watch"} />;
-      case "models": return <ModelsPage />;
+      case "models": return <ModelsPage watching={auth?.role === "watch"} />;
       case "usage": return <>
-        <UsagePage watching={auth?.role === "watch"} />
+        <UsagePage watching={auth?.role === "watch"} machines={machines} />
         <AgentsSettings view="accounts" watching={auth?.role === "watch"} onLocalLogin={onUsageLogin} onOpenPane={onOpenPane} onOpenGuide={onClose} />
       </>;
+      case "github": return <GitHubPage machines={machines} watching={auth?.role === "watch"} onOpenPane={onOpenPane} />;
       case "experimental": return <ExperimentalPage />;
       case "about": return <AboutPage updates={updates} herdrVersion={herdrVersion} herdrRuntime={herdrRuntime} herdrRuntimeFacts={herdrRuntimeFacts} bridgesFollow={pcSettings?.auto_update_bridges === true} />;
       default: return null;
@@ -480,63 +419,25 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
   const focusable = page ?? pages[0]!.id;
 
   return (
-    <div ref={setHost} className="contents">
-    <Dialog.Root
-      open
-      modal={false}
-      disablePointerDismissal
-      onOpenChange={(nextOpen, details) => {
-        if (nextOpen) return;
-        if (nativeModalOver(surface.current)) {
-          details.cancel();
-          details.allowPropagation();
-          return;
-        }
-        if (details.reason === "escape-key") {
-          const event = details.event as KeyboardEvent;
-          if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || (!overPreview && focusInOtherModal(surface.current))) {
-            details.cancel();
-            details.allowPropagation();
-            return;
-          }
-          event.stopPropagation();
-          if (keyBarOpen) {
-            details.cancel();
-            setKeyBarOpen(false);
-            return;
-          }
-          if (query !== "") {
-            details.cancel();
-            setQuery("");
-            searchRef.current?.focus();
-            return;
-          }
-        }
-        onClose();
+    <SettingsSurface
+      onClose={onClose}
+      onEscape={() => {
+        if (keyBarOpen) setKeyBarOpen(false);
+        else if (query !== "") {
+          setQuery("");
+          searchRef.current?.focus();
+        } else return false;
+        return true;
       }}
+      overPreview={overPreview}
+      initialFocus={() => backRef.current ?? true}
+      render={<section />}
+      aria-label={keyBarOpen ? t("Key bar") : t("Settings")}
+      className={cn(
+        "settings-dialog [&.modal]:grid grid-cols-[15rem_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] [@media(max-width:640px)]:rounded-b-none w-[min(100%,calc(var(--content-w)*1.25))] h-[min(100%,50rem)] [@media(max-width:640px)]:grid-cols-[minmax(0,1fr)] [@media(max-width:640px)]:h-[92%] [&_.icon-button_svg]:w-[var(--icon-size)] [&_.icon-button_svg]:h-[var(--icon-size)] pointer-coarse:[&_.input]:min-h-[var(--touch-target)]",
+        searching && "is-searching [@media(max-width:640px)]:grid-rows-[auto_auto_minmax(0,1fr)]",
+      )}
     >
-      <Dialog.Portal container={host} ref={setPortal}>
-        <Dialog.Viewport
-          className={cn(
-            "modal-scrim fixed inset-0 flex items-center justify-center bg-scrim [@media(max-width:640px)]:items-end [@media(max-width:640px)]:p-0",
-            overPreview ? "settings-over-preview z-[calc(var(--z-modal)+2)]" : "z-[var(--z-modal)]",
-          )}
-          onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}
-        >
-          <Dialog.Popup
-            ref={setSurface}
-            render={<section />}
-            role="dialog"
-            aria-modal="true"
-            tabIndex={-1}
-            initialFocus={false}
-            finalFocus={false}
-            aria-label={keyBarOpen ? t("Key bar") : t("Settings")}
-            className={cn(
-              "modal settings-dialog [&.modal]:grid grid-cols-[15rem_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-xl border border-border bg-panel shadow-menu [@media(max-width:640px)]:rounded-b-none w-[min(100%,calc(var(--content-w)*1.25))] h-[min(100%,50rem)] [@media(max-width:640px)]:grid-cols-[minmax(0,1fr)] [@media(max-width:640px)]:h-[92%] [&_.icon-button_svg]:w-[var(--icon-size)] [&_.icon-button_svg]:h-[var(--icon-size)] pointer-coarse:[&_.input]:min-h-[var(--touch-target)]",
-              searching && "is-searching [@media(max-width:640px)]:grid-rows-[auto_auto_minmax(0,1fr)]",
-            )}
-          >
       <UiTabs
         orientation="vertical"
         value={searching ? null : page}
@@ -545,13 +446,13 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
         }}
         className="settings-tabs-root [&[data-orientation]]:contents"
       >
-        <UiDialogHeader className="settings-header col-start-2 row-start-1 [@media(max-width:640px)]:col-start-1">
+        <UiDialogHeader bordered className="settings-header col-start-2 row-start-1 [@media(max-width:640px)]:col-start-1">
           {(keyBarOpen || (narrow && page !== null)) && <Button variant="icon" className="pointer-coarse:[&.icon-button]:w-[var(--touch-target)] pointer-coarse:[&.icon-button]:h-[var(--touch-target)]" ref={backRef} aria-label={t("Back to settings")} title={t("Back to settings")} onClick={goBack}><ArrowLeft aria-hidden="true" /></Button>}
           <h2 className="modal-title m-0 flex-1 text-section-title font-semibold text-text-strong">{keyBarOpen ? t("Key bar") : searching && !narrow ? t("Search results") : page === null ? t("Settings") : label(page)}</h2>
           <Button variant="icon" className="pointer-coarse:[&.icon-button]:w-[var(--touch-target)] pointer-coarse:[&.icon-button]:h-[var(--touch-target)]" aria-label={t("Close settings")} title={t("Close settings")} onClick={onClose}><X aria-hidden="true" /></Button>
         </UiDialogHeader>
         {listShown && (
-          <nav className={cn("settings-nav flex col-start-1 row-start-1 row-end-3 flex-col gap-3 min-h-0 px-3 py-4 overflow-y-auto bg-nav border-r border-border [@media(max-width:640px)]:col-start-1 [@media(max-width:640px)]:row-start-2 [@media(max-width:640px)]:row-end-auto [@media(max-width:640px)]:p-4 [@media(max-width:640px)]:bg-transparent [@media(max-width:640px)]:border-r-0", searching && "[@media(max-width:640px)]:pb-0 [@media(max-width:640px)]:overflow-visible")} aria-label={t("Settings")}>
+          <nav className={cn("settings-nav flex col-start-1 row-start-1 row-end-3 flex-col gap-3 min-h-0 px-3 py-4 overflow-y-auto bg-nav border-r border-border-hairline [@media(max-width:640px)]:col-start-1 [@media(max-width:640px)]:row-start-2 [@media(max-width:640px)]:row-end-auto [@media(max-width:640px)]:p-4 [@media(max-width:640px)]:bg-surface-well [@media(max-width:640px)]:border-r-0", searching && "[@media(max-width:640px)]:pb-0 [@media(max-width:640px)]:overflow-visible")} aria-label={t("Settings")}>
             <p className="settings-nav-title m-0 px-3 pt-1 text-text-strong text-section-title font-semibold [@media(max-width:640px)]:hidden" aria-hidden="true">{t("Settings")}</p>
             <div className="settings-search relative flex items-center">
               <Search className="absolute left-3 w-[var(--icon-size-md)] h-[var(--icon-size-md)] text-text-dim pointer-events-none" aria-hidden="true" />
@@ -572,12 +473,12 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
               {groupsOf(pages).map(({ group, members }) => (
                 <div key={group} className="settings-tab-group flex flex-col gap-[var(--space-half)]" role="presentation">
                   {(group === "agents" || group === "connections") && <p className="settings-tab-heading m-0 px-3 text-text-dim text-meta font-semibold" aria-hidden="true">{group === "agents" ? t("Agents") : t("Connections")}</p>}
-                  <div className="settings-tab-list flex flex-col gap-[var(--space-half)] [@media(max-width:640px)]:gap-0 [@media(max-width:640px)]:bg-elevated [@media(max-width:640px)]:border [@media(max-width:640px)]:border-border [@media(max-width:640px)]:rounded-lg" role="presentation">
+                  <div className="settings-tab-list flex flex-col gap-[var(--space-half)] [@media(max-width:640px)]:gap-0 [@media(max-width:640px)]:bg-surface-frame-panel [@media(max-width:640px)]:border [@media(max-width:640px)]:border-border-hairline [@media(max-width:640px)]:rounded-lg" role="presentation">
                     {members.map(({ id, icon: Icon, index }) => (
                       <UiTabsTab
                         key={id}
                         value={id}
-                        className="settings-tab [&.settings-tab]:flex [&.settings-tab]:justify-start [&.settings-tab]:gap-3 [&.settings-tab]:h-auto [&.settings-tab]:min-h-[var(--control-h)] [&.settings-tab]:px-3 [&.settings-tab]:rounded-md [&.settings-tab]:text-text [&.settings-tab]:text-sm [&.settings-tab]:font-medium [&.settings-tab]:text-left [&.settings-tab]:hover:bg-[var(--side-hover)] [&.settings-tab]:aria-selected:bg-[var(--side-selected)] [&.settings-tab]:aria-selected:text-text-strong [&.settings-tab]:aria-selected:font-[var(--fw-selected)] [&.settings-tab]:aria-selected:contrast-more:shadow-[inset_0_0_0_var(--hairline)_var(--text)] [&.settings-tab]:[@media(max-width:640px)]:min-h-[var(--keybar-h)] [&.settings-tab]:[@media(max-width:640px)]:ps-4 [&.settings-tab]:[@media(max-width:640px)]:pe-3 [&.settings-tab]:[@media(max-width:640px)]:rounded-none [&.settings-tab]:[@media(max-width:640px)]:text-md [@media(max-width:640px)]:[&+.settings-tab]:border-t [@media(max-width:640px)]:[&+.settings-tab]:border-border motion-reduce:transition-none [@media(hover:none)_and_(pointer:coarse)]:active:opacity-100 [@media(hover:none)_and_(pointer:coarse)]:active:bg-[var(--side-hover)] [&_svg]:flex-none [&_svg]:w-[var(--icon-size-md)] [&_svg]:h-[var(--icon-size-md)] [&_svg]:text-text-dim [@media(max-width:640px)]:[&_svg]:w-[var(--icon-size)] [@media(max-width:640px)]:[&_svg]:h-[var(--icon-size)] aria-selected:[&_svg]:text-accent"
+                        className="settings-tab [&.settings-tab]:flex [&.settings-tab]:justify-start [&.settings-tab]:gap-3 [&.settings-tab]:h-auto [&.settings-tab]:min-h-[var(--control-h)] [&.settings-tab]:px-3 [&.settings-tab]:rounded-md [&.settings-tab]:text-text [&.settings-tab]:text-sm [&.settings-tab]:font-medium [&.settings-tab]:text-left [&.settings-tab]:hover:bg-[var(--side-hover)] [&.settings-tab]:aria-selected:bg-[var(--side-selected)] [&.settings-tab]:aria-selected:text-text-strong [&.settings-tab]:aria-selected:font-[var(--fw-selected)] [&.settings-tab]:aria-selected:contrast-more:shadow-[inset_0_0_0_var(--hairline)_var(--text)] [&.settings-tab]:[@media(max-width:640px)]:min-h-[var(--keybar-h)] [&.settings-tab]:[@media(max-width:640px)]:ps-4 [&.settings-tab]:[@media(max-width:640px)]:pe-3 [&.settings-tab]:[@media(max-width:640px)]:rounded-none [&.settings-tab]:[@media(max-width:640px)]:text-md [@media(max-width:640px)]:[&+.settings-tab]:border-t [@media(max-width:640px)]:[&+.settings-tab]:border-border-hairline motion-reduce:transition-none [@media(hover:none)_and_(pointer:coarse)]:active:opacity-100 [@media(hover:none)_and_(pointer:coarse)]:active:bg-[var(--side-hover)] [&_svg]:flex-none [&_svg]:w-[var(--icon-size-md)] [&_svg]:h-[var(--icon-size-md)] [&_svg]:text-text-dim [@media(max-width:640px)]:[&_svg]:w-[var(--icon-size)] [@media(max-width:640px)]:[&_svg]:h-[var(--icon-size)] aria-selected:[&_svg]:text-accent"
                         data-settings-page={id}
                         aria-selected={!searching && page === id}
                         aria-controls={!searching && page === id ? "settings-panel" : undefined}
@@ -597,7 +498,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
           </nav>
         )}
         {searching ? (
-          <div id="settings-search-results" className="modal-body settings-body settings-search-results col-start-2 row-start-2 [@media(max-width:640px)]:col-start-1 [@media(max-width:640px)]:row-start-3 flex min-h-0 flex-1 overflow-y-auto flex-col gap-5 px-5 pt-4 pb-6 [&>*]:flex-none" role="region" aria-label={t("Search results")}>
+          <div id="settings-search-results" className="modal-body settings-body settings-search-results col-start-2 row-start-2 [@media(max-width:640px)]:col-start-1 [@media(max-width:640px)]:row-start-3 flex min-h-0 flex-1 overflow-y-auto flex-col gap-5 px-5 pt-4 pb-6 bg-surface-well [&>*]:flex-none" role="region" aria-label={t("Search results")}>
             {saveError !== null && <SaveFailure error={saveError} paused={savePaused} retrying={saveRetrying} onRetry={onRetrySave} />}
             <p className="settings-search-empty m-0 text-text-dim text-sm" role="status">{t("No settings match.")}</p>
             <SettingsQuery.Provider value={words}>
@@ -621,7 +522,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
             ref={settingsBodyRef}
             id="settings-panel"
             tabIndex={-1}
-            className="modal-body settings-body col-start-2 row-start-2 [@media(max-width:640px)]:col-start-1 flex min-h-0 flex-1 overflow-y-auto flex-col gap-5 px-5 pt-4 pb-6 [&>*]:flex-none [&[hidden]]:hidden"
+            className="modal-body settings-body col-start-2 row-start-2 [@media(max-width:640px)]:col-start-1 flex min-h-0 flex-1 overflow-y-auto flex-col gap-5 px-5 pt-4 pb-6 bg-surface-well [&>*]:flex-none [&[hidden]]:hidden"
             aria-label={label(page)}
             hidden={keyBarOpen}
           >
@@ -647,10 +548,6 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
         settingsScrollRef={settingsScrollRef}
         landing={landing}
       />
-          </Dialog.Popup>
-        </Dialog.Viewport>
-      </Dialog.Portal>
-    </Dialog.Root>
-    </div>
+    </SettingsSurface>
   );
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Host launcher: keeps N ephemeral runner containers alive, one job per container.
 #
-# Usage: scripts/self-hosted-runner/run.sh [--repo OWNER/NAME] [--count N] [--labels self-hosted-ovis]
-#          [--reserved N] [--reserved-labels self-hosted-ovis-main] [--env-file FILE] [--build] [--once]
+# Usage: scripts/self-hosted-runner/run.sh [--repo OWNER/NAME] [--count N] [--labels ovis-linux]
+#          [--reserved N] [--reserved-labels LABELS] [--env-file FILE] [--build] [--once]
 #          [--cache-dir DIR [--cache-wait SECONDS] | --no-cache] [--build-cache DIR [--build-cache-mb N] [--build-cache-writer LOGIN]]
 #          [--cpuset-cpus LIST] [--cgroup-parent SLICE] [--work-tmpfs SIZE] [--offer-when-room]
 set -euo pipefail
@@ -12,9 +12,10 @@ IMAGE="herdr-ci-runner:local"
 
 REPO=""
 COUNT=1
-LABELS="self-hosted-ovis"
+# the label ci.yml's route asks for (scripts/ci-runner-route.sh)
+LABELS="ovis-linux"
 RESERVED=0
-RESERVED_LABELS="self-hosted-ovis-main"
+RESERVED_LABELS=""
 ENV_FILE=""
 BUILD=0
 ONCE=0
@@ -66,9 +67,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$COUNT" in ''|*[!0-9]*|0) echo "--count must be a positive integer" >&2; exit 2 ;; esac
-# The first --reserved slots of --count register with --reserved-labels instead of --labels, so jobs
-# that ask for those labels (ci.yml's pushes to main, CI_MAIN_SELF_HOSTED_LABELS) find a runner that
-# pull request jobs never take. They mount the check slots of every other runner: same check.ts slots.
+# The first --reserved slots of --count register with --reserved-labels, where given, instead of --labels, and
+# skip the --offer-when-room gate. They mount the check slots of every other runner: same check.ts slots.
 # at most four digits: a longer number could wrap around in shell arithmetic and pass as a small one
 case "$RESERVED" in ''|*[!0-9]*|?????*) echo "--reserved must be a whole number up to --count" >&2; exit 2 ;; esac
 if [ "$((10#$RESERVED))" -gt "$((10#$COUNT))" ]; then echo "--reserved must not exceed --count" >&2; exit 2; fi
@@ -270,8 +270,8 @@ if ! docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --o
 fi
 
 # Host caches (README "Host caches"): a bare mirror of the repository's branches and tags, and Bun's
-# install cache for the default branch's bun.lock. Only this launcher writes them: the mirror from
-# GitHub, the Bun cache from the downloads Bun checks against that lockfile. Every runner container
+# install cache for the default branch's lockfiles. Only this launcher writes them: the mirror from
+# GitHub, the Bun cache from the downloads Bun checks against those lockfiles. Every runner container
 # gets them read-only at /cache, so no job can change what a later one checks out or installs.
 MIRROR=""
 BUN_CACHES=""
@@ -447,7 +447,7 @@ refresh_mirror() {
   fi
   # no pull request refs: only this repository's own branches and tags
   git_net 900 -C "$MIRROR" fetch --quiet --prune --no-write-fetch-head origin || return 1
-  # The default branch, whose bun.lock alone the Bun cache follows: asked of GitHub every time, never
+  # The default branch, whose lockfiles alone the Bun cache follows: asked of GitHub every time, never
   # taken from the mirror's own HEAD (a new mirror's names main, whatever the repository's is).
   # Into a file, not a pipe: git_net runs right under this shell, which a stop then waits for.
   git_net 120 -C "$MIRROR" ls-remote --symref origin HEAD > "$STATE_DIR/default-branch" || return 1
@@ -472,9 +472,11 @@ refresh_mirror() {
 }
 
 refresh_bun_cache() {
-  local lock commit version tmp failed old dir status
+  local lock tools commit version tmp failed old dir status
   [ -n "$DEFAULT_REF" ] || return 1
   lock="$(git -C "$MIRROR" rev-parse --verify -q "$DEFAULT_REF:bun.lock")" || return 0
+  # the model checker's packages, which scripts/verify-tla.ts installs from a lockfile of their own
+  tools="$(git -C "$MIRROR" rev-parse --verify -q "$DEFAULT_REF:.claude/tla-tools/bun.lock")" && lock="$lock-$tools"
   commit="$(git -C "$MIRROR" rev-parse --verify -q "$DEFAULT_REF^{commit}")" || return 1
   version="$BUN_CACHES/$lock"
   failed="$BUN_CACHES/.failed-$lock"
@@ -484,9 +486,9 @@ refresh_bun_cache() {
     [ -n "$(find "$failed" -mmin -30 2>/dev/null)" ] && return 1
     tmp="$(mktemp -d "$BUN_CACHES/.new-XXXXXX")" || return 1
     docker rm -f "$CACHE_CONTAINER" >/dev/null 2>&1 || true
-    # The runner's hardening, the host user's files, no package scripts, and only what the lockfile
-    # pins: --frozen-lockfile refuses to resolve anything else and Bun checks every download's
-    # integrity against it. On docker's default network, not a slot's, and without the check slots.
+    # The runner's hardening, the host user's files, no package scripts, and only what the lockfiles
+    # pin: --frozen-lockfile refuses to resolve anything else and Bun checks every download's
+    # integrity against them. On docker's default network, not a slot's, and without the check slots.
     # --foreground keeps it in this process group, which the launcher's exit stops whole; --init gives
     # the container a PID 1 that passes the deadline's SIGTERM on (a bare PID 1 ignores it), and -k
     # ends the client if it still waits. Whatever ended it, docker rm -f below ends the container.
@@ -507,7 +509,11 @@ refresh_bun_cache() {
         git clone -q --shared --no-checkout /cache/git/repo.git /tmp/src
         cd /tmp/src
         git checkout -q --detach "$COMMIT"
-        bun install --frozen-lockfile --ignore-scripts' </dev/null >/dev/null || status=$?
+        bun install --frozen-lockfile --ignore-scripts
+        if [ -e .claude/tla-tools/bun.lock ]; then
+          cd .claude/tla-tools
+          bun install --frozen-lockfile --ignore-scripts
+        fi' </dev/null >/dev/null || status=$?
     if [ "$status" != 0 ]; then
       docker rm -f "$CACHE_CONTAINER" >/dev/null 2>&1 || true
       rm -rf "$tmp"
@@ -613,7 +619,7 @@ refresh_caches() (
     swap_idle_runners
   fi
   if ! refresh_bun_cache; then
-    echo "[cache] could not build the Bun cache in $BUN_CACHES for the default branch's bun.lock" >&2
+    echo "[cache] could not build the Bun cache in $BUN_CACHES for the default branch's lockfiles" >&2
   fi
   return 0
 )
@@ -1105,7 +1111,7 @@ retiring_note() {
 slot_loop() {
   local slot="$1" name token container_status held problem labels="$LABELS"
   name="${PREFIX}${slot}"
-  if [ "$slot" -le "$((10#$RESERVED))" ]; then labels="$RESERVED_LABELS"; fi
+  if [ "$slot" -le "$((10#$RESERVED))" ]; then labels="${RESERVED_LABELS:-$LABELS}"; fi
   delay=30
   while true; do
     # A container of this slot that an earlier launcher started may still run its job: a new one would

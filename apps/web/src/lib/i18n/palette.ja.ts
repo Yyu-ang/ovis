@@ -4,13 +4,14 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const PALETTE_JA: Record<string, string> = {
-  "Search": "検索",
   "Move tab to {workspace}": "タブを {workspace} へ移動",
   "Toggle theme": "テーマを切り替え",
   "Search panes and actions…": "ペインとコマンドを検索…",
   "Close command palette": "ペインとコマンドの検索を閉じる",
+  "Clear search": "検索語を消去",
+  "All panes": "すべてのペイン",
+  "Current": "現在",
   "Filter panes by status": "状態でペインを絞り込む",
-  "Status filter": "状態フィルター",
   "Unknown workspace": "不明なワークスペース",
   "Actions": "操作",
   "Plugin actions": "プラグインの操作",

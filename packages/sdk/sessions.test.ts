@@ -55,7 +55,61 @@ function httpHost(...answers: Response[]) {
   return { calls, transport };
 }
 
+describe("native tasks", () => {
+  const native = { from: "A", key: "first", agent: "codex", prompt: "Review the diff" } as const;
+  const parentId = "12345678-1111-4aaa-80a0-000000000123";
+
+  it("preserves native endpoints and task grouping", async () => {
+    const { calls, transport } = httpHost(...Array.from({ length: 3 }, () => Response.json({ id: "native" })));
+    const pc = createNativeClient({ transport });
+    await pc.tasks.start({ ...native, backend: "native", parentId });
+    const target = { machineId: "local", paneId: "B", binding: "selection" };
+    await pc.tasks.assign({ ...native, to: "B", target, parentId });
+    await pc.tasks.cancel("native", { by: "A" });
+    expect(calls).toEqual([
+      { path: "/api/native-tasks/start", body: { ...native, parentId }, method: "POST" },
+      { path: "/api/native-tasks/assign", body: { ...native, parentId, to: "B", target: "selection" }, method: "POST" },
+      { path: "/api/native-tasks/cancel", body: { id: "native", by: "A" }, method: "POST" },
+    ]);
+  });
+
+  it("refuses indirect task access and unknown launch options before calling the host", async () => {
+    const { calls, transport } = httpHost();
+    await using sdk = createOvisClient({ transport });
+    const remote = sdk.machine("away");
+    const target = { machineId: "local", paneId: "B", binding: "selected" };
+    const assign = { ...native, to: "B", target };
+    for (const request of [
+      () => remote.tasks.start(native), () => remote.tasks.assign(assign), () => remote.tasks.list(),
+      () => remote.tasks.read("id"), () => remote.tasks.wait("id"), () => remote.tasks.cancel("id", { by: "A" }),
+      () => remote.tasks.report("id", { by: "B", outcome: "completed", summary: "ok" }),
+    ]) await expect(request()).rejects.toMatchObject({ code: "task_remote_unsupported" });
+    for (const invalid of [
+      { ...native, backend: "unknown" }, { ...native, parentId: "unverified" },
+      { ...native, surface: "default" }, { ...native, permission: "read-only" },
+    ]) await expect(sdk.tasks.start(invalid as never)).rejects.toMatchObject({ kind: "usage" });
+    await expect(sdk.tasks.assign({ ...assign, borrow: "full-access" } as never)).rejects.toMatchObject({ kind: "usage" });
+    await expect(sdk.tasks.assign({ ...assign, target: { ...target, machineId: "away" } })).rejects.toMatchObject({ code: "pending_target_changed" });
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("native Ovis sessions", () => {
+  it("resolves only an unambiguous local pane with matching terminal and folder, independently of focus", async () => {
+    const own = { pane_id: "p", terminal_id: "t", workspace_id: "w", tab_id: "edit", cwd: "/repo" };
+    const answer = (...panes: unknown[]) => Response.json({ snapshot: { panes } });
+    const { calls, transport } = httpHost(answer({ ...own, pane_id: "other", terminal_id: "other", focused: true }, own),
+      answer(own, own), answer(own), answer(own));
+    const pc = createNativeClient({ transport });
+    expect(await pc.sessions.self({ terminalId: "t", cwd: "/link", physicalCwd: "/repo" }))
+      .toEqual({ paneId: "p", terminalId: "t", workspaceId: "w", tabId: "edit" });
+    await expect(pc.sessions.self({ terminalId: "t", cwd: "/repo" })).rejects.toMatchObject({ code: "self_unconfirmed" });
+    await expect(pc.sessions.self({ paneId: "p", cwd: "/other" })).rejects.toMatchObject({ code: "self_unconfirmed" });
+    await expect(pc.sessions.self({ paneId: "p", terminalId: "other", cwd: "/repo" })).rejects.toMatchObject({ code: "self_unconfirmed" });
+    await expect(pc.sessions.self({ cwd: "/repo" })).rejects.toMatchObject({ code: "invalid_self" });
+    expect(calls.map(call => call.path)).toEqual(Array(4).fill("/api/session/passive"));
+  });
+
   it("binds a remote target to the observed selection and leaves an unconfirmed Codex thread untargetable", async () => {
     const reported = (selection: unknown) => {
       const agent_session = { agent: "codex", kind: "id", value: "thread", source: "ovis:codex", selection };
@@ -221,4 +275,24 @@ describe("native Ovis sessions", () => {
     await expect(createNativeClient({ transport }).sessions.get("p").setModel("small"))
       .rejects.toMatchObject({ kind: "outcome_unknown", retryable: false });
   });
+});
+
+it("exposes failure and background state without changing native status or target identity", async () => {
+  const variants = [
+    { agent_status: "idle", turn_failed: true },
+    { agent_status: "done", background_wait: true },
+    { agent_status: "blocked", background_wait: true },
+    { agent_status: "future" },
+  ];
+  const { transport } = httpHost(...variants.map(fields => Response.json({
+    snapshot: { ...snapshot, panes: [{ ...snapshot.panes[1]!, ...fields }] },
+  })));
+  await using client = createOvisClient({ transport });
+  const seen = [];
+  for (const _ of variants) seen.push((await client.sessions.list())[0]!);
+  expect(seen.map(row => [row.status, row.displayStatus])).toEqual([
+    ["idle", "failed"], ["done", "waiting"], ["blocked", "blocked"], ["future", "unknown"],
+  ]);
+  expect(seen[0]!.target).not.toBeNull();
+  expect(new Set(seen.map(row => row.target?.binding)).size).toBe(1);
 });

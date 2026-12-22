@@ -1,11 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PeerUsageSyncRequest, PeerUsageSyncResponse, ProviderUsage, UsageReport, UsageWindow } from "../../../../packages/protocol/protocol.ts";
 import { isPeerDiscoverableUsageKey, isSharedUsageKey } from "../../../../packages/protocol/usage.ts";
-import { WINDOW_SECRET_HEADER } from "../../../../packages/protocol/machines.ts";
 import { createListedPc } from "../../account/listed-pc.test-helpers.ts";
 import { handleRequest, type ServerContext } from "../../routes/dispatch.ts";
 import { createServer } from "../../index.ts";
@@ -20,6 +18,7 @@ import {
   PEER_WARMING_RETRY_MS,
   usageAccountHash,
   type PeerSyncReportResult,
+  type PeerUsageSyncOptions,
   type UsagePeer,
 } from "./usage-peer-records.ts";
 
@@ -81,13 +80,24 @@ function directFetch(targets: Record<string, DirectTarget>) {
   };
 }
 
+function clientFor(peer: UsagePeer, name: string, bootId: string, now: () => number, fetch: NonNullable<PeerUsageSyncOptions["fetch"]>) {
+  return new PeerUsageSync({
+    peers: () => [peer],
+    knownPeerIds: () => new Set([peer.id]),
+    localName: () => name,
+    bootId,
+    now,
+    fetch,
+  });
+}
+
 describe("PeerUsageSync", () => {
   it("exchanges opaque hashed intersection readings only, with zero emails, labels, hub accounts, or removed rows on the wire", async () => {
     let now = START;
     const wireRequests: string[] = [];
     const wireResponses: string[] = [];
     const peerSkew = 2 * HOUR;
-    const peer: UsagePeer = { id: "peer-desk", name: "Desk", endpoint: { url: "http://127.0.0.1:41001", token: "bridge-desk" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-desk", name: "Desk", endpoint: { url: "http://127.0.0.1:41001", token: "bridge-desk" } };
 
     const deskSync = new PeerUsageSync({ peers: () => [], localName: () => "Desk", bootId: "desk-boot-1", now: () => now + peerSkew });
     const deskReport = (): UsageReport => ({
@@ -106,23 +116,16 @@ describe("PeerUsageSync", () => {
       removed: [account({ key: "claude:removed-acct", account: "removed-secret@example.com", windows: [win(50)] })],
     });
 
-    const laptopSync = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Laptop",
-      bootId: "laptop-boot-1",
-      now: () => now,
-      fetch: directFetch({
-        [peer.endpoint.url]: {
-          sync: deskSync,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: deskReport,
-          onRequest: (_req, raw) => { wireRequests.push(raw); },
-          onResponse: (_res, raw) => { wireResponses.push(raw); },
-        },
-      }),
-    });
+    const laptopSync = clientFor(peer, "Laptop", "laptop-boot-1", () => now, directFetch({
+      [peer.endpoint.url]: {
+        sync: deskSync,
+        senderId: "bridge",
+        isEnabled: () => true,
+        report: deskReport,
+        onRequest: (_req, raw) => { wireRequests.push(raw); },
+        onResponse: (_res, raw) => { wireResponses.push(raw); },
+      },
+    }));
 
     const local: UsageReport = {
       server_time: new Date(now).toISOString(),
@@ -169,25 +172,18 @@ describe("PeerUsageSync", () => {
   it("never discloses readings for disjoint accounts on the first POST and ignores unoffered response readings", async () => {
     let now = START;
     const sentRequests: PeerUsageSyncRequest[] = [];
-    const peer: UsagePeer = { id: "peer-empty", name: "Empty PC", endpoint: { url: "http://127.0.0.1:41002", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-empty", name: "Empty PC", endpoint: { url: "http://127.0.0.1:41002", token: "tok" } };
     const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Empty PC", bootId: "empty-boot-1", now: () => now });
 
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender PC",
-      bootId: "sender-boot-1",
-      now: () => now,
-      fetch: directFetch({
-        [peer.endpoint.url]: {
-          sync: receiver,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => ({ server_time: new Date(now).toISOString(), providers: [] }),
-          onRequest: (req) => { sentRequests.push(req); },
-        },
-      }),
-    });
+    const sender = clientFor(peer, "Sender PC", "sender-boot-1", () => now, directFetch({
+      [peer.endpoint.url]: {
+        sync: receiver,
+        senderId: "bridge",
+        isEnabled: () => true,
+        report: () => ({ server_time: new Date(now).toISOString(), providers: [] }),
+        onRequest: (req) => { sentRequests.push(req); },
+      },
+    }));
 
     const local: UsageReport = {
       server_time: new Date(now).toISOString(),
@@ -213,23 +209,16 @@ describe("PeerUsageSync", () => {
     expect(isSharedUsageKey({ id: "codex", key: "codex:user-1__acct-b" })).toBe(true);
 
     // Rogue peer returning a reading for a mismatched provider or unoffered hash is ignored
-    const rogueSender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender PC",
-      bootId: "sender-boot-2",
-      now: () => now,
-      fetch: async () => Response.json({
-        boot_id: "rogue-boot-1",
-        enabled: true,
-        matched: [usageAccountHash("claude:acct-a")],
-        accepted: [],
-        readings: [
-          { id: "codex", key_hash: usageAccountHash("claude:acct-a"), reading: { obs_id: "obs-mismatch-id", origin_pc: "Rogue", age_ms: 1_000, plan: "max", windows: [win(99)] } },
-          { id: "claude", key_hash: usageAccountHash("claude:unoffered"), reading: { obs_id: "obs-unoffered", origin_pc: "Rogue", age_ms: 1_000, plan: "max", windows: [win(99)] } },
-        ],
-      } satisfies PeerUsageSyncResponse),
-    });
+    const rogueSender = clientFor(peer, "Sender PC", "sender-boot-2", () => now, async () => Response.json({
+      boot_id: "rogue-boot-1",
+      enabled: true,
+      matched: [usageAccountHash("claude:acct-a")],
+      accepted: [],
+      readings: [
+        { id: "codex", key_hash: usageAccountHash("claude:acct-a"), reading: { obs_id: "obs-mismatch-id", origin_pc: "Rogue", age_ms: 1_000, plan: "max", windows: [win(99)] } },
+        { id: "claude", key_hash: usageAccountHash("claude:unoffered"), reading: { obs_id: "obs-unoffered", origin_pc: "Rogue", age_ms: 1_000, plan: "max", windows: [win(99)] } },
+      ],
+    } satisfies PeerUsageSyncResponse));
     const merged = await rogueSender.merge(local);
     expect(merged.providers[0]?.windows[0]?.used_percent).toBe(61);
     expect(merged.providers[0]?.read_on).toBeUndefined();
@@ -238,23 +227,16 @@ describe("PeerUsageSync", () => {
   it("delivers observations once a receiver acquires an account later without restarting (per-key receipts)", async () => {
     let now = START;
     let receiverHasAccount = false;
-    const peer: UsagePeer = { id: "peer-late", name: "Receiver", endpoint: { url: "http://127.0.0.1:41003", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-late", name: "Receiver", endpoint: { url: "http://127.0.0.1:41003", token: "tok" } };
     const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Receiver", bootId: "late-boot-1", now: () => now });
     const receiverReport = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
       providers: receiverHasAccount ? [account({ windows: [win(5)], checked_at: new Date(START - 30 * MINUTE).toISOString() })] : [],
     });
 
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender",
-      bootId: "sender-late-1",
-      now: () => now,
-      fetch: directFetch({
-        [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverReport },
-      }),
-    });
+    const sender = clientFor(peer, "Sender", "sender-late-1", () => now, directFetch({
+      [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverReport },
+    }));
 
     const senderReport = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
@@ -277,7 +259,7 @@ describe("PeerUsageSync", () => {
   it("reattaches an unchanged remote reading with its original timestamp after disabling and re-enabling a peer", async () => {
     let now = START;
     let peerEnabled = true;
-    const peer: UsagePeer = { id: "peer-toggle", name: "Remote PC", endpoint: { url: "http://127.0.0.1:41004", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-toggle", name: "Remote PC", endpoint: { url: "http://127.0.0.1:41004", token: "tok" } };
     const remote = new PeerUsageSync({ peers: () => [], localName: () => "Remote PC", bootId: "toggle-boot-1", now: () => now });
     const remoteReport = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
@@ -288,16 +270,9 @@ describe("PeerUsageSync", () => {
       providers: [account({ windows: [win(5)], checked_at: new Date(START - 30 * MINUTE).toISOString() })],
     });
 
-    const host = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Host PC",
-      bootId: "host-toggle-1",
-      now: () => now,
-      fetch: directFetch({
-        [peer.endpoint.url]: { sync: remote, senderId: "bridge", isEnabled: () => peerEnabled, report: remoteReport },
-      }),
-    });
+    const host = clientFor(peer, "Host PC", "host-toggle-1", () => now, directFetch({
+      [peer.endpoint.url]: { sync: remote, senderId: "bridge", isEnabled: () => peerEnabled, report: remoteReport },
+    }));
 
     // 1. Enabled -> shows 70%
     const first = await host.merge(localReport());
@@ -325,35 +300,21 @@ describe("PeerUsageSync", () => {
       server_time: new Date(now).toISOString(),
       providers: [account({ windows: [win(70)], checked_at: new Date(START - 10 * MINUTE).toISOString() })],
     });
-    const centralPeer: UsagePeer = { id: "peer-central", name: "Central", endpoint: { url: "http://127.0.0.1:41006", token: "tok" }, windowOnly: false };
+    const centralPeer: UsagePeer = { id: "peer-central", name: "Central", endpoint: { url: "http://127.0.0.1:41006", token: "tok" } };
     const client1Responses: PeerUsageSyncResponse[] = [];
 
-    const client1 = new PeerUsageSync({
-      peers: () => [centralPeer],
-      knownPeerIds: () => new Set([centralPeer.id]),
-      localName: () => "Bridge Client 1",
-      bootId: "bridge-c1-boot",
-      now: () => now,
-      fetch: directFetch({
-        [centralPeer.endpoint.url]: {
-          sync: central,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: centralReport,
-          onResponse: (res) => { client1Responses.push(res); },
-        },
-      }),
-    });
-    const client2 = new PeerUsageSync({
-      peers: () => [centralPeer],
-      knownPeerIds: () => new Set([centralPeer.id]),
-      localName: () => "Bridge Client 2",
-      bootId: "bridge-c2-boot",
-      now: () => now,
-      fetch: directFetch({
-        [centralPeer.endpoint.url]: { sync: central, senderId: "bridge", isEnabled: () => true, report: centralReport },
-      }),
-    });
+    const client1 = clientFor(centralPeer, "Bridge Client 1", "bridge-c1-boot", () => now, directFetch({
+      [centralPeer.endpoint.url]: {
+        sync: central,
+        senderId: "bridge",
+        isEnabled: () => true,
+        report: centralReport,
+        onResponse: (res) => { client1Responses.push(res); },
+      },
+    }));
+    const client2 = clientFor(centralPeer, "Bridge Client 2", "bridge-c2-boot", () => now, directFetch({
+      [centralPeer.endpoint.url]: { sync: central, senderId: "bridge", isEnabled: () => true, report: centralReport },
+    }));
 
     const report1 = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
@@ -390,12 +351,12 @@ describe("PeerUsageSync", () => {
     });
     const thirdReport = () => report(5, START - 2 * HOUR);
     const destination = new PeerUsageSync({ peers: () => [], localName: () => "Destination", now: () => now });
-    const downstream: UsagePeer = { id: "dest", name: "Destination", endpoint: { url: "https://dest.test", token: "tok" }, windowOnly: false };
+    const downstream: UsagePeer = { id: "dest", name: "Destination", endpoint: { url: "https://dest.test", token: "tok" } };
     const hub = new PeerUsageSync({
       peers: () => route === "push" ? [downstream] : [], localName: () => "Hub", now: () => now,
       fetch: directFetch({ [downstream.endpoint.url]: { sync: destination, senderId: "bridge", isEnabled: () => true, report: thirdReport } }),
     });
-    const central: UsagePeer = { id: "hub", name: "Hub", endpoint: { url: "https://hub.test", token: "tok" }, windowOnly: false };
+    const central: UsagePeer = { id: "hub", name: "Hub", endpoint: { url: "https://hub.test", token: "tok" } };
     const ownReport = () => report(10, START - HOUR);
     const connect = (name: string, target = hub) => new PeerUsageSync({
       peers: () => [central], localName: () => name, now: () => now,
@@ -418,55 +379,54 @@ describe("PeerUsageSync", () => {
     expect(third.providers[0]?.windows[0]?.used_percent).toBe(expected);
   });
 
-  it("keeps mixed-age batches syncing cleanly when one local account is older than 7 days", async () => {
-    let now = START;
-    const statuses: number[] = [];
-    const peer: UsagePeer = { id: "peer-mix", name: "Peer Mix", endpoint: { url: "http://127.0.0.1:41007", token: "tok" }, windowOnly: false };
-    const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Peer Mix", bootId: "mix-boot-1", now: () => now });
-    const receiverReport = (): UsageReport => ({
-      server_time: new Date(now).toISOString(),
+  it.each(["expired reading", "too many windows"])("isolates a row with %s while the next account syncs", async (invalid) => {
+    const expired = invalid === "expired reading";
+    const peer: UsagePeer = { id: "peer-mix", name: "Receiver", endpoint: { url: "http://127.0.0.1:41007", token: "tok" } };
+    const receiver = new PeerUsageSync({ peers: () => [], localName: () => peer.name, bootId: "mix-boot-1", now: () => START });
+    const claude = { id: "claude", key: "claude:normal" } as const;
+    const codex = { id: "codex", key: "codex:user-1__other" } as const;
+    const [first, second] = expired ? [claude, codex] : [codex, claude];
+    const report: UsageReport = {
+      server_time: new Date(START).toISOString(),
       providers: [
-        account({ id: "claude", key: "claude:old-acct", windows: [win(44)], checked_at: new Date(now - 2 * MINUTE).toISOString() }),
-        account({ id: "codex", key: "codex:user-1__fresh-acct", windows: [win(10)], checked_at: new Date(now - 30 * MINUTE).toISOString() }),
-      ],
-    });
-    const baseFetch = directFetch({
-      [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverReport },
-    });
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender Mix",
-      bootId: "sender-mix-1",
-      now: () => now,
-      fetch: async (url, init) => {
-        const res = await baseFetch(url, init);
-        statuses.push(res.status);
-        return res;
-      },
-    });
-
-    const local: UsageReport = {
-      server_time: new Date(now).toISOString(),
-      providers: [
-        // 8 days old (> MAX_PEER_AGE_MS): omitted from outbound reading, yet still requests fresher peer reading
-        account({ id: "claude", key: "claude:old-acct", windows: [win(5)], checked_at: new Date(now - 8 * DAY).toISOString() }),
-        // fresh account in the same batch: must still sync cleanly with 200 OK
-        account({ id: "codex", key: "codex:user-1__fresh-acct", windows: [win(77)], checked_at: new Date(now - MINUTE).toISOString() }),
+        account({ ...first, windows: [win(44)], checked_at: new Date(START - 2 * MINUTE).toISOString() }),
+        account({ ...second, windows: [win(10)], checked_at: new Date(START - 30 * MINUTE).toISOString() }),
       ],
     };
+    const request = directFetch({
+      [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: () => report },
+    });
+    const statuses: number[] = [];
+    const sender = clientFor(peer, "Sender", "mix-send-1", () => START, async (url, init) => {
+      const res = await request(url, init);
+      statuses.push(res.status);
+      return res;
+    });
 
-    const merged = await sender.merge(local);
-    expect(statuses.every((code) => code === 200)).toBe(true);
-    expect(merged.providers[0]).toMatchObject({ key: "claude:old-acct", windows: [{ used_percent: 44 }], read_on: "Peer Mix" });
-    expect((await receiver.merge(receiverReport())).providers[1]).toMatchObject({ key: "codex:user-1__fresh-acct", windows: [{ used_percent: 77 }], read_on: "Sender Mix" });
+    const merged = await sender.merge({
+      server_time: new Date(START).toISOString(),
+      providers: [
+        account({
+          ...first,
+          windows: expired ? [win(5)] : Array.from({ length: 17 }, (_, i) => win(20 + i, "week", `Model-${i}`)),
+          checked_at: new Date(START - (expired ? 8 * DAY : MINUTE)).toISOString(),
+        }),
+        account({ ...second, windows: [win(77)], checked_at: new Date(START - MINUTE).toISOString() }),
+      ],
+    });
+    expect(statuses).toEqual([200, 200]);
+    // An old reading can still receive the peer's fresh numbers. Neither invalid row may be published.
+    if (expired) expect(merged.providers[0]).toMatchObject({ ...first, windows: [{ used_percent: 44 }], read_on: "Receiver" });
+    const received = await receiver.merge(report);
+    expect(received.providers[0]).toEqual(report.providers[0]!);
+    expect(received.providers[1]).toMatchObject({ ...second, windows: [{ used_percent: 77 }], read_on: "Sender" });
   });
 
   it("purges a disabled mutual peer's previously pushed readings while preserving other bridge clients", async () => {
     let now = START;
     let enabledB = true;
-    const peerA: UsagePeer = { id: "peer-a", name: "PC A", endpoint: { url: "http://127.0.0.1:41071", token: "tok" }, windowOnly: false };
-    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41072", token: "tok" }, windowOnly: false };
+    const peerA: UsagePeer = { id: "peer-a", name: "PC A", endpoint: { url: "http://127.0.0.1:41071", token: "tok" } };
+    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41072", token: "tok" } };
     let syncA!: PeerUsageSync;
     let syncB!: PeerUsageSync;
     let syncC!: PeerUsageSync;
@@ -475,30 +435,9 @@ describe("PeerUsageSync", () => {
     const reportB = (): UsageReport => ({ server_time: new Date(now).toISOString(), providers: [account({ windows: [win(90)], checked_at: new Date(START - MINUTE).toISOString() })] });
     const reportC = (): UsageReport => ({ server_time: new Date(now).toISOString(), providers: [account({ windows: [win(55)], checked_at: new Date(START - 5 * MINUTE).toISOString() })] });
 
-    syncA = new PeerUsageSync({
-      peers: () => [peerB],
-      knownPeerIds: () => new Set([peerB.id]),
-      localName: () => "PC A",
-      bootId: "mutual-boot-a",
-      now: () => now,
-      fetch: directFetch({ [peerB.endpoint.url]: { sync: () => syncB, senderId: "bridge", isEnabled: () => enabledB, report: reportB } }),
-    });
-    syncB = new PeerUsageSync({
-      peers: () => [peerA],
-      knownPeerIds: () => new Set([peerA.id]),
-      localName: () => "PC B",
-      bootId: "mutual-boot-b",
-      now: () => now,
-      fetch: directFetch({ [peerA.endpoint.url]: { sync: () => syncA, senderId: "bridge", isEnabled: () => true, report: reportA } }),
-    });
-    syncC = new PeerUsageSync({
-      peers: () => [peerA],
-      knownPeerIds: () => new Set([peerA.id]),
-      localName: () => "PC C",
-      bootId: "mutual-boot-c",
-      now: () => now,
-      fetch: directFetch({ [peerA.endpoint.url]: { sync: () => syncA, senderId: "bridge", isEnabled: () => true, report: reportA } }),
-    });
+    syncA = clientFor(peerB, "PC A", "mutual-boot-a", () => now, directFetch({ [peerB.endpoint.url]: { sync: () => syncB, senderId: "bridge", isEnabled: () => enabledB, report: reportB } }));
+    syncB = clientFor(peerA, "PC B", "mutual-boot-b", () => now, directFetch({ [peerA.endpoint.url]: { sync: () => syncA, senderId: "bridge", isEnabled: () => true, report: reportA } }));
+    syncC = clientFor(peerA, "PC C", "mutual-boot-c", () => now, directFetch({ [peerA.endpoint.url]: { sync: () => syncA, senderId: "bridge", isEnabled: () => true, report: reportA } }));
 
     // C (55%) then B (90%) both push to A over the shared "bridge" senderId
     await syncC.merge(reportC());
@@ -542,7 +481,7 @@ describe("PeerUsageSync", () => {
     let outboundEnabled = true;
     let excluded: ReadonlySet<string> | null = new Set();
     const sentRequests: PeerUsageSyncRequest[] = [];
-    const peer: UsagePeer = { id: "peer-r", name: "Receiver", endpoint: { url: "http://127.0.0.1:41075", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-r", name: "Receiver", endpoint: { url: "http://127.0.0.1:41075", token: "tok" } };
     const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Receiver", bootId: "race-recv-1", now: () => now });
     const baseFetch = directFetch({
       [peer.endpoint.url]: {
@@ -557,14 +496,7 @@ describe("PeerUsageSync", () => {
         },
       },
     });
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender",
-      bootId: "race-send-1",
-      now: () => now,
-      fetch: baseFetch,
-    });
+    const sender = clientFor(peer, "Sender", "race-send-1", () => now, baseFetch);
     await sender.merge({ providers: [account({ windows: [win(75)], checked_at: new Date(now - MINUTE).toISOString() })] }, {
       isEnabled: () => outboundEnabled,
       excludedKeys: () => excluded,
@@ -576,25 +508,18 @@ describe("PeerUsageSync", () => {
     // 3. Account removed between Phase 1 and Phase 2
     sentRequests.length = 0;
     outboundEnabled = true;
-    const sender2 = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender",
-      bootId: "race-send-2",
-      now: () => now,
-      fetch: directFetch({
-        [peer.endpoint.url]: {
-          sync: receiver,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => ({ providers: [account({ windows: [win(5)], checked_at: new Date(now - 30 * MINUTE).toISOString() })] }),
-          onRequest: (req) => {
-            sentRequests.push(req);
-            excluded = new Set(["claude:acct-1"]);
-          },
+    const sender2 = clientFor(peer, "Sender", "race-send-2", () => now, directFetch({
+      [peer.endpoint.url]: {
+        sync: receiver,
+        senderId: "bridge",
+        isEnabled: () => true,
+        report: () => ({ providers: [account({ windows: [win(5)], checked_at: new Date(now - 30 * MINUTE).toISOString() })] }),
+        onRequest: (req) => {
+          sentRequests.push(req);
+          excluded = new Set(["claude:acct-1"]);
         },
-      }),
-    });
+      },
+    }));
     await sender2.merge({ providers: [account({ windows: [win(75)], checked_at: new Date(now - MINUTE).toISOString() })] }, {
       isEnabled: () => outboundEnabled,
       excludedKeys: () => excluded,
@@ -607,29 +532,22 @@ describe("PeerUsageSync", () => {
     const t2358 = Date.parse("2026-10-01T23:58:00.000Z");
     const t2359 = Date.parse("2026-10-01T23:59:00.000Z");
     const t0000 = Date.parse("2026-10-02T00:00:00.000Z");
-    const peer: UsagePeer = { id: "peer-part", name: "Peer", endpoint: { url: "http://127.0.0.1:41076", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-part", name: "Peer", endpoint: { url: "http://127.0.0.1:41076", token: "tok" } };
     const peerSync = new PeerUsageSync({ peers: () => [], localName: () => "Peer", bootId: "part-boot-1", now: () => t0000 });
-    const hostSync = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Host",
-      bootId: "part-host-1",
-      now: () => t0000,
-      fetch: directFetch({
-        [peer.endpoint.url]: {
-          sync: peerSync,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => ({
-            server_time: new Date(t0000).toISOString(),
-            providers: [account({
-              windows: [win(25, "session", null, t0000 + HOUR, t2358), win(80, "week", null, t0000 + 48 * HOUR)],
-              checked_at: new Date(t0000).toISOString(),
-            })],
-          }),
-        },
-      }),
-    });
+    const hostSync = clientFor(peer, "Host", "part-host-1", () => t0000, directFetch({
+      [peer.endpoint.url]: {
+        sync: peerSync,
+        senderId: "bridge",
+        isEnabled: () => true,
+        report: () => ({
+          server_time: new Date(t0000).toISOString(),
+          providers: [account({
+            windows: [win(25, "session", null, t0000 + HOUR, t2358), win(80, "week", null, t0000 + 48 * HOUR)],
+            checked_at: new Date(t0000).toISOString(),
+          })],
+        }),
+      },
+    }));
 
     const local: UsageReport = {
       server_time: new Date(t0000).toISOString(),
@@ -649,7 +567,7 @@ describe("PeerUsageSync", () => {
 
   it("re-delivers an accepted observation on the same boot after the receiver evicts it from its bounded cache", async () => {
     let now = START;
-    const peer: UsagePeer = { id: "peer-evict", name: "Receiver", endpoint: { url: "http://127.0.0.1:41077", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-evict", name: "Receiver", endpoint: { url: "http://127.0.0.1:41077", token: "tok" } };
     const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Receiver", bootId: "evict-boot-1", now: () => now });
     const receiverAccounts = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
@@ -658,14 +576,7 @@ describe("PeerUsageSync", () => {
         ...Array.from({ length: 55 }, (_, i) => account({ key: `claude:filler-${i}`, windows: [], problem: "expired", checked_at: null })),
       ],
     });
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender",
-      bootId: "evict-send-1",
-      now: () => now,
-      fetch: directFetch({ [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverAccounts } }),
-    });
+    const sender = clientFor(peer, "Sender", "evict-send-1", () => now, directFetch({ [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverAccounts } }));
     const senderReport = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
       providers: [account({ key: "claude:target", windows: [win(70)], checked_at: new Date(START - 10_000).toISOString() })],
@@ -704,23 +615,16 @@ describe("PeerUsageSync", () => {
     let now = START;
     const total = MAX_PEER_ACCOUNTS + 1;
     const lastKey = `claude:acct-${total - 1}`;
-    const peer: UsagePeer = { id: "peer-rot", name: "Receiver", endpoint: { url: "http://127.0.0.1:41078", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-rot", name: "Receiver", endpoint: { url: "http://127.0.0.1:41078", token: "tok" } };
     const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Receiver", bootId: "rot-boot-1", now: () => now });
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender",
-      bootId: "rot-send-1",
-      now: () => now,
-      fetch: directFetch({
-        [peer.endpoint.url]: {
-          sync: receiver,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => ({ providers: [account({ key: lastKey, windows: [win(89)], checked_at: new Date(now - MINUTE).toISOString() })] }),
-        },
-      }),
-    });
+    const sender = clientFor(peer, "Sender", "rot-send-1", () => now, directFetch({
+      [peer.endpoint.url]: {
+        sync: receiver,
+        senderId: "bridge",
+        isEnabled: () => true,
+        report: () => ({ providers: [account({ key: lastKey, windows: [win(89)], checked_at: new Date(now - MINUTE).toISOString() })] }),
+      },
+    }));
     const localReport = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
       providers: Array.from({ length: total }, (_, i) => account({
@@ -737,67 +641,19 @@ describe("PeerUsageSync", () => {
     expect(second.providers[total - 1]).toMatchObject({ key: lastKey, windows: [{ used_percent: 89 }], read_on: "Receiver" });
   });
 
-  it("isolates a local row exceeding the 16-window wire limit so other matched accounts in the same batch still sync", async () => {
-    let now = START;
-    const statuses: number[] = [];
-    const peer: UsagePeer = { id: "peer-17w", name: "Receiver", endpoint: { url: "http://127.0.0.1:41079", token: "tok" }, windowOnly: false };
-    const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Receiver", bootId: "w17-boot-1", now: () => now });
-    const receiverReport = (): UsageReport => ({
-      server_time: new Date(now).toISOString(),
-      providers: [
-        account({ id: "codex", key: "codex:user-1__many", windows: [win(5)], checked_at: new Date(now - 30 * MINUTE).toISOString() }),
-        account({ id: "claude", key: "claude:normal", windows: [win(10)], checked_at: new Date(now - 30 * MINUTE).toISOString() }),
-      ],
-    });
-    const baseFetch = directFetch({
-      [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverReport },
-    });
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender",
-      bootId: "w17-send-1",
-      now: () => now,
-      fetch: async (url, init) => {
-        const res = await baseFetch(url, init);
-        statuses.push(res.status);
-        return res;
-      },
-    });
-    const seventeenWindows = Array.from({ length: 17 }, (_, i) => win(20 + i, "week", `Model-${i}`));
-    const local: UsageReport = {
-      server_time: new Date(now).toISOString(),
-      providers: [
-        account({ id: "codex", key: "codex:user-1__many", windows: seventeenWindows, checked_at: new Date(now - MINUTE).toISOString() }),
-        account({ id: "claude", key: "claude:normal", windows: [win(72)], checked_at: new Date(now - MINUTE).toISOString() }),
-      ],
-    };
-
-    await sender.merge(local);
-    expect(statuses.every((code) => code === 200)).toBe(true);
-    expect((await receiver.merge(receiverReport())).providers[1]).toMatchObject({ key: "claude:normal", windows: [{ used_percent: 72 }], read_on: "Sender" });
-  });
-
   it("propagates consecutive partial live Claude updates (40% -> 80%) while preserving supplemental window age across clock skew", async () => {
     let now = START;
     const peerSkew = 3 * HOUR;
     const statuslineAt = START - 2 * MINUTE;
-    const peer: UsagePeer = { id: "peer-claude", name: "Receiver", endpoint: { url: "http://127.0.0.1:41008", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-claude", name: "Receiver", endpoint: { url: "http://127.0.0.1:41008", token: "tok" } };
     const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Receiver", bootId: "claude-recv-1", now: () => now + peerSkew });
     const receiverReport = (): UsageReport => ({
       server_time: new Date(now + peerSkew).toISOString(),
       providers: [account({ windows: [win(5)], checked_at: new Date(START + peerSkew - 30 * MINUTE).toISOString() })],
     });
-    const sender = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Sender",
-      bootId: "claude-send-1",
-      now: () => now,
-      fetch: directFetch({
-        [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverReport },
-      }),
-    });
+    const sender = clientFor(peer, "Sender", "claude-send-1", () => now, directFetch({
+      [peer.endpoint.url]: { sync: receiver, senderId: "bridge", isEnabled: () => true, report: receiverReport },
+    }));
 
     // First partial live read: Fable 40% at START, supplemental five_hour 20% from statuslineAt (2m earlier)
     const report1: UsageReport = {
@@ -854,26 +710,19 @@ describe("PeerUsageSync", () => {
   });
 
   it("never triggers provider discovery or reads on a receiving PC whose Plan limits setting is off", async () => {
-    const peer: UsagePeer = { id: "peer-off", name: "Disabled PC", endpoint: { url: "http://127.0.0.1:41005", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer-off", name: "Disabled PC", endpoint: { url: "http://127.0.0.1:41005", token: "tok" } };
     let providerReads = 0;
     const sentRequests: PeerUsageSyncRequest[] = [];
     const offSync = new PeerUsageSync({ peers: () => [], localName: () => "Disabled PC", bootId: "off-boot-1", now: () => START });
-    const srcSync = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Source PC",
-      bootId: "src-boot-1",
-      now: () => START,
-      fetch: directFetch({
-        [peer.endpoint.url]: {
-          sync: offSync,
-          senderId: "bridge",
-          isEnabled: () => false,
-          report: () => { providerReads++; return { providers: [account({ windows: [win(99)] })] }; },
-          onRequest: (req) => { sentRequests.push(req); },
-        },
-      }),
-    });
+    const srcSync = clientFor(peer, "Source PC", "src-boot-1", () => START, directFetch({
+      [peer.endpoint.url]: {
+        sync: offSync,
+        senderId: "bridge",
+        isEnabled: () => false,
+        report: () => { providerReads++; return { providers: [account({ windows: [win(99)] })] }; },
+        onRequest: (req) => { sentRequests.push(req); },
+      },
+    }));
 
     const merged = await srcSync.merge({ server_time: new Date(START).toISOString(), providers: [account({ windows: [win(20)] })] });
     expect(providerReads).toBe(0);
@@ -887,9 +736,9 @@ describe("PeerUsageSync", () => {
     let now = START;
     const sentReadings: { to: string; hadReading: boolean }[] = [];
 
-    const peerAonB: UsagePeer = { id: "peer-a", name: "PC A", endpoint: { url: "http://127.0.0.1:41031", token: "tok-a" }, windowOnly: false };
-    const peerBonA: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41032", token: "tok-b" }, windowOnly: false };
-    const peerConA: UsagePeer = { id: "peer-c", name: "PC C", endpoint: { url: "http://127.0.0.1:41033", token: "tok-c" }, windowOnly: false };
+    const peerAonB: UsagePeer = { id: "peer-a", name: "PC A", endpoint: { url: "http://127.0.0.1:41031", token: "tok-a" } };
+    const peerBonA: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41032", token: "tok-b" } };
+    const peerConA: UsagePeer = { id: "peer-c", name: "PC C", endpoint: { url: "http://127.0.0.1:41033", token: "tok-c" } };
 
     const syncC = new PeerUsageSync({ peers: () => [], localName: () => "PC C", bootId: "boot-pc-c", now: () => now });
     const reportC = (): UsageReport => ({
@@ -927,21 +776,14 @@ describe("PeerUsageSync", () => {
         });
       },
     });
-    const syncB = new PeerUsageSync({
-      peers: () => [peerAonB],
-      knownPeerIds: () => new Set([peerAonB.id]),
-      localName: () => "PC B",
-      bootId: "boot-pc-b",
-      now: () => now,
-      fetch: async (url, init) => {
-        const raw = String(init.body ?? "");
-        const req = JSON.parse(raw) as PeerUsageSyncRequest;
-        now += 4;
-        sentReadings.push({ to: "A", hadReading: req.accounts.some((a) => a.reading !== undefined) });
-        return syncA.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
-          senderId: "bridge", isEnabled: () => true, report: async () => reportA(), cachedReport: reportA,
-        });
-      },
+    const syncB = clientFor(peerAonB, "PC B", "boot-pc-b", () => now, async (url, init) => {
+      const raw = String(init.body ?? "");
+      const req = JSON.parse(raw) as PeerUsageSyncRequest;
+      now += 4;
+      sentReadings.push({ to: "A", hadReading: req.accounts.some((a) => a.reading !== undefined) });
+      return syncA.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
+        senderId: "bridge", isEnabled: () => true, report: async () => reportA(), cachedReport: reportA,
+      });
     });
 
     const a1 = await syncA.merge(reportA());
@@ -971,7 +813,7 @@ describe("PeerUsageSync", () => {
     let peerStatus = 404;
     let peerSync = new PeerUsageSync({ peers: () => [], localName: () => "Server B", bootId: "boot-b-1", now: () => now });
     const deliveredReadings: boolean[] = [];
-    const peerB: UsagePeer = { id: "peer-b", name: "Server B", endpoint: { url: "http://127.0.0.1:41040", token: "tok-b" }, windowOnly: false };
+    const peerB: UsagePeer = { id: "peer-b", name: "Server B", endpoint: { url: "http://127.0.0.1:41040", token: "tok-b" } };
     const reportB = (): UsageReport => ({
       server_time: new Date(now).toISOString(),
       providers: [account({ windows: [], problem: "expired", checked_at: null })],
@@ -981,21 +823,14 @@ describe("PeerUsageSync", () => {
       providers: [account({ windows: [win(74)], checked_at: new Date(START - MINUTE).toISOString() })],
     });
 
-    const syncA = new PeerUsageSync({
-      peers: () => [peerB],
-      knownPeerIds: () => new Set([peerB.id]),
-      localName: () => "Server A",
-      bootId: "boot-a-1",
-      now: () => now,
-      fetch: async (url, init) => {
-        const raw = String(init.body ?? "");
-        const req = JSON.parse(raw) as PeerUsageSyncRequest;
-        deliveredReadings.push(req.accounts.some((a) => a.reading !== undefined));
-        if (peerStatus !== 200) return new Response(null, { status: peerStatus });
-        return peerSync.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
-          senderId: "bridge", isEnabled: () => true, report: async () => reportB(), cachedReport: reportB,
-        });
-      },
+    const syncA = clientFor(peerB, "Server A", "boot-a-1", () => now, async (url, init) => {
+      const raw = String(init.body ?? "");
+      const req = JSON.parse(raw) as PeerUsageSyncRequest;
+      deliveredReadings.push(req.accounts.some((a) => a.reading !== undefined));
+      if (peerStatus !== 200) return new Response(null, { status: peerStatus });
+      return peerSync.handleSync(new Request(url, { method: "POST", headers: init.headers ?? {}, body: raw }), {
+        senderId: "bridge", isEnabled: () => true, report: async () => reportB(), cachedReport: reportB,
+      });
     });
 
     // 1. First sync hits 404 on Phase 1 discovery (no reading disclosed on the wire) -> backoff 5m
@@ -1026,34 +861,27 @@ describe("PeerUsageSync", () => {
     let now = START;
     let resolveCold!: (report: UsageReport) => void;
     let cached: UsageReport = { server_time: new Date(now).toISOString(), providers: [] };
-    const peerCold: UsagePeer = { id: "peer-cold", name: "Idle PC", endpoint: { url: "http://127.0.0.1:41050", token: "tok" }, windowOnly: false };
+    const peerCold: UsagePeer = { id: "peer-cold", name: "Idle PC", endpoint: { url: "http://127.0.0.1:41050", token: "tok" } };
 
     const coldSync = new PeerUsageSync({ peers: () => [], localName: () => "Idle PC", bootId: "cold-boot", now: () => now, serverWaitMs: 15 });
     let reportCalls = 0;
-    const fastSync = new PeerUsageSync({
-      peers: () => [peerCold],
-      knownPeerIds: () => new Set([peerCold.id]),
-      localName: () => "Fast PC",
-      bootId: "fast-boot",
-      now: () => now,
-      fetch: directFetch({
-        [peerCold.endpoint.url]: {
-          sync: coldSync,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => {
-            reportCalls++;
-            if (reportCalls === 1) {
-              return new Promise<UsageReport>((resolve) => {
-                resolveCold = (rep) => { cached = rep; resolve(rep); };
-              });
-            }
-            return cached;
-          },
-          cached: () => cached,
+    const fastSync = clientFor(peerCold, "Fast PC", "fast-boot", () => now, directFetch({
+      [peerCold.endpoint.url]: {
+        sync: coldSync,
+        senderId: "bridge",
+        isEnabled: () => true,
+        report: () => {
+          reportCalls++;
+          if (reportCalls === 1) {
+            return new Promise<UsageReport>((resolve) => {
+              resolveCold = (rep) => { cached = rep; resolve(rep); };
+            });
+          }
+          return cached;
         },
-      }),
-    });
+        cached: () => cached,
+      },
+    }));
 
     const local: UsageReport = { server_time: new Date(now).toISOString(), providers: [account({ windows: [win(15)], checked_at: new Date(now - 20 * MINUTE).toISOString() })] };
 
@@ -1070,23 +898,16 @@ describe("PeerUsageSync", () => {
 
     let timeoutAttempts = 0;
     const hash = usageAccountHash("claude:acct-1");
-    const timeoutSync = new PeerUsageSync({
-      peers: () => [peerCold],
-      knownPeerIds: () => new Set([peerCold.id]),
-      localName: () => "Fast PC",
-      bootId: "fast-boot-2",
-      now: () => now,
-      fetch: async () => {
-        timeoutAttempts++;
-        if (timeoutAttempts === 1) throw new DOMException("The operation timed out.", "TimeoutError");
-        return Response.json({
-          boot_id: "cold-boot",
-          enabled: true,
-          matched: [hash],
-          accepted: [],
-          readings: [{ id: "claude", key_hash: hash, reading: { obs_id: "obs-timeout-rec", origin_pc: "Idle PC", age_ms: 5_000, plan: "max", windows: [win(92)] } }],
-        } satisfies PeerUsageSyncResponse);
-      },
+    const timeoutSync = clientFor(peerCold, "Fast PC", "fast-boot-2", () => now, async () => {
+      timeoutAttempts++;
+      if (timeoutAttempts === 1) throw new DOMException("The operation timed out.", "TimeoutError");
+      return Response.json({
+        boot_id: "cold-boot",
+        enabled: true,
+        matched: [hash],
+        accepted: [],
+        readings: [{ id: "claude", key_hash: hash, reading: { obs_id: "obs-timeout-rec", origin_pc: "Idle PC", age_ms: 5_000, plan: "max", windows: [win(92)] } }],
+      } satisfies PeerUsageSyncResponse);
     });
     await timeoutSync.merge(local);
     expect(timeoutAttempts).toBe(1);
@@ -1096,82 +917,9 @@ describe("PeerUsageSync", () => {
     expect(recovered.providers[0]).toMatchObject({ windows: [{ used_percent: 92 }], read_on: "Idle PC" });
   });
 
-  it("isolates windowOnly peers from non-window callers and never forwards a private PC's reading to any peer, including a second windowOnly PC", async () => {
-    let now = START;
-    const requested: string[] = [];
-    const regularOffers: PeerUsageSyncRequest[] = [];
-    const secondPrivateOffers: PeerUsageSyncRequest[] = [];
-    const privatePc1: UsagePeer = { id: "win-pc-1", name: "Private Mac 1", endpoint: { url: "http://127.0.0.1:41010", token: "tok-win-1" }, windowOnly: true };
-    const privatePc2: UsagePeer = { id: "win-pc-2", name: "Private Mac 2", endpoint: { url: "http://127.0.0.1:41012", token: "tok-win-2" }, windowOnly: true };
-    const regularPeer: UsagePeer = { id: "reg-pc", name: "Server", endpoint: { url: "http://127.0.0.1:41011", token: "tok-reg" }, windowOnly: false };
-
-    const priv1Sync = new PeerUsageSync({ peers: () => [], localName: () => "Private Mac 1", bootId: "win-boot-1", now: () => now });
-    const priv2Sync = new PeerUsageSync({ peers: () => [], localName: () => "Private Mac 2", bootId: "win-boot-2", now: () => now });
-    const regSync = new PeerUsageSync({ peers: () => [], localName: () => "Server", bootId: "reg-boot", now: () => now });
-
-    const sync = new PeerUsageSync({
-      peers: () => [privatePc1, privatePc2, regularPeer],
-      knownPeerIds: () => new Set([privatePc1.id, privatePc2.id, regularPeer.id]),
-      localName: () => "Desktop",
-      bootId: "desk-boot",
-      now: () => now,
-      fetch: directFetch({
-        [privatePc1.endpoint.url]: {
-          sync: priv1Sync,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => { requested.push(privatePc1.endpoint.url); return { server_time: new Date(now).toISOString(), providers: [account({ windows: [win(91)], checked_at: new Date(now - MINUTE).toISOString() })] }; },
-        },
-        [privatePc2.endpoint.url]: {
-          sync: priv2Sync,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => { requested.push(privatePc2.endpoint.url); return { server_time: new Date(now).toISOString(), providers: [account({ windows: [win(14)], checked_at: new Date(now - 25 * MINUTE).toISOString() })] }; },
-          onRequest: (req) => { secondPrivateOffers.push(req); },
-        },
-        [regularPeer.endpoint.url]: {
-          sync: regSync,
-          senderId: "bridge",
-          isEnabled: () => true,
-          report: () => { requested.push(regularPeer.endpoint.url); return { server_time: new Date(now).toISOString(), providers: [account({ windows: [win(10)], checked_at: new Date(now - 30 * MINUTE).toISOString() })] }; },
-          onRequest: (req) => { regularOffers.push(req); },
-        },
-      }),
-    });
-
-    const local: UsageReport = { server_time: new Date(now).toISOString(), providers: [account({ windows: [win(20)], checked_at: new Date(now - 20 * MINUTE).toISOString() })] };
-
-    // non-window caller never contacts or sees either private PC
-    const publicMerged = await sync.merge(local, { includeWindowPcs: false });
-    expect(requested.includes(privatePc1.endpoint.url)).toBe(false);
-    expect(requested.includes(privatePc2.endpoint.url)).toBe(false);
-    expect(publicMerged.providers[0]?.windows[0]?.used_percent).toBe(20);
-    expect(publicMerged.providers[0]?.read_on).toBeUndefined();
-
-    // windowCredential caller sees Private Mac 1 (91%), and NEITHER regularPeer NOR Private Mac 2 receives Private Mac 1's 91%
-    now += PEER_POLL_MS;
-    regularOffers.length = 0;
-    secondPrivateOffers.length = 0;
-    const windowMerged = await sync.merge(local, { includeWindowPcs: true });
-    expect(windowMerged.providers[0]).toMatchObject({ windows: [{ used_percent: 91 }], read_on: "Private Mac 1" });
-
-    // A second poll after Private Mac 1's reading is cached still NEVER redistributes it to Private Mac 2 or regularPeer
-    now += PEER_POLL_MS;
-    await sync.merge(local, { includeWindowPcs: true });
-    for (const req of [...regularOffers, ...secondPrivateOffers]) {
-      expect(req.accounts.every((a) => a.reading?.origin_pc !== "Private Mac 1" && a.reading?.windows[0]?.used_percent !== 91)).toBe(true);
-    }
-    expect((await priv2Sync.merge({ providers: [account({ windows: [win(14)], checked_at: new Date(now - 25 * MINUTE).toISOString() })] })).providers[0]?.read_on).not.toBe("Private Mac 1");
-
-    // subsequent non-window caller STILL cannot see cached windowOnly reading
-    const publicAgain = await sync.merge(local, { includeWindowPcs: false });
-    expect(publicAgain.providers[0]?.windows[0]?.used_percent).toBe(20);
-    expect(publicAgain.providers[0]?.read_on).toBeUndefined();
-  });
-
   it("evicts removed peers and validates POST /api/usage/peer payloads strictly", async () => {
     let now = START;
-    let peers: UsagePeer[] = [{ id: "p1", name: "Box", endpoint: { url: "http://127.0.0.1:41020", token: "t1" }, windowOnly: false }];
+    let peers: UsagePeer[] = [{ id: "p1", name: "Box", endpoint: { url: "http://127.0.0.1:41020", token: "t1" } }];
     let known = new Set(["p1"]);
     const boxSync = new PeerUsageSync({ peers: () => [], localName: () => "Box", bootId: "box-boot", now: () => now });
     const sync = new PeerUsageSync({
@@ -1217,8 +965,8 @@ describe("PeerUsageSync", () => {
   it("evicts a peer's pushed readings when that peer removes the account or reboots before opting out", async () => {
     let now = START;
     const hash = usageAccountHash("claude:acct-1");
-    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41061", token: "tok-b" }, windowOnly: false };
-    const peerC: UsagePeer = { id: "peer-c", name: "PC C", endpoint: { url: "http://127.0.0.1:41062", token: "tok-c" }, windowOnly: false };
+    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41061", token: "tok-b" } };
+    const peerC: UsagePeer = { id: "peer-c", name: "PC C", endpoint: { url: "http://127.0.0.1:41062", token: "tok-c" } };
 
     let bBootId = "boot-b-1";
     let bEnabled = true;
@@ -1310,8 +1058,8 @@ describe("PeerUsageSync", () => {
   it("evicts both polled readings and pushed inbound observations when a peer is disabled or removed from knownPeerIds", async () => {
     let now = START;
     const hash = usageAccountHash("claude:acct-1");
-    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41063", token: "tok-b" }, windowOnly: false };
-    const peerC: UsagePeer = { id: "peer-c", name: "PC C", endpoint: { url: "http://127.0.0.1:41064", token: "tok-c" }, windowOnly: false };
+    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41063", token: "tok-b" } };
+    const peerC: UsagePeer = { id: "peer-c", name: "PC C", endpoint: { url: "http://127.0.0.1:41064", token: "tok-c" } };
     let enabledPeers: UsagePeer[] = [peerB, peerC];
     let knownIds = new Set(["peer-b", "peer-c"]);
 
@@ -1360,7 +1108,7 @@ describe("PeerUsageSync", () => {
     const hash = usageAccountHash("claude:acct-1");
     const runMidSyncTest = async (mutate: (state: { peers: UsagePeer[]; known: Set<string> }) => void) => {
       const state = {
-        peers: [{ id: "peer-race", name: "Race PC", endpoint: { url: "http://127.0.0.1:41065", token: "tok-v1" }, windowOnly: false }] as UsagePeer[],
+        peers: [{ id: "peer-race", name: "Race PC", endpoint: { url: "http://127.0.0.1:41065", token: "tok-v1" } }] as UsagePeer[],
         known: new Set(["peer-race"]),
       };
       const calls: { token: string | null; hadReading: boolean }[] = [];
@@ -1415,7 +1163,7 @@ describe("PeerUsageSync", () => {
       providers: [account({ checked_at: new Date(at).toISOString(), windows })],
     });
     let remote = report(START, [win(20, "day", null, null, START - MINUTE)]);
-    const peer: UsagePeer = { id: "peer", name: "Peer", endpoint: { url: "https://peer.test", token: "tok" }, windowOnly: false };
+    const peer: UsagePeer = { id: "peer", name: "Peer", endpoint: { url: "https://peer.test", token: "tok" } };
     const receiver = new PeerUsageSync({ peers: () => [], localName: () => "Peer", now: () => now });
     const client = new PeerUsageSync({
       peers: () => [peer], localName: () => "Local", now: () => now,
@@ -1428,97 +1176,45 @@ describe("PeerUsageSync", () => {
     expect((await client.merge(local)).providers[0]?.windows[0]?.used_percent).toBe(85);
   });
 
-  it("merges fresher individual windows across local and peer snapshots in both parent-timestamp directions", async () => {
+  it.each(["local", "peer"])("uses the freshest reading of each window when the %s parent is newest", async (newest) => {
+    const peer: UsagePeer = { id: "peer-win", name: "Peer", endpoint: { url: "http://127.0.0.1:41066", token: "tok-w" } };
     const hash = usageAccountHash("claude:acct-1");
-    const peer: UsagePeer = { id: "peer-win", name: "Peer", endpoint: { url: "http://127.0.0.1:41066", token: "tok-w" }, windowOnly: false };
-
-    // Direction 1: Local parent is NEWEST (START), with stale supplemental session (START - 5m) and fresh week/Fable (START).
-    // Peer parent is OLDER (START - 2m), with fresher session (START - 2m) and older week/Fable (START - 2m).
-    const syncLocalNewer = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Host",
-      bootId: "boot-win-1",
-      now: () => START,
-      fetch: async () => Response.json({
-        boot_id: "boot-peer-win-1",
-        enabled: true,
-        can_publish: false,
-        matched: [hash],
-        accepted: [],
-        readings: [{
-          id: "claude",
-          key_hash: hash,
-          reading: {
-            obs_id: "obs-peer-older-parent",
-            origin_pc: "Peer",
-            age_ms: 2 * MINUTE,
-            plan: "max",
-            windows: [win(55, "session", null, START + HOUR), win(40, "week", "Fable", START + 48 * HOUR)],
-          },
-        }],
-      } satisfies PeerUsageSyncResponse),
-    });
-    const localNewest: UsageReport = {
+    const newerLocal = newest === "local";
+    // The newest parent has a stale session window. The older parent wins only that window.
+    const older = [win(55, "session", null, START + HOUR), win(40, "week", "Fable", START + 48 * HOUR)];
+    const week = win(80, "week", "Fable", START + 48 * HOUR);
+    const sync = clientFor(peer, "Host", "boot-win-1", () => START, async () => Response.json({
+      boot_id: "boot-peer-win-1",
+      enabled: true,
+      can_publish: false,
+      matched: [hash],
+      accepted: [],
+      readings: [{
+        id: "claude",
+        key_hash: hash,
+        reading: {
+          obs_id: "obs-peer-window",
+          origin_pc: "Peer",
+          age_ms: newerLocal ? 2 * MINUTE : 0,
+          plan: "max",
+          windows: newerLocal ? older : [{ ...win(20, "session", null, START + HOUR), age_ms: 5 * MINUTE }, week],
+        },
+      }],
+    } satisfies PeerUsageSyncResponse));
+    const merged = (await sync.merge({
       server_time: new Date(START).toISOString(),
       providers: [account({
-        checked_at: new Date(START).toISOString(),
-        windows: [win(20, "session", null, START + HOUR, START - 5 * MINUTE), win(80, "week", "Fable", START + 48 * HOUR)],
+        checked_at: new Date(newerLocal ? START : START - 2 * MINUTE).toISOString(),
+        windows: newerLocal ? [win(20, "session", null, START + HOUR, START - 5 * MINUTE), week] : older,
       })],
-    };
-    const merged1 = (await syncLocalNewer.merge(localNewest)).providers[0]!;
-    expect(merged1.checked_at).toBe(new Date(START).toISOString());
-    expect(merged1.read_on).toBeUndefined();
-    expect(merged1.windows.map((w) => [w.kind, w.scope, w.used_percent])).toEqual([
+    })).providers[0]!;
+    expect(merged.checked_at).toBe(new Date(START).toISOString());
+    expect(merged.read_on).toBe(newerLocal ? undefined : "Peer");
+    expect(merged.windows.map((w) => [w.kind, w.scope, w.used_percent])).toEqual([
       ["session", null, 55],
       ["week", "Fable", 80],
     ]);
-    expect(merged1.windows[0]?.checked_at).toBe(new Date(START - 2 * MINUTE).toISOString());
-
-    // Direction 2: Peer parent is NEWEST (START), with stale supplemental session (START - 5m) and fresh week/Fable (START).
-    // Local parent is OLDER (START - 2m), with fresher session (START - 2m).
-    const syncPeerNewer = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Host",
-      bootId: "boot-win-2",
-      now: () => START,
-      fetch: async () => Response.json({
-        boot_id: "boot-peer-win-2",
-        enabled: true,
-        can_publish: false,
-        matched: [hash],
-        accepted: [],
-        readings: [{
-          id: "claude",
-          key_hash: hash,
-          reading: {
-            obs_id: "obs-peer-newer-parent",
-            origin_pc: "Peer",
-            age_ms: 0,
-            plan: "max",
-            windows: [
-              { ...win(20, "session", null, START + HOUR), age_ms: 5 * MINUTE },
-              win(80, "week", "Fable", START + 48 * HOUR),
-            ],
-          },
-        }],
-      } satisfies PeerUsageSyncResponse),
-    });
-    const localOlder: UsageReport = {
-      server_time: new Date(START).toISOString(),
-      providers: [account({
-        checked_at: new Date(START - 2 * MINUTE).toISOString(),
-        windows: [win(55, "session", null, START + HOUR), win(40, "week", "Fable", START + 48 * HOUR)],
-      })],
-    };
-    const merged2 = (await syncPeerNewer.merge(localOlder)).providers[0]!;
-    expect(merged2.read_on).toBe("Peer");
-    expect(merged2.windows.map((w) => [w.kind, w.scope, w.used_percent])).toEqual([
-      ["session", null, 55],
-      ["week", "Fable", 80],
-    ]);
-    expect(merged2.windows[0]?.checked_at).toBe(new Date(START - 2 * MINUTE).toISOString());
+    expect(merged.windows[0]?.checked_at).toBe(new Date(START - 2 * MINUTE).toISOString());
   });
 
   it("never sends discovery hashes for guessable logins (copilot) or email-keyed accounts (devin:<email>)", async () => {
@@ -1534,17 +1230,10 @@ describe("PeerUsageSync", () => {
     expect(isPeerDiscoverableUsageKey({ id: "cursor", key: "cursor:sub-1" })).toBe(true);
 
     const sentOffers: PeerUsageSyncRequest[] = [];
-    const peer: UsagePeer = { id: "peer-disc", name: "Peer", endpoint: { url: "http://127.0.0.1:41067", token: "tok-d" }, windowOnly: false };
-    const sync = new PeerUsageSync({
-      peers: () => [peer],
-      knownPeerIds: () => new Set([peer.id]),
-      localName: () => "Host",
-      bootId: "boot-disc-1",
-      now: () => START,
-      fetch: async (_url, init) => {
-        sentOffers.push(JSON.parse(String(init.body ?? "")) as PeerUsageSyncRequest);
-        return Response.json({ boot_id: "boot-disc-peer", enabled: true, matched: [], accepted: [], readings: [] } satisfies PeerUsageSyncResponse);
-      },
+    const peer: UsagePeer = { id: "peer-disc", name: "Peer", endpoint: { url: "http://127.0.0.1:41067", token: "tok-d" } };
+    const sync = clientFor(peer, "Host", "boot-disc-1", () => START, async (_url, init) => {
+      sentOffers.push(JSON.parse(String(init.body ?? "")) as PeerUsageSyncRequest);
+      return Response.json({ boot_id: "boot-disc-peer", enabled: true, matched: [], accepted: [], readings: [] } satisfies PeerUsageSyncResponse);
     });
     await sync.merge({
       server_time: new Date(START).toISOString(),
@@ -1578,7 +1267,7 @@ describe("PeerUsageSync", () => {
     let failNext = false;
 
     const sync = new PeerUsageSync({
-      peers: () => [{ id: "peer-rot", name: "Peer", endpoint: { url: "http://127.0.0.1:41071", token }, windowOnly: false }],
+      peers: () => [{ id: "peer-rot", name: "Peer", endpoint: { url: "http://127.0.0.1:41071", token } }],
       knownPeerIds: () => new Set(["peer-rot"]),
       localName: () => "Host",
       bootId: "boot-rot-host",
@@ -1644,7 +1333,7 @@ describe("PeerUsageSync", () => {
       server_time: new Date(now).toISOString(),
       providers: [account({ windows: [win(10)], checked_at: new Date(START - 30 * MINUTE).toISOString() })],
     });
-    const peerHub: UsagePeer = { id: "hub", name: "Hub", endpoint: { url: "http://127.0.0.1:41072", token: "tok" }, windowOnly: false };
+    const peerHub: UsagePeer = { id: "hub", name: "Hub", endpoint: { url: "http://127.0.0.1:41072", token: "tok" } };
 
     // Case A: Distinct authenticated vouched devices (`device:dev-a` and `device:dev-b`)
     const clientA1 = new PeerUsageSync({
@@ -1696,23 +1385,16 @@ describe("PeerUsageSync", () => {
 
     // Case C: Mutual connection where Hub had ALSO polled PC A on boot-a-1 (stored in Hub's `peers` map);
     // PC A reboots to boot-a-2 and calls Hub BEFORE Hub polls PC A -> Hub evicts BOTH `received` and `peers` for boot-a-1!
-    const peerA: UsagePeer = { id: "peer-a", name: "PC A", endpoint: { url: "http://127.0.0.1:41074", token: "tok-a" }, windowOnly: false };
+    const peerA: UsagePeer = { id: "peer-a", name: "PC A", endpoint: { url: "http://127.0.0.1:41074", token: "tok-a" } };
     const hash = usageAccountHash("claude:acct-1");
-    const mutualHub = new PeerUsageSync({
-      peers: () => [peerA],
-      knownPeerIds: () => new Set([peerA.id]),
-      localName: () => "Hub",
-      bootId: "boot-mhub-1",
-      now: () => now,
-      fetch: async () => Response.json({
-        boot_id: "boot-ma-1",
-        enabled: true,
-        can_publish: false,
-        matched: [hash],
-        accepted: [],
-        readings: [{ id: "claude", key_hash: hash, reading: { obs_id: "obs-ma-91", origin_pc: "PC A", age_ms: 1_000, plan: "max", windows: [win(91)] } }],
-      } satisfies PeerUsageSyncResponse),
-    });
+    const mutualHub = clientFor(peerA, "Hub", "boot-mhub-1", () => now, async () => Response.json({
+      boot_id: "boot-ma-1",
+      enabled: true,
+      can_publish: false,
+      matched: [hash],
+      accepted: [],
+      readings: [{ id: "claude", key_hash: hash, reading: { obs_id: "obs-ma-91", origin_pc: "PC A", age_ms: 1_000, plan: "max", windows: [win(91)] } }],
+    } satisfies PeerUsageSyncResponse));
     // Record device:peer-a on boot-ma-1 via inbound push AND via Hub's outbound poll of peer-a
     await mutualHub.handleSync(
       new Request("http://127.0.0.1/api/usage/peer", {
@@ -1769,7 +1451,7 @@ describe("PeerUsageSync", () => {
   it("converges mixed-age individual windows on both ends of a one-way connection without steady-state re-pushes", async () => {
     let now = START;
     const sentRequests: PeerUsageSyncRequest[] = [];
-    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41073", token: "tok-b" }, windowOnly: false };
+    const peerB: UsagePeer = { id: "peer-b", name: "PC B", endpoint: { url: "http://127.0.0.1:41073", token: "tok-b" } };
 
     // PC B has NO reverse connection to PC A (pure one-way sync)
     const syncB = new PeerUsageSync({ peers: () => [], localName: () => "PC B", bootId: "boot-oneway-b", now: () => now });
@@ -1877,7 +1559,7 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
     serverB.context.services.preferences.set({ settings: { showUsage: true } });
 
     const peerSyncA = new PeerUsageSync({
-      peers: () => [{ id: "peer-b", name: "Server B", endpoint: { url: `http://127.0.0.1:${serverB.port}`, token: bridgeTokenB }, windowOnly: false }],
+      peers: () => [{ id: "peer-b", name: "Server B", endpoint: { url: `http://127.0.0.1:${serverB.port}`, token: bridgeTokenB } }],
       knownPeerIds: () => new Set(["peer-b"]),
       localName: () => "Server A",
       fetch: (url, init) => { peerFetchCount++; return fetch(url, init); },
@@ -1893,6 +1575,23 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
       headers: { authorization: `Bearer ${bridgeTokenB}` },
     });
     expect(bridgeGetUsage.status).toBe(401);
+
+    // Bridge token CAN read consent-gated GET /api/usage/shared when showUsage is ON, and gets 403 when OFF
+    const bridgeSharedOn = await fetch(`http://127.0.0.1:${serverB.port}/api/usage/shared?providers=claude`, {
+      headers: { authorization: `Bearer ${bridgeTokenB}` },
+    });
+    expect(bridgeSharedOn.status).toBe(200);
+    expect(((await bridgeSharedOn.json()) as UsageReport).providers[0]).toMatchObject({ key: "claude:acct-1", problem: "expired" });
+    expect((await fetch(`http://127.0.0.1:${serverB.port}/api/usage/shared`, {
+      method: "POST", headers: { authorization: `Bearer ${bridgeTokenB}` },
+    })).status).toBe(401);
+    serverB.context.services.preferences.set({ settings: { showUsage: false } });
+    const bridgeSharedOff = await fetch(`http://127.0.0.1:${serverB.port}/api/usage/shared?providers=claude`, {
+      headers: { authorization: `Bearer ${bridgeTokenB}` },
+    });
+    expect(bridgeSharedOff.status).toBe(403);
+    expect(await bridgeSharedOff.json()).toMatchObject({ error: { code: "usage_disabled" } });
+    serverB.context.services.preferences.set({ settings: { showUsage: true } });
 
     // Unauthenticated /api/usage/peer -> 401; missing x-herdr-machine -> 403
     expect((await fetch(`http://127.0.0.1:${serverB.port}/api/usage/peer`, { method: "POST", body: "{}" })).status).toBe(401);
@@ -1942,7 +1641,7 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
     let peerFetchCount = 0;
 
     const peerSync = new PeerUsageSync({
-      peers: () => [{ id: "peer-x", name: "Peer X", endpoint: { url: "http://127.0.0.1:41999", token: "tok" }, windowOnly: false }],
+      peers: () => [{ id: "peer-x", name: "Peer X", endpoint: { url: "http://127.0.0.1:41999", token: "tok" } }],
       knownPeerIds: () => new Set(["peer-x"]),
       localName: () => "Host",
       fetch: async () => { peerFetchCount++; return new Response(null, { status: 200 }); },
@@ -1976,48 +1675,6 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
     }
   });
 
-  it("exposes windowOnly desktop PCs only to callers presenting windowSecret, never to ordinary loopback callers", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ovis-peer-usage-win-"));
-    const dirPrivate = mkdtempSync(join(tmpdir(), "ovis-peer-usage-priv-"));
-    dirs.push(dir, dirPrivate);
-    const now = Date.now();
-    const bridgePrivate = "bridge-private-pc";
-    const windowSecret = "desktop-window-secret-1234";
-
-    const privatePc = createServer({
-      port: 0, hostname: "127.0.0.1", stateDir: dirPrivate, token: "priv-tok", bridgeToken: bridgePrivate,
-      machines: false, sidecar: false, usage: fakeUsage(91, now - 10_000),
-      peerUsageSync: new PeerUsageSync({ peers: () => [], localName: () => "Private Account PC" }),
-    });
-    servers.push(privatePc);
-    privatePc.context.services.preferences.set({ settings: { showUsage: true } });
-
-    const peerSync = new PeerUsageSync({
-      peers: () => [{ id: "win-pc-1", name: "Private Account PC", endpoint: { url: `http://127.0.0.1:${privatePc.port}`, token: bridgePrivate }, windowOnly: true }],
-      knownPeerIds: () => new Set(["win-pc-1"]),
-      localName: () => "Desktop",
-    });
-    const host = createServer({
-      port: 0, hostname: "127.0.0.1", stateDir: dir, token: "", windowSecret,
-      machines: false, sidecar: false, usage: fakeUsage(20, now - 20 * MINUTE), peerUsageSync: peerSync,
-    });
-    servers.push(host);
-    host.context.services.preferences.set({ settings: { showUsage: true } });
-
-    const before = await (await fetch(`http://127.0.0.1:${host.port}/api/usage?providers=claude`)).json() as UsageReport;
-    expect(before.providers[0]?.windows[0]?.used_percent).toBe(20);
-    expect(before.providers[0]?.read_on).toBeUndefined();
-
-    const cred = await (await fetch(`http://127.0.0.1:${host.port}/api/usage?providers=claude`, {
-      headers: { [WINDOW_SECRET_HEADER]: windowSecret },
-    })).json() as UsageReport;
-    expect(cred.providers[0]).toMatchObject({ windows: [{ used_percent: 91 }], read_on: "Private Account PC" });
-
-    const after = await (await fetch(`http://127.0.0.1:${host.port}/api/usage?providers=claude`)).json() as UsageReport;
-    expect(after.providers[0]?.windows[0]?.used_percent).toBe(20);
-    expect(after.providers[0]?.read_on).toBeUndefined();
-  });
-
   it("pulls from a read-only direct-address peer (can_publish: false) without attempting Phase 2 pushes", async () => {
     const dirA = mkdtempSync(join(tmpdir(), "ovis-peer-ro-a-"));
     const dirB = mkdtempSync(join(tmpdir(), "ovis-peer-ro-b-"));
@@ -2043,7 +1700,7 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
 
     // Forward sends `Authorization: Device <deviceToken>`, exactly as openAddressPcForward does
     const peerSyncA = new PeerUsageSync({
-      peers: () => [{ id: "addr-b", name: "Server B", endpoint: { url: `http://127.0.0.1:${serverB.port}`, token: deviceToken }, windowOnly: false }],
+      peers: () => [{ id: "addr-b", name: "Server B", endpoint: { url: `http://127.0.0.1:${serverB.port}`, token: deviceToken } }],
       knownPeerIds: () => new Set(["addr-b"]),
       localName: () => "Server A",
       fetch: (url, init) => {
@@ -2061,7 +1718,7 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
 
     // Case 2: A is newer (95%) -> Phase 1 sees can_publish: false, skips Phase 2 (1 POST, no 403)
     const peerSyncA2 = new PeerUsageSync({
-      peers: () => [{ id: "addr-b", name: "Server B", endpoint: { url: `http://127.0.0.1:${serverB.port}`, token: deviceToken }, windowOnly: false }],
+      peers: () => [{ id: "addr-b", name: "Server B", endpoint: { url: `http://127.0.0.1:${serverB.port}`, token: deviceToken } }],
       knownPeerIds: () => new Set(["addr-b"]),
       localName: () => "Server A",
       fetch: (url, init) => {
@@ -2076,11 +1733,10 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
     expect(posts).toBe(1);
   });
 
-  it("authorizes managed SSH bridges and vouched peer PCs for publish, while limiting paired browsers/devices/account rows to read-only opaque pulls", async () => {
+  it("authorizes managed SSH bridges for publish, while limiting paired browsers/devices/account rows to read-only opaque pulls", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ovis-peer-usage-auth-"));
     const dirManaged = mkdtempSync(join(tmpdir(), "ovis-peer-usage-managed-"));
-    const dirVouched = mkdtempSync(join(tmpdir(), "ovis-peer-usage-vouched-"));
-    dirs.push(dir, dirManaged, dirVouched);
+    dirs.push(dir, dirManaged);
     const now = Date.now();
     const hash = usageAccountHash("claude:acct-1");
     const discoveryBody = JSON.stringify({ pc: "Peer", boot_id: "peer-auth-1", accounts: [{ id: "claude", key_hash: hash }] });
@@ -2151,7 +1807,7 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
       body: pushBody,
     })).status).toBe(403);
 
-    // 5. Account-joined relay row (phone or openAccountPc window tunnel): read-only pull OK (can_publish: false), push REFUSED 403
+    // 5. Account-joined relay row (phone): read-only pull OK (can_publish: false), push REFUSED 403
     // the stand-in usage, as every other server here: the real one reads this machine's own sign-ins
     const { fixture, device, serverId } = await createListedPc((close) => closes.push(close), undefined, undefined, { usage: fakeUsage(20, now - 10 * MINUTE) });
     fixture.app.context.services.preferences.set({ settings: { showUsage: true } });
@@ -2208,64 +1864,6 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
     });
     expect(managedPush.status).toBe(200);
     expect(await managedPush.json()).toMatchObject({ enabled: true, matched: [hash], accepted: [hash] });
-
-    // 7. Vouched peer PC (relay row: role "watch", relay_public_key, member_approved_in, origin.how "digits") -> full bidirectional publish (200)
-    const vouchedKeyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
-    const vouchedSpki = Buffer.from(await crypto.subtle.exportKey("spki", vouchedKeyPair.publicKey)).toString("base64url");
-    writeFileSync(join(dirVouched, "devices.json"), JSON.stringify({
-      gate_closed_at: new Date(now).toISOString(),
-      devices: [{
-        id: "aaaaaaaaaaaaaaaa",
-        label: "Vouched PC",
-        role: "watch",
-        kind: "computer",
-        token_hash: createHash("sha256").update("unused-relay-row-token").digest("hex"),
-        relay_public_key: vouchedSpki,
-        created_at: new Date(now).toISOString(),
-        last_seen_at: null,
-        member_approved_in: "acct_1",
-        origin: { admit_no: 1, from: "remote", how: "digits", by: null, at: new Date(now).toISOString() },
-      }],
-    }), { mode: 0o600 });
-    const vouchedServer = createServer({
-      port: 0, hostname: "127.0.0.1", stateDir: dirVouched, token: "",
-      machines: false, sidecar: false, usage: fakeUsage(20, now - 10 * MINUTE),
-    });
-    servers.push(vouchedServer);
-    vouchedServer.context.services.preferences.set({ settings: { showUsage: true } });
-    const vouchedCtx: ServerContext = {
-      ...vouchedServer.context,
-      peer: { kind: "relay", device: { id: "aaaaaaaaaaaaaaaa", label: "Vouched PC", role: "watch" }, key: vouchedSpki, sessionId: "vouched-sess", serverId: "s".repeat(64) },
-      timeout() {}, requestIP: () => null, upgrade: () => false,
-    };
-    const vouchedPush = await handleRequest(new Request("https://relay.ovis.invalid/api/usage/peer", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-herdr-machine": "1" },
-      body: pushBody,
-    }), vouchedCtx);
-    expect(vouchedPush?.status).toBe(200);
-    expect(await vouchedPush?.json()).toMatchObject({ enabled: true, matched: [hash], accepted: [hash] });
-
-    // 8. Unproved generic digit-comparison session referencing the same vouched row (`key: ""`) or a mismatched key -> REFUSED 403
-    for (const unprovedKey of ["", "wrong-spki-not-matching-row"]) {
-      const unprovedCtx: ServerContext = {
-        ...vouchedServer.context,
-        peer: { kind: "relay", device: { id: "aaaaaaaaaaaaaaaa", label: "Vouched PC", role: "watch" }, key: unprovedKey, sessionId: "unproved-sess", serverId: "s".repeat(64) },
-        timeout() {}, requestIP: () => null, upgrade: () => false,
-      };
-      const unprovedDiscovery = await handleRequest(new Request("https://relay.ovis.invalid/api/usage/peer", {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-herdr-machine": "1" },
-        body: discoveryBody,
-      }), unprovedCtx);
-      expect(unprovedDiscovery?.status).toBe(403);
-      const unprovedPush = await handleRequest(new Request("https://relay.ovis.invalid/api/usage/peer", {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-herdr-machine": "1" },
-        body: pushBody,
-      }), unprovedCtx);
-      expect(unprovedPush?.status).toBe(403);
-    }
   });
 
   it("preserves hidden legacy grok:default slots across upgrade, migrates usageHidden, and never shares them with peers", async () => {
@@ -2289,7 +1887,7 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
       has: () => false,
     };
     const peerSync = new PeerUsageSync({
-      peers: () => [{ id: "peer-1", name: "Peer", endpoint: { url: "http://127.0.0.1:41998", token: "tok" }, windowOnly: false }],
+      peers: () => [{ id: "peer-1", name: "Peer", endpoint: { url: "http://127.0.0.1:41998", token: "tok" } }],
       knownPeerIds: () => new Set(["peer-1"]),
       localName: () => "Host",
       fetch: async () => { peerCalls++; return new Response(null, { status: 200 }); },
@@ -2341,7 +1939,7 @@ describe("HTTP routes /api/usage and /api/usage/peer authorization and isolation
       has: () => false,
     };
     const peerSync = new PeerUsageSync({
-      peers: () => [{ id: "peer-1", name: "Peer", endpoint: { url: "http://127.0.0.1:41997", token: "tok" }, windowOnly: false }],
+      peers: () => [{ id: "peer-1", name: "Peer", endpoint: { url: "http://127.0.0.1:41997", token: "tok" } }],
       knownPeerIds: () => new Set(["peer-1"]),
       localName: () => "Host",
       fetch: async () => { peerCalls++; return new Response(null, { status: 200 }); },

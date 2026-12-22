@@ -1,9 +1,8 @@
 /**
  * Pins MachineManager's setup and install group on a real manager over a temp dir: setup and its run, install and the
- * connect after it, the address lookups before them, the install's card, a job's approve, answer and cancel, the
- * preparation's and the own update's view of the manager, and the bridge's verification. Each decision, refusal and
- * write here is a row a moved or reordered step changes. Only the edges are stand-ins: SSH, the installer's runs and
- * the bridge's HTTP answers.
+ * connect after it, the address lookups before them, the install's card, a job's approve, answer and cancel, and the
+ * bridge's verification. Each decision, refusal and write here is a row a moved or reordered step changes. Only the
+ * edges are stand-ins: SSH, the installer's runs and the bridge's HTTP answers.
  */
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -15,7 +14,7 @@ import type { PushService } from "../notify/push-payload.ts";
 import type { BridgeDescriptor } from "./bridge.ts";
 import { MachineActionRequired } from "./machine-setup.ts";
 import { MachineManager, PcUpdateRefused } from "./machines.ts";
-import { ADDRESS_PC_UPDATES, HC_MACHINE_MANAGED, JOBS_FULL, PREVIEW_INSTALLS_NOTHING, PREVIEW_NO_ACCOUNT_ADD, RELAY_PC_UPDATES, UNREAD_RELEASE } from "./machines-parts.ts";
+import { ADDRESS_PC_UPDATES, HC_MACHINE_MANAGED, JOBS_FULL, PREVIEW_INSTALLS_NOTHING, PREVIEW_NO_ACCOUNT_ADD, UNREAD_RELEASE } from "./machines-parts.ts";
 import type { InstallConnect } from "./pc-install.ts";
 import { SshConnection } from "./ssh.ts";
 import { forgetSshAddresses, literalAddress, sshAddresses } from "./ssh-address.ts";
@@ -41,14 +40,11 @@ type Internals = {
   profileState: { allowConnection(id: string, target: SshTarget): void; approve(id: string, target: SshTarget): void };
   reconnect(runtime: Rt): Promise<void>; prepare(runtime: Rt, job?: Job): Promise<void>; observe(runtime: Rt): Promise<void>; persist(): void;
   retryLater(runtime: Rt): void; disconnect(runtime: Rt): void; nextOwn(): void; updateOwn(runtime: Rt, shown?: string): string; emit(event?: MachineEvent): void;
-  stage(job: Job, phase: SetupJob["phase"], step: unknown): void; step(job: Job, step: unknown): void; showUpdate(job: Job): void; wait(job: Job): Promise<string>;
-  progress(job: Job, stage: string, done: number, total: number | null): void; mayManageBridge(runtime: Rt): boolean; pause(signal?: AbortSignal): Promise<void>;
+  stage(job: Job, phase: SetupJob["phase"], step: unknown): void; showUpdate(job: Job): void; wait(job: Job): Promise<string>;
+  mayManageBridge(runtime: Rt): boolean;
   tunnel(ssh: SshConnection, descriptor: BridgeDescriptor): Promise<{ url: string; token: string }>;
-  ownOffer(...args: unknown[]): unknown; runOwnUpdate(...args: unknown[]): unknown;
   installConnect: InstallConnect; showInstall(job: PcInstallJob): void; cancelJob(id: string, timedOut?: boolean, asked?: boolean): void;
   verify(ssh: SshConnection, descriptor: BridgeDescriptor, expectedSocket: string, forReplacement?: boolean, discover?: boolean): Promise<{ endpoint: { url: string; token: string }; identity: unknown }>;
-  prepareManager: Record<string, unknown> & { stopped: boolean; previewProfile: boolean; sshDir: string; stateDir: string; machines: unknown };
-  ownUpdateManager: Record<string, unknown> & { stopped: boolean; ownUpdateCheckMs: number; ownUpdateStartMs: number };
 };
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -372,7 +368,7 @@ describe("setup", () => {
 
   it("refuses PCs whose own Ovis or herdr-core owns them, and a PC herdr manages anywhere but at its saved address", () => {
     const { manager, saved } = fixture();
-    for (const [kind, words] of [["relay", RELAY_PC_UPDATES], ["address", ADDRESS_PC_UPDATES], ["hc", HC_MACHINE_MANAGED]] as const) {
+    for (const [kind, words] of [["address", ADDRESS_PC_UPDATES], ["hc", HC_MACHINE_MANAGED]] as const) {
       saved().machine.kind = kind;
       expect(thrown(() => manager.setup({ ...LAB, machine_id: SAVED })).message).toBe(words);
     }
@@ -711,38 +707,6 @@ describe("a job's actions and cancel", () => {
   });
 });
 
-describe("the preparation's and the own update's view of the manager", () => {
-  it("reads each value when asked and calls the manager's own members, spied ones included", async () => {
-    const { dir, manager, internals } = fixture({ previewProfile: true, ownUpdate: { checkMs: 11, startMs: 22, pollMs: 1 } });
-    const prepare = internals.prepareManager;
-    const own = internals.ownUpdateManager;
-    expect([prepare.stopped, prepare.previewProfile, prepare.sshDir, prepare.stateDir, prepare.machines]).toEqual([false, true, join(dir, "ssh"), dir, internals.machines]);
-    expect(prepare.machines).toBe(internals.machines);
-    expect([own.stopped, own.ownUpdateCheckMs, own.ownUpdateStartMs]).toEqual([false, 11, 22]);
-    const calls: string[] = [];
-    const record = (name: keyof Internals) => spyOn(internals, name as "pause").mockImplementation(((...args: unknown[]) => { calls.push(`${name}(${args.length})`); return undefined; }) as never);
-    for (const name of ["stage", "verify", "progress", "ownOffer", "wait", "runOwnUpdate", "mayManageBridge", "cancelJob", "pause", "tunnel", "step", "showUpdate"] as const) record(name);
-    const job = {} as Job;
-    (prepare.stage as (...args: unknown[]) => void)(job, "checking", "x");
-    (prepare.verify as (...args: unknown[]) => void)(1, 2, 3, 4, 5);
-    (prepare.progress as (...args: unknown[]) => void)(job, "upload", 1, 2);
-    (prepare.ownOffer as (...args: unknown[]) => void)(1, 2, 3, 4);
-    (prepare.wait as (...args: unknown[]) => void)(job);
-    (prepare.runOwnUpdate as (...args: unknown[]) => void)(1, 2, 3, 4, 5, 6);
-    (prepare.mayManageBridge as (...args: unknown[]) => void)(1);
-    (prepare.cancelJob as (...args: unknown[]) => void)("id", true, false);
-    (prepare.pause as (...args: unknown[]) => void)(undefined);
-    (own.tunnel as (...args: unknown[]) => void)(1, 2);
-    (own.pause as (...args: unknown[]) => void)(undefined);
-    (own.stage as (...args: unknown[]) => void)(job, "checking", "x");
-    (own.step as (...args: unknown[]) => void)(job, "x");
-    (own.showUpdate as (...args: unknown[]) => void)(job);
-    expect(calls).toEqual(["stage(3)", "verify(5)", "progress(4)", "ownOffer(4)", "wait(1)", "runOwnUpdate(6)", "mayManageBridge(1)", "cancelJob(3)", "pause(1)", "tunnel(2)", "pause(1)", "stage(3)", "step(2)", "showUpdate(1)"]);
-    await manager.stop();
-    expect([prepare.stopped, own.stopped]).toEqual([true, true]);
-  });
-});
-
 describe("verify", () => {
   const SOCKET = "/home/me/.config/herdr/herdr.sock";
   const descriptor: BridgeDescriptor = { pid: 4100, port: 41000, token: "a".repeat(64), socket_path: SOCKET, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION, managed_remote: true };
@@ -788,13 +752,40 @@ describe("verify", () => {
     expect(await verify().catch((error: unknown) => error)).toMatchObject({ action: "update_bridge" });
   });
 
+  it("can identify an old herdr during discovery but cannot use it for a connection or replacement", async () => {
+    const { verify } = bridge(() => Response.json(identity({ herdr: { version: "0.9.2", protocol: 22 } })));
+    expect(await verify(SOCKET, true, true)).toMatchObject({ identity: { herdr: { version: "0.9.2" } } });
+    await expect(verify(SOCKET, true)).rejects.toThrow("running herdr must be 0.9.3 or newer");
+    await expect(verify()).rejects.toThrow("running herdr must be 0.9.3 or newer");
+  });
+
+  it("checks the running herdr even on protocol 22 and leaves herdr-core on its own version scale", async () => {
+    let answer = identity();
+    const { verify } = bridge(() => Response.json(answer));
+    for (const version of ["0.9.0", "0.9.1", "0.9.2", "unknown", undefined]) {
+      answer = identity({ herdr: { protocol: 22, version } });
+      await expect(verify()).rejects.toThrow("running herdr must be 0.9.3 or newer");
+    }
+    for (const version of ["0.9.3", "0.9.10", "0.10.0", "1.0.0"]) {
+      answer = identity({ herdr: { protocol: 22, version } });
+      expect(await verify()).toMatchObject({ identity: { herdr: { version } } });
+    }
+    answer = identity({ herdr: { protocol: 22, version: "0.1.22", runtime: "herdr-core" } });
+    expect(await verify(SOCKET, true, true)).toMatchObject({ identity: { herdr: { runtime: "herdr-core" } } });
+    await expect(verify()).rejects.toThrow("herdr-core 0.1.23 or newer");
+    answer = identity({ herdr: { protocol: 22, version: "0.1.23", runtime: "herdr-core" } });
+    expect(await verify()).toMatchObject({ identity: { herdr: { runtime: "herdr-core" } } });
+    answer = identity({ herdr: { protocol: 21, version: "0.1.23", runtime: "herdr-core" } });
+    await expect(verify()).rejects.toThrow("protocol 22");
+  });
+
   it("refuses a bridge serving another socket, without its socket id, or on an older herdr protocol", async () => {
     let answer = identity();
     const { verify } = bridge(() => Response.json(answer));
     await expect(verify("/home/me/.config/herdr/sessions/work/herdr.sock")).rejects.toThrow("Remote bridge/socket is incompatible");
     answer = identity({ socket_id: "" });
     await expect(verify()).rejects.toThrow("Remote bridge/socket is incompatible");
-    answer = identity({ herdr: { protocol: 21, version: "0.9.0" } });
+    answer = identity({ herdr: { protocol: 21, version: "0.9.3" } });
     await expect(verify()).rejects.toThrow("Remote bridge/socket is incompatible");
   });
 });

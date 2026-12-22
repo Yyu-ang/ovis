@@ -1,13 +1,14 @@
+import { isAgentAtRest } from "../../../../packages/protocol/agent-status.ts";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { paneRead } from "../../herdr/client.ts";
 import { processStartedAt, processStartIdentity as unixProcessStartIdentity } from "../../platform/process-start.ts";
 import { windowsProcessStarted } from "../../platform/windows-processes.ts";
 import { codexHistoryTail, defaultCodexHome, loadedRollouts, rolloutThread } from "./codex.ts";
-import { codexArgsAt, isCodexInterpreter } from "./codex-executable.ts";
+import { codexArgsAt, isCodexInterpreter } from "../../herdr-core/codex-executable.ts";
 import { footedTurnOwner } from "./codex-footed.ts";
 import { certainProcessCodexHome, paneProcessStore, windowsCodexHome } from "./codex-home.ts";
 import { codexProcessesOf, codexProcessKey } from "./codex-processes.ts";
-import { localCodexCommand } from "./codex-resume-argv.ts";
+import { localCodexCommand } from "../../herdr-core/codex-startup.ts";
 import type { CodexResumeHint } from "./codex-resume-hint.ts";
 import { rolloutHeader } from "./codex-rollout-paths.ts";
 import { type Candidate, completedTurnOf, footedAnswer, footedView, turnOf } from "./codex-screen-match.ts";
@@ -83,7 +84,7 @@ export async function codexDisplayRollout(pane: HerdrPane, hint: CodexResumeHint
 }
 
 async function displayRollout(pane: HerdrPane, hint: CodexResumeHint | null, launch: DisplayLaunch): Promise<DisplayRollout | null> {
-  if (pane.agent_status !== "idle" && pane.agent_status !== "done" && pane.agent_status !== "working") return null;
+  if (!isAgentAtRest(pane.agent_status) && pane.agent_status !== "working") return null;
   const { owner, args, writers } = launch;
   const { pid, birth, home } = owner;
   try {
@@ -99,13 +100,12 @@ async function displayRollout(pane: HerdrPane, hint: CodexResumeHint | null, lau
     const status = codexDisplayStatus(live, columns, pane.grid?.cols);
     if (status !== undefined) {
       if (!status || !statusConfigured(home, args, status)) return null;
-      const view = await loadedCodexView(home, { status, pane, hint: hint?.threadId, requireName: writers?.requireName ?? false }, pid);
+      const view = await loadedCodexView(home, { status, pane, hint: hint?.threadId, writers }, pid);
       if (!view || processStartIdentity(pid) !== birth) return null;
       if (writers) {
         const current = sharedDisplayWriters(home, pid);
         if (!current || current.requireName && !writers.requireName) return null;
-        const writerBirth = writers.births.get(view.writer);
-        if (writerBirth === undefined || current.births.get(view.writer) !== writerBirth) return null;
+        if (current.births.get(view.writer) !== writers.births.get(view.writer)) return null;
       }
       return { ...owner, path: view.path, view, editor: columns ? columns[columns.focus] : live };
     }

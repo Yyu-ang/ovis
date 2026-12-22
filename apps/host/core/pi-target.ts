@@ -3,17 +3,21 @@ import { piTranscriptPath, piUnwrittenHeaderId, type PiTranscriptOptions } from 
 import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
 import type { AgentInfo, AgentSessionInfo } from "../../../packages/protocol/runtime-api.ts";
+import { withCheck } from "../herdr/channel.ts";
 import { HerdrError } from "../herdr/client.ts";
 import { reportAnsweredAt, reportClock } from "../herdr/report-clock.ts";
 import { samePendingIdentity, type PendingIdentity, type ReportRead } from "../panes/pending-input.ts";
 
 type Pin = NonNullable<PendingIdentity["piSession"]>;
 /** The pin one confirmed lookup makes, and the terminal of the herdr record it went by. */
-type Seen = Pin & { readonly terminalId: string };
-/** One confirmed lookup: what piTranscriptPath found, the pin it makes when it confirmed one, and every read of herdr's record it made. */
-type Look = { readonly found: Awaited<ReturnType<typeof piTranscriptPath>>; readonly seen: Seen | undefined; readonly reads: readonly ReportRead[] };
+type Seen = Pin & { readonly terminalId: string; readonly process?: { readonly pid: number; readonly started: number } };
+/**
+ * One confirmed lookup: what piTranscriptPath found, the pin it makes when it confirmed one, and every read of herdr's record it made;
+ * `noExtension` when it confirmed none because the pane's one Pi has no pi extension (onNoExtension).
+ */
+type Look = { readonly found: Awaited<ReturnType<typeof piTranscriptPath>>; readonly seen: Seen | undefined; readonly reads: readonly ReportRead[]; readonly noExtension?: boolean };
 
-const piChanged = () => new HerdrError("pending_target_changed", "Pi changed conversations. Review the message before sending it again.");
+const piChanged = (check: string) => withCheck(new HerdrError("pending_target_changed", "Pi changed conversations. Review the message before sending it again."), check);
 
 /** herdr's own report of the pinned file: its Pi path report of the file the extension named, as Pi wrote it. */
 const namesPin = (report: AgentSessionInfo, pin: Pin): boolean =>
@@ -82,17 +86,26 @@ export function snapshotRead(report: AgentSessionInfo | null, asked: number): Re
  */
 async function look(paneId: string, options: PiTranscriptOptions = {}, askedAt = reportClock(), answered?: (read: ReportRead) => void): Promise<Look> {
   const reads: ReportRead[] = [];
-  let terminalId: string | undefined, roundAt = askedAt;
-  const found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, allowFileOnlyConfirm: true, ...options,
+  let terminalId: string | undefined, roundAt = askedAt, noExtension = false;
+  const found = await piTranscriptPath(paneId, undefined, { confirmExtensionSession: true, requireBranch: true, allowFresh: true, allowFileOnlyConfirm: true, ...options,
     onRound: () => { roundAt = reportClock(); },
+    onNoExtension: () => { noExtension = true; },
     onAgent: (agent) => {
       terminalId ??= agent.terminal_id;
       const read = { startedAt: reads.length === 0 ? askedAt : roundAt, endedAt: reportClock(), report: agent.agent_session ?? null };
       reads.push(read);
       answered?.(read);
     } }).catch(() => null);
-  if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, reads };
-  const seen: Seen = { path: found.path, named: found.named, fileIdentity: found.identity, selection: found.selection?.generation, terminalId };
+  if (found && "unwritten" in found && found.fresh && terminalId !== undefined) {
+    const { pid, started, named, generation } = found.fresh;
+    const unwritten = { pid, started, ...(generation !== undefined ? { generation } : {}) };
+    const fresh: Seen = { path: found.unwritten.path, named, fileIdentity: null, unwritten, process: { pid, started }, terminalId };
+    return { found, seen: reportHolds(fresh, reads) ? undefined : fresh, reads };
+  }
+  if (!found || !("path" in found) || found.named === undefined || terminalId === undefined) return { found, seen: undefined, reads, noExtension };
+  const seen: Seen = { path: found.path, named: found.named, fileIdentity: found.identity, selection: found.selection?.generation,
+    ...(found.agentDir !== null ? { agentDir: found.agentDir } : {}), terminalId,
+    ...(found.process ? { process: found.process } : {}) };
   // its own reads give the pin it makes its first evidence (piTranscriptPath already refuses reads that would hold here)
   return { found, seen: reportHolds(seen, reads) ? undefined : seen, reads };
 }
@@ -102,7 +115,8 @@ async function look(paneId: string, options: PiTranscriptOptions = {}, askedAt =
  * herdr answers them, or (no message) a roster's, which only wants the target it confirms (session-targets.ts).
  */
 export async function piTarget(paneId: string, pinned?: PendingIdentity): Promise<Look> {
-  return look(paneId, {}, undefined, pinned && ((read) => keepRead(pinned, read)));
+  // a pin made on a fresh start needs the process start of a written answer too, to upgrade
+  return look(paneId, pinned?.piSession?.unwritten ? { withStart: true } : {}, undefined, pinned && ((read) => keepRead(pinned, read)));
 }
 
 /**
@@ -123,9 +137,28 @@ export function piBinding(pane: HerdrPane, target: Pin | undefined, lifetime: st
  */
 export function checkPiTarget(pinned: PendingIdentity, { seen, reads }: Pick<Look, "seen" | "reads">): void {
   const pin = pinned.piSession;
-  if (!pin || reportHolds(pin, reads) || piPinLost(pinned) || !seen || seen.path !== pin.path || seen.selection !== pin.selection
-    || (pin.fileIdentity !== null && seen.fileIdentity !== pin.fileIdentity) || seen.terminalId !== pinned.terminalId) {
-    throw piChanged();
+  if (!pin || reportHolds(pin, reads) || piPinLost(pinned) || !seen || seen.path !== pin.path || seen.terminalId !== pinned.terminalId) {
+    throw piChanged("pi-pin-lost");
+  }
+  if (pin.unwritten) {
+    // the same process (pid and start) and the same path: still unwritten, or written since by that process
+    const now = seen.process;
+    if (!now || now.pid !== pin.unwritten.pid || now.started !== pin.unwritten.started) throw piChanged("pi-pin-lost");
+    if (seen.unwritten) {
+      if (pin.unwritten.generation !== undefined && seen.unwritten.generation !== pin.unwritten.generation) throw piChanged("pi-pin-lost");
+      return;
+    }
+    // The file now exists and the extension names a branch: the pin upgrades once, in place (every copy of the message
+    // shares it), to what a lookup of a written session pins.
+    if (seen.fileIdentity === null || seen.selection === undefined || seen.named !== pin.named) throw piChanged("pi-pin-lost");
+    if (pin.unwritten.generation !== undefined && seen.selection !== pin.unwritten.generation) throw piChanged("pi-pin-lost");
+    delete pin.unwritten;
+    pin.fileIdentity = seen.fileIdentity;
+    pin.selection = seen.selection;
+    return;
+  }
+  if (seen.unwritten || seen.selection !== pin.selection || (pin.fileIdentity !== null && seen.fileIdentity !== pin.fileIdentity)) {
+    throw piChanged("pi-pin-lost");
   }
 }
 
@@ -136,14 +169,14 @@ export function checkPiTarget(pinned: PendingIdentity, { seen, reads }: Pick<Loo
  */
 export function pinPiTarget(identity: PendingIdentity, { seen, reads }: Look): boolean {
   if (!identity.piSession && seen) {
-    const { terminalId: _terminalId, ...pin } = seen;
+    const { terminalId: _terminalId, process: _process, ...pin } = seen;
     identity.piSession = pin;
   }
   if (!identity.piSession) return false;
   const all = identity.reportRead === undefined ? reads : [identity.reportRead, ...reads];
   delete identity.reportRead;
   if (seen) checkPiTarget(identity, { seen, reads: all });
-  else if (reportHolds(identity.piSession, all) || piPinLost(identity)) throw piChanged();
+  else if (reportHolds(identity.piSession, all) || piPinLost(identity)) throw piChanged("pi-report-lost");
   return seen !== undefined;
 }
 
@@ -164,7 +197,7 @@ export function piSnapshotHolds(identity: PendingIdentity, snapshot: PendingIden
  * the resend's own capture can only strengthen (pinPiTarget).
  */
 export function adoptHeldPiPin(current: PendingIdentity, held: PendingIdentity): void {
-  if (!samePendingIdentity(held, current) || (held.session != null && current.session == null)) throw piChanged();
+  if (!samePendingIdentity(held, current) || (held.session != null && current.session == null)) throw piChanged("pi-held-pin-changed");
   if (!held.piSession) return;
   current.piSession = held.piSession;
   if (held.piSince !== undefined) current.piSince = held.piSince;
@@ -191,7 +224,11 @@ export async function piReceiptAnchor(paneId: string, identity: PendingIdentity)
   // Pi 1.3 names a prospective file `<UTC timestamp>_<session UUID>.jsonl`; its header
   // carries only that UUID. Anything outside the exact contract is confirmation-unavailable.
   const expected = piUnwrittenHeaderId(found.unwritten.path);
-  return expected === null ? null : capturePiDeliveryAnchorRetrying(found.unwritten.path, true, expected);
+  if (expected === null) return null;
+  const anchor = await capturePiDeliveryAnchorRetrying(found.unwritten.path, true, expected);
+  if (anchor === null) return null;
+  const generation = found.fresh?.generation ?? identity.piSession?.unwritten?.generation;
+  return generation === undefined ? anchor : { ...anchor, generation };
 }
 
 /**
@@ -251,8 +288,8 @@ export function submittedPi(paneId: string, atArrival?: Promise<AgentInfo | null
       for (const read of answered) keepRead(identity, read);
     },
     watchNonPi(identity: PendingIdentity) {
-      if (openCode && identity.agent !== "opencode") throw new HerdrError("pending_target_changed", "OpenCode was in front when the message was submitted.");
-      if (foreground) throw new HerdrError("pending_target_changed", "Pi was in front when the message was submitted.");
+      if (openCode && identity.agent !== "opencode") throw withCheck(new HerdrError("pending_target_changed", "OpenCode was in front when the message was submitted."), "opencode-in-front");
+      if (foreground) throw withCheck(new HerdrError("pending_target_changed", "Pi was in front when the message was submitted."), "pi-in-front-submitted");
       if (!settled) {
         writer = identity;
         // Finishing discovery later cannot excuse a lost foreground match between paste and Enter.

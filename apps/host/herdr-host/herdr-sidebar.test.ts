@@ -60,6 +60,15 @@ rows = [["state_icon", "workspace"], ["$workspace_only"]]
       .toEqual({ rows: [{ name: "quota", rules: [{ equals: "unknown", hide: true }] }, { name: "quota" }], by_agent: {} });
   });
 
+  test("places a token at its first visible slot after hidden and repeated slots (#1402)", () => {
+    const hidden = { token: "$target", rules: [{ equals: "value", hide: true }] };
+    const rows = [[hidden, "$a", hidden, "$b", "$target", "$c", "$target"]];
+    const layout = agentRowTokens({ ui: { sidebar: { agents: { rows } } } });
+    const values = { a: "A", b: "B", c: "C", target: "value" };
+    expect(paneTokenValues(layout, null, values)).toEqual(["A", "B", "value", "C"]);
+    expect(paneTokenValues(layout, null, { ...values, target: "first" })).toEqual(["first", "A", "B", "C"]);
+  });
+
   test("keeps a token's rules only when one of them hides it, without their styles", () => {
     expect(parse(`
 [ui.sidebar.agents]
@@ -240,10 +249,10 @@ describe("HerdrSidebarConfig", () => {
     expect(new HerdrSidebarConfig(configFile()).get()).toBeNull();
   });
 
-  test.each(["\n", "\r\n"])("keeps custom rows with line-start BOMs using %j line endings", (newline) => {
+  test.each(["\n", "\r\n"])("keeps custom rows with line-start BOMs using %j line endings (#1722)", (newline) => {
     const path = configFile([
       "\uFEFF# herdr config",
-      "\uFEFF[ui.sidebar.agents]",
+      newline === "\n" ? "[ui.sidebar.agents]" : "\uFEFF[ui.sidebar.agents]",
       '\uFEFFrows = [["$quota", { token = "$summary", rules = [{ equals = "a\uFEFFb", hide = true }] }]]',
       "\uFEFF[ui.sidebar.agents.rows_by_agent]",
       '\uFEFFcodex = [["$progress"]]',
@@ -371,7 +380,7 @@ describe("the machine events", () => {
     const config = new HerdrSidebarConfig(path, 10);
     const snapshot = machineWith([{ pane_id: "w1:p1", agent: "claude", tokens: { quota: "off · private", eta: "soon" } }]).snapshot!;
     const relayed: MachineEvent = { type: "machine-message", machine_id: "pc1", message: { type: "snapshot", snapshot } };
-    const manager = { subscribe: (listener: (event: MachineEvent) => void) => { listener({ type: "machines", machines: [] }); listener(relayed); return () => undefined; }, ownWindowDrives: () => false } as unknown as MachineManager;
+    const manager = { subscribe: (listener: (event: MachineEvent) => void) => { listener({ type: "machines", machines: [] }); listener(relayed); return () => undefined; } } as unknown as MachineManager;
     const abort = new AbortController();
     const response = await handleMachineRequest(new Request("http://127.0.0.1:7317/api/machines/events", { signal: abort.signal }), manager, { readOnly: true, herdrSidebar: config });
     const reader = response.body!.getReader();
@@ -398,7 +407,6 @@ describe("the machine events", () => {
     const manager = {
       list: () => [machine],
       subscribe: (listener: (event: MachineEvent) => void) => { emit = listener; listener({ type: "machines", machines: [machine] }); return () => undefined; },
-      ownWindowDrives: () => false,
     } as unknown as MachineManager;
     let rows: AgentRowTokens | null = null;
     let held: Machine[] = [];

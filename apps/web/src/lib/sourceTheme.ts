@@ -1,23 +1,29 @@
-import { registerCustomTheme } from "@pierre/diffs";
-import { createCssVariablesTheme } from "shiki/core";
+import { createCSSVariablesTheme, registerCustomTheme } from "@pierre/diffs";
 
 export const SOURCE_THEME = "herdr-source";
-// A TextMate theme for Shiki: Pierre's own createCSSVariablesTheme builds its TextMate rules when the
-// theme resolves, from options alone, so the heading rule below could not ride along.
+// Shared CSS-variable palette for Pierre's Highlights (WASM) engine, adding Markdown heading and list marker tokens.
 registerCustomTheme(SOURCE_THEME, async () => {
-  const theme = createCssVariablesTheme({
+  const theme = createCSSVariablesTheme({
     name: SOURCE_THEME,
     variablePrefix: "--herdr-code-",
     fontStyle: false,
   });
+  if (!theme.zed) return theme;
   return {
     ...theme,
-    tokenColors: [...(theme.tokenColors ?? []), {
-      scope: ["markup.heading", "punctuation.definition.heading", "punctuation.definition.list.begin.markdown"],
-      settings: { foreground: "var(--herdr-code-token-link)" },
-    }],
+    zed: {
+      ...theme.zed,
+      style: {
+        ...theme.zed.style,
+        syntax: {
+          ...theme.zed.style.syntax,
+          title: "token-link",
+          "punctuation.list_marker": "token-link",
+        },
+      },
+    },
   };
-});
+}, "diffs");
 
 /**
  * The app's tokens for the rows inside the virtualizer's shadow root, where the document's rules do
@@ -72,7 +78,12 @@ export const POOL_OPTIONS = { workerFactory: (): Worker => new Worker(new URL("@
  * The pool's value wins over the component's. A colored file or diff is held to
  * VIRTUAL_HIGHLIGHT_CHARS in all, so no line the worker colors is longer than that.
  */
-export const HIGHLIGHTER_OPTIONS = { theme: SOURCE_THEME, preferredHighlighter: "shiki-js" as const, tokenizeMaxLineLength: 0 };
+export const HIGHLIGHTER_OPTIONS = {
+  theme: SOURCE_THEME,
+  preferredHighlighter: "highlights" as const,
+  preferredDiffLib: "@pierre/patches" as const,
+  tokenizeMaxLineLength: 0,
+};
 
 /** A key for the worker's highlight cache: two contents of one name and length must not share one (FNV-1a, 32 bit). */
 export function contentKey(name: string, text: string): string {

@@ -8,8 +8,7 @@
  *
  * - A: herdr's `terminal attach` stream as the server reads it (each PtySession read);
  * - B: the `pty-data` frames as the browser's WebSocket receives them;
- * - C: the client's `pty-ack` for each frame, sent from xterm's write callback in the task that
- *   parsed it, so a frame not yet acked has not been parsed whole;
+ * - C: the client's cumulative `pty-ack` offsets, batched after the terminal parses each frame;
  * - D: every render of the rows the pane shows (a MutationObserver on `shownRows`: libghostty's
  *   while it draws, xterm's otherwise), decoded back to the frame each row belongs to.
  *
@@ -162,7 +161,6 @@ function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string
   const sync = /\x1b\[\?2026([hl])/g;
   const tap: PageTap = { messages: [], acks: [], renders: [], expect: null, keepRows: true, last: null, waitForFrame };
   window.__syncTap = tap;
-  const openAfter = new Map<string, boolean>();
   let open = false;
   let carry = "";
   const Native = window.WebSocket;
@@ -191,7 +189,6 @@ function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string
         carry = escape >= 0 && text.length - escape < 8 && !/^\x1b\[\?2026[hl]/.test(text.slice(escape)) ? text.slice(escape) : "";
         const stream = message.flow?.stream_id ?? "";
         const offset = message.flow?.offset ?? -1;
-        openAfter.set(`${stream}:${offset}`, open);
         tap.messages.push({ t: Date.now(), stream, offset, data: message.data, replay: message.replay === true, openAfter: open });
       });
     }
@@ -233,13 +230,15 @@ function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string
     const target = records.find((record) => (record.target instanceof Element ? record.target : record.target.parentElement)?.closest(shown));
     if (!target) return;
     const container = (target.target instanceof Element ? target.target : target.target.parentElement)!.closest(shown)!;
-    const ack = tap.acks.at(-1);
+    const lastMessage = tap.messages.at(-1);
     const rows = readRows(container);
     // a render of the same text drew nothing of an open block: libghostty redraws the shown rows when a late font
     // face (the first Hangul) loads, whenever that is. Every cell changes from frame to frame, so a block's rows never
     // come out as the text already shown
     const text = rows.join("\n");
-    const torn = text !== shownText && (ack ? openAfter.get(`${ack.stream}:${ack.offset}`) === true : false);
+    // Coalesced pty-ack frames can lag behind the latest parsed frame. Check the latest received frame's
+    // block state directly (a partial render before a queued closing frame is also caught by `decode(rows) === "mixed"`).
+    const torn = text !== shownText && lastMessage?.openAfter === true;
     shownText = text;
     const frame = decode(rows);
     tap.last = frame;
@@ -364,6 +363,16 @@ await withLiveBrowser({ tempPrefix: "terminal-sync-output-" }, async ({ root: st
     await frame("plain", 2);
     const frameCount = whole - wholeArmed;
 
+    // The last render can precede the quiet timer that flushes a partial ACK batch.
+    // Wait for delivery on every stream before taking the snapshot for the ordering checks.
+    await page.waitForFunction(() => {
+      const { messages, acks } = window.__syncTap;
+      const pending = new Map(messages.map(({ stream, offset }) => [stream, offset]));
+      for (const { stream, offset } of acks) {
+        if (pending.get(stream) === offset) pending.delete(stream);
+      }
+      return pending.size === 0;
+    });
     const tap = await page.evaluate(() => window.__syncTap);
     const attachText = reads.map((read) => read.data).join("");
     // herdr's startup questions: the server answers them and keeps them off hop B
@@ -398,9 +407,22 @@ await withLiveBrowser({ tempPrefix: "terminal-sync-output-" }, async ({ root: st
     assert.equal(hops.Ball.opens, hops.Aall.opens, "a block open was lost between herdr and the browser");
     assert.equal(hops.Ball.closes, hops.Aall.closes, "a block close was lost between herdr and the browser");
     assert.equal(hops.Ball.openAtEnd, false, "the browser's stream ends inside a block");
-    // each frame acked by its flow identity, once: a count alone would let one ack stand in for another
-    const identities = (rows: ReadonlyArray<{ stream: string; offset: number }>) => rows.map(({ stream, offset }) => `${stream}:${offset}`).sort();
-    assert.deepEqual(identities(tap.acks), identities(tap.messages), "each frame was acked, once");
+    // Coalesced pty-ack frames are cumulative: every ACK matches a received frame identity once,
+    // offsets strictly advance per stream, and each stream's final offset is acknowledged.
+    const messageIds = new Set(tap.messages.map(({ stream, offset }) => `${stream}:${offset}`));
+    const ackIds = tap.acks.map(({ stream, offset }) => `${stream}:${offset}`);
+    assert.equal(new Set(ackIds).size, ackIds.length, "no frame was acked twice");
+    for (const id of ackIds) assert.ok(messageIds.has(id), `unexpected ack ${id} without a matching frame`);
+    const lastOffset = (rows: ReadonlyArray<{ stream: string; offset: number }>) => {
+      const byStream = new Map<string, number>();
+      for (const { stream, offset } of rows) {
+        const prev = byStream.get(stream) ?? -1;
+        assert.ok(offset > prev, `offsets must strictly advance on ${stream} (${prev} -> ${offset})`);
+        byStream.set(stream, offset);
+      }
+      return byStream;
+    };
+    assert.deepEqual(lastOffset(tap.acks), lastOffset(tap.messages), "every stream was acked through its final frame");
     // Then: herdr draws a pane's block only once it closes, and a block left open ends at the next frame.
     assert.equal(hops.A.opens, hops.A.closes, "herdr left one of its own blocks open");
     // Then: xterm draws no frame from a block it has not seen close.

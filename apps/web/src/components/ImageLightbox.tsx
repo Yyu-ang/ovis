@@ -11,8 +11,8 @@ import { actualSizeFactor, arrowAction, wrapIndex, zoomPercent, type GalleryImag
 import { imageFile, saveInApp, saveRoute, shareFile } from "../lib/saveImage.ts";
 import { nativeModalOver } from "../lib/useFocusTrap.ts";
 import { useResourceUrl } from "../lib/useResourceUrl.ts";
-import { getTransport } from "../lib/transport.ts";
-import { FIT, MAX_ZOOM, MIN_ZOOM, PAN_STEP, STEP, zoomAt, type View } from "./MermaidLightbox.tsx";
+import { usesRelay } from "../lib/transport.ts";
+import { FIT, MAX_ZOOM, MIN_ZOOM, PAN_STEP, STEP, usePanZoom, zoomAt } from "./usePanZoom.ts";
 import { cn } from "./ui/cn.ts";
 import { UiDialog } from "./ui/Dialog.tsx";
 
@@ -44,15 +44,15 @@ function LightboxThumb({ image, active, label, onSelect }: {
       ref={ref}
       type="button"
       className={cn(
-        "image-lightbox-thumb flex-none w-[var(--lightbox-thumb)] h-[var(--lightbox-thumb)] p-[var(--space-1)] border rounded-sm cursor-pointer touch-manipulation focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)]",
-        active ? "is-active border-accent bg-accent" : "border-border bg-panel hover:border-border-strong hover:bg-hover",
+        "image-lightbox-thumb flex-none w-[var(--lightbox-thumb)] h-[var(--lightbox-thumb)] p-[var(--space-half)] border [border-width:var(--hairline)] rounded-sm bg-panel cursor-pointer touch-manipulation transition-[border-color,box-shadow,background-color] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)]",
+        active ? "is-active border-accent ring-2 ring-accent" : "border-border-hairline hover-fine:hover:border-border-hairline-active hover-fine:hover:bg-hover",
       )}
       aria-label={label}
       aria-current={active ? "true" : undefined}
       title={image.name}
       onClick={onSelect}
     >
-      <img className="block w-full h-full object-cover" src={src ?? undefined} alt="" draggable={false} />
+      <img className="block w-full h-full rounded-xs object-cover" src={src ?? undefined} alt="" draggable={false} />
     </button>
   );
 }
@@ -72,16 +72,15 @@ export function ImageLightbox({ images, index, onClose, filmstrip = true }: {
     stage.current = node;
     setStageNode(node);
   }, []);
+  const panZoom = usePanZoom(stageNode);
+  const { view, setView, dragging, pointers: activePointers, onPointerUp: up } = panZoom;
   const picture = useRef<HTMLImageElement>(null);
   const [current, setCurrent] = useState(() => wrapIndex(index, images.length));
-  const [view, setView] = useState<View>(FIT);
   const latest = useRef(view);
   latest.current = view;
   const [fit, setFit] = useState(1);
   const [failed, setFailed] = useState<string | null>(null);
   const [copied, setCopied] = useState<"done" | "failed" | null>(null);
-  const [dragging, setDragging] = useState(false);
-  const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef<{ primary: boolean; downOnImage: boolean; moved: boolean; multi: boolean; x: number; y: number } | null>(null);
   const count = images.length;
   const activeIndex = Math.min(current, Math.max(0, count - 1));
@@ -93,7 +92,7 @@ export function ImageLightbox({ images, index, onClose, filmstrip = true }: {
   // saves those same bytes to Downloads
   const [route] = useState(saveRoute);
   const viaShare = route !== "link";
-  const download = useResourceUrl(viaShare ? null : image?.src.startsWith("/api/") && getTransport().kind === "relay"
+  const download = useResourceUrl(viaShare ? null : image?.src.startsWith("/api/") && usesRelay(image.src)
     ? `${image.src}${image.src.includes("?") ? "&" : "?"}download=1` : image?.src ?? null);
   const many = count > 1;
   const showStrip = filmstrip && many;
@@ -193,27 +192,12 @@ export function ImageLightbox({ images, index, onClose, filmstrip = true }: {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [count, activeIndex]);
 
-  // React's onWheel is passive and could not stop the page behind from scrolling
-  useEffect(() => {
-    const node = stageNode;
-    if (!node) return;
-    const onWheel = (event: WheelEvent): void => {
-      event.preventDefault();
-      const box = node.getBoundingClientRect();
-      // a trackpad pinch (ctrl) sends small deltas; a mouse wheel notch is a fixed step
-      const factor = Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0015));
-      setView((v) => zoomAt(v, factor, event.clientX - box.left, event.clientY - box.top));
-    };
-    node.addEventListener("wheel", onWheel, { passive: false });
-    return () => node.removeEventListener("wheel", onWheel);
-  }, [stageNode]);
-
   const isOnImage = (target: EventTarget | null): boolean =>
     picture.current !== null && target instanceof Node && (target === picture.current || picture.current.contains(target));
 
   const down = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (pointers.current.size === 0) {
+    if (activePointers.current.size === 0) {
       gesture.current = {
         primary: event.button === 0,
         downOnImage: isOnImage(event.target),
@@ -225,40 +209,19 @@ export function ImageLightbox({ images, index, onClose, filmstrip = true }: {
     } else if (gesture.current !== null) {
       gesture.current.multi = true;
     }
-    try { event.currentTarget.setPointerCapture?.(event.pointerId); } catch {}
-    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    setDragging(true);
+    panZoom.onPointerDown(event);
   };
   const move = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    const held = pointers.current;
-    const before = held.get(event.pointerId);
-    if (!before) return;
-    const after = { x: event.clientX, y: event.clientY };
+    if (!activePointers.current.has(event.pointerId)) return;
     if (gesture.current !== null && !gesture.current.moved
-      && Math.hypot(after.x - gesture.current.x, after.y - gesture.current.y) > CLICK_DRAG_PX) {
+      && Math.hypot(event.clientX - gesture.current.x, event.clientY - gesture.current.y) > CLICK_DRAG_PX) {
       gesture.current.moved = true;
     }
-    const box = event.currentTarget.getBoundingClientRect();
-    if (held.size === 2) {
-      const other = [...held.entries()].find(([id]) => id !== event.pointerId)![1];
-      const was = Math.hypot(before.x - other.x, before.y - other.y);
-      const now = Math.hypot(after.x - other.x, after.y - other.y);
-      const mid = { x: (after.x + other.x) / 2 - box.left, y: (after.y + other.y) / 2 - box.top };
-      const shift = { x: (after.x - before.x) / 2, y: (after.y - before.y) / 2 };
-      if (was > 0) setView((v) => { const z = zoomAt(v, now / was, mid.x, mid.y); return { ...z, x: z.x + shift.x, y: z.y + shift.y }; });
-    } else {
-      setView((v) => ({ ...v, x: v.x + after.x - before.x, y: v.y + after.y - before.y }));
-    }
-    held.set(event.pointerId, after);
-  };
-  const up = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    pointers.current.delete(event.pointerId);
-    if (pointers.current.size === 0) setDragging(false);
+    panZoom.onPointerMove(event);
   };
   const cancel = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    pointers.current.delete(event.pointerId);
-    if (pointers.current.size === 0) {
-      setDragging(false);
+    panZoom.onPointerCancel(event);
+    if (activePointers.current.size === 0) {
       gesture.current = null;
     }
   };
@@ -296,13 +259,13 @@ export function ImageLightbox({ images, index, onClose, filmstrip = true }: {
       surfaceRef={surface}
       disablePointerDismissal
       aria-label={t("Image viewer")}
-      scrimClassName="image-lightbox-scrim [&.image-lightbox-scrim]:p-0 [&.image-lightbox-scrim]:bg-[color-mix(in_srgb,var(--bg)_82%,transparent)] backdrop-blur-[8px] [@media(prefers-contrast:more)]:[&.image-lightbox-scrim]:bg-bg [@media(prefers-contrast:more)]:backdrop-blur-none [@media(display-mode:window-controls-overlay)]:[-webkit-app-region:no-drag] [@media(display-mode:window-controls-overlay)]:[app-region:no-drag]"
+      scrimClassName="image-lightbox-scrim [&.image-lightbox-scrim]:p-0 [&.image-lightbox-scrim]:bg-[color-mix(in_srgb,var(--bg)_82%,transparent)] backdrop-blur-[8px] [@media(prefers-contrast:more)]:[&.image-lightbox-scrim]:bg-bg [@media(prefers-contrast:more)]:backdrop-blur-none [@media(display-mode:window-controls-overlay)]:[-webkit-app-region:no-drag] [@media(display-mode:window-controls-overlay)]:[app-region:no-drag] [html[data-mac-title-bar]_&]:[-webkit-app-region:no-drag] [html[data-mac-title-bar]_&]:[app-region:no-drag]"
       className={cn(
         "image-lightbox [--lightbox-thumb:var(--touch-target)] relative w-full h-full overflow-hidden [&.image-lightbox]:max-h-none [&.image-lightbox]:rounded-none [&.image-lightbox]:border-0 [&.image-lightbox]:bg-transparent [&.image-lightbox]:shadow-none [&.image-lightbox]:pb-0",
         showStrip && "has-strip",
       )}
     >
-      <div className="image-lightbox-bar absolute top-[calc(var(--space-3)+env(safe-area-inset-top,0px))] right-[calc(var(--space-3)+env(safe-area-inset-right,0px))] z-[1] flex items-center gap-[var(--space-1)] p-[var(--space-1)] bg-elevated border border-border rounded-lg shadow-pop [@media(display-mode:window-controls-overlay)]:top-[calc(var(--space-3)+env(titlebar-area-y,0px)+env(titlebar-area-height,0px))] [html[data-mac-title-bar]_&]:top-[calc(var(--space-3)+var(--mac-title-bar-h,0px))]">
+      <div className="image-lightbox-bar absolute top-[calc(var(--space-3)+env(safe-area-inset-top,0px))] right-[calc(var(--space-3)+env(safe-area-inset-right,0px))] z-[1] flex items-center gap-[var(--space-1)] p-[var(--space-1)] bg-[var(--card-glass)] [-webkit-backdrop-filter:var(--glass-blur)] [backdrop-filter:var(--glass-blur)] border [border-width:var(--hairline)] border-border-hairline-active bg-clip-padding rounded-lg shadow-menu [@media(display-mode:window-controls-overlay)]:top-[calc(var(--space-3)+env(titlebar-area-y,0px)+env(titlebar-area-height,0px))] [html[data-mac-title-bar]_&]:top-[calc(var(--space-3)+var(--mac-title-bar-h,0px))]">
         <button type="button" className="icon-button" onClick={() => zoomBy(1 / STEP)} disabled={view.scale <= MIN_ZOOM} aria-label={t("Zoom out")} title={t("Zoom out")}><Minus aria-hidden="true" /></button>
         <span className="image-lightbox-zoom min-w-[4ch] text-center text-text-dim font-mono text-xs tabular-nums" aria-live="off">{zoomPercent(view.scale, fit)}%</span>
         <button type="button" className="icon-button" onClick={() => zoomBy(STEP)} disabled={view.scale >= MAX_ZOOM} aria-label={t("Zoom in")} title={t("Zoom in")}><Plus aria-hidden="true" /></button>
@@ -346,7 +309,7 @@ export function ImageLightbox({ images, index, onClose, filmstrip = true }: {
         </div>
         {unavailable && <p className="image-lightbox-failed absolute inset-0 flex flex-col items-center justify-center gap-[var(--space-2)] m-0 text-text-dim text-sm [&_svg]:w-[var(--space-6)] [&_svg]:h-[var(--space-6)]" role="alert"><ImageOff aria-hidden="true" /><span>{t("Image unavailable")}</span></p>}
       </div>
-      <div className="image-lightbox-foot absolute bottom-[calc(var(--space-3)+env(safe-area-inset-bottom,0px))] left-[calc(var(--space-3)+env(safe-area-inset-left,0px))] right-[calc(var(--space-3)+env(safe-area-inset-right,0px))] z-[1] w-fit max-w-[calc(100%-2*var(--space-3)-env(safe-area-inset-left,0px)-env(safe-area-inset-right,0px))] mx-auto flex flex-col items-center gap-[var(--space-1)] p-[var(--space-1)] bg-elevated border border-border rounded-lg shadow-pop">
+      <div className="image-lightbox-foot absolute bottom-[calc(var(--space-3)+env(safe-area-inset-bottom,0px))] left-[calc(var(--space-3)+env(safe-area-inset-left,0px))] right-[calc(var(--space-3)+env(safe-area-inset-right,0px))] z-[1] w-fit max-w-[calc(100%-2*var(--space-3)-env(safe-area-inset-left,0px)-env(safe-area-inset-right,0px))] mx-auto flex flex-col items-center gap-[var(--space-1)] p-[var(--space-1)] bg-[var(--card-glass)] [-webkit-backdrop-filter:var(--glass-blur)] [backdrop-filter:var(--glass-blur)] border [border-width:var(--hairline)] border-border-hairline-active bg-clip-padding rounded-lg shadow-menu">
         <div className="image-lightbox-foot-row flex items-center gap-[var(--space-1)] min-w-0 max-w-full">
           {many && <button type="button" className="icon-button" onClick={() => step(-1)} aria-label={t("Previous image")} title={t("Previous image")}><ChevronLeft aria-hidden="true" /></button>}
           <p className="image-lightbox-caption flex items-baseline gap-[var(--space-2)] min-w-0 m-0 px-[var(--space-2)] text-text text-sm" aria-live="polite">

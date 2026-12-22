@@ -1,7 +1,9 @@
+import { remember } from "../platform/remember.ts";
+import { isAgentAtRest } from "../../../packages/protocol/agent-status.ts";
 import { agentSessionKey } from "../../../packages/protocol/live-session.ts";
 import { randomBytes } from "node:crypto";
 import type { HerdrPane, InteractivePrompt, PanePromptResponse, SessionSnapshot, SlashCommand } from "../../../packages/protocol/protocol.ts";
-import { cachedPaneCommands } from "./commands.ts";
+import { cachedPaneCommands, clearCommandsCache } from "./commands.ts";
 import { builtinCommands } from "./command-catalog.ts";
 import { piRecordText } from "../agents/pi/pi-delivery.ts";
 import { agentProcesses, readCommandTranscript } from "./transcript-paths.ts";
@@ -246,9 +248,7 @@ export function noteSubmitted(paneId: string, text: string, command?: PaneComman
   reservations.close(command?.text ?? text, command?.at ?? Date.now());
   if (command) reservations.add(command, registry.readersFor(command.agent));
   const commands = command ? [...previous, command].slice(-5) : previous;
-  chatSent.delete(paneId);
-  chatSent.set(paneId, { text, commands, reservations });
-  if (chatSent.size > 128) chatSent.delete(chatSent.keys().next().value!);
+  remember(chatSent, paneId, { text, commands, reservations }, 128);
   if (command) heardBefore(paneId, command);
   if (INVISIBLE_CHAR_RE.test(text)) heldCandidates.set(paneId, { text, at: Date.now() });
   else heldCandidates.delete(paneId);
@@ -301,9 +301,7 @@ export function noteHookCommand(paneId: string, agent: string, command: CommandE
   if (sent) return noteCommandEvidence(paneId, sent.id, { kind: "native", at, named: true });
   const heard = (hookHeard.get(paneId) ?? []).filter((entry) => at - entry.at < HOOK_HEARD_MS);
   heard.push({ ...command, agent, at });
-  hookHeard.delete(paneId);
-  hookHeard.set(paneId, heard.slice(-HOOK_HEARD_MAX));
-  if (hookHeard.size > 128) hookHeard.delete(hookHeard.keys().next().value!);
+  remember(hookHeard, paneId, heard.slice(-HOOK_HEARD_MAX), 128);
 }
 
 /** A hook that told of `sent` before it was noted. */
@@ -398,7 +396,7 @@ export async function commandOutcomes(paneId: string, pane: HerdrPane, prompt: I
     if (latest && pane.agent_status === "blocked" && !prompt && reader?.kind !== "result") sent.waitingSince ??= now;
     else sent.waitingSince = undefined;
     if (latest && sent.form?.interaction === "dialog" && !sent.dialogObserved && (!prompt || prompt.fallback)
-      && (pane.agent_status === "idle" || pane.agent_status === "done")) {
+      && isAgentAtRest(pane.agent_status)) {
       const content = dialogSettlingScreen(screen, sent.agent, readers);
       if (content === dialogSettlingScreen(sent.screen, sent.agent, readers)) sent.settled = undefined;
       else if (sent.settled?.screen !== content) sent.settled = { screen: content, since: now };
@@ -413,6 +411,7 @@ export async function commandOutcomes(paneId: string, pane: HerdrPane, prompt: I
       transcriptAt: same && sent.transcriptEvidence && sent.transcriptEvidence.at < (sent.transcriptClosedAt ?? Infinity)
         ? sent.transcriptEvidence.at : undefined,
     });
+    if (observed.catalog_changed && !sent.outcome?.catalog_changed) clearCommandsCache();
     sent.outcome = observed;
     return observed;
   });

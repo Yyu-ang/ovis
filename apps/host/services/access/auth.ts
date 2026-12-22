@@ -12,10 +12,9 @@
  * helpers for that cookie live here too), and index.ts warns when a public bind address is
  * combined with neither.
  */
-import { FAP_SOCKET_PATH } from "../fap/ops.ts";
+import { remember } from "../../platform/remember.ts";
 import { timingSafeEqual } from "node:crypto";
 import type { AccessRefusal } from "../../../../packages/protocol/access.ts";
-import { WINDOW_SECRET_HEADER } from "../../../../packages/protocol/machines.ts";
 
 import { isLoopbackAddress } from "./access.ts";
 import { PAGE_MEDIA_ROUTE } from "../files/file-view.ts";
@@ -87,12 +86,6 @@ function matches(candidate: string, token: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-/** The request carries the secret the desktop app started this server with (shared/machines.ts WINDOW_SECRET_ENV); never without one. */
-export function windowSecretMatches(request: Request, secret: string): boolean {
-  const presented = request.headers.get(WINDOW_SECRET_HEADER);
-  return secret !== "" && presented !== null && matches(presented, secret);
-}
-
 export function isAuthenticated(request: Request, token: string): boolean {
   if (token === "") return true;
   const cookie = tokenCookie(parseCookies(request.headers.get("cookie")));
@@ -121,7 +114,7 @@ export function bearerMatches(request: Request, token: string): boolean {
 
 /** /api/health, /api/auth and /api/devices/pair stay open so a client can discover the gate and pass it. */
 export function requiresAuth(pathname: string): boolean {
-  if (pathname === "/ws" || pathname === FAP_SOCKET_PATH) return true;
+  if (pathname === "/ws") return true;
   if (!pathname.startsWith("/api/")) return false;
   // a rendered page's media address is its own credential, kept to the client that rendered it for a fixed time
   // (file-page.ts): the page has no origin and sends no cookie
@@ -257,9 +250,7 @@ function trimSharedFailures(): void {
 function admit(client: string | null): void {
   if (client === null) return;
   for (const channel of ["sign-in", "presented"] as const) authAttempts.delete(`${channel} ${client}`);
-  admitted.delete(client);
-  admitted.set(client, Date.now());
-  if (admitted.size > AUTH_CLIENTS_MAX) admitted.delete(admitted.keys().next().value!);
+  remember(admitted, client, Date.now(), AUTH_CLIENTS_MAX);
 }
 
 /**

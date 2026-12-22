@@ -1,7 +1,7 @@
 import { HERMES_RULE_RE, HERMES_SPINNER_RULE_RE, HERMES_STATUS_BAR, hermesInputLine } from "../../dialogs/hermes.ts";
 import { ANSI_RE } from "../../dialogs/shared.ts";
 
-const plainRow = (row: string): string => row.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "").replace(ANSI_RE, "");
+const plainRow = (row: string): string => Bun.stripANSI(row);
 
 const IDLE_RULE = /^(?:─{8,}|─+ .+ ─)$/u;
 const IDLE_PROMPT = /^ *(?:[a-z0-9][a-z0-9_-]{0,63} )?❯ /u;
@@ -10,10 +10,8 @@ const IDLE_PROMPT = /^ *(?:[a-z0-9][a-z0-9_-]{0,63} )?❯ /u;
 // During resize Hermes hides both. Draft text can contain every glyph in the missing frame.
 function frame(screen: string) {
   const rows = screen.split(/\r?\n/);
+  if (rows.at(-1) === "") rows.pop();
   const lines = rows.map(row => plainRow(row).trimEnd());
-  // A paint may be taller than the rows the TUI drew: herdr keeps the pty's height, so the rows
-  // under the last one carry nothing and must not count as part of the composer's frame.
-  while (lines.length > 0 && lines.at(-1) === "") { lines.pop(); rows.pop(); }
   const at = hermesInputLine(lines);
   const prompt = lines[at] ?? "";
   const top = lines[at - 1] ?? "";
@@ -65,18 +63,26 @@ export function hermesComposerBusy(screen: string): boolean | null {
   return HERMES_SPINNER_RULE_RE.test(lines[at - 1] ?? "");
 }
 
-// The plain read and the paint can carry a different amount of history above the composer: one may
-// return more rows of it than the other. What has to agree is the text right above the frame.
-const TAIL_ROWS = 3;
-
-const tail = (input: InputFrame): string => input.history.slice(-TAIL_ROWS).join(" ").replace(/\s+/gu, " ").trim();
-
-function sameTail(text: InputFrame, paint: InputFrame): boolean {
-  const left = tail(text);
-  const right = tail(paint);
-  return left === right || left.endsWith(right) || right.endsWith(left);
+// hc joins soft wraps in terminal.read but keeps physical rows in the ANSI paint. A difference
+// in height must be explained by the same text wrapping at the edge, entirely above the frame.
+function sameHeight(text: InputFrame, paint: InputFrame): boolean {
+  if (text.history.length === paint.history.length) return true;
+  let at = 0;
+  for (const line of text.history) {
+    let start = 0;
+    for (;;) {
+      const row = paint.history[at++];
+      if (row === undefined || !line.startsWith(row, start)) return false;
+      start += row.length;
+      if (start === line.length) break;
+      // paintedScreen trims uncolored trailing spaces. The joined text must still have them.
+      const spaces = paint.width - Bun.stringWidth(row);
+      if (spaces < 0 || !line.startsWith(" ".repeat(spaces), start)) return false;
+      start += spaces;
+    }
+  }
+  return at === paint.history.length;
 }
-
 function painted(row: string) {
   const runs = [];
   let italic = false;
@@ -148,6 +154,7 @@ export function hermesInputDraft(before: string, colors: string | null, confirme
   const end = frame(live);
   return !first || !last || !start || !end || first.key !== last.key || first.row !== last.row
     || start.key !== first.key || end.key !== first.key
-    || !sameTail(start, first) || !sameTail(end, last)
+    || first.history.length !== last.history.length || start.history.length !== end.history.length
+    || !sameHeight(start, first) || !sameHeight(end, last)
     || !styledHint(first) || !styledHint(last);
 }

@@ -4,69 +4,28 @@
  * the listeners told and with which cause), a list that names keys as removed, the rows that wait to link and go, and
  * that a write that fails leaves the PC closed (P8, P13, S19, T8).
  */
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, type PathLike, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { accountDeviceId, exportAccountKey } from "../../../../packages/crypto/account-records.ts";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { accountDeviceId } from "../../../../packages/crypto/account-records.ts";
 import type { DeviceRemovedEvent } from "../../../../packages/protocol/protocol.ts";
 import { accountRowsFor } from "../../account/account-row-source.ts";
 import { deviceStoreRows } from "../../account/device-store-rows.ts";
 import { PcAccountState } from "../../account/pc-binding.ts";
-import { privateStateFs } from "../../platform/private-state.ts";
-import { TestClock } from "../../relay/test-helpers.ts";
+import { TestClock } from "../../../../packages/protocol/time.test-helpers.ts";
 import type { StoredDevice } from "./device-registry.ts";
 import { CODE_TTL_MS, DeviceStore, PAIRING_LINK_MS, PAIRING_USES } from "./devices.ts";
 import { TailnetNodes } from "./tailnet-nodes.ts";
+import { useDeviceFiles, publicKey as key, registryFile } from "./device-store.fixture.ts";
 
 const SERVER = "0123456789abcdef0123456789abcdef";
 const ACCOUNT = "acct_1";
 const LISTED_AT = "2026-11-01T00:00:00.000Z";
 const RECORD = "a".repeat(32);
 
-const dirs: string[] = [];
-const restores: (() => void)[] = [];
-afterEach(() => {
-  for (const restore of restores.splice(0)) restore();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+const { folder, recordWrites, quiet } = useDeviceFiles("ovis-device-removals-");
 
-function folder(): string {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-device-removals-"));
-  dirs.push(dir);
-  return dir;
-}
-
-async function key(): Promise<string> {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  return exportAccountKey(keys.publicKey);
-}
-
-/** Every private-state write, by file, in order; a file in `fail` fails its write as a full disk would. */
-function recordWrites(log: string[], fail: Set<string>): void {
-  const rename = privateStateFs.renameSync;
-  const spy = spyOn(privateStateFs, "renameSync").mockImplementation((from: PathLike, to: PathLike) => {
-    const file = basename(String(to));
-    if (fail.has(file)) {
-      log.push(`fail ${file}`);
-      throw Object.assign(new Error(`EIO: planted write failure, ${file}`), { code: "EIO" });
-    }
-    rename(from, to);
-    log.push(`write ${file}`);
-  });
-  restores.push(() => spy.mockRestore());
-}
-
-/** What console[`level`] printed, kept off the test output. */
-function quiet(level: "error" | "warn"): string[] {
-  const lines: string[] = [];
-  const spy = spyOn(console, level).mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(" ")); });
-  restores.push(() => spy.mockRestore());
-  return lines;
-}
-
-const registryFile = (dir: string) => JSON.parse(readFileSync(join(dir, "devices.json"), "utf8")) as { gate_closed_at: string | null; devices: StoredDevice[] };
 const tombstoneFile = (dir: string, name = "account-tombstones.json") =>
   existsSync(join(dir, name)) ? (JSON.parse(readFileSync(join(dir, name), "utf8")) as { tombstones: { key: string; account: string; record_id: string; records?: { signer: string }[] }[] }).tombstones : null;
 
@@ -92,7 +51,7 @@ function watch(store: DeviceStore, dir: string, names: Map<string, string>, ids:
   store.onListedChange(() => log.push("listed changed"));
   log.splice(0);
   const fail = new Set<string>();
-  recordWrites(log, fail);
+  recordWrites({ log, fail });
   return { log, fail, events };
 }
 
@@ -474,6 +433,12 @@ describe("an account's signed removal of a key, with the release flag off", () =
     expect(w.store.removedByAccount(w.keys.KA!)).toBe(true);
   });
 
+  it("tells the removal of the key's rows as this PC's own when the record names nobody", async () => {
+    const w = await plainWorld([{ name: "A", keyOf: "KA", day: 1 }, { name: "B", keyOf: "KB", day: 2 }]);
+    expect(w.store.removeAccountKey(w.keys.KA!, ACCOUNT, { id: RECORD, issuedAt: new Date().toISOString() })).toBe(true);
+    expect(w.log.at(-1)).toBe("removed A by pc key KA disk B");
+  });
+
   it("leaves a pairing made on this PC after the removal was signed and drops only the key's other rows, writing no tombstone", async () => {
     const w = await plainWorld([{ name: "A1", keyOf: "KA", addedBy: "B", day: 1 }, { name: "A2", keyOf: "KA", day: 20 }, { name: "B", keyOf: "KB", day: 3 }]);
     expect(w.store.removeAccountKey(w.keys.KA!, ACCOUNT, { id: RECORD, issuedAt: "2026-10-10T00:00:00.000Z" })).toBe(true);
@@ -586,18 +551,5 @@ describe("the rows that wait to link", () => {
     w.clock.advance(PAIRING_LINK_MS);
     expect(w.log).toEqual(["closed Late (waiting)", "code ended"]);
     expect(w.store.accountPairingState(codeId)).toMatchObject({ state: "ended", ended: { why: "expired" } });
-  });
-
-  it("ends a key's reservation of a code as the key is removed", async () => {
-    const dir = folder();
-    const pc = PcAccountState.open(dir);
-    const store = new DeviceStore(dir, null, null, { pc, joinedRows: devices => deviceStoreRows({ stateDir: dir, pc, serverId: () => null }, devices, () => false) });
-    store.useClock(new TestClock());
-    const reserved = await key();
-    const code = store.startPairing(Date.now()).code;
-    const redeemed = store.redeemCode(code, "code", reserved);
-    expect(redeemed.ok).toBe(true);
-    store.removeAccountKey(reserved, ACCOUNT, { id: RECORD, issuedAt: new Date().toISOString() });
-    expect(store.admitConfirmed({ codeId: (redeemed as { codeId: string }).codeId, key: reserved, label: "Phone", source: "screen" })).toBeNull();
   });
 });

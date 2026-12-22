@@ -4,39 +4,26 @@
  * it writes, closes and announces, how a move carries the rows, which rows GET /api/devices lists, and that a write
  * that fails leaves the PC closed (P8, P12, S19, T44).
  */
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, type PathLike, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { accountDeviceId, exportAccountKey } from "../../../../packages/crypto/account-records.ts";
-import { RELAY_COMPAT_TAGS, tagTree } from "../../../../scripts/tag-tree.ts";
+import { existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { accountDeviceId } from "../../../../packages/crypto/account-records.ts";
 import { ADMISSION_FILE } from "../../account/admission-order.ts";
 import type { AccountRowSource } from "../../account/account-devices.ts";
 import { deviceStoreRows } from "../../account/device-store-rows.ts";
 import { PcAccountState } from "../../account/pc-binding.ts";
-import { privateStateFs } from "../../platform/private-state.ts";
 import type { PairedDevice } from "../../../../packages/protocol/protocol.ts";
 import { DeviceStore } from "./devices.ts";
 import type { StoredDevice } from "./device-registry.ts";
+import { useDeviceFiles, key, type Key } from "./device-store.fixture.ts";
 
 const SERVER = "0123456789abcdef0123456789abcdef";
 const ACCOUNT = "acct_1";
 const LISTING = "1".repeat(32);
 const LISTED_AT = "2026-11-01T00:00:00.000Z";
 
-const dirs: string[] = [];
-const restores: (() => void)[] = [];
-afterEach(() => {
-  for (const restore of restores.splice(0)) restore();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
-
-interface Key { keys: CryptoKeyPair; spki: string }
-async function key(): Promise<Key> {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  return { keys, spki: await exportAccountKey(keys.publicKey) };
-}
+const { folder, recordWrites, restores } = useDeviceFiles("ovis-device-account-rows-");
 
 /** A relay AUTH proof by `signer` for this PC's server id. */
 async function proof(signer: Key, nonce = crypto.getRandomValues(new Uint8Array(32))) {
@@ -51,21 +38,6 @@ const pcFile = (dir: string) => JSON.parse(readFileSync(join(dir, ADMISSION_FILE
   gen: number;
 };
 const registry = (dir: string) => (JSON.parse(readFileSync(join(dir, "devices.json"), "utf8")) as { devices: StoredDevice[] }).devices;
-
-/** Every private-state write, by file, in order; a file in `fail` fails its write as a full disk would. */
-function recordWrites(log: string[], fail: Set<string>): void {
-  const rename = privateStateFs.renameSync;
-  const spy = spyOn(privateStateFs, "renameSync").mockImplementation((from: PathLike, to: PathLike) => {
-    const file = basename(String(to));
-    if (fail.has(file)) {
-      log.push(`fail ${file}`);
-      throw Object.assign(new Error(`EIO: planted write failure, ${file}`), { code: "EIO" });
-    }
-    rename(from, to);
-    log.push(`write ${file}`);
-  });
-  restores.push(() => spy.mockRestore());
-}
 
 /** The account events the store logs (logAccess), in order with the writes. */
 function recordAccountLog(log: string[]): void {
@@ -103,8 +75,7 @@ interface World {
  * the account's by `member_approved_in` alone: V, a pairing of this PC that keeps its pairing, and A, which a member added.
  */
 async function world(binding: Binding, { listedAccount = ACCOUNT, listed = true, approved = false }: { listedAccount?: string; listed?: boolean; approved?: boolean } = {}): Promise<World> {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-device-account-rows-"));
-  dirs.push(dir);
+  const dir = folder();
   const pc = PcAccountState.open(dir);
   pc.migrate(binding === "link" ? ACCOUNT : null, true);
   if (binding === "service") pc.bindByService(ACCOUNT, LISTING);
@@ -142,59 +113,10 @@ async function world(binding: Binding, { listedAccount = ACCOUNT, listed = true,
   store.onListedChange(() => log.push("listed changed"));
   log.splice(0);
   const fail = new Set<string>();
-  recordWrites(log, fail);
+  recordWrites({ log, fail });
   recordAccountLog(log);
   return { dir, store, pc, log, fail, ids, keys, names, approvedIn };
 }
-
-it("keeps Add to this PC account-only across a rollback to v0.5.16 and a subsequent upgrade", async () => {
-  const { dir, store, ids } = await world("service");
-  const peer = await key();
-  const id = store.pairRelayApproved("Other PC", peer.spki, { path: "vouched", vouchedIn: ACCOUNT })!.device.id;
-  const local = store.pairRelayApproved("Phone", (await key()).spki, { path: "code" })!.device.id;
-  const restart = () => new DeviceStore(dir, null, null, { pc: PcAccountState.open(dir) });
-  const current = restart();
-  expect(current.accountOnly(id)).toBe(true);
-  expect(current.wasAddedByMember(peer.spki)).toBe(false);
-  expect(current.isVouchedPeerPcSession(id, peer.spki)).toBe(true);
-
-  const [tag, commit] = RELAY_COMPAT_TAGS.find(([version]) => version === "v0.5.16")!;
-  const tree = await tagTree(tag, commit, ["server/devices.ts", "server/account/pc-binding.ts"]);
-  try {
-    const old: typeof import("./devices.ts") = await import(join(tree.root, "server/devices.ts"));
-    const binding: typeof import("../../account/pc-binding.ts") = await import(join(tree.root, "server/account/pc-binding.ts"));
-    const rollback = () => new old.DeviceStore(dir, null, null, { pc: binding.PcAccountState.open(dir) });
-    const previous = rollback();
-    expect(previous.accountOnly(id)).toBe(true);
-    expect(previous.isVouchedPeerPcSession(id, peer.spki)).toBe(true);
-    expect(previous.accountOnly(local)).toBe(false);
-    const { nonce, signature } = await proof(peer);
-    expect(await previous.matchRelay(id, nonce, signature, SERVER)).toMatchObject({ id, role: "watch" });
-    expect(previous.update(id, { label: "Renamed PC" })?.label).toBe("Renamed PC");
-    const newer = restart();
-    expect(newer.accountOnly(id)).toBe(true);
-    expect(newer.update(id, { label: "Other PC" })?.label).toBe("Other PC");
-    expect(rollback().clearAccountBinding("unlisted", "account")).toBe(true);
-  } finally { tree.remove(); }
-  const upgraded = restart();
-  expect(upgraded.hasKey(peer.spki)).toBe(false);
-  expect(upgraded.has(local)).toBe(true);
-  expect(upgraded.has(ids.P)).toBe(true);
-});
-
-it("never reports an account-vouched PC as added by a member, even in a sibling registry without the original admission order", async () => {
-  const { dir, store } = await world("service");
-  const peer = await key();
-  const id = store.pairRelayApproved("Other PC", peer.spki, { path: "vouched", vouchedIn: ACCOUNT })!.device.id;
-  const rows = registry(dir);
-  const copy = rows.find(row => row.id === id)!;
-  delete copy.origin;
-  copy.imported = true;
-  writeFileSync(join(dir, "devices.json"), JSON.stringify({ gate_closed_at: LISTED_AT, devices: rows }));
-  const imported = new DeviceStore(dir, null, null, { pc: PcAccountState.open(dir) });
-  expect(imported.accountOnly(id)).toBe(true);
-  expect(imported.wasAddedByMember(peer.spki)).toBe(false);
-});
 
 describe("the binding the store reads", () => {
   it("reads a binding a device's link made: its id as the link binding, no listing, no wait, and pins a listing once for that binding only", async () => {
@@ -254,8 +176,7 @@ describe("the binding the store reads", () => {
   });
 
   it("reads no binding and binds nothing on a store without account state", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ovis-device-account-rows-off-"));
-    dirs.push(dir);
+    const dir = folder();
     const store = new DeviceStore(dir);
     expect([store.standingAccountBinding(), store.serviceBinding(), store.linkBinding(), store.serviceListing(), store.awaitsFirstListing(), store.accountClears(), store.accountPolicyActive()])
       .toEqual([null, null, null, undefined, false, [], false]);
@@ -339,8 +260,7 @@ describe("a clear of the binding", () => {
     const { store, log } = await world("none");
     expect(store.clearAccountBinding("unlisted", "account")).toBe(false);
     expect(log).toEqual([]);
-    const dir = mkdtempSync(join(tmpdir(), "ovis-device-account-rows-bare-"));
-    dirs.push(dir);
+    const dir = folder();
     expect(new DeviceStore(dir).clearAccountBinding("identity_reset", "pc")).toBe(false);
   });
 

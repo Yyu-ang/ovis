@@ -140,3 +140,19 @@ describe.each(["blocked", "done"] as const)("a %s alert still waiting when its p
       .toEqual(expected.map((id) => ({ pane: id, body: bodies[status] })));
   });
 });
+
+// a status names no conversation: the finish may be the next one's own, a question that is gone is not
+it.each([["blocked", "calls off", []], ["done", "keeps", [bodies.done]]] as const)("on a verified conversation switch a pending %s alert: %s it", async (status, _does, expected) => {
+  const h = hub(undefined, undefined, undefined, undefined, { short: 1000, long: 1000, longTurn: 0 });
+  (h.status.push.onStatus as Mock<typeof h.status.push.onStatus>).mockRestore();
+  h.status.push.subscribe(device.subscription);
+  const selected = (value: string) => ({ ...pane, agent_session: { agent: "gemini", kind: "id", source: "hook", value } });
+  h.herdrSays(selected("first"));
+  handlers.onBaseline([selected("first")]);
+  await h.snapshot();
+  handlers.onStatus(pane.pane_id, status, "gemini");
+  h.herdrSays(selected("next"));
+  await h.snapshot();
+  await h.status.push.settled();
+  expect(device.received.map((sent) => sent.payload.body)).toEqual([...expected]);
+});

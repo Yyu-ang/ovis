@@ -1,4 +1,4 @@
-import { WINDOWS_CTRL_ENTER } from "../../../../packages/protocol/herdr-input.ts";
+import { CLAUDE_CTRL_ENTER, WINDOWS_CTRL_ENTER } from "../../../../packages/protocol/herdr-input.ts";
 
 export type KeyBarKey =
   | "Escape" | "Tab" | "Enter" | "BackTab" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
@@ -42,6 +42,31 @@ export function releaseLatched(latch: ModifierLatch): ModifierLatch {
 export function clipboardKey(key: string, code: string): string {
   const typed = key.toLowerCase();
   return /^[a-z]$/.test(typed) ? typed : /^Key([A-Z])$/.exec(code)?.[1]?.toLowerCase() ?? typed;
+}
+
+/**
+ * Standard Korean 2-set (두벌식) single-jamo to QWERTY key map. Used on touch keyboards when a
+ * key-bar modifier (Ctrl/Alt) is latched so `Ctrl + ㅊ` sends `ctrl+c` without switching layouts.
+ * Multi-jamo syllables (`한`) and non-2-set letters return undefined and fall back safely.
+ */
+const TWO_SET_JAMO: Readonly<Record<string, string>> = {
+  ㅂ: "q", ㅈ: "w", ㄷ: "e", ㄱ: "r", ㅅ: "t", ㅛ: "y", ㅕ: "u", ㅑ: "i", ㅐ: "o", ㅔ: "p",
+  ㅁ: "a", ㄴ: "s", ㅇ: "d", ㄹ: "f", ㅎ: "g", ㅗ: "h", ㅓ: "j", ㅏ: "k", ㅣ: "l",
+  ㅋ: "z", ㅌ: "x", ㅊ: "c", ㅍ: "v", ㅠ: "b", ㅜ: "n", ㅡ: "m",
+  ㅃ: "Q", ㅉ: "W", ㄸ: "E", ㄲ: "R", ㅆ: "T", ㅒ: "O", ㅖ: "P",
+};
+
+export function twoSetKey(data: string): string | undefined {
+  return Object.hasOwn(TWO_SET_JAMO, data) ? TWO_SET_JAMO[data] : undefined;
+}
+
+/** Resolves a single Korean 2-set jamo typed under sticky modifiers into its herdr chord. */
+export function twoSetChord(data: string, modifiers: StickyModifiers): string | null {
+  const mapped = twoSetKey(data);
+  if (mapped === undefined) return null;
+  const lower = mapped.toLowerCase();
+  const next = mapped !== lower ? { ...modifiers, shift: true } : modifiers;
+  return terminalChord(lower, next);
 }
 
 /** The key a physical chord names. A non-Latin layout's letter goes by its position, as the plain
@@ -189,12 +214,18 @@ export function altOtherKeySequence(event: Pick<KeyboardEvent, "key" | "shiftKey
   return `\u001b[27;${event.shiftKey ? 4 : 3};${code}~`;
 }
 
+/** The form of Ctrl+Enter an agent reads on herdr's Windows control session, where it is not the console's key record. */
+const WINDOWS_CTRL_ENTER_OF: Readonly<Record<string, string>> = { claude: CLAUDE_CTRL_ENTER };
+
 /**
  * Ctrl+Enter under modifyOtherKeys, as xterm encodes it; null keeps xterm.js's own CR. A pane on herdr's
- * Windows control session (`windows`) takes the console key record herdr writes for the real key instead.
+ * Windows control session (`windows`) takes the console key record herdr writes for the real key instead,
+ * and Claude Code, which reads that record as a line break, the sequence it does read.
  */
-export function ctrlEnterSequence(modifyOtherKeys: number, windows = false): string | null {
-  return modifyOtherKeys > 0 ? "\u001b[27;5;13~" : windows ? WINDOWS_CTRL_ENTER : null;
+export function ctrlEnterSequence(modifyOtherKeys: number, windows: boolean, agent: string | null): string | null {
+  if (modifyOtherKeys > 0) return "\u001b[27;5;13~";
+  if (!windows) return null;
+  return (agent !== null && Object.hasOwn(WINDOWS_CTRL_ENTER_OF, agent) ? WINDOWS_CTRL_ENTER_OF[agent] : undefined) ?? WINDOWS_CTRL_ENTER;
 }
 
 /**
@@ -203,7 +234,7 @@ export function ctrlEnterSequence(modifyOtherKeys: number, windows = false): str
  * modifyOtherKeys; herdr holds the pty and encodes `ctrl+enter` in the program's own mode:
  * CSI 27;5;13~ after `CSI > 4;2 m` (Claude Code's "send now"), CR otherwise (herdr 0.9.3).
  * Never for a pane on herdr's Windows control session (`windows`): herdr's name carries no key record there, so a program
- * that asked for no keyboard protocol gets the CR, and ctrlEnterSequence types the real key's record instead.
+ * that asked for no keyboard protocol gets the CR; ctrlEnterSequence types the key instead.
  */
 export function mirroredCtrlEnterKey(mirrored: boolean, modifyOtherKeys: number, windows = false): string | null {
   return mirrored && !windows && modifyOtherKeys === 0 ? "ctrl+enter" : null;

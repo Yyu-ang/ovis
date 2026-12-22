@@ -1,4 +1,220 @@
 {
+  "0.5.19": {
+    "en": {
+      "new": [
+        "On a phone, Read a copy lets you search and select a terminal's recent text.",
+        "On herdr-core, search all the terminal history your screen has loaded.",
+        "When a model must be picked in the agent itself, open its terminal from the model list.",
+        "An agent can give a task to an agent in another workspace on the same PC.",
+        "Tell an agent to run its workers without you, and it answers their ordinary prompts.",
+        "Off by default: Settings > Chat > Open files > In a split lists files beside a pane."
+      ],
+      "improved": [
+        "An opened step in Chat is one card, and nothing is said twice.",
+        "Search panes and actions shows each pane on one line, so it is easier to read.",
+        "A chat that is loading shows its shape. If it cannot load, you can try again there.",
+        "Several delegated tasks take one line above the message box and show who needs you.",
+        "Tapping a Mermaid chart in Chat opens it large enough to read.",
+        "Agents started by another agent use the permission you saved in Settings.",
+        "Sidebar lists show their scrollbar only when you use them, and rows keep their width.",
+        "Chat no longer reads Letta Code or Prime Agent. Their terminals work as before."
+      ],
+      "fixed": [
+        "PCs with Bun 1.4 can update again. If Bun or herdr-core is too old, the app tells you.",
+        "Words in Mermaid charts are readable in every theme, and text boxes close straight.",
+        "A first message that could not be sent stays in the new tab's message box.",
+        "A question you already answered no longer alerts you again.",
+        "Moving to herdr-core checks that each conversation is still the same one.",
+        "A task for a new agent waits until the agent is ready, or says what is missing.",
+        "On Windows, Chat can switch Claude Code's model and show pictures from an agent.",
+        "Adding a Windows PC over SSH from a Mac no longer fails on one oversized command."
+      ]
+    },
+    "ko": {
+      "new": [
+        "휴대폰에서 '사본 읽기'로 터미널의 최근 내용을 검색하고 선택할 수 있습니다.",
+        "herdr-core에서 화면에 불러온 터미널 기록 전체를 검색할 수 있습니다.",
+        "에이전트에서 직접 모델을 골라야 할 때 모델 목록에서 바로 터미널을 열 수 있습니다.",
+        "에이전트가 같은 PC의 다른 워크스페이스에 있는 에이전트에게 작업을 맡길 수 있습니다.",
+        "에이전트에게 알아서 진행하라고 하면, 맡긴 작업에서 나오는 일반적인 질문에 대신 답합니다.",
+        "설정 > 채팅 > 파일 열기에서 '분할해서'를 고르면 패널 옆에 파일 목록이 열립니다(기본값은 꺼짐)."
+      ],
+      "improved": [
+        "Chat에서 펼친 단계를 카드 하나로 보여 주고 같은 내용을 반복하지 않습니다.",
+        "패널과 명령 검색에서 패널을 한 줄씩 보여 주어 읽기 쉽습니다.",
+        "대화를 불러오는 동안 대화 모양을 보여 주고, 실패하면 그 자리에서 다시 시도할 수 있습니다.",
+        "맡긴 작업이 여러 개면 입력창 위에 한 줄로 모으고, 답이 필요한 에이전트를 알려 줍니다.",
+        "Chat에서 Mermaid 차트를 누르면 읽을 수 있는 크기로 열립니다.",
+        "다른 에이전트가 시작한 에이전트도 설정에 저장한 권한을 그대로 사용합니다.",
+        "사이드바 목록의 스크롤바는 사용할 때만 보이고, 줄 너비는 그대로 유지됩니다.",
+        "Chat에서 더 이상 Letta Code와 Prime Agent의 대화를 보여 주지 않습니다. 터미널은 그대로 쓸 수 있습니다."
+      ],
+      "fixed": [
+        "Bun 1.4를 쓰는 PC도 다시 업데이트할 수 있습니다. Bun이나 herdr-core가 너무 오래됐으면 앱이 알려 줍니다.",
+        "모든 테마에서 Mermaid 차트의 글자가 잘 보이고, 글자로 그린 상자의 선이 반듯합니다.",
+        "보내지 못한 첫 메시지가 새 탭의 입력창에 그대로 남습니다.",
+        "이미 답한 질문의 알림이 다시 뜨지 않습니다.",
+        "herdr-core로 옮길 때 각 대화가 그대로인지 확인합니다.",
+        "새 에이전트에게 맡긴 작업은 준비될 때까지 기다리거나, 무엇이 빠졌는지 알려 줍니다.",
+        "Windows에서도 Chat으로 Claude Code의 모델을 바꾸고 에이전트가 보여 주는 이미지를 볼 수 있습니다.",
+        "Mac에서 SSH로 Windows PC를 추가할 때 너무 긴 명령 때문에 실패하지 않습니다."
+      ]
+    },
+    "ja": {
+      "new": [
+        "スマートフォンの「コピーを読む」で、ターミナルの最近の内容を検索して選択できます。",
+        "herdr-core では、画面に読み込んだターミナル履歴をすべて検索できます。",
+        "エージェント側でモデルを選ぶ必要があるとき、モデル一覧からターミナルを開けます。",
+        "エージェントが、同じ PC の別のワークスペースにいるエージェントにタスクを任せられます。",
+        "エージェントに「任せる」と伝えると、依頼先からの通常の確認に代わりに答えます。",
+        "設定 > チャット > ファイルを開く で「分割して」を選ぶと、ペインの横にファイル一覧が開きます（初期設定はオフ）。"
+      ],
+      "improved": [
+        "Chat で開いたステップを 1 枚のカードにまとめ、同じ内容を繰り返しません。",
+        "ペインとコマンドの検索で、ペインを 1 行ずつ表示し、読みやすくしました。",
+        "会話の読み込み中はその形を表示し、失敗したときはその場で再試行できます。",
+        "依頼したタスクが複数あるときは入力欄の上に 1 行でまとめ、対応が必要な相手を示します。",
+        "Chat で Mermaid の図をタップすると、読める大きさで開きます。",
+        "別のエージェントが起動したエージェントも、設定に保存した権限を使います。",
+        "サイドバーの一覧のスクロールバーは使うときだけ表示され、行の幅は変わりません。",
+        "Chat は Letta Code と Prime Agent の会話を表示しなくなりました。ターミナルはこれまでどおり使えます。"
+      ],
+      "fixed": [
+        "Bun 1.4 の PC も再び更新できます。Bun や herdr-core が古すぎるときはアプリが知らせます。",
+        "どのテーマでも Mermaid の図の文字が読め、文字で描いた枠の線がそろいます。",
+        "送れなかった最初のメッセージは、新しいタブの入力欄に残ります。",
+        "回答済みの質問の通知が再び出ることはなくなりました。",
+        "herdr-core への移行時に、それぞれの会話が同じままか確認します。",
+        "新しいエージェントへのタスクは、準備ができるまで待つか、足りないものを知らせます。",
+        "Windows でも、Chat から Claude Code のモデルを切り替え、エージェントが示す画像を表示できます。",
+        "Mac から SSH で Windows PC を追加するとき、長すぎるコマンドが原因で失敗しなくなりました。"
+      ]
+    },
+    "zh": {
+      "new": [
+        "在手机上，可通过“阅读副本”搜索和选择终端最近的内容。",
+        "在 herdr-core 上，可搜索当前画面已加载的全部终端历史。",
+        "需要在智能体中选择模型时，可从模型列表直接打开它的终端。",
+        "智能体可将任务交给同一台电脑上其他工作区的智能体。",
+        "告诉智能体自行处理后，它会代您回答所委托任务中的普通询问。",
+        "在“设置 > 聊天 > 打开文件”中选择“在拆分中”，即可在窗格旁列出文件（默认关闭）。"
+      ],
+      "improved": [
+        "Chat 中展开的步骤显示为一张卡片，不再重复相同内容。",
+        "搜索窗格和命令时，每个窗格只占一行，更易阅读。",
+        "对话加载时会显示大致轮廓；加载失败时可就地重试。",
+        "有多个委托任务时，输入框上方只占一行，并指出谁需要您处理。",
+        "在 Chat 中点按 Mermaid 图表，会以清晰可读的大小打开。",
+        "由其他智能体启动的智能体，也会使用您在设置中保存的权限。",
+        "侧边栏列表的滚动条仅在使用时显示，各行宽度保持不变。",
+        "Chat 不再显示 Letta Code 和 Prime Agent 的对话，它们的终端照常可用。"
+      ],
+      "fixed": [
+        "使用 Bun 1.4 的电脑可以再次更新。Bun 或 herdr-core 版本过旧时，应用会告诉您。",
+        "Mermaid 图表中的文字在所有主题下都清晰可读，字符绘制的方框也会对齐。",
+        "未能发送的第一条消息会保留在新标签页的输入框中。",
+        "已经回答的问题不会再次发出提醒。",
+        "迁移到 herdr-core 时，会确认每个对话仍是原来的对话。",
+        "交给新智能体的任务会等它准备好再发送，或说明缺少什么。",
+        "在 Windows 上，也可在 Chat 中切换 Claude Code 的模型，并查看智能体展示的图片。",
+        "从 Mac 通过 SSH 添加 Windows 电脑时，不再因命令过长而失败。"
+      ]
+    }
+  },
+  "0.5.18": {
+    "en": {
+      "new": [
+        "Open web pages and agent-driven browser panels beside a pane, with instant takeover.",
+        "Pin tabs, close other tabs or tabs to the right, and restore stopped sessions.",
+        "View GitHub pull requests per workspace, import Ghostty configs, and check audit logs.",
+        "Ovis installs and updates its workspace and setup skills automatically for agents.",
+        "Delegate tasks between open panes and track plan limits across all PCs in one popover."
+      ],
+      "improved": [
+        "WebGL2 terminals cut memory growth, warm up CJK glyphs, and stay sharp on all scales.",
+        "Refreshed the UI with unified depth, calmer borders, split motion, and a model picker.",
+        "Chat folds progress updates into work blocks and supports multiline Codex answers.",
+        "The desktop app starts faster with lighter packaging, better diagnostics, and polish.",
+        "Removed the FAP panel surface from the web UI."
+      ],
+      "fixed": [
+        "Mobile terminals default to 13 px text with better Codex scroll and Hangul chords.",
+        "Relay panes reattach cleanly after reconnects without false pairing refusals.",
+        "Agent status stays consistent across panes and PCs without jumping during pauses.",
+        "Chat delivery and session detection are more reliable across supported agents.",
+        "Fixed SSH bridge umask, NixOS discovery, slow update starts, and tab rename submit."
+      ]
+    },
+    "ko": {
+      "new": [
+        "패인 옆에 웹 페이지와 에이전트 브라우저 패널을 열고 바로 제어권을 넘겨받습니다.",
+        "탭 고정, 다른 탭·오른쪽 탭 닫기, 종료된 세션 복원을 지원합니다.",
+        "워크스페이스별 GitHub PR 보기, Ghostty 설정 가져오기, 원격 작업 로그를 추가했습니다.",
+        "Ovis가 코딩 에이전트용 워크스페이스·설정 스킬을 자동으로 설치하고 갱신합니다.",
+        "열린 패인 간 작업 위임과 모든 PC의 구독 사용량 통합 보기를 지원합니다."
+      ],
+      "improved": [
+        "WebGL2 터미널의 메모리 증가를 줄이고 한글·CJK 글리프를 미리 준비합니다.",
+        "통일된 깊이감, 깔끔한 테두리, 패인 분할 애니메이션, 공용 모델 선택기를 적용했습니다.",
+        "Chat에서 진행 상황을 작업 블록으로 접고 Codex 여러 줄 대기 답변을 지원합니다.",
+        "데스크톱 앱 패키징을 줄이고 시작 속도, 시작 실패 진단, macOS 완성도를 높였습니다.",
+        "웹 UI에서 FAP 패널 화면을 제거했습니다."
+      ],
+      "fixed": [
+        "모바일 터미널 기본 글꼴을 13px로 맞추고 Codex 스크롤과 한글 단축키를 개선했습니다.",
+        "릴레이 재연결 후 패인이 매끄럽게 다시 붙으며 일시적 끊김이 거부로 처리되지 않습니다.",
+        "에이전트 상태가 패인·PC 전반에서 일관되게 유지되며 짧은 멈춤에 튀지 않습니다.",
+        "Claude Code, Codex, Antigravity, Hermes, Pi, OmO의 Chat 전송과 감지를 안정화했습니다.",
+        "SSH 브리지 umask, NixOS 도구 탐색, 느린 업데이트 시작, 탭 이름 제출을 수정했습니다."
+      ]
+    },
+    "ja": {
+      "new": [
+        "ペイン横に Web ページやエージェント操作のブラウザーパネルを開き即座に引き継げます。",
+        "タブのピン留め、他タブ・右側タブを閉じる操作、停止セッションの復元に対応しました。",
+        "ワークスペース別の GitHub PR 表示、Ghostty 設定取込、操作ログを追加しました。",
+        "Ovis がコーディングエージェント用スキルを自動でインストール・更新します。",
+        "開いているペイン間のタスク委任と全 PC のプラン使用量まとめ表示に対応しました。"
+      ],
+      "improved": [
+        "WebGL2 ターミナルのメモリ増加を抑え、CJK 文字を事前ウォームアップします。",
+        "統一された奥行き、落ち着いた枠線、分割アニメーション、共通モデル選択に刷新しました。",
+        "Chat で進捗を作業ブロックに折り畳め、Codex の複数行キュー回答に対応しました。",
+        "デスクトップアプリを軽量化し、起動速度、起動診断、macOS の仕上がりを改善しました。",
+        "Web UI から FAP パネルを削除しました。"
+      ],
+      "fixed": [
+        "モバイル端末の標準サイズを 13px に揃え、Codex スクロールとハングル入力を改善しました。",
+        "リレー再接続後にペインが確実に再アタッチされ、一時切断が拒否扱いにならなくなりました。",
+        "ペインや PC 間で状態整合性を保ち、短い待機中に並びが跳ねなくなりました。",
+        "各対応エージェントでの Chat 送信、受信確認、セッション検出を安定化しました。",
+        "SSH ブリッジの umask、NixOS 検出、更新後の遅い起動、タブ名送信を修正しました。"
+      ]
+    },
+    "zh": {
+      "new": [
+        "可在窗格旁打开网页与智能体浏览器面板，并随时一键接管操作。",
+        "支持固定标签页、关闭其他或右侧标签页，以及恢复已停止的会话。",
+        "新增按工作区查看 GitHub PR、导入 Ghostty 配置与查看远程操作日志。",
+        "Ovis 会为编码智能体自动安装并持续更新工作区与配置技能。",
+        "支持在已打开的窗格间委派任务，并在同一弹窗汇总查看所有电脑的订阅额度。"
+      ],
+      "improved": [
+        "WebGL2 终端降低内存增长，预热中日韩字形，并在各缩放比下保持清晰。",
+        "优化界面层次、简洁边框、分屏动画与统一的模型选择器。",
+        "Chat 可将进度更新折叠进工作块，并支持 Codex 多行排队回复。",
+        "桌面应用精简了打包体积，提升了启动速度、故障诊断与 macOS 体验。",
+        "从网页界面移除了 FAP 面板。"
+      ],
+      "fixed": [
+        "移动端终端默认 13px 字体，改进了 Codex 触控滚动、图片粘贴和韩文快捷键。",
+        "中继重连后窗格可顺畅重新附着，临时断连不再误判为拒绝配对。",
+        "智能体状态在各窗格和电脑间保持一致，短暂暂停时列表不再跳动。",
+        "提升了 Claude Code、Codex、Antigravity、Hermes、Pi 和 OmO 的消息与会话稳定性。",
+        "修复了 SSH 桥接 umask、NixOS 工具探测、更新后慢启动和标签重命名提交问题。"
+      ]
+    }
+  },
   "0.5.17": {
     "en": {
       "new": [

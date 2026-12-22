@@ -83,27 +83,27 @@ a `[data-theme][data-palette]` block of `apps/web/src/styles.css`.
 
 ### Light terminal ANSI colours
 
-Each colour is at least 4.5:1 on its row's `--term-bg`. Dark rows use xterm's defaults.
+Each colour is at least 4.5:1 on its row's `--term-bg`. Dark rows use the One Dark palette (`DEFAULT_DARK_ANSI`) for unset ANSI colours.
 Normal and bright slots may share a colour to preserve the palette while keeping both readable.
 
 | ANSI | xterm key | amber | charcoal | codex | catppuccin | catppuccin-latte | tokyo-night-day | gruvbox-light | one-light | solarized-light | kanagawa-lotus | rose-pine-dawn |
 |------|-----------|-------|-------|-------|-------|-------|-------|-------|-------|-------|-------|-------|
-| 0 | `black` | `#2a251f` | `#242424` | `#1a1c1f` | `#4c4f69` | `#4c4f69` | `#3760bf` | `#3c3836` | `#383a42` | `#556a72` | `#545464` | `#464261` |
-| 1 | `red` | `#a82323` | `#b3261e` | `#b3261e` | `#ac0c2f` | `#ac0c2f` | `#90001b` | `#9d0006` | `#a51110` | `#b60006` | `#95002b` | `#873a52` |
-| 2 | `green` | `#2f6317` | `#22743a` | `#22743a` | `#28651b` | `#28651b` | `#405b1f` | `#676200` | `#287c2a` | `#5d6e00` | `#4a6228` | `#286983` |
-| 3 | `yellow` | `#8c5000` | `#8a5300` | `#8a5300` | `#8a5710` | `#8a5710` | `#6c4d1f` | `#8e5100` | `#995f00` | `#8a5f00` | `#625b2a` | `#9e5600` |
-| 4 | `blue` | `#155a72` | `#0b6e8a` | `#0b6e8a` | `#1750bf` | `#1750bf` | `#004db6` | `#076678` | `#2f64dd` | `#006baf` | `#4d699b` | `#286983` |
-| 5 | `magenta` | `#8a3f7a` | `#6f42c1` | `#6f42c1` | `#712fc6` | `#712fc6` | `#7847bd` | `#8f3f71` | `#a626a4` | `#c12073` | `#624c83` | `#755f8d` |
-| 6 | `cyan` | `#0f6b6f` | `#0f6f74` | `#0f6f74` | `#0e6b70` | `#0e6b70` | `#005f4a` | `#316b48` | `#0072a9` | `#00746d` | `#216276` | `#33717c` |
-| 7 | `white` | `#685e52` | `#5f5b56` | `#5f5b56` | `#5c5f77` | `#5c5f77` | `#41508a` | `#504945` | `#686b77` | `#5a6a6c` | `#43436c` | `#605b78` |
-| 8 | `brightBlack` | `#5a5045` | `#4e4b47` | `#4e4b47` | `#64677d` | `#64677d` | `#41508a` | `#504945` | `#686b77` | `#586e75` | `#43436c` | `#605b78` |
-| 9 | `brightRed` | `#c42b2b` | `#c92d24` | `#c92d24` | `#c41545` | `#c41545` | `#90001b` | `#9d0006` | `#a51110` | `#b60006` | `#95002b` | `#873a52` |
-| 10 | `brightGreen` | `#3b741c` | `#277d3f` | `#277d3f` | `#2f7620` | `#2f7620` | `#405b1f` | `#676200` | `#287c2a` | `#5d6e00` | `#4a6228` | `#286983` |
-| 11 | `brightYellow` | `#9d5a00` | `#9f6100` | `#9f6100` | `#905c13` | `#905c13` | `#6c4d1f` | `#8e5100` | `#995f00` | `#8a5f00` | `#625b2a` | `#9e5600` |
-| 12 | `brightBlue` | `#1d6f8c` | `#1a7391` | `#1a7391` | `#0b59f4` | `#0b59f4` | `#004db6` | `#076678` | `#2f64dd` | `#006baf` | `#4d699b` | `#286983` |
-| 13 | `brightMagenta` | `#a24b90` | `#7f52d1` | `#7f52d1` | `#8839ef` | `#8839ef` | `#7847bd` | `#8f3f71` | `#a626a4` | `#c12073` | `#624c83` | `#755f8d` |
-| 14 | `brightCyan` | `#117676` | `#13767e` | `#13767e` | `#13737a` | `#13737a` | `#005f4a` | `#316b48` | `#0072a9` | `#00746d` | `#216276` | `#33717c` |
-| 15 | `brightWhite` | `#16120d` | `#111111` | `#0d0d0d` | `#4c4f69` | `#4c4f69` | `#3760bf` | `#3c3836` | `#383a42` | `#556a72` | `#545464` | `#464261` |
+| 0 | `black` | `#2a251f` | `#242424` | `#24292f` | `#4c4f69` | `#4c4f69` | `#3760bf` | `#3c3836` | `#383a42` | `#556a72` | `#545464` | `#464261` |
+| 1 | `red` | `#a82323` | `#b3261e` | `#b82e38` | `#ac0c2f` | `#ac0c2f` | `#90001b` | `#9d0006` | `#a51110` | `#b60006` | `#95002b` | `#873a52` |
+| 2 | `green` | `#2f6317` | `#22743a` | `#257044` | `#28651b` | `#28651b` | `#405b1f` | `#676200` | `#287c2a` | `#5d6e00` | `#4a6228` | `#286983` |
+| 3 | `yellow` | `#8c5000` | `#8a5300` | `#8a5700` | `#8a5710` | `#8a5710` | `#6c4d1f` | `#8e5100` | `#995f00` | `#8a5f00` | `#625b2a` | `#9e5600` |
+| 4 | `blue` | `#155a72` | `#0b6e8a` | `#225cc0` | `#1750bf` | `#1750bf` | `#004db6` | `#076678` | `#2f64dd` | `#006baf` | `#4d699b` | `#286983` |
+| 5 | `magenta` | `#8a3f7a` | `#6f42c1` | `#7c40b2` | `#712fc6` | `#712fc6` | `#7847bd` | `#8f3f71` | `#a626a4` | `#c12073` | `#624c83` | `#755f8d` |
+| 6 | `cyan` | `#0f6b6f` | `#0f6f74` | `#116c76` | `#0e6b70` | `#0e6b70` | `#005f4a` | `#316b48` | `#0072a9` | `#00746d` | `#216276` | `#33717c` |
+| 7 | `white` | `#685e52` | `#5f5b56` | `#555f6e` | `#5c5f77` | `#5c5f77` | `#41508a` | `#504945` | `#686b77` | `#5a6a6c` | `#43436c` | `#605b78` |
+| 8 | `brightBlack` | `#5a5045` | `#4e4b47` | `#555f6e` | `#64677d` | `#64677d` | `#41508a` | `#504945` | `#686b77` | `#586e75` | `#43436c` | `#605b78` |
+| 9 | `brightRed` | `#c42b2b` | `#c92d24` | `#c8343f` | `#c41545` | `#c41545` | `#90001b` | `#9d0006` | `#a51110` | `#b60006` | `#95002b` | `#873a52` |
+| 10 | `brightGreen` | `#3b741c` | `#277d3f` | `#2b7c4d` | `#2f7620` | `#2f7620` | `#405b1f` | `#676200` | `#287c2a` | `#5d6e00` | `#4a6228` | `#286983` |
+| 11 | `brightYellow` | `#9d5a00` | `#9f6100` | `#966000` | `#905c13` | `#905c13` | `#6c4d1f` | `#8e5100` | `#995f00` | `#8a5f00` | `#625b2a` | `#9e5600` |
+| 12 | `brightBlue` | `#1d6f8c` | `#1a7391` | `#2868d8` | `#0b59f4` | `#0b59f4` | `#004db6` | `#076678` | `#2f64dd` | `#006baf` | `#4d699b` | `#286983` |
+| 13 | `brightMagenta` | `#a24b90` | `#7f52d1` | `#8b4bc4` | `#8839ef` | `#8839ef` | `#7847bd` | `#8f3f71` | `#a626a4` | `#c12073` | `#624c83` | `#755f8d` |
+| 14 | `brightCyan` | `#117676` | `#13767e` | `#147883` | `#13737a` | `#13737a` | `#005f4a` | `#316b48` | `#0072a9` | `#00746d` | `#216276` | `#33717c` |
+| 15 | `brightWhite` | `#16120d` | `#111111` | `#0f1318` | `#4c4f69` | `#4c4f69` | `#3760bf` | `#3c3836` | `#383a42` | `#556a72` | `#545464` | `#464261` |
 <!-- END GENERATED THEMES -->
 
 The glass and alias tokens are expressions over the palette above:
@@ -118,10 +118,12 @@ The glass and alias tokens are expressions over the palette above:
 | Surface/card | `--surface-card` | `var(--bg-panel)` | `var(--bg-panel)` |
 | Surface/raised | `--surface-raised` | `var(--bg-elevated)` | `var(--bg-panel)` |
 | Surface/overlay | `--surface-overlay` | `var(--bg-elevated)` | `var(--bg-input)` |
+| Surface/well | `--surface-well` | `color-mix(in srgb, var(--bg-panel) 84%, #000)` | `color-mix(in srgb, var(--text-strong) 4%, var(--bg-panel))` |
+| Surface/frame panel | `--surface-frame-panel` | `color-mix(in srgb, var(--text-strong) 3%, var(--bg-panel))` | `var(--bg-panel)` |
 | Surface/navigation | `--bg-nav` | `var(--surface-chrome)` | `var(--surface-chrome)` |
 | Border/hairline | `--border-hairline` | `color-mix(in srgb, var(--text-strong) 10%, transparent)` | `color-mix(in srgb, var(--text-strong) 11%, transparent)` |
 | Border/hairline active | `--border-hairline-active` | `color-mix(in srgb, var(--text-strong) 22%, transparent)` | `color-mix(in srgb, var(--text-strong) 24%, transparent)` |
-| Pane canvas gutter | `--pane-gutter` | `var(--space-1-5)` | same |
+| Pane canvas gutter | `--pane-gutter` | `var(--hairline)` | same |
 | Pane card radius | `--pane-card-radius` | `var(--radius-md)` | same |
 | Chat bubble background | `--bubble-bg` | `color-mix(in srgb, var(--text) 8%, var(--bg))` | same expression |
 | Chat bubble border | `--bubble-edge` | `color-mix(in srgb, var(--text) 22%, var(--border))` | same expression |
@@ -139,9 +141,9 @@ The glass and alias tokens are expressions over the palette above:
 | Inset control shadow | `--shadow-inset` | `inset 0 1px 2px rgba(0, 0, 0, 0.24)` | `inset 0 1px 2px rgba(40, 32, 22, 0.06)` |
 | Sidebar hover | `--side-hover` | `color-mix(in srgb, var(--bg-hover) 50%, var(--bg-nav))` | `color-mix(in srgb, var(--text-strong) 6%, transparent)` |
 | Sidebar selected | `--side-selected` | `var(--bg-hover)` | `var(--tab-open-bg)` |
-| Segmented track | `--segmented-track-bg` | `var(--bg-elevated)` | `var(--surface-chrome)` |
-| Segmented input track | `--segmented-track-input-bg` | `var(--bg-input)` | `var(--surface-chrome)` |
-| Segmented selected | `--segmented-chosen-bg` | `var(--bg-hover)` | `var(--tab-open-bg)` |
+| Segmented track | `--segmented-track-bg` | `var(--surface-well)` | `var(--surface-chrome)` |
+| Segmented input track | `--segmented-track-input-bg` | `var(--surface-well)` | `var(--surface-chrome)` |
+| Segmented selected | `--segmented-chosen-bg` | `var(--tab-open-bg)` | `var(--tab-open-bg)` |
 | Border/input | `--border-input` | `color-mix(in srgb, var(--text-dim) 78%, var(--border-strong))` | same expression |
 | Border/contrast | `--border-contrast` | `var(--border-strong)` | `var(--border-strong)` |
 | Status/reconnecting | `--status-reconnecting` | `var(--notice)` | `var(--notice)` |
@@ -215,7 +217,7 @@ The values are the ones in `apps/web/src/styles.css`. Every `--fs-*` token but `
 |-------|-------|-------|
 | `--ui-scale` | `1`; Settings → Appearance → Interface font size over the density's body size, written on `<html>` | Multiplies every `--fs-*` token but `--fs-input` |
 | `--font-ui` | `"Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", "Malgun Gothic", sans-serif`; Settings → Appearance → Interface font writes the token on `<html>`: a typed list in front of this stack, a preset as a whole stack (`apps/web/src/lib/typography.ts` keeps this one verbatim) | Chrome and chat prose |
-| `--font-mono` | `"Symbols Nerd Font Mono", "JetBrains Mono Web", ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "D2Coding", monospace` | Code, paths, keys, terminal-adjacent metadata |
+| `--font-mono` | `"Ovis Powerline", "Symbols Nerd Font Mono", "JetBrains Mono Web", "Ovis Hangul Mono", ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, "D2Coding", monospace` | Code, paths, keys, terminal-adjacent metadata |
 | `--lh-tight` | `1.2` | Titles |
 | `--lh-heading` | `1.25` | Markdown and section headings |
 | `--lh-base` | `1.5` comfortable / `1.45` compact | Body copy |
@@ -234,10 +236,10 @@ The values are the ones in `apps/web/src/styles.css`. Every `--fs-*` token but `
 
 ### Faces
 - The app ships its typefaces (`apps/web/src/fonts/`, licenses in `THIRD_PARTY_NOTICES.md`) and loads none from another host or as a `local()` copy: it is served from the user's PC, often with no internet route, and the terminal's canvas cannot measure a `local()` face. It ships no Japanese or Chinese face.
-- Ovis Hangul Mono, the terminal's Hangul, is D2Coding renamed, because D2Coding's license reserves its name.
+- Ovis Hangul Mono, the terminal's and `--font-mono`'s Hangul, aliases the 86 Hangul-bearing dynamic subsets of Pretendard Variable (`apps/web/src/fonts/pretendard/pretendard-hangul.css`) restricted strictly to `U+3131-318E` and `U+AC00-D7A3` so terminal Korean matches Chat prose with zero extra font payload.
 
 ### Line breaking
-- `apps/web/src/styles.css` sets line breaking on `body` by `<html lang>`: Korean is `word-break: keep-all`, Japanese and Chinese are `line-break: strict`, and English keeps the browser's defaults. Code, keys, the terminal and the text boxes reset it (`pre`, `code`, `kbd`, `samp`, `.xterm`, `.composer-text`, `.composer-measure`, `.terminal-input-text`), and a few rules set it again for their own text: the Korean message box and its placeholder in `apps/web/src/styles.css`, and rules in `PaneTerminal.css`, `Composer.css`, `BackgroundTasks.css`, `SettingsControls.css`, `PushHealthNotice.css` and `AddPcSheet.css`.
+- `apps/web/src/styles.css` sets line breaking on `body` by `<html lang>`: Korean is `word-break: keep-all`, Japanese and Chinese are `line-break: strict`, and English keeps the browser's defaults. Code, keys, the terminal and the text boxes reset it (`pre`, `code`, `kbd`, `samp`, `.xterm`, `.composer-text`, `.composer-measure`, `.terminal-input-text`), and a few rules set it again for their own text: the Korean message box and its placeholder in `apps/web/src/styles.css`, and rules in `PaneTerminal.css`, `Composer.css`, `BackgroundTasks.css`, `SettingsControls.css` and `PushHealthNotice.css`.
 
 ### Settings
 - Settings are saved in `localStorage["ovis:settings"]`, except those `apps/web/src/lib/settings.ts` keeps in keys of their own: the theme pair, the voice language, Enter sends, and every setting in `SEPARATE_STORAGE_KEYS` (the interface font among them).
@@ -271,6 +273,7 @@ All spacing derives from a 4px base.
 | `--radius-xs` | `4px` | Preview miniatures and grip bars |
 | `--radius-sm` | `6px` | Chips, tabs and inner controls |
 | `--radius-md` | `8px` | Buttons, inputs, selected rows |
+| `--radius-cta` | `10px` | Full-width call-to-action buttons |
 | `--radius-lg` | `12px` | Menus and chat surfaces |
 | `--radius-xl` | `16px` | Modals and bottom sheets |
 | `--radius-2xl` | `24px` | The composer's input card |
@@ -301,7 +304,7 @@ Comfortable values are `:root`; the Compact column is the complete `[data-densit
 | `--pointer-target` | `24px` | — | Fine-pointer minimum hit area: a glyph button under `--control-h` (the chat's copy and format buttons, an attachment tile's X) keeps its look and reaches it through an invisible `::before` expander |
 | `--touch-target-header` | `44px` | — | The phone header's controls (`<=768px`) |
 | `--keybar-h` | `48px` | — | Terminal key bar |
-| `--row-h` | `56px` | `44px` | Palette, worktree, device and background-task list rows; chat and composer list height caps |
+| `--row-h` | `56px` | `44px` | Worktree, device and background-task list rows; chat and composer list height caps |
 | `--sheet-row-h` | `48px` | — | Action sheet row height |
 | `--sheet-grip-w` | `36px` | — | Bottom sheet drag handle width |
 | `--sheet-grip-h` | `4px` | — | Bottom sheet drag handle height |
@@ -313,7 +316,7 @@ Comfortable values are `:root`; the Compact column is the complete `[data-densit
 | `--icon-size-md` | `16px` | — | Menu, button and disclosure glyph size |
 | `--icon-size` | `18px` | — | Standard icon |
 | `--mark-size` | `22px` | — | Brand mark |
-| `--avatar-size` | `32px` | `26px` | Command-palette mark box |
+| `--avatar-size` | `32px` | `26px` | Setup check rows; the large glyph of an empty file or browser panel |
 | `--dot-size-sm` | `6px` | — | Compact status dot |
 | `--dot-size` | `7px` | — | Connection dot; the inline status glyph (StatusDot `inline`); twice it is the 14px data glyph |
 | `--thumb-w` | `40px` | — | Miniature preview width |
@@ -411,7 +414,7 @@ The values are the ones in `apps/web/src/styles.css`.
 | Standard | `--dur-base` | `180ms` | Drawer slide; the chat's arrival fade; reserved dialog timing token |
 | Pulse | `--dur-pulse` | `1600ms` | Working and reconnecting dots (trough opacity 0.35; text never pulses) |
 | Spin | `--dur-spin` | `1600ms` | One turn of a stepped spinner (the command palette's busy arc); the step count sets the frame rate |
-| Breathe | `--dur-breathe` | `2000ms` | The working dot of a sidebar row and of its tab, and the status badge's Working dot (`badge-breathe`, down to `--breathe-min-opacity`), in steps; every dot shares the document clock's phase |
+| Breathe | `--dur-breathe` | `2000ms` | The working dot of a sidebar row, of its tab and of a palette row (`sidebar-breathe`, down to `--breathe-min-opacity`), in steps; every dot shares the document clock's phase |
 | Wool | `--dur-wool` | `1800ms` | One billow of the Wool working indicator |
 | Spark | `--dur-spark` | `2400ms` | A fifth of a turn of the Spark working indicator, in sixteen steps |
 | Shimmer | `--dur-shimmer` | `2800ms` | One pass of the band across the working words in 24 steps, then a rest |
@@ -439,10 +442,10 @@ The values are the ones in `apps/web/src/styles.css`.
 | Hairline | `var(--hairline) solid var(--border)` | Shell, fields, controls |
 | Strong edge | `var(--border-strong)` | Hover/focus separation |
 | Dashed edge | `var(--hairline) dashed var(--border)` | Unknown/empty states |
-| Tonal lift | `--bg-elevated` on `--bg-panel` | Selection, chips, tracks |
+| Tonal lift | `--bg-elevated` on `--bg-panel`; `--surface-frame-panel` in `--surface-well` | Selection, chips, tracks, two-tier frames |
 | Tinted lift | Named tint over an opaque surface | Primary and agent states |
 | Drawer shadow | `--shadow-drawer` | Mobile drawer |
-| Overlay shadow | `--shadow-pop` | Menus, palette and modal cards |
+| Overlay shadow | `--shadow-menu`, `--shadow-dialog`, `--shadow-pop` | Menus, popovers, palette and modal cards |
 | Card shadow | `--shadow-card` | The composer's input box — the one resting card in chat mode |
 
 ## 8. Accessibility

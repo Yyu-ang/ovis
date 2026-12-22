@@ -23,8 +23,9 @@ web server on port `7317` and never replaces herdr, its sessions or the user's o
 ## 1. Check prerequisites
 
 ```bash
-herdr --version      # 0.9.0 or newer, where herdr is installed
+herdr --version      # 0.9.3 or newer, where herdr is installed
 herdr status server  # whether the herdr server runs
+hc --version         # 0.1.23 or newer, where herdr-core is installed
 ```
 
 - Supported platforms: Linux x64 and arm64, macOS, Windows x64. Windows uses the [screen mirror](docs/remote-pcs.md#windows-pcs) and has no Rust PTY host. Other platforms (Alpine, 32-bit ARM) have no build.
@@ -158,7 +159,7 @@ and check the PC with `ovis status --json`.
 
 ## 3. From a source checkout (developers)
 
-A checkout is for developing Ovis, not for a user's install. It needs Bun 1.4 or newer and git.
+A checkout is for developing Ovis, not for a user's install. It needs Bun 1.5 or newer and git.
 
 ```bash
 git clone https://github.com/ovis-sh/ovis.git
@@ -196,8 +197,13 @@ service configuration.
 curl -s http://127.0.0.1:7317/api/health
 ```
 
-Success is JSON with `"ok":true` and a `herdr` object, for example
-`{"ok":true,"herdr":{"version":"0.9.0","protocol":...},"auth":{"required":false,...},...}`.
+Look for `"ok":true` and the running server's `herdr` object, for example
+`{"ok":true,"herdr":{"version":"0.9.3","protocol":22},"auth":{"required":false,...},...}`.
+
+Check `herdr.version` before reporting success. When `herdr.runtime` is `"herdr-core"`, require
+herdr-core 0.1.23 or newer. Otherwise require herdr 0.9.3 or newer. The command on disk may be
+newer than the running server. If the server is older, leave it running and ask the user to
+update the runtime and restart it when their sessions can be interrupted. Then check again.
 
 - Connection refused: the server is not running. Run `ovis status`. What herdr's actions said is
   listed by `herdr plugin log list`; the server's own log is `server.log` in the state directory herdr

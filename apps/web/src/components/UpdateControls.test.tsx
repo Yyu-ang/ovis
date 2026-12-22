@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { HC_UPDATE_FIRST, HC_UPDATE_REQUIRED, MIN_HC_VERSION } from "../../../../packages/protocol/hc-version.ts";
 import { DESKTOP_APP_UPDATES, type InstalledNotes, type UpdateNotes, type UpdateStatus } from "../../../../packages/protocol/update.ts";
 import * as desktopUpdate from "../lib/desktopUpdate.ts";
 import { SettingsProvider } from "../lib/settings.ts";
@@ -65,6 +66,54 @@ describe("the update offer line", () => {
   });
 });
 
+describe("an update the PC's Bun is too old for", () => {
+  const sentence = "Ovis 0.5.19 needs Bun 1.5 or newer; this PC has 1.4.2. Run `bun upgrade` on the PC, then press Update and restart.";
+  const failed = (error: string): UpdatesModel => updates({ ...blocked, blocked_reason: null, phase: "error", available: true, latest_version: "0.5.19", latest_revision: "aaaa111", revision_bound_install: true, error });
+  const shown = (language: "en" | "ko" | "ja" | "zh", error: string) => withLanguages([language], () => [
+    renderToStaticMarkup(createElement(SettingsProvider, null, createElement(UpdateControls, { updates: failed(error) }))),
+    renderToStaticMarkup(createElement(SettingsProvider, null, createElement(UpdateNotice, { updates: failed(error), onOpen: () => undefined }))),
+  ]);
+
+  it.each([
+    ["en", sentence],
+    ["ko", "Ovis 0.5.19에는 Bun 1.5 이상이 필요한데 이 PC의 Bun은 1.4.2입니다."],
+    ["ja", "Ovis 0.5.19 には Bun 1.5 以降が必要ですが、この PC の Bun は 1.4.2 です。"],
+    ["zh", "Ovis 0.5.19 需要 Bun 1.5 或更高版本，而此 PC 上是 1.4.2。"],
+  ] as const)("says what the PC needs in Settings and on the line, in %s", (language, words) => {
+    for (const html of shown(language, sentence)) {
+      expect(html).toContain(words);
+      expect(html).toContain("`bun upgrade`");
+    }
+  });
+
+  it("finds it behind the command an older updater puts in front, and leaves that out", () => {
+    for (const html of shown("en", `/home/u/.bun/bin/bun --bun run failed: $ bun scripts/typecheck.ts\n${sentence}`)) {
+      expect(html).toContain(sentence);
+      expect(html).not.toContain("typecheck.ts");
+    }
+  });
+
+  it.each([
+    ["en", "Ovis needs herdr-core 0.1.23 or newer. Run `herdr-core update` on the PC, then press Update and restart."],
+    ["ko", "Ovis에는 herdr-core 0.1.23 이상이 필요합니다. PC에서 `herdr-core update`를 실행한 뒤"],
+    ["ja", "Ovis には herdr-core 0.1.23 以降が必要です。PC で `herdr-core update` を実行してから"],
+    ["zh", "Ovis 需要 herdr-core 0.1.23 或更高版本。请在 PC 上运行 `herdr-core update`，"],
+  ] as const)("says the PC's herdr-core is too old, whichever way the update learned it, in %s", (language, words) => {
+    const before = `/home/u/.bun/bin/bun --bun run failed: $ bun scripts/typecheck.ts\n${HC_UPDATE_FIRST}`;
+    const atStart = `${HC_UPDATE_REQUIRED} Previous version restored.`;
+    for (const error of [before, atStart]) for (const html of shown(language, error.replaceAll(MIN_HC_VERSION, "0.1.23"))) expect(html).toContain(words);
+  });
+
+  it("wraps on the line, where any other failure is one line and a Details button", () => {
+    expect(shown("en", sentence)[1]).toContain('class="update-notice is-line is-warning"');
+    expect(shown("en", "bun run build failed: 1")[1]).toContain("The update could not be installed.");
+  });
+
+  it("asks for a restart where Bun was replaced under Ovis", () => {
+    for (const html of shown("ko", "Bun was replaced on this PC after Ovis started. Restart Ovis there, then press Update and restart.")) expect(html).toContain("PC에서 Ovis를 다시 시작한 뒤");
+  });
+});
+
 describe("update failure announcements", () => {
   it.each(["request", "server", "offer"] as const)("announces a %s failure beside its recovery controls", (source) => {
     const model = updates({ ...blocked, blocked_reason: null });
@@ -90,17 +139,15 @@ describe("update failure announcements", () => {
   });
 
   it.each(["request", "output"] as const)("announces a runtime update %s failure", (source) => {
-    const hook = spyOn(herdrUpdate, "useHerdrUpdate").mockReturnValue({
+    using _hook = spyOn(herdrUpdate, "useHerdrUpdate").mockReturnValue({
       status: { supported: true, phase: source === "output" ? "error" : "idle", server_version: "1.0", binary_version: "1.0", stale: false, output: source === "output" ? "Download failed" : null, finished_at: null },
       error: source === "request" ? "The update request was refused" : null,
       busy: false, request: async () => undefined,
     });
-    try {
-      const html = withLanguages(["en"], () => renderToStaticMarkup(createElement(SettingsProvider, null,
-        createElement(HerdrUpdateControls, { enabled: true, herdrVersion: "1.0" }))));
-      expect(html).toContain('role="alert"');
-      expect(html).toContain(source === "request" ? "The update request was refused" : "Download failed");
-    } finally { hook.mockRestore(); }
+    const html = withLanguages(["en"], () => renderToStaticMarkup(createElement(SettingsProvider, null,
+      createElement(HerdrUpdateControls, { enabled: true, herdrVersion: "1.0" }))));
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(source === "request" ? "The update request was refused" : "Download failed");
   });
 
   it.each(["Download failed", ""])("announces a refused retry once, not again with the failed update's output (%p) still shown", (output) => {
@@ -124,16 +171,14 @@ describe("update failure announcements", () => {
   });
 
   it.each([true, false])("announces a runtime update that failed without output (bare %p)", (bare) => {
-    const hook = spyOn(herdrUpdate, "useHerdrUpdate").mockReturnValue({
+    using _hook = spyOn(herdrUpdate, "useHerdrUpdate").mockReturnValue({
       status: { supported: true, phase: "error", server_version: "1.0", binary_version: "1.0", stale: false, output: null, finished_at: null },
       error: null, busy: false, request: async () => undefined,
     });
-    try {
-      const html = withLanguages(["en"], () => renderToStaticMarkup(createElement(SettingsProvider, null,
-        createElement(SettingsBare.Provider, { value: bare }, createElement(HerdrUpdateControls, { enabled: true, herdrVersion: "1.0" })))));
-      expect(html).toContain('role="alert"');
-      expect(html).toContain("Update herdr");
-    } finally { hook.mockRestore(); }
+    const html = withLanguages(["en"], () => renderToStaticMarkup(createElement(SettingsProvider, null,
+      createElement(SettingsBare.Provider, { value: bare }, createElement(HerdrUpdateControls, { enabled: true, herdrVersion: "1.0" })))));
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Update herdr");
   });
 });
 
@@ -141,8 +186,8 @@ describe("About's row for the desktop app itself", () => {
   const desktopServer = updates({ ...blocked, managed: false, blocked_reason: DESKTOP_APP_UPDATES });
   const idle: desktopUpdate.AppUpdate = { version: "0.5.8", phase: "idle", update: null, percent: null, error: null, channel: null };
   const row = (state: desktopUpdate.AppUpdate | null, model = desktopServer): string => {
-    const hook = spyOn(desktopUpdate, "useDesktopAppUpdate").mockReturnValue(state && { state, installing: false, check: () => undefined, install: () => undefined, setChannel: null });
-    try { return render(true, model); } finally { hook.mockRestore(); }
+    using _hook = spyOn(desktopUpdate, "useDesktopAppUpdate").mockReturnValue(state && { state, installing: false, check: () => undefined, install: () => undefined, setChannel: null });
+    return render(true, model);
   };
 
   it("puts the app's version and Check for updates where the sentence said updates come with the app", () => {

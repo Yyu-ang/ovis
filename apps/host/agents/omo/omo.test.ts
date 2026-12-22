@@ -1,18 +1,23 @@
 import { expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import * as darwinProcess from "../../platform/darwin-process.ts";
 import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
-import { heldOmoProcess, heldRuntime, heldSessionIds, isOmoProcess, omoAgentDir, omoPanes, omoProcessIdentity, omoSessionFolder, omoCandidates, omoTranscriptsOfCwd, selectOmoTranscript, withOmoDescendants, type OmoRuntime, type ProcessInfo } from "./omo.ts";
+import { heldOmoProcess, heldRuntime, heldSessionIds, isOmoProcess, omoAgentDir, omoHoldsNow, omoPanes, omoProcessIdentity, omoSessionFolder, omoCandidates, omoTranscriptsOfCwd, selectOmoTranscript, withOmoDescendants, type OmoRuntime, type ProcessInfo } from "./omo.ts";
 import * as client from "../../herdr/client.ts";
 import * as directory from "../../platform/directory-entries.ts";
 import * as processEnv from "../../platform/process-env.ts";
 import * as processStart from "../../platform/process-start.ts";
+import { holdRecord, holdSession, writeSession } from "./session.fixture.ts";
 import { processStartedAt } from "../../platform/process-start.ts";
 import { parseOmpTranscript } from "../common/transcript-records.ts";
+import * as windowsProcesses from "../../platform/windows-processes.ts";
 import type { ProcessRow } from "../../platform/windows-processes.ts";
+import { isPiProcess } from "../pi/pi.ts";
+import { processAgent } from "../../../../packages/hc/agent-identity.ts";
 
 const runtime = (paneId: string, startedAt: number | null = 10_000, paths: string[] = [], ids: string[] = []): OmoRuntime => ({ paneId, startedAt, paths, ids });
 const files = [
@@ -29,6 +34,7 @@ it("takes omo from the program a process runs: its own binary, or the script of 
   expect(isOmoProcess(["node", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"])).toBeTrue();
   expect(isOmoProcess(["node", "--enable-source-maps", `${OMO_AI}/bin/omo.js`, "--session-id", "abcdefgh"])).toBeTrue();
   expect(isOmoProcess(["omo"])).toBeTrue();
+  expect(isOmoProcess(["bun", `${OMO_AI}/bin/omo.js`])).toBeTrue();
   expect(isOmoProcess(["/home/u/.local/bin/omo", "--session-id", "abcdefgh"])).toBeTrue();
   expect(isOmoProcess([`${OMO_AI}/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude`, "--output-format", "stream-json"])).toBeTrue();
 });
@@ -61,7 +67,20 @@ it("takes the engine a global bun install hoists next to omo-ai for omo when it 
 
 it("does not take an omo path given to another program for omo", () => {
   expect(isOmoProcess(["grep", "-q", `${OMO_AI}/x`])).toBeFalse();
-  expect(isOmoProcess(["cat", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"])).toBeFalse();
+  const executable = "/home/u123/.nvm/versions/node/v24.18.0/bin/omo";
+  expect(isOmoProcess([executable])).toBeTrue();
+  for (const argv of [["cat"], ["ls", "-d"], ["node", "/opt/watcher.js"], ["bun", "/opt/watcher.ts"]]) {
+    expect(isOmoProcess([...argv, executable])).toBeFalse();
+  }
+  for (const program of ["/home/u/.local/bin/claude", "omp"]) expect(isOmoProcess([program])).toBeFalse();
+  expect(isOmoProcess(["node", "/home/u/omo-tools/watch.js"])).toBeFalse();
+  for (const script of ["/home/u/app/dist/cli.js", "/home/u/senpi/dist/bundle/cli.js", "/home/u/senpi/cli.js"]) {
+    expect(isOmoProcess(["bun", script])).toBeFalse();
+    expect(isOmoProcess(["bun", script, "--extension", `${OMO_AI}/plugin`])).toBeFalse();
+  }
+  for (const path of [`/usr/bin:${executable}`, `/home/u/.local/bin:${OMO_AI}/node_modules/.bin:/usr/bin`]) {
+    expect(isOmoProcess(["printf", "%s\\n", path])).toBeFalse();
+  }
   expect(isOmoProcess(["ls", "omo"])).toBeFalse();
   expect(isOmoProcess(["node", "/home/u/tools/watch.js", `${OMO_AI}/plugin`])).toBeFalse();
   expect(isOmoProcess(["bun", "--version"])).toBeFalse();
@@ -105,63 +124,54 @@ it("reads session identity from bounded headers and rejects foreign cwd and esca
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-it("reads only the live process's own holder records, never a reused pid's leftovers", () => {
-  const dir = mkdtempSync(join(tmpdir(), "herdr-omo-holders-"));
-  try {
-    const hold = (id: string, pid: number, processStartedAtMs: number) => {
-      const holders = join(dir, "session-holders", encodeURIComponent(id));
-      mkdirSync(holders, { recursive: true });
-      writeFileSync(join(holders, `${pid}.json`), JSON.stringify({ pid, bootAtMs: 0, processStartedAtMs, cwd: "/project" }));
-    };
-    hold("current", 42, 10_000);
-    hold("crashed-earlier", 42, 2_000);
-    hold("another-process", 7, 10_000);
-    hold("odd/id", 43, 10_000);
-    expect(heldSessionIds(dir, 42, 10_900)).toEqual(["current"]);
-    expect(heldSessionIds(dir, 42, null).sort()).toEqual(["crashed-earlier", "current"]);
-    expect(heldSessionIds(dir, 43, 10_000)).toEqual(["odd/id"]);
-    expect(heldSessionIds(dir, 99, 10_000)).toEqual([]);
-    expect(heldSessionIds(join(dir, "missing"), 42, 10_000)).toEqual([]);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+it("reads only the live process's own holder records, never a reused pid's leftovers", () => withTempDir("herdr-omo-holders-", (dir) => {
+  const hold = (id: string, pid: number, processStartedAtMs: number) =>
+    holdRecord(dir, id, pid, { pid, bootAtMs: 0, processStartedAtMs, cwd: "/project" });
+  hold("current", 42, 10_000);
+  hold("crashed-earlier", 42, 2_000);
+  hold("another-process", 7, 10_000);
+  hold("odd/id", 43, 10_000);
+  expect(heldSessionIds(dir, 42, 10_900)).toEqual(["current"]);
+  expect(heldSessionIds(dir, 42, null).sort()).toEqual(["crashed-earlier", "current"]);
+  expect(heldSessionIds(dir, 43, 10_000)).toEqual(["odd/id"]);
+  expect(heldSessionIds(dir, 99, 10_000)).toEqual([]);
+  expect(heldSessionIds(join(dir, "missing"), 42, 10_000)).toEqual([]);
+}));
 
-it("keeps a holder whose runtime came up seconds after the kernel started its process (#2281)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "herdr-omo-holders-"));
-  try {
-    const boot = 50_000;
-    const hold = (id: string, pid: number, processStartedAtMs: number, bootAtMs?: number) => {
-      const holders = join(dir, "session-holders", encodeURIComponent(id));
-      mkdirSync(holders, { recursive: true });
-      writeFileSync(join(holders, `${pid}.json`), JSON.stringify({ pid, bootAtMs, processStartedAtMs, cwd: "/project" }));
-    };
-    // the kernel started each pid at 100s; omo's own clock read its start later on a busy machine
-    hold("late-3500", 51, 103_500, boot);
-    hold("late-6958", 52, 106_958, boot + 1000);
-    hold("far-too-late", 53, 220_000, boot);
-    hold("reused-pid", 54, 96_500, boot);
-    hold("other-host", 55, 106_958, boot + 600_000);
-    hold("no-boot", 56, 106_958);
-    hold("no-boot-in-time", 57, 102_000);
-    hold("drifted-boot", 58, 109_300, boot - 3700); // personal build: a long-running Mac's boot estimate drifts
-    expect(heldSessionIds(dir, 51, 100_000, undefined, boot)).toEqual(["late-3500"]);
-    expect(heldSessionIds(dir, 52, 100_000, "/project", boot)).toEqual(["late-6958"]);
-    expect(heldSessionIds(dir, 52, 100_000, "/elsewhere", boot)).toEqual([]);
-    expect(heldSessionIds(dir, 53, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 54, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 55, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 56, 100_000, undefined, boot)).toEqual([]);
-    expect(heldSessionIds(dir, 57, 100_000, undefined, boot)).toEqual(["no-boot-in-time"]);
-    const days = (n: number) => 100_000 + n * 86_400_000;
-    expect(heldSessionIds(dir, 58, 100_000, undefined, boot, days(5))).toEqual(["drifted-boot"]);
-    // a process that started a minute ago: 3.7 s apart is a clock step or another host, not drift
-    expect(heldSessionIds(dir, 58, 100_000, undefined, boot, 160_000)).toEqual([]);
-    hold("boot-15s-off", 59, 109_300, boot + 15_000);
-    expect(heldSessionIds(dir, 59, 100_000, undefined, boot, days(5))).toEqual([]);
-    expect(heldSessionIds(dir, 59, 100_000, undefined, boot, days(60))).toEqual(["boot-15s-off"]);
-    expect(heldSessionIds(dir, 52, 100_000, undefined, null)).toEqual([]);
-    expect(heldSessionIds(dir, 57, 100_000, undefined, null)).toEqual(["no-boot-in-time"]);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+it("keeps a holder whose runtime came up seconds after the kernel started its process (#2281)", () => withTempDir("herdr-omo-holders-", (dir) => {
+  const boot = 50_000;
+  const hold = (id: string, pid: number, processStartedAtMs: number, bootAtMs?: number) => {
+    const holders = join(dir, "session-holders", encodeURIComponent(id));
+    mkdirSync(holders, { recursive: true });
+    writeFileSync(join(holders, `${pid}.json`), JSON.stringify({ pid, bootAtMs, processStartedAtMs, cwd: "/project" }));
+  };
+  // the kernel started each pid at 100s; omo's own clock read its start later on a busy machine
+  hold("late-3500", 51, 103_500, boot);
+  hold("late-6958", 52, 106_958, boot + 1000);
+  hold("far-too-late", 53, 220_000, boot);
+  hold("reused-pid", 54, 96_500, boot);
+  hold("other-host", 55, 106_958, boot + 600_000);
+  hold("no-boot", 56, 106_958);
+  hold("no-boot-in-time", 57, 102_000);
+  hold("drifted-boot", 58, 109_300, boot - 3700); // personal build: a long-running Mac's boot estimate drifts
+  expect(heldSessionIds(dir, 51, 100_000, undefined, boot)).toEqual(["late-3500"]);
+  expect(heldSessionIds(dir, 52, 100_000, "/project", boot)).toEqual(["late-6958"]);
+  expect(heldSessionIds(dir, 52, 100_000, "/elsewhere", boot)).toEqual([]);
+  expect(heldSessionIds(dir, 53, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 54, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 55, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 56, 100_000, undefined, boot)).toEqual([]);
+  expect(heldSessionIds(dir, 57, 100_000, undefined, boot)).toEqual(["no-boot-in-time"]);
+  const days = (n: number) => 100_000 + n * 86_400_000;
+  expect(heldSessionIds(dir, 58, 100_000, undefined, boot, days(5))).toEqual(["drifted-boot"]);
+  // a process that started a minute ago: 3.7 s apart is a clock step or another host, not drift
+  expect(heldSessionIds(dir, 58, 100_000, undefined, boot, 160_000)).toEqual([]);
+  hold("boot-15s-off", 59, 109_300, boot + 15_000);
+  expect(heldSessionIds(dir, 59, 100_000, undefined, boot, days(5))).toEqual([]);
+  expect(heldSessionIds(dir, 59, 100_000, undefined, boot, days(60))).toEqual(["boot-15s-off"]);
+  expect(heldSessionIds(dir, 52, 100_000, undefined, null)).toEqual([]);
+  expect(heldSessionIds(dir, 57, 100_000, undefined, null)).toEqual(["no-boot-in-time"]);
+}));
 
 it("shows no earlier conversation after /new, while the session held now has no file yet", () => {
   const afterNew = heldRuntime(runtime("a"), ["new-session"], files);
@@ -201,42 +211,40 @@ it("falls back to the pane cwd when the OS process cwd is unavailable", () => {
     .toBe("/reported/relative-agent");
 });
 
-it("binds an omo pane whose launcher moved its agent directory out of ~/.omo", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-agent-dir-")));
-  try {
-    const home = join(root, "home");
-    const cwd = join(root, "project");
-    const agentDir = join(root, "state", "profile", ".omo", "agent");
-    mkdirSync(join(home, ".omo", "agent", "sessions"), { recursive: true });
-    mkdirSync(cwd, { recursive: true });
-    const dir = join(agentDir, "sessions", `-${cwd.replaceAll("/", "-")}--`);
-    const id = "01a0fd83-0000-7000-8000-000000000001";
-    const pid = process.pid;
-    mkdirSync(join(dir, "session-holders", id), { recursive: true });
-    writeFileSync(join(dir, "session-holders", id, `${pid}.json`), JSON.stringify({ pid, processStartedAtMs: processStartedAt(pid) ?? 0, cwd }));
-    // the record shapes of a real omo 5.1.10 session, contents replaced
-    const path = join(dir, `2026-10-02T16-47-10-905Z_${id}.jsonl`);
-    writeFileSync(path, [
-      { type: "session", version: 3, id, timestamp: "2026-10-02T16:47:10.905Z", cwd },
-      { type: "model_change", id: "m1", parentId: null, timestamp: "2026-10-02T16:47:11.562Z", provider: "anthropic-subscription", modelId: "model" },
-      { type: "thinking_level_change", id: "t1", parentId: "m1", timestamp: "2026-10-02T16:47:11.563Z", thinkingLevel: "medium" },
-      { type: "message", id: "u1", parentId: "t1", timestamp: "2026-10-02T16:47:20.000Z", message: { role: "user", content: [{ type: "text", text: "research the direction" }], timestamp: 1 } },
-      { type: "message", id: "a1", parentId: "u1", timestamp: "2026-10-02T16:47:30.000Z", message: { role: "assistant", content: [{ type: "text", text: "here is the direction" }], stopReason: "stop", timestamp: 2 } },
-    ].map((row) => JSON.stringify(row)).join("\n") + "\n");
+it("binds an omo pane whose launcher moved its agent directory out of ~/.omo", () => withTempDir("herdr-omo-agent-dir-", (rawFolder) => {
+  const root = realpathSync(rawFolder);
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  const agentDir = join(root, "state", "profile", ".omo", "agent");
+  mkdirSync(join(home, ".omo", "agent", "sessions"), { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const dir = join(agentDir, "sessions", `-${cwd.replaceAll("/", "-")}--`);
+  const id = "01a0fd83-0000-7000-8000-000000000001";
+  const pid = process.pid;
+  mkdirSync(join(dir, "session-holders", id), { recursive: true });
+  writeFileSync(join(dir, "session-holders", id, `${pid}.json`), JSON.stringify({ pid, processStartedAtMs: processStartedAt(pid) ?? 0, cwd }));
+  // the record shapes of a real omo 5.1.10 session, contents replaced
+  const path = join(dir, `2026-10-02T16-47-10-905Z_${id}.jsonl`);
+  writeFileSync(path, [
+    { type: "session", version: 3, id, timestamp: "2026-10-02T16:47:10.905Z", cwd },
+    { type: "model_change", id: "m1", parentId: null, timestamp: "2026-10-02T16:47:11.562Z", provider: "anthropic-subscription", modelId: "model" },
+    { type: "thinking_level_change", id: "t1", parentId: "m1", timestamp: "2026-10-02T16:47:11.563Z", thinkingLevel: "medium" },
+    { type: "message", id: "u1", parentId: "t1", timestamp: "2026-10-02T16:47:20.000Z", message: { role: "user", content: [{ type: "text", text: "research the direction" }], timestamp: 1 } },
+    { type: "message", id: "a1", parentId: "u1", timestamp: "2026-10-02T16:47:30.000Z", message: { role: "assistant", content: [{ type: "text", text: "here is the direction" }], stopReason: "stop", timestamp: 2 } },
+  ].map((row) => JSON.stringify(row)).join("\n") + "\n");
 
-    const pane = { pane_id: "w1:p1", cwd } as HerdrPane;
-    const argv = ["/usr/bin/bun", "/opt/omo/node_modules/@code-yeongyu/senpi/dist/bundle/cli.js", "--extension", "/opt/omo/node_modules/omo-ai/plugin"];
-    const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [{ pid, argv, cwd }] } }]]);
-    const moved = () => ["HOME=" + home, `OMO_CODING_AGENT_DIR=${agentDir}`];
+  const pane = { pane_id: "w1:p1", cwd } as HerdrPane;
+  const argv = ["/usr/bin/bun", "/opt/omo/node_modules/@code-yeongyu/senpi/dist/bundle/cli.js", "--extension", "/opt/omo/node_modules/omo-ai/plugin"];
+  const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [{ pid, argv, cwd }] } }]]);
+  const moved = () => ["HOME=" + home, `OMO_CODING_AGENT_DIR=${agentDir}`];
 
-    expect(omoTranscriptsOfCwd(cwd, [pane], infos, home, () => ["HOME=" + home]).get(pane.pane_id)?.path).toBeNull();
-    const bound = omoTranscriptsOfCwd(cwd, [pane], infos, home, moved).get(pane.pane_id)?.path;
-    expect(bound).toBe(path);
-    expect(parseOmpTranscript(readFileSync(bound!, "utf8")).map((turn) => turn.role)).toEqual(["user", "assistant"]);
-    expect(omoCandidates(cwd, home).files).toEqual([]);
-    expect(omoCandidates(cwd, home, [], [join(home, ".omo", "agent"), agentDir]).files.map((file) => file.path)).toEqual([path]);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+  expect(omoTranscriptsOfCwd(cwd, [pane], infos, home, () => ["HOME=" + home]).get(pane.pane_id)?.path).toBeNull();
+  const bound = omoTranscriptsOfCwd(cwd, [pane], infos, home, moved).get(pane.pane_id)?.path;
+  expect(bound).toBe(path);
+  expect(parseOmpTranscript(readFileSync(bound!, "utf8")).map((turn) => turn.role)).toEqual(["user", "assistant"]);
+  expect(omoCandidates(cwd, home).files).toEqual([]);
+  expect(omoCandidates(cwd, home, [], [join(home, ".omo", "agent"), agentDir]).files.map((file) => file.path)).toEqual([path]);
+}));
 
 it("names a cwd's session folder as omo's engine does, a Windows cwd included", () => {
   expect(omoSessionFolder("/home/u/dev/app")).toBe("--home-u-dev-app--");
@@ -297,34 +305,51 @@ it("does not list an OmO process twice when herdr already names it", () => {
   expect(withOmoDescendants(once, launcherRows)).toEqual(once);
 });
 
-const holdRecord = (dir: string, id: string, pid: number, record: object): void => {
-  const holders = join(dir, "session-holders", encodeURIComponent(id));
-  mkdirSync(holders, { recursive: true });
-  writeFileSync(join(holders, `${pid}.json`), JSON.stringify(record));
-};
-const writeSession = (dir: string, id: string, cwd: string): string => {
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, `2026-10-02T16-47-10-905Z_${id}.jsonl`);
-  writeFileSync(path, JSON.stringify({ type: "session", id, cwd, timestamp: "2026-10-02T16:47:10.905Z" }) + "\n");
-  return path;
-};
-
-it("reads an OmO holder's chat when sidecars outnumber the session scan limit (#4499)", () => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-sidecars-")));
+it("proves an OmO started by the launcher herdr names, and not one with a standalone Pi beside it (#7039)", () => withTempDir("omo-holds-now-", async (home) => {
+  // the launcher fixture above, at numbers no Linux test box hands out (nothing of theirs is read from /proc), each
+  // process with the start a fresh Windows table gives it
+  const far = (pid: number): number => pid >= 10 ? 2_147_483_000 + pid : pid;
+  const started = 1_792_000_000_000;
+  const tree = launcherRows.filter((row) => row.pid !== 13).map((row) => ({ ...row, pid: far(row.pid), parent: far(row.parent), started }));
+  const piBeside = { pid: far(14), parent: far(10), path: "C:\\tools\\pi.exe", commandLine: "pi.exe", started };
+  holdRecord(join(home, ".omo", "agent", "sessions", omoSessionFolder("C:\\work")), "session-123", far(12), { pid: far(12), processStartedAtMs: started, cwd: "C:\\work" });
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+  let rows: ProcessRow[] = tree;
+  const spies = [
+    spyOn(client, "paneProcessInfo").mockResolvedValue({ pane_id: "p", shell_pid: far(10), foreground_processes: [{ pid: far(11), argv: ["C:\\tools\\pi.exe"] }] } as never),
+    spyOn(windowsProcesses, "tryWindowsProcessTable").mockImplementation(async () => rows),
+    spyOn(processStart, "processAlive").mockReturnValue(true),
+    spyOn(processEnv, "processEnviron").mockReturnValue(null),
+  ];
+  const agentProgram = (argv: readonly string[]) => isPiProcess(argv) || processAgent(argv, "windows") !== null;
+  const pane = { pane_id: "p", cwd: "C:\\work" } as HerdrPane;
   try {
-    const cwd = join(home, "project");
-    const agentDir = join(home, ".omo", "agent");
-    const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
-    const id = "held-session";
-    const path = writeSession(dir, id, cwd);
-    for (let index = 0; index < 4096; index++) writeFileSync(join(dir, `${index}.jsonl.claude-sdk-oauth-binding.json`), "");
-    const pid = process.pid;
-    holdRecord(dir, id, pid, { pid, processStartedAtMs: processStartedAt(pid), cwd });
-    const pane = { pane_id: "w:p1", cwd, agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: path } } as HerdrPane;
-    const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [{ pid, argv: ["omo"], cwd }] } }]]);
-    expect(omoTranscriptsOfCwd(cwd, [pane], infos, home, () => [`OMO_CODING_AGENT_DIR=${agentDir}`]).get(pane.pane_id)?.path).toBe(path);
-  } finally { rmSync(home, { recursive: true, force: true }); }
-});
+    windowsProcesses.forgetWindowsProcessTable();
+    expect(await omoHoldsNow(pane, "session-123", agentProgram, home)).toBeTrue();
+    rows = [...tree, piBeside];
+    expect(await omoHoldsNow(pane, "session-123", agentProgram, home)).toBeFalse();
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    for (const spy of spies) spy.mockRestore();
+    windowsProcesses.forgetWindowsProcessTable();
+  }
+}));
+
+it("reads an OmO holder's chat when sidecars outnumber the session scan limit (#4499)", () => withTempDir("herdr-omo-sidecars-", (rawFolder) => {
+  const home = realpathSync(rawFolder);
+  const cwd = join(home, "project");
+  const agentDir = join(home, ".omo", "agent");
+  const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
+  const id = "held-session";
+  const path = writeSession(dir, id, cwd);
+  for (let index = 0; index < 4096; index++) writeFileSync(join(dir, `${index}.jsonl.claude-sdk-oauth-binding.json`), "");
+  const pid = process.pid;
+  holdSession(dir, id, pid, cwd);
+  const pane = { pane_id: "w:p1", cwd, agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: path } } as HerdrPane;
+  const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [{ pid, argv: ["omo"], cwd }] } }]]);
+  expect(omoTranscriptsOfCwd(cwd, [pane], infos, home, () => [`OMO_CODING_AGENT_DIR=${agentDir}`]).get(pane.pane_id)?.path).toBe(path);
+}));
 
 it("finds written and pending OmO holder sessions without Node", () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-no-node-")));
@@ -337,7 +362,7 @@ it("finds written and pending OmO holder sessions without Node", () => {
     const id = "held-session";
     const path = writeSession(dir, id, cwd);
     const pid = process.pid;
-    holdRecord(dir, id, pid, { pid, processStartedAtMs: processStartedAt(pid), cwd });
+    holdSession(dir, id, pid, cwd);
     const pane = { pane_id: "w:p1", cwd } as HerdrPane;
     const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [{ pid, argv: ["omo"], cwd }] } }]]);
     const select = () => omoTranscriptsOfCwd(cwd, [pane], infos, home, () => [`OMO_CODING_AGENT_DIR=${agentDir}`]).get(pane.pane_id);
@@ -376,7 +401,7 @@ it("caps all session-directory entries and does not scan again for a pending hol
   try {
     const id = "unwritten-session";
     const pid = process.pid;
-    holdRecord(dir, id, pid, { pid, processStartedAtMs: processStartedAt(pid), cwd });
+    holdSession(dir, id, pid, cwd);
     for (let i = 0; i < 32_768; i++) writeFileSync(join(dir, `${i}.jsonl.binding.json`), "");
 
     const { capped } = omoCandidates(cwd, home);
@@ -394,194 +419,159 @@ it("caps all session-directory entries and does not scan again for a pending hol
   }
 }, 20_000);
 
-it("does not pin a launch id to a second store when its own transcript scan was capped (#4499)", () => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-incomplete-")));
-  try {
-    const cwd = join(home, "project");
-    const storeA = join(home, "agent-a");
-    const storeB = join(home, "agent-b");
-    const dirA = join(storeA, "sessions", omoSessionFolder(cwd));
-    const dirB = join(storeB, "sessions", omoSessionFolder(cwd));
-    const id = "resumed-session";
-    writeSession(dirA, id, cwd);
-    writeSession(dirB, id, cwd);
-    for (let i = 0; i < 4096; i++) writeFileSync(join(dirA, `other-${i}.jsonl`), "");
-    const pane = { pane_id: "w:p1", cwd } as HerdrPane;
-    const pidA = 2147483646, pidB = 2147483647;
-    const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [
-      { pid: pidA, argv: ["omo", "--session-id", id], cwd }, { pid: pidB, argv: ["omo"], cwd },
-    ] } }]]);
-    expect(omoTranscriptsOfCwd(cwd, [pane], infos, home, (pid) => [`OMO_CODING_AGENT_DIR=${pid === pidA ? storeA : storeB}`]).get(pane.pane_id)?.path).toBeNull();
-  } finally { rmSync(home, { recursive: true, force: true }); }
-});
+it("does not pin a launch id to a second store when its own transcript scan was capped (#4499)", () => withTempDir("herdr-omo-incomplete-", (rawFolder) => {
+  const home = realpathSync(rawFolder);
+  const cwd = join(home, "project");
+  const storeA = join(home, "agent-a");
+  const storeB = join(home, "agent-b");
+  const dirA = join(storeA, "sessions", omoSessionFolder(cwd));
+  const dirB = join(storeB, "sessions", omoSessionFolder(cwd));
+  const id = "resumed-session";
+  writeSession(dirA, id, cwd);
+  writeSession(dirB, id, cwd);
+  for (let i = 0; i < 4096; i++) writeFileSync(join(dirA, `other-${i}.jsonl`), "");
+  const pane = { pane_id: "w:p1", cwd } as HerdrPane;
+  const pidA = 2147483646, pidB = 2147483647;
+  const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [
+    { pid: pidA, argv: ["omo", "--session-id", id], cwd }, { pid: pidB, argv: ["omo"], cwd },
+  ] } }]]);
+  expect(omoTranscriptsOfCwd(cwd, [pane], infos, home, (pid) => [`OMO_CODING_AGENT_DIR=${pid === pidA ? storeA : storeB}`]).get(pane.pane_id)?.path).toBeNull();
+}));
 
-it("identifies an argv-silent omo runtime only through verified native holders", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-custom-")));
-  try {
-    const home = join(root, "home");
-    const cwd = join(root, "project");
-    const agentDir = join(root, "state", "custom", "agent");
-    const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
-    mkdirSync(dir, { recursive: true });
-    const pid = process.pid;
-    const neutral = ["/opt/team-ai/bin/run", "--profile", "work"];
-    const env = [`OMO_CODING_AGENT_DIR=${agentDir}`];
-    holdRecord(dir, "sess-1", pid, { pid, processStartedAtMs: processStartedAt(pid), cwd });
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env))
-      .toEqual({ agentDir, heldIds: ["sess-1"], custom: true, held: true });
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, "", home, () => env)?.custom).toBeTrue();
-    const defaultDir = join(home, ".omo", "agent", "sessions", omoSessionFolder(cwd));
-    holdRecord(defaultDir, "home-sess", pid, { pid, processStartedAtMs: processStartedAt(pid), cwd });
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => ["PATH=/bin"]))
-      .toEqual({ agentDir: join(home, ".omo", "agent"), heldIds: ["home-sess"], custom: true, held: true });
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => [`SENPI_CODING_AGENT_DIR=${agentDir}`])).toBeNull();
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => [`PI_CODING_AGENT_DIR=${agentDir}`])).toBeNull();
-    const legacy = omoProcessIdentity({ pid, argv: ["node", `${OMO_AI}/bin/omo.js`], cwd }, cwd, home, () => null);
-    expect(legacy?.custom).toBeFalse();
-    expect(legacy?.agentDir).toBe(join(home, ".omo", "agent"));
-    const modules = "/home/u/.bun/install/global/node_modules";
-    expect(omoProcessIdentity({ pid, argv: ["bun", `${modules}/@code-yeongyu/senpi/dist/bundle/cli.js`, "--extension", `${modules}/omo-ai/plugin`], cwd }, cwd, home, () => null)?.custom).toBeFalse();
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+it("identifies an argv-silent omo runtime only through verified native holders", () => withTempDir("herdr-omo-custom-", (rawFolder) => {
+  const root = realpathSync(rawFolder);
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  const agentDir = join(root, "state", "custom", "agent");
+  const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
+  mkdirSync(dir, { recursive: true });
+  const pid = process.pid;
+  const neutral = ["/opt/team-ai/bin/run", "--profile", "work"];
+  const env = [`OMO_CODING_AGENT_DIR=${agentDir}`];
+  holdSession(dir, "sess-1", pid, cwd);
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env))
+    .toEqual({ agentDir, heldIds: ["sess-1"], custom: true, held: true });
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, "", home, () => env)?.custom).toBeTrue();
+  const defaultDir = join(home, ".omo", "agent", "sessions", omoSessionFolder(cwd));
+  holdSession(defaultDir, "home-sess", pid, cwd);
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => ["PATH=/bin"]))
+    .toEqual({ agentDir: join(home, ".omo", "agent"), heldIds: ["home-sess"], custom: true, held: true });
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => [`SENPI_CODING_AGENT_DIR=${agentDir}`])).toBeNull();
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => [`PI_CODING_AGENT_DIR=${agentDir}`])).toBeNull();
+  const legacy = omoProcessIdentity({ pid, argv: ["node", `${OMO_AI}/bin/omo.js`], cwd }, cwd, home, () => null);
+  expect(legacy?.custom).toBeFalse();
+  expect(legacy?.agentDir).toBe(join(home, ".omo", "agent"));
+  const modules = "/home/u/.bun/install/global/node_modules";
+  expect(omoProcessIdentity({ pid, argv: ["bun", `${modules}/@code-yeongyu/senpi/dist/bundle/cli.js`, "--extension", `${modules}/omo-ai/plugin`], cwd }, cwd, home, () => null)?.custom).toBeFalse();
+}));
 
-it("counts an omo's holder as held only while the process's start is readable", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-held-")));
+it("counts an omo's holder as held only while the process's start is readable", () => withTempDir("herdr-omo-held-", (rawFolder) => {
+  const root = realpathSync(rawFolder);
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  const pid = process.pid;
+  const start = spyOn(processStart, "processStartedAt").mockReturnValue(1_792_000_000_000);
   try {
-    const home = join(root, "home");
-    const cwd = join(root, "project");
-    const pid = process.pid;
-    const start = spyOn(processStart, "processStartedAt").mockReturnValue(1_792_000_000_000);
-    try {
-      holdRecord(join(home, ".omo", "agent", "sessions", omoSessionFolder(cwd)), "sess-1", pid, { pid, processStartedAtMs: 1_792_000_000_000, cwd });
-      expect(omoProcessIdentity({ pid, argv: ["omo"], cwd }, cwd, home, () => null)).toMatchObject({ heldIds: ["sess-1"], held: true });
-      // no readable start (Windows, a gone pid): the record may name a reused pid, so nothing is held
-      start.mockReturnValue(null);
-      expect(omoProcessIdentity({ pid, argv: ["omo"], cwd }, cwd, home, () => null)).toMatchObject({ custom: false, held: false });
-    } finally { start.mockRestore(); }
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+    holdRecord(join(home, ".omo", "agent", "sessions", omoSessionFolder(cwd)), "sess-1", pid, { pid, processStartedAtMs: 1_792_000_000_000, cwd });
+    expect(omoProcessIdentity({ pid, argv: ["omo"], cwd }, cwd, home, () => null)).toMatchObject({ heldIds: ["sess-1"], held: true });
+    // no readable start (Windows, a gone pid): the record may name a reused pid, so nothing is held
+    start.mockReturnValue(null);
+    expect(omoProcessIdentity({ pid, argv: ["omo"], cwd }, cwd, home, () => null)).toMatchObject({ custom: false, held: false });
+  } finally { start.mockRestore(); }
+}));
 
-it("never takes an env marker, an argv mention, a wrong cwd or a stale start for a custom omo", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-refuse-")));
-  try {
-    const home = join(root, "home");
-    const cwd = join(root, "project");
-    const agentDir = join(root, "state", "agent");
-    const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
-    mkdirSync(dir, { recursive: true });
-    const pid = process.pid;
-    const neutral = ["/opt/team-ai/bin/run"];
-    const env = [`OMO_CODING_AGENT_DIR=${agentDir}`];
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
-    // a holder another pid wrote, a foreign cwd and a start that is not this
-    // process's own each fail closed
-    holdRecord(dir, "other-pid", pid, { pid: pid + 1, processStartedAtMs: processStartedAt(pid), cwd });
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
-    rmSync(join(dir, "session-holders", "other-pid"), { recursive: true });
-    holdRecord(dir, "foreign", pid, { pid, processStartedAtMs: processStartedAt(pid), cwd: "/elsewhere" });
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
-    rmSync(join(dir, "session-holders", "foreign"), { recursive: true });
-    holdRecord(dir, "stale", pid, { pid, processStartedAtMs: (processStartedAt(pid) ?? 0) - 60_000, cwd });
-    expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
-    rmSync(join(dir, "session-holders", "stale"), { recursive: true });
-    expect(omoProcessIdentity({ pid: 2 ** 30, argv: neutral }, cwd, home, () => env)).toBeNull();
-    expect(omoProcessIdentity({ pid, argv: ["grep", "-q", `${OMO_AI}/x`], cwd }, cwd, home, () => env)).toBeNull();
-    expect(omoProcessIdentity({ pid: 2 ** 30, argv: neutral }, "", home, () => env)).toBeNull();
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+it("never takes an env marker, an argv mention, a wrong cwd or a stale start for a custom omo", () => withTempDir("herdr-omo-refuse-", (rawFolder) => {
+  const root = realpathSync(rawFolder);
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  const agentDir = join(root, "state", "agent");
+  const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
+  mkdirSync(dir, { recursive: true });
+  const pid = process.pid;
+  const neutral = ["/opt/team-ai/bin/run"];
+  const env = [`OMO_CODING_AGENT_DIR=${agentDir}`];
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
+  // a holder another pid wrote, a foreign cwd and a start that is not this
+  // process's own each fail closed
+  holdRecord(dir, "other-pid", pid, { pid: pid + 1, processStartedAtMs: processStartedAt(pid), cwd });
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
+  rmSync(join(dir, "session-holders", "other-pid"), { recursive: true });
+  holdRecord(dir, "foreign", pid, { pid, processStartedAtMs: processStartedAt(pid), cwd: "/elsewhere" });
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
+  rmSync(join(dir, "session-holders", "foreign"), { recursive: true });
+  holdRecord(dir, "stale", pid, { pid, processStartedAtMs: (processStartedAt(pid) ?? 0) - 60_000, cwd });
+  expect(omoProcessIdentity({ pid, argv: neutral, cwd }, cwd, home, () => env)).toBeNull();
+  rmSync(join(dir, "session-holders", "stale"), { recursive: true });
+  expect(omoProcessIdentity({ pid: 2 ** 30, argv: neutral }, cwd, home, () => env)).toBeNull();
+  expect(omoProcessIdentity({ pid, argv: ["grep", "-q", `${OMO_AI}/x`], cwd }, cwd, home, () => env)).toBeNull();
+  expect(omoProcessIdentity({ pid: 2 ** 30, argv: neutral }, "", home, () => env)).toBeNull();
+}));
 
-it("binds same-id sessions in different stores to the pane that owns each store", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-stores-")));
-  try {
-    const home = join(root, "home");
-    const cwd = join(root, "project");
-    mkdirSync(join(home, ".omo", "agent", "sessions"), { recursive: true });
-    mkdirSync(cwd, { recursive: true });
-    const storeA = join(root, "a", "agent");
-    const storeB = join(root, "b", "agent");
-    const dirA = join(storeA, "sessions", omoSessionFolder(cwd));
-    const dirB = join(storeB, "sessions", omoSessionFolder(cwd));
-    const pidA = process.pid;
-    const pidB = process.ppid;
-    holdRecord(dirA, "dup", pidA, { pid: pidA, processStartedAtMs: processStartedAt(pidA), cwd });
-    holdRecord(dirB, "dup", pidB, { pid: pidB, processStartedAtMs: processStartedAt(pidB), cwd });
-    const fileA = writeSession(dirA, "dup", cwd);
-    const panes = [{ pane_id: "w:p1", cwd } as HerdrPane, { pane_id: "w:p2", cwd } as HerdrPane];
-    const launcher = ["/opt/team-ai/bin/run"];
-    const infos = new Map([
-      ["w:p1", { process_info: { foreground_processes: [{ pid: pidA, argv: launcher, cwd }] } }],
-      ["w:p2", { process_info: { foreground_processes: [{ pid: pidB, argv: launcher, cwd }] } }],
-    ]);
-    const envOf = (pid: number) => pid === pidA ? [`OMO_CODING_AGENT_DIR=${storeA}`] : pid === pidB ? [`OMO_CODING_AGENT_DIR=${storeB}`] : null;
-    const first = omoTranscriptsOfCwd(cwd, panes, infos, home, envOf);
-    expect(first.get("w:p1")?.path).toBe(realpathSync(fileA));
-    expect(first.get("w:p2")?.path).toBeNull();
-    expect(first.get("w:p2")?.pending).toBe("dup");
-    const fileB = writeSession(dirB, "dup", cwd);
-    const second = omoTranscriptsOfCwd(cwd, panes, infos, home, envOf);
-    expect(second.get("w:p1")?.path).toBe(realpathSync(fileA));
-    expect(second.get("w:p2")?.path).toBe(realpathSync(fileB));
-    // an escaped symlink inside a store is still no candidate
-    const outside = join(root, "outside.jsonl");
-    writeFileSync(outside, JSON.stringify({ type: "session", id: "dup", cwd, timestamp: "2026-10-02T16:47:10.905Z" }) + "\n");
-    symlinkSync(outside, join(dirB, "escaped.jsonl"));
-    const third = omoTranscriptsOfCwd(cwd, panes, infos, home, envOf);
-    expect(third.get("w:p2")?.path).toBe(realpathSync(fileB));
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+it("binds same-id sessions in different stores to the pane that owns each store", () => withTempDir("herdr-omo-stores-", (rawFolder) => {
+  const root = realpathSync(rawFolder);
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  mkdirSync(join(home, ".omo", "agent", "sessions"), { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const storeA = join(root, "a", "agent");
+  const storeB = join(root, "b", "agent");
+  const dirA = join(storeA, "sessions", omoSessionFolder(cwd));
+  const dirB = join(storeB, "sessions", omoSessionFolder(cwd));
+  const pidA = process.pid;
+  const pidB = process.ppid;
+  holdSession(dirA, "dup", pidA, cwd);
+  holdSession(dirB, "dup", pidB, cwd);
+  const fileA = writeSession(dirA, "dup", cwd);
+  const panes = [{ pane_id: "w:p1", cwd } as HerdrPane, { pane_id: "w:p2", cwd } as HerdrPane];
+  const launcher = ["/opt/team-ai/bin/run"];
+  const infos = new Map([
+    ["w:p1", { process_info: { foreground_processes: [{ pid: pidA, argv: launcher, cwd }] } }],
+    ["w:p2", { process_info: { foreground_processes: [{ pid: pidB, argv: launcher, cwd }] } }],
+  ]);
+  const envOf = (pid: number) => pid === pidA ? [`OMO_CODING_AGENT_DIR=${storeA}`] : pid === pidB ? [`OMO_CODING_AGENT_DIR=${storeB}`] : null;
+  const first = omoTranscriptsOfCwd(cwd, panes, infos, home, envOf);
+  expect(first.get("w:p1")?.path).toBe(realpathSync(fileA));
+  expect(first.get("w:p2")?.path).toBeNull();
+  expect(first.get("w:p2")?.pending).toBe("dup");
+  const fileB = writeSession(dirB, "dup", cwd);
+  const second = omoTranscriptsOfCwd(cwd, panes, infos, home, envOf);
+  expect(second.get("w:p1")?.path).toBe(realpathSync(fileA));
+  expect(second.get("w:p2")?.path).toBe(realpathSync(fileB));
+  // an escaped symlink inside a store is still no candidate
+  const outside = join(root, "outside.jsonl");
+  writeFileSync(outside, JSON.stringify({ type: "session", id: "dup", cwd, timestamp: "2026-10-02T16:47:10.905Z" }) + "\n");
+  symlinkSync(outside, join(dirB, "escaped.jsonl"));
+  const third = omoTranscriptsOfCwd(cwd, panes, infos, home, envOf);
+  expect(third.get("w:p2")?.path).toBe(realpathSync(fileB));
+}));
 
-it("fails closed when two panes hold the same session file", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-conflict-")));
-  try {
-    const home = join(root, "home");
-    const cwd = join(root, "project");
-    const agentDir = join(root, "agent");
-    const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
-    const pidA = process.pid;
-    const pidB = process.ppid;
-    holdRecord(dir, "contested", pidA, { pid: pidA, processStartedAtMs: processStartedAt(pidA), cwd });
-    holdRecord(dir, "contested", pidB, { pid: pidB, processStartedAtMs: processStartedAt(pidB), cwd });
-    writeSession(dir, "contested", cwd);
-    const panes = [{ pane_id: "w:p1", cwd } as HerdrPane, { pane_id: "w:p2", cwd } as HerdrPane];
-    const infos = new Map([
-      ["w:p1", { process_info: { foreground_processes: [{ pid: pidA, argv: ["/opt/team-ai/run"], cwd }] } }],
-      ["w:p2", { process_info: { foreground_processes: [{ pid: pidB, argv: ["/opt/team-ai/run"], cwd }] } }],
-    ]);
-    const out = omoTranscriptsOfCwd(cwd, panes, infos, home, () => [`OMO_CODING_AGENT_DIR=${agentDir}`]);
-    expect(out.get("w:p1")?.path).toBeNull();
-    expect(out.get("w:p2")?.path).toBeNull();
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-it("returns a custom pane's pending session and nothing once its holder is gone", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-omo-pending-")));
-  try {
-    const home = join(root, "home");
-    const cwd = join(root, "project");
-    const agentDir = join(root, "agent");
-    const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
-    const pid = process.pid;
-    const pane = { pane_id: "w:p1", cwd } as HerdrPane;
-    const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [{ pid, argv: ["/opt/team-ai/run"], cwd }] } }]]);
-    const env = () => [`OMO_CODING_AGENT_DIR=${agentDir}`];
-    const run = () => omoTranscriptsOfCwd(cwd, [pane], infos, home, env);
-    writeSession(dir, "older-session", cwd);
-    expect(run().has(pane.pane_id)).toBeFalse();
-    holdRecord(dir, "first-session", pid, { pid, processStartedAtMs: processStartedAt(pid), cwd });
-    const pending = run().get(pane.pane_id);
-    expect(pending?.path).toBeNull();
-    expect(pending?.pending).toBe("first-session");
-    const written = writeSession(dir, "first-session", cwd);
-    expect(run().get(pane.pane_id)?.path).toBe(realpathSync(written));
-    rmSync(join(dir, "session-holders", "first-session"), { recursive: true });
-    holdRecord(dir, "after-new", pid, { pid, processStartedAtMs: processStartedAt(pid), cwd });
-    const afterNew = run().get(pane.pane_id);
-    expect(afterNew?.path).toBeNull();
-    expect(afterNew?.pending).toBe("after-new");
-    rmSync(join(dir, "session-holders", "after-new"), { recursive: true });
-    expect(run().has(pane.pane_id)).toBeFalse();
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+it("returns a custom pane's pending session and nothing once its holder is gone", () => withTempDir("herdr-omo-pending-", (rawFolder) => {
+  const root = realpathSync(rawFolder);
+  const home = join(root, "home");
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  const dir = join(agentDir, "sessions", omoSessionFolder(cwd));
+  const pid = process.pid;
+  const pane = { pane_id: "w:p1", cwd } as HerdrPane;
+  const infos = new Map([[pane.pane_id, { process_info: { foreground_processes: [{ pid, argv: ["/opt/team-ai/run"], cwd }] } }]]);
+  const env = () => [`OMO_CODING_AGENT_DIR=${agentDir}`];
+  const run = () => omoTranscriptsOfCwd(cwd, [pane], infos, home, env);
+  writeSession(dir, "older-session", cwd);
+  expect(run().has(pane.pane_id)).toBeFalse();
+  holdSession(dir, "first-session", pid, cwd);
+  const pending = run().get(pane.pane_id);
+  expect(pending?.path).toBeNull();
+  expect(pending?.pending).toBe("first-session");
+  const written = writeSession(dir, "first-session", cwd);
+  expect(run().get(pane.pane_id)?.path).toBe(realpathSync(written));
+  rmSync(join(dir, "session-holders", "first-session"), { recursive: true });
+  holdSession(dir, "after-new", pid, cwd);
+  const afterNew = run().get(pane.pane_id);
+  expect(afterNew?.path).toBeNull();
+  expect(afterNew?.pending).toBe("after-new");
+  rmSync(join(dir, "session-holders", "after-new"), { recursive: true });
+  expect(run().has(pane.pane_id)).toBeFalse();
+}));
 
 it("keeps a scoped runtime's inference and launch-id guard inside its own store", () => {
   const a = { ...runtime("a"), stores: ["/a/sessions"] };

@@ -6,18 +6,18 @@
  */
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { writePrivateState } from "../platform/private-state.ts";
-import { ACCOUNT_RECORDS_MAX, isAccountKeyEncoding } from "../../../packages/crypto/account-records.ts";
+import { ACCOUNT_RECORDS_MAX } from "../../../packages/crypto/account-records.ts";
 import { importPublicKey, importSecretKey } from "../../../packages/mux/relay-e2ee.ts";
 import { parseRelayPass } from "../../../packages/protocol/relay-pass.ts";
 import { answerServerChallenge } from "../../../packages/crypto/relay-server-proof.ts";
 import type { RelayIdentity } from "../relay/identity.ts";
 import type { UsedReport } from "../../../packages/protocol/account-snapshot.ts";
 import type { PageAnswer, ReadOutcome } from "./snapshot-read.ts";
-import { readAccountSnapshot, snapshotReadDevices, type ListingVerdict, type NamedListing, type SnapshotReadPorts } from "./mailbox-snapshot.ts";
+import { readAccountSnapshot, type ListingVerdict, type NamedListing } from "./mailbox-snapshot.ts";
 import { applyAccountRecords, type AddGates } from "./records.ts";
-import { askListingDevices, askServiceListing, ListingChecks, listingKeyDevices } from "./mailbox-listing.ts";
+import { askServiceListing, ListingChecks } from "./mailbox-listing.ts";
 import {
-  AccountServiceOff, AccountServiceRefusal, ADMISSION_TTL_MS, admissionKeys, ASKED_PULL_MS, completed, isAllow, LISTING_ID,
+  AccountServiceOff, AccountServiceRefusal, admissionKeys, completed, isAllow, LISTING_ID,
   listingAdmitted, listingChanged, MAILBOX_PULL_MS, MAX_PAGES, namedListing, PENDING_MAX, readCompletion, readPending, refusalOf, removedKey,
   retryAfterSeconds, scope, SERVICE_RETRY_MAX_MS, SIGN_IN_IDS_MAX, SIGN_IN_PULL_GAP_MS, SIGN_IN_PULL_MS, SIGN_IN_WAIT_MS, SNAPSHOT_RECHECK_MS,
   snapshotVersion, VOUCH_READ_GAP_MS, VOUCH_READ_MS, waits, type AccountMailboxOptions, type CompletionScope, type SignInBatch, type Vouch,
@@ -31,10 +31,9 @@ export {
 export type { AccountMailboxOptions, Vouch } from "./mailbox-parts.ts";
 export type { ListingVerdict };
 
+/** A member marked @internal is not private only because mailbox-listing.ts and mailbox-snapshot.ts reach it: nothing else may use it. */
 export class AccountMailbox {
   lastPullAt: string | null = null;
-  private admissions = new Map<string, number>();
-  private lastAskedPull = Number.NEGATIVE_INFINITY;
   private readonly signInPulls = new Map<string, SignInBatch>();
   private pendingSignIn: SignInBatch | undefined;
   private signInNextAt = Number.NEGATIVE_INFINITY;
@@ -44,22 +43,15 @@ export class AccountMailbox {
   private drainedScope: string | null = null;
   error: string | null = null;
   private timer: ReturnType<typeof setInterval> | undefined;
-  private stopped = false;
+  /** @internal */ stopped = false;
   private pulling: Promise<number> | undefined;
   private nextFreshAt = -Infinity;
   private queuedFresh: Promise<number> | undefined;
-  /**
-   * The last read of the mailbox got no answer from the account service: its calls failed on the way or ran out of time.
-   * Only the last drain sets it (a join that starts no read sees an earlier one's, and a drain that stops early leaves
-   * it); a TypeError can also be a fault of this PC's, and a 503 or 429 counts as answered. It only chooses the words of
-   * a refusal (joinAdmitted), never who is let in.
-   */
-  private unanswered = false;
 
   private pending: unknown[];
   private draining: unknown[] = [];
-  /** Why the waiting records cannot be read: no add applies and nothing is pulled until it is fixed. */
-  private readonly pendingError: string | null;
+  /** @internal Why the waiting records cannot be read: no add applies and nothing is pulled until it is fixed. */
+  readonly pendingError: string | null;
 
   /** Links waiting for the account service's word (vouch), oldest first. */
   private vouchWaiters: VouchWaiter[] = [];
@@ -68,24 +60,19 @@ export class AccountMailbox {
   private vouchNextAt = Number.NEGATIVE_INFINITY;
   private vouchTimer: (() => void) | undefined;
 
-  /** A bind's completion receipt the account service has not taken yet (account#57): sent again after each pull. */
-  private completion: CompletionScope | null;
+  /** @internal A bind's completion receipt the account service has not taken yet (account#57): sent again after each pull. */
+  completion: CompletionScope | null;
 
   /** What the pull under way read from its mailbox of this PC's listing in its account; undefined when it failed, or no link bound the PC. */
   private drainedListing: NamedListing | undefined;
-  /** The yes that stands for this PC's listing and the checks under way; made before the constructor hands `this` out. */
-  private readonly listing = new ListingChecks({
-    devices: () => listingKeyDevices(this.options.devices),
-    identity: () => this.options.identity(),
-    stopped: () => this.stopped,
-    ask: (binding) => this.askListing(binding),
-  });
+  /** @internal The yes that stands for this PC's listing and the checks under way; made before the constructor hands `this` out. */
+  readonly listing = new ListingChecks(this);
   /** The `snapshot_version` the pull under way read on its first mailbox page; undefined when it failed or named none. */
   private drainedVersion: string | undefined;
   /** The last pull's whole read that committed: the version its mailbox named, for which PC state, and when. */
   private wholeRead: { readonly key: string; readonly version: string; readonly at: number; readonly wallAt: number } | null = null;
 
-  constructor(private readonly options: AccountMailboxOptions) {
+  constructor(/** @internal */ readonly options: AccountMailboxOptions) {
     this.completion = readCompletion(options.completionPath);
     const pending = readPending(options.pendingPath);
     this.pending = pending ?? [];
@@ -170,7 +157,7 @@ export class AccountMailbox {
       if (clock.now() >= this.retryAt() && !this.unchangedSinceWholeRead(applied)) {
         const version = this.drainedVersion;
         // the listing this pull's own mailbox named: a read rests on no other
-        const read = await readAccountSnapshot(this.snapshotReadPorts(), this.drainedListing);
+        const read = await readAccountSnapshot(this, this.drainedListing);
         adds += read.adds;
         const key = this.wholeReadKey();
         this.wholeRead = read.outcome?.committed && version !== undefined && key !== null && this.error === null
@@ -209,36 +196,16 @@ export class AccountMailbox {
       && age >= 0 && age < SNAPSHOT_RECHECK_MS && wallAge >= 0 && wallAge < SNAPSHOT_RECHECK_MS;
   }
 
-  /** The account the last snapshot read was told no longer exists (`account_gone`), until a read of it commits. */
-  private goneAccount: string | null = null;
+  /** @internal The account the last snapshot read was told no longer exists (`account_gone`), until a read of it commits. */
+  goneAccount: string | null = null;
   /** Whether this PC's account no longer exists, as the service said on the last read of it: /api/account/status says so. */
   accountGone(): boolean { return this.goneAccount !== null && this.goneAccount === this.options.devices.account(); }
   /** One whole snapshot read now, in turn with pulls; null when the server gave no snapshot ports or there is nothing to read for. */
   readSnapshot(): Promise<ReadOutcome | null> {
     return this.exclusively(async () => {
       const answer = await this.askListingNamed();
-      return (await readAccountSnapshot(this.snapshotReadPorts(), answer)).outcome;
+      return (await readAccountSnapshot(this, answer)).outcome;
     });
-  }
-
-  /**
-   * The state and calls of this mailbox a snapshot read uses (mailbox-snapshot.ts): every write goes back through this
-   * mailbox, and each is looked up when the read uses it. The device store is reached only through the calls it needs.
-   */
-  private snapshotReadPorts(): SnapshotReadPorts {
-    return {
-      devices: () => snapshotReadDevices(this.options.devices),
-      snapshot: () => this.options.snapshot,
-      stopped: () => this.stopped,
-      pendingError: () => this.pendingError,
-      snapshotPage: (account, cursor, used) => this.snapshotPage(account, cursor, used),
-      snapshotRefusal: (error) => error instanceof AccountServiceRefusal && error.path === "/v1/pc/snapshot" ? error : null,
-      checkListing: (binding) => this.listing.checkListing(binding),
-      listingFresh: (binding) => this.listingFresh(binding),
-      confirmListing: (binding, answer, at, wallAt) => this.listing.confirmListing(binding, answer, at, wallAt),
-      markGone: (account) => { this.goneAccount = account; },
-      fail: (error) => { this.error = error instanceof Error ? error.message : String(error); },
-    };
   }
 
   /**
@@ -263,17 +230,8 @@ export class AccountMailbox {
   /** Whether a positive answer for this binding's listing stands now: what a grant or a commit made later than its check rests on. */
   listingFresh(binding: string): boolean { return this.listing.listingFresh(binding); }
 
-  /** One ask of the account service for `binding`'s listing (askServiceListing): the state it reads and the calls it makes are this mailbox's. */
-  private askListing(binding: string): Promise<ListingVerdict> {
-    return askServiceListing({
-      devices: () => askListingDevices(this.options.devices),
-      identity: () => this.options.identity(),
-      stopped: () => this.stopped,
-      completion: () => this.completion,
-      mailboxListing: (identity, account) => this.page(identity, account, null),
-      confirmCompletion: (identity, scope) => this.confirmCompletion(identity, scope),
-    }, binding);
-  }
+  /** @internal One ask of the account service for `binding`'s listing. */
+  askListing(binding: string): Promise<ListingVerdict> { return askServiceListing(this, binding); }
 
   /**
    * One press (docs/account.md): the account service's word that `account`, the one this PC's owner named, admitted
@@ -309,7 +267,7 @@ export class AccountMailbox {
       this.drainedAt = null;
       await this.drain();
       if (this.drainedAt === null || this.error !== null) return undefined;
-      const read = await readAccountSnapshot(this.snapshotReadPorts(), this.drainedListing, true);
+      const read = await readAccountSnapshot(this, this.drainedListing, true);
       if (!read.whole || this.error !== null || this.stopped) return undefined;
       return work();
     });
@@ -352,7 +310,8 @@ export class AccountMailbox {
     }
   }
 
-  private async confirmCompletion(identity: RelayIdentity, scope: CompletionScope) {
+  /** @internal */
+  async confirmCompletion(identity: RelayIdentity, scope: CompletionScope) {
     const devices = this.options.devices;
     const binding = devices.serviceBinding();
     const bound = () => !this.stopped && binding !== null && devices.serviceBinding() === binding && devices.account() === scope.account
@@ -405,39 +364,6 @@ export class AccountMailbox {
     void this.pull();
     this.timer = setInterval(() => { void this.pull(); }, MAILBOX_PULL_MS);
     this.timer.unref?.();
-  }
-
-  /**
-   * Whether the account service has an admission at most 10 minutes old naming `key` for this PC's
-   * current account and relay identity. A miss pulls again, at most once every 10 seconds, so refused
-   * requests cannot make the PC call the service at will.
-   */
-  currentAdmission(key: string): boolean {
-    const account = this.options.devices.account();
-    const identity = this.options.identity();
-    if (account === null || !identity) return false;
-    const at = this.admissions.get(scope(account, identity.server_id, key));
-    const now = Date.now();
-    return at !== undefined && now - at < ADMISSION_TTL_MS && at <= now + 60_000;
-  }
-
-  async admitted(key: string): Promise<boolean> {
-    if (this.currentAdmission(key)) return true;
-    if (this.pulling) await this.pulling;
-    else if (Date.now() - this.lastAskedPull >= ASKED_PULL_MS) {
-      this.lastAskedPull = Date.now();
-      await this.pull();
-    }
-    return this.currentAdmission(key);
-  }
-
-  /**
-   * `admitted`, telling an account service that did not answer apart from one that holds no admission for the key:
-   * "unanswered" when the read it waited for got no answer from the service, false when the service answered.
-   */
-  async joinAdmitted(key: string): Promise<boolean | "unanswered"> {
-    if (await this.admitted(key)) return true;
-    return this.unanswered ? "unanswered" : false;
   }
 
   /** The account service is turned off on purpose: nothing can be asked of it, so nothing waits for its word. */
@@ -755,14 +681,12 @@ export class AccountMailbox {
     let complete = false;
     this.drainedAt = null;
     try {
-      const admissions = new Map<string, number>();
       await retry();
       for (let page = 0; ; page++) {
         const seq = page === 0 && linked !== null ? this.listing.nextSeq() : null;
-        const { entries, waiting, listing, version } = await this.page(identity, account, ack);
+        const { entries, listing, version } = await this.page(identity, account, ack);
         if (seq !== null && linked !== null) this.drainedListing = { binding: linked, account, listing, seq };
         if (page === 0) this.drainedVersion = version;
-        for (const admission of waiting) admissions.set(scope(account, identity.server_id, admission.key), Date.parse(admission.at));
         if (entries.length === 0) { complete = true; break; }
         if (page === MAX_PAGES) break;
         const opensAll = this.options.devices.opensAll();
@@ -800,15 +724,11 @@ export class AccountMailbox {
       save();
       this.pending = [...early, ...this.pending];
       this.draining = [];
-      this.admissions = admissions;
       this.lastPullAt = new Date().toISOString();
       this.error = null;
-      this.unanswered = false;
       if (complete) { this.drainedAt = Date.now(); this.drainedScope = scope(account, identity.server_id, ""); }
     } catch (error) {
       this.error = error instanceof Error ? error.message : String(error);
-      // fetch fails with a TypeError only when no answer came; a call's own deadline ends it as a TimeoutError
-      this.unanswered = error instanceof TypeError || (error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError"));
       try { save(); } catch {}
       this.pending = [...early, ...this.pending];
       this.draining = [];
@@ -893,15 +813,13 @@ export class AccountMailbox {
     return page === null ? { snapshot_gone: true } : { page };
   }
 
-  private async page(identity: RelayIdentity, account: string, ack: number | null): Promise<{ entries: { seq: number; record: unknown }[]; waiting: { key: string; at: string }[]; listing: string | null | undefined; admitted: boolean | undefined; version: string | undefined }> {
+  /** @internal */
+  async page(identity: RelayIdentity, account: string, ack: number | null): Promise<{ entries: { seq: number; record: unknown }[]; listing: string | null | undefined; admitted: boolean | undefined; version: string | undefined }> {
     const mailbox = (await this.proved(identity, "/v1/pc/mailbox", { account, ack, with_listing_id: true, with_snapshot_version: true }))!;
     const records = mailbox.records;
     if (!Array.isArray(records) || !records.every((entry) => typeof entry === "object" && entry !== null && Number.isSafeInteger((entry as { seq?: unknown }).seq))) {
       throw new Error("The account service sent a malformed mailbox");
     }
-    const admissions = Array.isArray(mailbox.admissions) ? mailbox.admissions : [];
-    const waiting = admissions.filter((a): a is { key: string; at: string } => typeof a === "object" && a !== null
-      && isAccountKeyEncoding((a as { key?: unknown }).key) && typeof (a as { at?: unknown }).at === "string" && !Number.isNaN(Date.parse((a as { at: string }).at)));
-    return { entries: records as { seq: number; record: unknown }[], waiting, listing: namedListing(mailbox), admitted: listingAdmitted(mailbox), version: snapshotVersion(mailbox) };
+    return { entries: records as { seq: number; record: unknown }[], listing: namedListing(mailbox), admitted: listingAdmitted(mailbox), version: snapshotVersion(mailbox) };
   }
 }

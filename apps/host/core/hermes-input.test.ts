@@ -28,12 +28,15 @@ function working(prompt: string, input: string, frame: string): string {
 
 function read(before: string, colors: string, live: string, offset: number | null = null, confirmed = colors) {
   spyOn(herdr, "paneScrollInfo").mockResolvedValue(offset === null ? null : { offset_from_bottom: offset, max_offset_from_bottom: 20, viewport_rows: 6 });
-  let detection = before;
-  let visible = colors;
-  spyOn(herdr, "paneRead").mockImplementation(async ({ source }) => {
-    const text = source === "visible" ? visible : detection;
-    if (source === "visible") { detection = live; visible = confirmed; }
-    return { text } as Awaited<ReturnType<typeof herdr.paneRead>>;
+  // freeHermesInput re-reads a disagreeing composer (three attempts): each attempt
+  // sees the same state, so only a state that survives every attempt is believed.
+  const sequence = [before, colors, confirmed, live];
+  let at = 0;
+  spyOn(herdr, "paneRead").mockImplementation(async ({ source, format }) => {
+    expect(source).toBe("visible");
+    const step = at++ % sequence.length;
+    expect(format).toBe(step === 1 || step === 2 ? "ansi" : "text");
+    return { text: sequence[step] } as Awaited<ReturnType<typeof herdr.paneRead>>;
   });
   return freeHermesInput("p");
 }

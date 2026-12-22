@@ -37,4 +37,5 @@
   "The original AI session has ended; opened its workspace instead.": "原始 AI 会话已结束，已打开其工作区。",
   "Check you are signed in, then retry.": "请确认已登录后重试。",
   "AI reports sent with ovis report will appear here.": "AI 用 ovis report 发送的汇报会出现在这里。",
+  "Open requirement": "打开需求",
 };

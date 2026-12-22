@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -52,46 +53,41 @@ it("keeps a process's sessions where its profile puts them, and nowhere it canno
   expect(ompConfigDir(["omp", "--cwd", "--profile", "work"], null, home)).toBe("/home/u/.omp/agent");
 });
 
-it("sees herdr's omp integration wherever omp loads extensions from, and only there", () => {
-  const home = mkdtempSync(join(tmpdir(), "ovis-omp-integration-"));
-  try {
-    const install = (...dir: string[]) => {
-      mkdirSync(join(home, ...dir), { recursive: true });
-      writeFileSync(join(home, ...dir, "herdr-omp-agent-state.ts"), "// installed by herdr\n");
-    };
-    const project = join(home, "project");
-    const loads = (argv: string[], environ: string[] | null = null, cwd: string | null = project) => ompLoadsIntegration(argv, environ, home, cwd);
-    expect(loads(["omp"])).toBe(false);
-    // a file named on the command line loads even when discovery is off
-    expect(loads(["omp", "-e", "/opt/herdr/herdr-omp-agent-state.ts"])).toBe(true);
-    expect(loads(["omp", "--no-extensions", "--extension=/opt/herdr/herdr-omp-agent-state.ts"])).toBe(true);
-    expect(loads(["omp", "--hook", "herdr-omp-agent-state.ts"])).toBe(true);
-    expect(loads(["omp", "-e", "/opt/other.ts"])).toBe(false);
-    install("project", ".omp", "extensions");
-    expect(loads(["omp"])).toBe(true);
-    expect(loads(["omp", "--no-extensions"])).toBe(false);
-    expect(loads(["omp"], null, null)).toBe(false);
-    install(".omp", "extensions");
-    expect(loads(["omp"], null, home)).toBe(false);
-    install("custom", "extensions");
-    expect(loads(["omp"], [`PI_CODING_AGENT_DIR=${join(home, "custom")}`], home)).toBe(true);
-    expect(loads(["omp", "--profile", "work"], [`PI_CODING_AGENT_DIR=${join(home, "custom")}`], home)).toBe(false);
-    install(".omp", "profiles", "work", "agent", "extensions");
-    expect(loads(["omp"], ["PI_PROFILE=work"], home)).toBe(true);
-    expect(loads(["omp"], ["OMP_PROFILE=", "PI_PROFILE=work"], home)).toBe(false);
-    install(".omp-custom", "agent", "extensions");
-    expect(loads(["omp"], ["PI_CONFIG_DIR=.omp-custom"], home)).toBe(true);
-    install(".omp", "agent", "extensions");
-    expect(loads(["omp"], null, home)).toBe(true);
-    expect(loads(["omp", "--session-dir", "/tmp/s"], null, home)).toBe(true);
-    expect(loads(["omp", "--no-extensions"], null, home)).toBe(false);
-    // a trusted extension is the only one omp loads
-    expect(loads(["omp", "--trusted-extension", "/opt/other.ts"], null, home)).toBe(false);
-    expect(loads(["omp", "--trusted-extension=/opt/herdr-omp-agent-state.ts"], null, home)).toBe(true);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
+it("sees herdr's omp integration wherever omp loads extensions from, and only there", () => withTempDir("ovis-omp-integration-", (home) => {
+  const install = (...dir: string[]) => {
+    mkdirSync(join(home, ...dir), { recursive: true });
+    writeFileSync(join(home, ...dir, "herdr-omp-agent-state.ts"), "// installed by herdr\n");
+  };
+  const project = join(home, "project");
+  const loads = (argv: string[], environ: string[] | null = null, cwd: string | null = project) => ompLoadsIntegration(argv, environ, home, cwd);
+  expect(loads(["omp"])).toBe(false);
+  // a file named on the command line loads even when discovery is off
+  expect(loads(["omp", "-e", "/opt/herdr/herdr-omp-agent-state.ts"])).toBe(true);
+  expect(loads(["omp", "--no-extensions", "--extension=/opt/herdr/herdr-omp-agent-state.ts"])).toBe(true);
+  expect(loads(["omp", "--hook", "herdr-omp-agent-state.ts"])).toBe(true);
+  expect(loads(["omp", "-e", "/opt/other.ts"])).toBe(false);
+  install("project", ".omp", "extensions");
+  expect(loads(["omp"])).toBe(true);
+  expect(loads(["omp", "--no-extensions"])).toBe(false);
+  expect(loads(["omp"], null, null)).toBe(false);
+  install(".omp", "extensions");
+  expect(loads(["omp"], null, home)).toBe(false);
+  install("custom", "extensions");
+  expect(loads(["omp"], [`PI_CODING_AGENT_DIR=${join(home, "custom")}`], home)).toBe(true);
+  expect(loads(["omp", "--profile", "work"], [`PI_CODING_AGENT_DIR=${join(home, "custom")}`], home)).toBe(false);
+  install(".omp", "profiles", "work", "agent", "extensions");
+  expect(loads(["omp"], ["PI_PROFILE=work"], home)).toBe(true);
+  expect(loads(["omp"], ["OMP_PROFILE=", "PI_PROFILE=work"], home)).toBe(false);
+  install(".omp-custom", "agent", "extensions");
+  expect(loads(["omp"], ["PI_CONFIG_DIR=.omp-custom"], home)).toBe(true);
+  install(".omp", "agent", "extensions");
+  expect(loads(["omp"], null, home)).toBe(true);
+  expect(loads(["omp", "--session-dir", "/tmp/s"], null, home)).toBe(true);
+  expect(loads(["omp", "--no-extensions"], null, home)).toBe(false);
+  // a trusted extension is the only one omp loads
+  expect(loads(["omp", "--trusted-extension", "/opt/other.ts"], null, home)).toBe(false);
+  expect(loads(["omp", "--trusted-extension=/opt/herdr-omp-agent-state.ts"], null, home)).toBe(true);
+}));
 
 it("reads the extension files and --no-extensions from omp's argv", () => {
   const read = (argv: string[]) => { const launch = ompLaunch(argv); return launch && { extensions: launch.extensions, noExtensions: launch.noExtensions }; };
@@ -161,26 +157,24 @@ it("tells omp's own package installs from an omp session", () => {
   expect(isOmpHelper(["bun", "__omp_worker_tts"])).toBe(false);
 });
 
-it("reads omp's breadcrumb, whose transcript starts with a title record before the header", () => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "omp-breadcrumb-")));
-  try {
-    const agent = join(home, ".omp/profiles/personal/agent");
-    const store = join(agent, "sessions/-project"), markers = join(agent, "terminal-sessions");
-    mkdirSync(join(store, "2026-10-04_session"), { recursive: true }); mkdirSync(markers);
-    const session = join(store, "2026-10-04_session.jsonl"), advisor = join(store, "2026-10-04_session", "__advisor.scribe.jsonl");
-    const records = [{ type: "title", v: 1, title: "Fix the metrics", pad: " ".repeat(120) }, { type: "session", version: 3, cwd: home }];
-    writeFileSync(session, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
-    writeFileSync(advisor, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
-    // omp's breadcrumb carries more lines than the cwd and the path
-    writeFileSync(join(markers, "pts-7"), `${home}\n${session}\nfresh\ncwdstat 1 2\n`);
-    expect(terminalBreadcrumb(agent, home, "pts-7", 0)).toBe(session);
-    writeFileSync(join(markers, "pts-7"), `${home}\n${advisor}\n`);
-    expect(terminalBreadcrumb(agent, home, "pts-7", 0)).toBe(session);
-    writeFileSync(session, JSON.stringify(records[0]) + "\n");
-    writeFileSync(join(markers, "pts-7"), `${home}\n${session}\n`);
-    expect(terminalBreadcrumb(agent, home, "pts-7", 0)).toBeNull();
-  } finally { rmSync(home, { recursive: true, force: true }); }
-});
+it("reads omp's breadcrumb, whose transcript starts with a title record before the header", () => withTempDir("omp-breadcrumb-", (rawFolder) => {
+  const home = realpathSync(rawFolder);
+  const agent = join(home, ".omp/profiles/personal/agent");
+  const store = join(agent, "sessions/-project"), markers = join(agent, "terminal-sessions");
+  mkdirSync(join(store, "2026-10-04_session"), { recursive: true }); mkdirSync(markers);
+  const session = join(store, "2026-10-04_session.jsonl"), advisor = join(store, "2026-10-04_session", "__advisor.scribe.jsonl");
+  const records = [{ type: "title", v: 1, title: "Fix the metrics", pad: " ".repeat(120) }, { type: "session", version: 3, cwd: home }];
+  writeFileSync(session, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  writeFileSync(advisor, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  // omp's breadcrumb carries more lines than the cwd and the path
+  writeFileSync(join(markers, "pts-7"), `${home}\n${session}\nfresh\ncwdstat 1 2\n`);
+  expect(terminalBreadcrumb(agent, home, "pts-7", 0)).toBe(session);
+  writeFileSync(join(markers, "pts-7"), `${home}\n${advisor}\n`);
+  expect(terminalBreadcrumb(agent, home, "pts-7", 0)).toBe(session);
+  writeFileSync(session, JSON.stringify(records[0]) + "\n");
+  writeFileSync(join(markers, "pts-7"), `${home}\n${session}\n`);
+  expect(terminalBreadcrumb(agent, home, "pts-7", 0)).toBeNull();
+}));
 
 it("keeps each process's store where native omp put it", () => {
   expect(layouts.provenance.omp).toBe("omp/18.8.7");
@@ -721,33 +715,29 @@ describe("an omp pane's chat", () => {
       const continued = storeTranscript(pane.cwd!);
       listing = listed([continued]);
       const asked = Date.now() - 60_000;
-      const now = spyOn(Date, "now").mockReturnValue(asked);
-      try {
-        const known = await herdr.paneProcessInfo(pane.pane_id);
-        now.mockReturnValue(asked + 60_000);
-        const heldBy = async () => {
-          clock += 10_000;
-          const route = await ompPaneRoute(pane.pane_id, known);
-          return route === null || route === "unproved" ? null : ompRouteTranscript(await ompHeldOpen(route, true), pane.cwd!);
-        };
-        startOf = (asking) => asking === pid ? BigInt(asked + 30_000) * 1000n : null;
-        expect(await heldBy()).toBeNull();
-        startOf = (asking) => asking === pid ? BigInt(asked - 30_000) * 1000n : null;
-        expect(await heldBy()).toBe(continued);
-      } finally { now.mockRestore(); }
+      using now = spyOn(Date, "now").mockReturnValue(asked);
+      const known = await herdr.paneProcessInfo(pane.pane_id);
+      now.mockReturnValue(asked + 60_000);
+      const heldBy = async () => {
+        clock += 10_000;
+        const route = await ompPaneRoute(pane.pane_id, known);
+        return route === null || route === "unproved" ? null : ompRouteTranscript(await ompHeldOpen(route, true), pane.cwd!);
+      };
+      startOf = (asking) => asking === pid ? BigInt(asked + 30_000) * 1000n : null;
+      expect(await heldBy()).toBeNull();
+      startOf = (asking) => asking === pid ? BigInt(asked - 30_000) * 1000n : null;
+      expect(await heldBy()).toBe(continued);
     });
 
     it("refuses a process that started in the very instant herdr was asked", async () => {
       const continued = storeTranscript(pane.cwd!);
       listing = listed([continued]);
       const asked = Date.now();
-      const now = spyOn(Date, "now").mockReturnValue(asked);
-      try {
-        startOf = (asking) => asking === pid ? BigInt(asked) * 1000n : null;
-        expect(await held()).toBeNull();
-        startOf = (asking) => asking === pid ? BigInt(asked) * 1000n - 1n : null;
-        expect(await held()).toBe(continued);
-      } finally { now.mockRestore(); }
+      using _now = spyOn(Date, "now").mockReturnValue(asked);
+      startOf = (asking) => asking === pid ? BigInt(asked) * 1000n : null;
+      expect(await held()).toBeNull();
+      startOf = (asking) => asking === pid ? BigInt(asked) * 1000n - 1n : null;
+      expect(await held()).toBe(continued);
     });
 
     it("binds nothing for a held subagent file whose parent transcript is a link", async () => {
@@ -777,13 +767,13 @@ describe("an omp pane's chat", () => {
       const inode = 9_007_199_254_740_993n;
       listing = `p${pid}\nfcwd\nn${pane.cwd}\nf23\nD0x1\ni${inode}\nn${continued}\n`;
       const realStat = fs.statSync;
-      const stat = spyOn(fs, "statSync").mockImplementation(((path: fs.PathLike, options?: { bigint?: boolean }) => {
+      using _stat = spyOn(fs, "statSync").mockImplementation(((path: fs.PathLike, options?: { bigint?: boolean }) => {
         const real = realStat(path, options as never);
         if (path !== continued || real === undefined) return real;
         const big = options?.bigint === true;
         return Object.assign(Object.create(Object.getPrototypeOf(real) as object) as object, real, { dev: big ? 1n : 1, ino: big ? inode : Number(inode) });
       }) as unknown as typeof fs.statSync);
-      try { expect(await held()).toBe(continued); } finally { stat.mockRestore(); }
+      expect(await held()).toBe(continued);
     });
 
     it("binds nothing when a held session's header cannot be read as one", async () => {
@@ -887,17 +877,15 @@ describe("an omp pane's chat", () => {
       let fire: (() => void) | null = null;
       let armed: () => void = () => {};
       const deadlineSet = new Promise<void>((resolve) => { armed = resolve; });
-      const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms?: number) => {
+      using _timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms?: number) => {
         if (lsofCalls.length === 1 && fire === null) { fire = callback; armed(); return 0; }
         return realSetTimeout(callback, ms);
       }) as unknown as typeof setTimeout);
-      try {
-        const pending = held();
-        await deadlineSet;
-        fire!();
-        expect(await pending).toBeNull();
-        expect(kills).toEqual(["SIGKILL"]);
-      } finally { timer.mockRestore(); }
+      const pending = held();
+      await deadlineSet;
+      fire!();
+      expect(await pending).toBeNull();
+      expect(kills).toEqual(["SIGKILL"]);
     });
 
     it("runs lsof only on herdr-core, and only when herdr's report gives no usable session path", async () => {

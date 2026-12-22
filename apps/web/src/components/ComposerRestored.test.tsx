@@ -1,40 +1,22 @@
 import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
 import { act } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
+import type { Page } from "../lib/page.fixture.ts";
+import { openComposerPage } from "./Composer.fixture.ts";
 import { Composer, type ComposerProps } from "./Composer.tsx";
 import * as settingsModule from "../lib/settings.ts";
 import { DEFAULT_SETTINGS } from "../lib/settings-model.ts";
 import * as commandsModule from "../lib/usePaneCommands.ts";
-import * as usageModule from "../lib/usage.ts";
-import * as voiceModule from "./VoiceInput.tsx";
-import * as facesModule from "../lib/fontFaces.ts";
 import { composerDrafts } from "../lib/composerDraft.ts";
 import { replyComments } from "../lib/replyComments.ts";
-import { paneLifetimes } from "../lib/paneLifetime.ts";
 
 const pane = "restored-pane", draftKey = `ovis:composer-draft:${pane}`, commentsKey = `ovis:reply-comments:${pane}`;
-const browserGlobals = ["requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver"] as const;
-const saved = new Map<string, PropertyDescriptor | undefined>();
 let page: Page;
 
 beforeEach(() => {
-  page = openPage("https://ovis.test/");
+  page = openComposerPage();
   for (const [key, value] of Object.entries({ languages: ["en"], userAgent: "test", maxTouchPoints: 0 })) {
     Object.defineProperty(page.window.navigator, key, { configurable: true, value });
   }
-  for (const key of browserGlobals) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  Object.defineProperty(globalThis, "requestAnimationFrame", { configurable: true, value: () => 1 });
-  Object.defineProperty(globalThis, "cancelAnimationFrame", { configurable: true, value: () => {} });
-  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: page.window.ResizeObserver });
-  const data = new Map<string, string>();
-  spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((key) => data.get(key) ?? null);
-  spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
-  spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
-  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...DEFAULT_SETTINGS, showUsage: false }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
-  spyOn(commandsModule, "usePaneCommands").mockReturnValue([]);
-  spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
-  spyOn(facesModule, "useFacesArrived").mockReturnValue(0);
-  spyOn(voiceModule, "useDictation").mockReturnValue({ shown: false, voice: { state: "idle" }, forget() {} } as unknown as ReturnType<typeof voiceModule.useDictation>);
   composerDrafts.set(draftKey, "", "replace");
 });
 
@@ -43,11 +25,6 @@ afterEach(async () => {
   composerDrafts.set(draftKey, "", "replace");
   replyComments.clear(commentsKey);
   mock.restore();
-  for (const [key, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else Reflect.deleteProperty(globalThis, key);
-  }
-  saved.clear();
 });
 
 async function resendRestored(restored: string): Promise<unknown[]> {
@@ -70,19 +47,6 @@ it("sends any other restored message as before (control)", async () => {
   expect(await resendRestored("Keep this backup")).toEqual([undefined]);
 });
 
-it.each([
-  ["Ctrl+Enter", { ctrlKey: true }, [true]],
-  ["Enter", {}, [undefined]],
-  ["Cmd+Enter", { metaKey: true }, []],
-] as const)("%s in the box sends now only for Ctrl", async (_name, keys, expected) => {
-  const calls: unknown[][] = [];
-  const props: ComposerProps = { paneId: pane, agent: "claude", agentStatus: "working", connected: true, autoFocus: false, onSend: (...args) => { calls.push(args); return true; }, onAbort() {}, onUploadImage: async () => "" };
-  composerDrafts.set(draftKey, "steer this", "replace");
-  await page.render(<Composer {...props} />);
-  await keyDown(keys);
-  expect(calls.map((call) => call[4])).toEqual([...expected]);
-});
-
 async function keyDown(
   { nativeEvent, ...keys }: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; nativeEvent?: { isComposing: boolean; keyCode: number } },
   key = "Enter",
@@ -100,7 +64,7 @@ async function pressIn(keys: Parameters<typeof keyDown>[0], agentStatus: "workin
   const calls: unknown[][] = [];
   prevented = false;
   if (layout !== "desktop") Object.defineProperty(page.window, "matchMedia", { configurable: true, value: (query: string) => ({ matches: layout === "phone" || query.includes("max-width"), addEventListener() {}, removeEventListener() {} }) });
-  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...DEFAULT_SETTINGS, showUsage: false, enterSends }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
+  if (enterSends !== null) spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...DEFAULT_SETTINGS, showUsage: false, enterSends }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
   const props: ComposerProps = { paneId: pane, agent: "claude", agentStatus, connected: true, autoFocus: false, onSend: (...args) => { calls.push(args); return true; }, onAbort() {}, onUploadImage: async () => "" };
   composerDrafts.set(draftKey, "keep this for later", "replace");
   await page.render(<Composer {...props} />);
@@ -108,19 +72,22 @@ async function pressIn(keys: Parameters<typeof keyDown>[0], agentStatus: "workin
   return calls.map((call) => [call[4], call[5]]);
 }
 
+// Ctrl sends now, Alt holds, and Cmd alone leaves Enter to the editor.
 for (const agentStatus of ["working", "idle"] as const) {
   it.each([
     ["Alt+Enter", { altKey: true }, [[false, true]]],
     ["Enter", {}, [[undefined, undefined]]],
     ["Ctrl+Enter", { ctrlKey: true }, [[true, undefined]]],
+    ["Cmd+Enter", { metaKey: true }, []],
     ["Shift+Enter", { shiftKey: true }, []],
     ["Ctrl+Alt+Enter", { ctrlKey: true, altKey: true }, []],
     ["Alt+Shift+Enter", { altKey: true, shiftKey: true }, []],
     ["Cmd+Alt+Enter", { metaKey: true, altKey: true }, []],
     ["an IME's composing Alt+Enter", { altKey: true, nativeEvent: { isComposing: true, keyCode: 13 } }, []],
     ["WebKit's committing Alt+Enter (229)", { altKey: true, nativeEvent: { isComposing: false, keyCode: 229 } }, []],
-  ] as const)(`%s while the agent is ${agentStatus} holds only for Alt alone`, async (_name, keys, expected) => {
+  ] as const)(`%s while the agent is ${agentStatus}`, async (_name, keys, expected) => {
     expect(await pressIn(keys, agentStatus)).toEqual(expected.map((call) => [...call]));
+    expect(prevented).toBe(expected.length > 0);
   });
 }
 
@@ -188,6 +155,25 @@ for (const enterSends of [false, true]) {
     expect(prevented).toBe(true);
   });
 }
+
+// the agent's grey suggestion in the empty box: Tab takes it, and a bare → as in Claude Code's terminal; with text or a
+// modifier, → is the box's own caret key and the suggestion stays offered
+it.each([
+  ["Tab", "Tab", {}, "", true],
+  ["→", "ArrowRight", {}, "", true],
+  ["→ with text in the box", "ArrowRight", {}, "ru", false],
+  ["Shift+→", "ArrowRight", { shiftKey: true }, "", false],
+  ["Alt+→", "ArrowRight", { altKey: true }, "", false],
+  ["Ctrl+→", "ArrowRight", { ctrlKey: true }, "", false],
+  ["Cmd+→", "ArrowRight", { metaKey: true }, "", false],
+] as const)("%s and the suggestion", async (_name, key, keys, draft, takes) => {
+  const props: ComposerProps = { paneId: pane, agent: "claude", agentStatus: "idle", connected: true, autoFocus: false, suggestion: "run the tests", onSend: () => true, onAbort() {}, onUploadImage: async () => "" };
+  composerDrafts.set(draftKey, draft, "replace");
+  await page.render(<Composer {...props} />);
+  prevented = await keyDown(keys, key);
+  expect(composerDrafts.read(draftKey).text).toBe(takes ? "run the tests" : draft);
+  expect(prevented).toBe(takes);
+});
 
 it("keeps the draft and says why when a hold is refused", async () => {
   const calls: unknown[][] = [];

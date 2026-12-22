@@ -152,13 +152,15 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 }
 
 /**
- * Whose Escape it is while a row's sentence is shown: the sentence's alone; the sentence's and the text field's it is
- * typed in; or not the sentence's at all, when an IME takes it to drop its composition, when nothing is drawn (its row
- * is outside the page's view), or when a dialog opened over Settings (Files, the palette) has the keyboard.
+ * Whose Escape it is while a row's sentence is shown: the sentence's alone; the sentence's and that of what is under it,
+ * a text field it is typed in, or Settings when the row came under a mouse that stayed still (Settings opened there, or
+ * the palette over it closed), so nobody asked for the sentence; or not the sentence's at all, when an IME takes it to
+ * drop its composition, when nothing is drawn (its row is outside the page's view), or when a dialog opened over
+ * Settings (Files, the palette) has the keyboard.
  */
-function escapeFor(state: { composing: boolean; drawn: boolean; textField: boolean; otherModal: boolean }): "sentence" | "both" | "other" {
+function escapeFor(state: { composing: boolean; drawn: boolean; textField: boolean; still: boolean; otherModal: boolean }): "sentence" | "both" | "other" {
   if (state.composing || !state.drawn || state.otherModal) return "other";
-  return state.textField ? "both" : "sentence";
+  return state.textField || state.still ? "both" : "sentence";
 }
 
 function inPageView(row: Element | null): boolean {
@@ -181,7 +183,7 @@ export function useRowSentence(on: boolean): {
   drawn: RefObject<boolean>;
   opened: boolean;
   forget: () => void;
-  rowEvents: { onPointerEnter?: (event: ReactPointerEvent) => void; onPointerLeave?: () => void; onPointerDown?: (event: ReactPointerEvent) => void; onFocus?: (event: ReactFocusEvent) => void; onBlur?: (event: ReactFocusEvent) => void; onInput?: () => void; onClick?: (event: ReactMouseEvent) => void };
+  rowEvents: { onPointerEnter?: (event: ReactPointerEvent) => void; onPointerMove?: () => void; onPointerLeave?: () => void; onPointerDown?: (event: ReactPointerEvent) => void; onFocus?: (event: ReactFocusEvent) => void; onBlur?: (event: ReactFocusEvent) => void; onInput?: () => void; onClick?: (event: ReactMouseEvent) => void };
 } {
   const row = useRef<HTMLDivElement>(null);
   const [shown, setShown] = useState<"hover" | "focus" | null>(null);
@@ -189,6 +191,7 @@ export function useRowSentence(on: boolean): {
   const rest = useRef<number | undefined>(undefined);
   const dismissed = useRef(false);
   const finger = useRef(false);
+  const still = useRef(false);
   const drawn = useRef(false);
   useEffect(() => () => { if (rest.current !== undefined) window.clearTimeout(rest.current); }, []);
   useEffect(() => {
@@ -209,7 +212,7 @@ export function useRowSentence(on: boolean): {
       if (event.key !== "Escape") return;
       const otherModal = focusInOtherModal(row.current?.closest<HTMLElement>("[aria-modal='true']") ?? null);
       // key code 229: the Escape WebKit can still send for a composition after compositionend
-      const whose = escapeFor({ composing: event.isComposing || event.keyCode === 229, drawn: opened ? inPageView(row.current) : drawn.current, textField: inTextField(), otherModal });
+      const whose = escapeFor({ composing: event.isComposing || event.keyCode === 229, drawn: opened ? inPageView(row.current) : drawn.current, textField: inTextField(), still: shown === "hover" && still.current, otherModal });
       if (whose === "other") {
         if (otherModal) setShown(null);
         return;
@@ -224,7 +227,7 @@ export function useRowSentence(on: boolean): {
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [closable, opened]);
+  }, [closable, opened, shown]);
   const forget = (): void => {
     if (rest.current !== undefined) window.clearTimeout(rest.current);
     dismissed.current = false;
@@ -244,10 +247,13 @@ export function useRowSentence(on: boolean): {
         if (event.pointerType === "touch" || opened) return;
         window.clearTimeout(rest.current);
         dismissed.current = false;
+        // a mouse that moves onto the row sends its move right after this; a row that came under it sends none
+        still.current = true;
         if (shown !== null) return;
         const asked = sentencesOpened;
         rest.current = window.setTimeout(() => { if (sentencesOpened === asked) setShown("hover"); }, performance.now() - sentenceClosedAt < SENTENCE_FOLLOW_MS ? 0 : SENTENCE_REST_MS);
       },
+      onPointerMove: () => { still.current = false; },
       onPointerLeave: () => {
         window.clearTimeout(rest.current);
         dismissed.current = false;
@@ -376,7 +382,7 @@ function describedByRow(children: ReactNode, sentence: string | undefined): Reac
   });
 }
 
-export function SettingsRow({ label, description, keywords, held = false, htmlFor, wide = false, reset, onReset, resetAlso, icon: Icon, mark, preview, condition, children }: { label: string; description?: ReactNode; keywords?: string | undefined; held?: boolean; htmlFor?: string; wide?: boolean; reset?: readonly (keyof Settings)[];
+export function SettingsRow({ label, labelNode, description, keywords, held = false, htmlFor, wide = false, reset, onReset, resetAlso, icon: Icon, mark, preview, condition, children }: { label: string; labelNode?: ReactNode; description?: ReactNode; keywords?: string | undefined; held?: boolean; htmlFor?: string; wide?: boolean; reset?: readonly (keyof Settings)[];
   onReset?: (() => void) | undefined;
   resetAlso?: { changed: boolean; restore: () => void };
   icon?: LucideIcon;
@@ -400,7 +406,7 @@ export function SettingsRow({ label, description, keywords, held = false, htmlFo
     if (reset !== undefined) update(Object.fromEntries(reset.map((key) => [key, DEFAULT_SETTINGS[key]])) as Partial<Settings>);
     resetAlso?.restore();
   };
-  const label_ = htmlFor !== undefined ? <label className="settings-label" htmlFor={htmlFor}>{label}</label> : <span className="settings-label">{label}</span>;
+  const label_ = htmlFor !== undefined ? <label className="settings-label" htmlFor={htmlFor}>{labelNode ?? label}</label> : <span className="settings-label">{labelNode ?? label}</span>;
   return (
     <div ref={sentence.row} className={`settings-row${wide ? " is-wide" : ""}${sentence.opened ? " is-explained" : ""}`} data-setting="" {...sentence.rowEvents}>
       <div className={`settings-row-text${Icon !== undefined || mark !== undefined ? " has-icon" : ""}`}>
@@ -513,7 +519,7 @@ export function typedStep(draft: string, min: number, max: number): number | nul
  * A valid number still in the field is kept when the field goes without a blur (a swipe or Back closing Settings),
  * and the -/+ buttons step from it (G-179).
  */
-export function Stepper({ label, value, text, min, max, decreaseLabel, increaseLabel, onChange, unit, range }: { label: string; value: number; text: string; min: number; max: number; decreaseLabel: string; increaseLabel: string; onChange: (value: number) => void; unit?: string; range?: string }) {
+export function Stepper({ label, value, text, min, max, decreaseLabel, increaseLabel, onChange, unit, range, commitSame = false }: { label: string; value: number; text: string; min: number; max: number; decreaseLabel: string; increaseLabel: string; onChange: (value: number) => void; unit?: string; range?: string; commitSame?: boolean }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [refused, setRefused] = useState(false);
   const rangeId = useId();
@@ -522,7 +528,7 @@ export function Stepper({ label, value, text, min, max, decreaseLabel, increaseL
   const typed = draft === null ? null : typedStep(draft, min, max);
   const current = typed ?? value;
   const commit = () => {
-    if (typed !== null && typed !== value) onChange(typed);
+    if (typed !== null && (typed !== value || commitSame)) onChange(typed);
     setRefused(draft !== null && typed === null);
     setDraft(null);
   };
@@ -534,7 +540,7 @@ export function Stepper({ label, value, text, min, max, decreaseLabel, increaseL
   };
   // the field can go without a blur (Settings closed by a swipe or Back): a valid size still in it is kept
   const pending = useRef<() => void>(() => {});
-  pending.current = () => { if (typed !== null && typed !== value) onChange(typed); };
+  pending.current = () => { if (typed !== null && (typed !== value || commitSame)) onChange(typed); };
   useEffect(() => () => pending.current(), []);
   const stepperButtonClass =
     "icon-button pointer-fine:h-[calc(var(--control-h)-var(--hairline)*2)] aria-disabled:opacity-70 aria-disabled:cursor-default aria-disabled:hover:bg-transparent aria-disabled:active:bg-transparent aria-disabled:active:border-transparent aria-disabled:active:text-text";

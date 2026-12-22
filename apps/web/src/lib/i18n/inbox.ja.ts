@@ -37,4 +37,5 @@
   "The original AI session has ended; opened its workspace instead.": "元の AI セッションは終了しています。ワークスペースを開きました。",
   "Check you are signed in, then retry.": "サインイン状態を確認して再試行してください。",
   "AI reports sent with ovis report will appear here.": "ovis report で送信された AI 報告がここに表示されます。",
+  "Open requirement": "要件を開く",
 };

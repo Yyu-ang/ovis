@@ -17,7 +17,7 @@ import { orbitDrawnCounts, placeSatellites } from "../lib/orbitSatelliteLayout.t
 import type { OrbitCounts } from "../lib/orbitInventory.ts";
 import type { PcLinksRead } from "../lib/relay/pcLinksCache.ts";
 import { NodeGlyph, OrbitSatelliteEdges, OrbitSatelliteMarks, OrbitStatusGlyph, type OrbitPick } from "./OrbitMarks.tsx";
-import { useMachineRow } from "./PagePcs.tsx";
+import { useMachineRow, usePagePcs } from "./PagePcs.tsx";
 import {
   buildOrbitModel,
   drawnRoutes,
@@ -326,8 +326,8 @@ const OrbitCanvas = memo(function OrbitCanvas({ model, pending, nothing, selecte
   // the PCs whose +N is open: all their satellites drawn
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const moons = useMemo(() => placeSatellites(layout, pending ? NO_MOONS : model, expanded), [layout, pending, model, expanded]);
-  const signedIn = model.center.deviceCount !== undefined;
-  const drawnKey = JSON.stringify(orbitDrawnCounts(layout, moons.satellites, signedIn));
+  const countDevicesSeparately = model.center.deviceCount !== undefined;
+  const drawnKey = JSON.stringify(orbitDrawnCounts(layout, moons.satellites, countDevicesSeparately));
   const drawnCounts = useMemo(() => JSON.parse(drawnKey) as OrbitCounts, [drawnKey]);
   useEffect(() => { if (!pending) onDrawn?.(drawnCounts); }, [drawnCounts, pending, onDrawn]);
   const toggle = useCallback((owner: string) => setExpanded(open => {
@@ -361,7 +361,7 @@ const OrbitCanvas = memo(function OrbitCanvas({ model, pending, nothing, selecte
   const folded = layout.foldedCount > 0 ? t("{shown} of {total} shown", { shown: layout.nodes.length, total: nodes.length }) : null;
   const relayOff = model.center.relayPhase === "off";
   // under this PC the count is said only where there is one: with nothing around it, the line at the foot says so
-  const centerSub = relayOff
+  const centerSub = model.ties.some(tie => tie.viewer) && !relayTrunk ? t("Host") : relayOff
     ? t("Relay off")
     : model.center.relayLabel !== null
       ? model.center.relayLabel
@@ -516,8 +516,8 @@ const OrbitCanvas = memo(function OrbitCanvas({ model, pending, nothing, selecte
       </div>
       {/* The corner is clear of the rings, so the count takes no space from the drawing. */}
       {folded !== null && (onShowList === undefined
-        ? <p className="relay-orbit-folded absolute top-2 start-3 m-0 text-2xs text-text-dim">{folded}</p>
-        : <button type="button" className="relay-orbit-folded absolute top-2 start-3 m-0 text-2xs min-h-[var(--pointer-target)] [@media(pointer:coarse)]:min-h-[var(--touch-target)] px-2 border border-border rounded-md bg-panel text-text cursor-pointer hover:bg-hover" onClick={onShowList}>{folded}</button>
+        ? <p className="relay-orbit-folded absolute top-2 start-3 m-0 text-meta text-text-dim">{folded}</p>
+        : <button type="button" className="relay-orbit-folded absolute top-2 start-3 m-0 text-meta min-h-[var(--pointer-target)] [@media(pointer:coarse)]:min-h-[var(--touch-target)] px-2 border border-border-hairline rounded-md bg-panel text-text cursor-pointer hover-fine:hover:bg-hover" onClick={onShowList}>{folded}</button>
       )}
       {/* The foot of the box is clear of the rings too, so the line takes no space from the drawing and moves nothing in it. */}
       {nothing !== null && <p className="settings-hint relay-orbit-empty absolute right-0 bottom-3 left-0 px-4 text-center pointer-events-none">{nothing}</p>}
@@ -528,7 +528,7 @@ const OrbitCanvas = memo(function OrbitCanvas({ model, pending, nothing, selecte
 function OrbitInspector({ node, onClear }: { readonly node: Pick<OrbitNode, "status" | "label" | "routeLabel" | "rttMs">; readonly onClear: () => void }) {
   const t = useT();
   return (
-    <div className="relay-orbit-inspector flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 px-3 border-t border-border bg-[color-mix(in_srgb,var(--accent)_7%,var(--bg-panel))] text-xs" data-testid="orbit-inspector">
+    <div className="relay-orbit-inspector flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 px-3 border-t border-border-hairline bg-[color-mix(in_srgb,var(--accent)_7%,var(--bg-panel))] text-meta" data-testid="orbit-inspector">
       <div className="relay-orbit-inspector-meta inline-flex flex-wrap items-center gap-2 text-text-dim min-w-0">
         {node.status !== null && <StatusDot state={node.status} size="inline" />}
         <span className="relay-orbit-inspector-name font-semibold text-text-strong">{node.label}</span>
@@ -550,6 +550,7 @@ interface OrbitRoster {
   /** what each On PC of the account says of its own (RelayOrbitMap `useOrbitPcLinks`) */
   readonly pcLinks?: PcLinksRead | undefined;
   readonly relayStatus: RelayStatus | null;
+  readonly viaTailscale?: boolean;
   readonly watching: boolean;
   readonly guest: boolean;
   /** this browser came in through this PC's open gate (RelayOrbitMap `openGate`) */
@@ -563,15 +564,18 @@ interface OrbitRoster {
  * object for as long as it would draw the same: it is only words, numbers and flags, so its text tells whether it
  * changed, and a tick of the roster that changes nothing the map shows lays out and draws nothing again.
  */
-function useOrbit({ machines, devices: deviceList, accountDevices, pcLinks, relayStatus, watching, guest, openGate, selectedTarget, onSelectTarget }: OrbitRoster) {
+function useOrbit({ machines, devices: deviceList, accountDevices, pcLinks, relayStatus, watching, guest, openGate, viaTailscale, selectedTarget, onSelectTarget }: OrbitRoster) {
   const t = useT();
   const devices = useSyncExternalStore(deviceList.subscribe, deviceList.get);
+  const { others, carrierLost } = usePagePcs();
+  const latencies = useSyncExternalStore(others?.subscribe ?? noUpdates, others?.latencies ?? noLatency);
   // each PC as the list has it, with this page's check of it: a new reader each draw, so the text below decides
   const rowOf = useMachineRow();
   const links = useOrbitLinks(machines);
   const drawn = useMemo(
-    () => JSON.stringify(buildOrbitModel({ machines, accountDevices, pcLinks, devices: devices ?? NO_DEVICES, relayStatus, watching, guest, t, rowOf, links })),
-    [machines, devices, accountDevices, pcLinks, relayStatus, watching, guest, t, rowOf, links],
+    () => JSON.stringify(buildOrbitModel({ machines, accountDevices, pcLinks, latencies, viaTailscale: !!viaTailscale && !carrierLost,
+      devices: devices ?? NO_DEVICES, relayStatus, watching, guest, t, rowOf, links })),
+    [machines, devices, accountDevices, pcLinks, latencies, viaTailscale, carrierLost, relayStatus, watching, guest, t, rowOf, links],
   );
   const model = useMemo(() => JSON.parse(drawn) as OrbitModel, [drawn]);
   const selected = useMemo(
@@ -581,8 +585,11 @@ function useOrbit({ machines, devices: deviceList, accountDevices, pcLinks, rela
   const onSelect = useCallback((node: OrbitPick | null) => {
     if (node === null || node.targetKind !== null) onSelectTarget(node === null ? null : { kind: node.targetKind, id: node.targetId });
   }, [onSelectTarget]);
-  return { model, devices, pending: devices === null, nothing: orbitNothing(t, devices, openGate, model.center.totalCount), selected, onSelect };
+  return { model, devices, pending: devices === null && !model.nodes.some(node => node.viewerSession), nothing: orbitNothing(t, devices, openGate, model.center.totalCount), selected, onSelect };
 }
+
+const noUpdates = () => () => {};
+const noLatency = () => undefined;
 
 export interface RelayOrbitStageProps extends OrbitRoster {
   /** the map is open over the app: this place is kept as it is, and nothing is drawn in it a second time */
@@ -635,7 +642,7 @@ export function RelayOrbitDialog({ onClose, onShowList, ...roster }: RelayOrbitD
       <div className="relay-orbit-head flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 px-3 border-b border-border bg-panel">
         <div className="relay-orbit-head-text flex flex-col min-w-0">
           <span id={titleId} className="settings-label">{t("Connection map")}</span>
-          <span className="relay-orbit-summary min-w-0 overflow-hidden text-xs text-text-dim text-ellipsis whitespace-nowrap">
+          <span className="relay-orbit-summary min-w-0 overflow-hidden text-meta text-text-dim text-ellipsis whitespace-nowrap">
             {orbitSummary(t, devices, drawn ?? { connected: 0, total: 0 })}
           </span>
         </div>
@@ -647,7 +654,7 @@ export function RelayOrbitDialog({ onClose, onShowList, ...roster }: RelayOrbitD
       </div>
       <OrbitCanvas model={model} pending={pending} nothing={nothing} selectedId={selected?.id ?? null} onSelect={onSelect} onShowList={onShowList} onDrawn={setDrawn} />
       {selected !== null && <OrbitInspector node={selected} onClear={() => onSelect(null)} />}
-      <div className="relay-orbit-footer flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 px-3 border-t border-border bg-panel text-2xs text-text-dim">
+      <div className="relay-orbit-footer flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 px-3 border-t border-border-hairline bg-panel text-meta text-text-dim">
         <OrbitLegend />
         <span>{t("Click a node to highlight · Esc to close")}</span>
       </div>

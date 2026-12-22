@@ -1,4 +1,5 @@
 import { useMemo, useSyncExternalStore } from "react";
+import { alignStatusRows } from "../../../../packages/protocol/pane-status.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type {
   AgentInfo,
@@ -7,9 +8,11 @@ import type {
   HerdrWorkspace,
   HerdrWorkspaceWorktree,
   SessionSnapshot,
+  SplitPaneDirection,
   WorkspaceInfo,
   WorktreeOpened,
 } from "../../../../packages/protocol/protocol.ts";
+import { closeLayoutPane, splitLayout } from "./layoutTree.ts";
 import { worktreeLabel } from "./worktreeName.ts";
 
 export interface OptimisticHandle {
@@ -35,8 +38,38 @@ interface ProvisionalTabEntry {
 
 interface ProvisionalPaneEntry {
   readonly pane: HerdrPane;
+  readonly split?: { from: string; direction: SplitPaneDirection; lifetime: string };
   readonly agent: AgentInfo | null;
   readonly at: number;
+}
+
+interface NewPane {
+  workspaceId: string;
+  paneId: string;
+  cwd?: string | null | undefined;
+  agent?: string | null | undefined;
+}
+
+/** A creation receipt names a pane. Only a roster or event can confirm the agent's status. */
+function provisionalPane(opts: NewPane, tabId: string, at: number, title?: string | null): ProvisionalPaneEntry {
+  const common = {
+    pane_id: opts.paneId,
+    workspace_id: opts.workspaceId,
+    tab_id: tabId,
+    terminal_id: "",
+    revision: 0,
+    focused: false,
+    agent_status: opts.agent ? "unknown" : "idle",
+    cwd: opts.cwd ?? null,
+    agent: opts.agent ?? null,
+  };
+  const pane = title === undefined ? common : { ...common, title };
+  return { pane, agent: opts.agent ? { ...common } : null, at };
+}
+
+function provisionalTab(entry: ProvisionalPaneEntry, label: string): ProvisionalTabEntry {
+  const { tab_id, workspace_id, agent_status } = entry.pane;
+  return { tab: { tab_id, workspace_id, label, number: 1, pane_count: 1, focused: false, agent_status }, at: entry.at };
 }
 
 interface MachineOverlay {
@@ -221,7 +254,14 @@ function projectSnapshot(snapshot: SessionSnapshot, overlay: MachineOverlay): Se
         const nextFocused = remainingPaneIds.has(layout.focused_pane_id)
           ? layout.focused_pane_id
           : layoutPanes[0]!.pane_id;
-        layouts.push({ ...layout, panes: layoutPanes, focused_pane_id: nextFocused, splits: layoutPanes.length < 2 ? [] : layout.splits });
+        // Fill the closed pane's space in the same frame that removes it. Edit a private tree so
+        // a rejected close can show the original layout again, including every nested divider.
+        const projected = { ...layout, focused_pane_id: nextFocused };
+        for (const entry of layout.panes) {
+          if (!remainingPaneIds.has(entry.pane_id)) closeLayoutPane(projected, entry.pane_id);
+        }
+        if (projected.panes.length !== layoutPanes.length) projected.panes = layoutPanes;
+        layouts.push(projected);
       }
     }
 
@@ -274,6 +314,27 @@ function projectSnapshot(snapshot: SessionSnapshot, overlay: MachineOverlay): Se
 
     for (const [paneId, entry] of overlay.provPanes) {
       if (existingPaneIds.has(paneId) || deadPanes.has(paneId) || deadTabs.has(entry.pane.tab_id) || deadWorkspaces.has(entry.pane.workspace_id)) continue;
+      // A split receipt already identifies the new terminal. Place it while the layout stream
+      // catches up, but never resurrect a source that has since moved or closed.
+      if (entry.split) {
+        const { from, direction, lifetime } = entry.split;
+        if (snapshot.herdr_lifetime !== lifetime) continue;
+        const index = layouts.findIndex((layout) => layout.tab_id === entry.pane.tab_id && layout.workspace_id === entry.pane.workspace_id);
+        const layout = layouts[index];
+        const source = layout?.panes.find((cell) => cell.pane_id === from);
+        if (!layout || !source || layout.zoomed) continue;
+        const projected = { ...layout, panes: [...layout.panes] };
+        if (!splitLayout(projected, from, { pane_id: paneId, focused: entry.pane.focused, rect: source.rect }, direction)) continue;
+        if (entry.pane.focused) {
+          projected.focused_pane_id = paneId;
+          projected.panes = projected.panes.map((cell) => ({ ...cell, focused: cell.pane_id === paneId }));
+        }
+        if (layouts === snapshot.layouts) layouts = [...layouts];
+        layouts[index] = projected;
+        if (nextTabs === tabs) nextTabs = [...tabs];
+        const at = nextTabs.findIndex((tab) => tab.tab_id === layout.tab_id);
+        if (at >= 0) nextTabs[at] = { ...nextTabs[at]!, pane_count: projected.panes.length };
+      }
       if (nextPanes === panes) nextPanes = [...panes];
       nextPanes.push(entry.pane);
       existingPaneIds.add(paneId);
@@ -296,6 +357,14 @@ function projectSnapshot(snapshot: SessionSnapshot, overlay: MachineOverlay): Se
     agents = nextAgents;
   }
 
+  // A close can promote a nested divider to the root while herdr still has the old root.
+  // Use paths for the whole calculation above, then expose only the rectangles until herdr
+  // confirms the layout. Neither pointer nor keyboard resize may write a speculative path.
+  if (layouts !== snapshot.layouts) {
+    const reported = new Set(snapshot.layouts);
+    for (const layout of layouts) if (!reported.has(layout)) layout.splits = [];
+  }
+
   if (
     workspaces === snapshot.workspaces
     && tabs === snapshot.tabs
@@ -309,7 +378,7 @@ function projectSnapshot(snapshot: SessionSnapshot, overlay: MachineOverlay): Se
     return snapshot;
   }
 
-  return {
+  return alignStatusRows({
     ...snapshot,
     workspaces,
     tabs,
@@ -319,7 +388,7 @@ function projectSnapshot(snapshot: SessionSnapshot, overlay: MachineOverlay): Se
     ...(focusedPaneId !== undefined ? { focused_pane_id: focusedPaneId } : {}),
     ...(focusedTabId !== undefined ? { focused_tab_id: focusedTabId } : {}),
     ...(focusedWorkspaceId !== undefined ? { focused_workspace_id: focusedWorkspaceId } : {}),
-  };
+  });
 }
 
 export class OptimisticRosterStore {
@@ -390,7 +459,7 @@ export class OptimisticRosterStore {
       map.set(id, { id: token, committed: false, at: now });
       if (kind === "workspaces") overlay.provWorkspaces.delete(id);
       else if (kind === "tabs") overlay.provTabs.delete(id);
-      else if (kind === "panes") overlay.provPanes.delete(id);
+      else if (!overlay.provPanes.get(id)?.split) overlay.provPanes.delete(id);
     }
     this.bump(machineId, overlay);
     let settled = false;
@@ -406,6 +475,9 @@ export class OptimisticRosterStore {
           const entry = current[kind].get(id);
           if (entry && entry.id === token) {
             current[kind].set(id, { id: token, committed: true, at: stamp });
+            // A tombstone hides a new split. Keep its receipt until the close succeeds so a
+            // refused close can restore it even when the next roster has yet to arrive.
+            if (kind === "panes") current.provPanes.delete(id);
             touched = true;
           }
         }
@@ -441,24 +513,25 @@ export class OptimisticRosterStore {
     return this.addTombstones(machineId, "panes", paneIds);
   }
 
-  injectProvisionalWorkspace(machineId: string, opts: {
-    workspaceId: string;
-    paneId: string;
-    tabId?: string | undefined;
-    label: string;
-    cwd?: string | null | undefined;
-    agent?: string | null | undefined;
-    worktree?: HerdrWorkspaceWorktree | null | undefined;
-  }): void {
-    const overlay = this.overlay(machineId);
-    const now = Date.now();
-    const tabId = opts.tabId || provisionalTabId(opts.paneId);
-    overlay.workspaces.delete(opts.workspaceId);
-    overlay.tabs.delete(tabId);
+  private addProvisionalPane(overlay: MachineOverlay, opts: NewPane, tabId: string, title?: string | null): ProvisionalPaneEntry {
     overlay.panes.delete(opts.paneId);
     overlay.nullObserved.delete(opts.paneId);
     overlay.adoptedTerminals.delete(opts.paneId);
+    const entry = provisionalPane(opts, tabId, Date.now(), title);
+    overlay.provPanes.set(opts.paneId, entry);
+    return entry;
+  }
 
+  injectProvisionalWorkspace(machineId: string, opts: NewPane & {
+    tabId?: string | undefined;
+    label: string;
+    worktree?: HerdrWorkspaceWorktree | null | undefined;
+  }): void {
+    const overlay = this.overlay(machineId);
+    const tabId = opts.tabId || provisionalTabId(opts.paneId);
+    overlay.workspaces.delete(opts.workspaceId);
+    overlay.tabs.delete(tabId);
+    const entry = this.addProvisionalPane(overlay, opts, tabId, opts.label || null);
     const workspace: HerdrWorkspace = {
       workspace_id: opts.workspaceId,
       label: opts.label || opts.workspaceId,
@@ -467,139 +540,39 @@ export class OptimisticRosterStore {
       tab_count: 1,
       pane_count: 1,
       focused: false,
-      agent_status: "idle",
+      agent_status: entry.pane.agent_status,
       worktree: opts.worktree ?? null,
     };
-    const tab: HerdrTab = {
-      tab_id: tabId,
-      workspace_id: opts.workspaceId,
-      label: "",
-      number: 1,
-      pane_count: 1,
-      focused: false,
-      agent_status: "idle",
-    };
-    const pane: HerdrPane = {
-      pane_id: opts.paneId,
-      workspace_id: opts.workspaceId,
-      tab_id: tabId,
-      terminal_id: "",
-      revision: 0,
-      focused: false,
-      agent_status: "idle",
-      cwd: opts.cwd ?? null,
-      agent: opts.agent ?? null,
-      title: opts.label || null,
-    };
-    const agent: AgentInfo | null = opts.agent ? {
-      pane_id: opts.paneId,
-      workspace_id: opts.workspaceId,
-      tab_id: tabId,
-      terminal_id: "",
-      revision: 0,
-      focused: false,
-      agent_status: "idle",
-      agent: opts.agent,
-      cwd: opts.cwd ?? null,
-    } : null;
-
-    overlay.provWorkspaces.set(opts.workspaceId, { workspace, at: now });
-    overlay.provTabs.set(tabId, { tab, at: now });
-    overlay.provPanes.set(opts.paneId, { pane, agent, at: now });
+    overlay.provWorkspaces.set(opts.workspaceId, { workspace, at: entry.at });
+    overlay.provTabs.set(tabId, provisionalTab(entry, ""));
     this.bump(machineId, overlay);
   }
 
-  injectProvisionalTab(machineId: string, opts: {
-    workspaceId: string;
-    paneId: string;
+  injectProvisionalTab(machineId: string, opts: NewPane & {
     tabId?: string | undefined;
     label?: string | null | undefined;
-    cwd?: string | null | undefined;
-    agent?: string | null | undefined;
   }): void {
     const overlay = this.overlay(machineId);
-    const now = Date.now();
     const tabId = opts.tabId || provisionalTabId(opts.paneId);
     overlay.tabs.delete(tabId);
-    overlay.panes.delete(opts.paneId);
-    overlay.nullObserved.delete(opts.paneId);
-    overlay.adoptedTerminals.delete(opts.paneId);
-
-    const tab: HerdrTab = {
-      tab_id: tabId,
-      workspace_id: opts.workspaceId,
-      label: opts.label ?? "",
-      number: 1,
-      pane_count: 1,
-      focused: false,
-      agent_status: "idle",
-    };
-    const pane: HerdrPane = {
-      pane_id: opts.paneId,
-      workspace_id: opts.workspaceId,
-      tab_id: tabId,
-      terminal_id: "",
-      revision: 0,
-      focused: false,
-      agent_status: "idle",
-      cwd: opts.cwd ?? null,
-      agent: opts.agent ?? null,
-      title: opts.label ?? null,
-    };
-    const agent: AgentInfo | null = opts.agent ? {
-      pane_id: opts.paneId,
-      workspace_id: opts.workspaceId,
-      tab_id: tabId,
-      terminal_id: "",
-      revision: 0,
-      focused: false,
-      agent_status: "idle",
-      agent: opts.agent,
-      cwd: opts.cwd ?? null,
-    } : null;
-
-    overlay.provTabs.set(tabId, { tab, at: now });
-    overlay.provPanes.set(opts.paneId, { pane, agent, at: now });
+    const entry = this.addProvisionalPane(overlay, opts, tabId, opts.label ?? null);
+    overlay.provTabs.set(tabId, provisionalTab(entry, opts.label ?? ""));
     this.bump(machineId, overlay);
   }
 
-  injectProvisionalPane(machineId: string, opts: {
-    workspaceId: string;
-    tabId: string;
-    paneId: string;
-    cwd?: string | null | undefined;
-    agent?: string | null | undefined;
-  }): void {
+  injectProvisionalPane(machineId: string, opts: NewPane & { tabId: string }): void {
     const overlay = this.overlay(machineId);
-    const now = Date.now();
-    overlay.panes.delete(opts.paneId);
-    overlay.nullObserved.delete(opts.paneId);
-    overlay.adoptedTerminals.delete(opts.paneId);
+    this.addProvisionalPane(overlay, opts, opts.tabId);
+    this.bump(machineId, overlay);
+  }
 
-    const pane: HerdrPane = {
-      pane_id: opts.paneId,
-      workspace_id: opts.workspaceId,
-      tab_id: opts.tabId,
-      terminal_id: "",
-      revision: 0,
-      focused: false,
-      agent_status: "idle",
-      cwd: opts.cwd ?? null,
-      agent: opts.agent ?? null,
-    };
-    const agent: AgentInfo | null = opts.agent ? {
-      pane_id: opts.paneId,
-      workspace_id: opts.workspaceId,
-      tab_id: opts.tabId,
-      terminal_id: "",
-      revision: 0,
-      focused: false,
-      agent_status: "idle",
-      agent: opts.agent,
-      cwd: opts.cwd ?? null,
-    } : null;
-
-    overlay.provPanes.set(opts.paneId, { pane, agent, at: now });
+  injectSplit(machineId: string, from: string, direction: SplitPaneDirection, pane: HerdrPane, lifetime?: string): void {
+    // An older bridge cannot prove that a receipt belongs to this runtime. Its layout
+    // update will place the pane without relying on ids that a restart could reuse.
+    if (!lifetime) return;
+    const overlay = this.overlay(machineId);
+    if (overlay.panes.has(pane.pane_id)) return;
+    overlay.provPanes.set(pane.pane_id, { pane, split: { from, direction, lifetime }, agent: null, at: Date.now() });
     this.bump(machineId, overlay);
   }
 
@@ -686,10 +659,10 @@ export class OptimisticRosterStore {
         for (const [wsId] of overlay.provWorkspaces) {
           if (wsIds.has(wsId)) { overlay.provWorkspaces.delete(wsId); changed = true; }
         }
-        for (const [paneId] of overlay.provPanes) {
+        for (const [paneId, entry] of overlay.provPanes) {
           const realPane = paneById.get(paneId);
-          if (realPane) {
-            if (realPane.terminal_id && overlay.nullObserved.has(paneId)) {
+          if (realPane || (entry.split && entry.split.lifetime !== snapshot.herdr_lifetime)) {
+            if (realPane?.terminal_id && overlay.nullObserved.has(paneId)) {
               overlay.adoptedTerminals.set(paneId, realPane.terminal_id);
             }
             overlay.nullObserved.delete(paneId);

@@ -5,68 +5,26 @@
  * by a key confirmed on this PC's screen or by recover, an account's verified add, and for each: who is admitted, with
  * which account, key and number, what is written in which order, what is told, and what a failed write leaves.
  */
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, type PathLike, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { accountDeviceId, exportAccountKey } from "../../../../packages/crypto/account-records.ts";
+import { describe, expect, it } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { accountDeviceId } from "../../../../packages/crypto/account-records.ts";
 import type { AccountRowSource } from "../../account/account-devices.ts";
 import { deviceStoreRows } from "../../account/device-store-rows.ts";
 import { PcAccountState } from "../../account/pc-binding.ts";
-import { privateStateFs } from "../../platform/private-state.ts";
-import { TestClock } from "../../relay/test-helpers.ts";
+import { TestClock } from "../../../../packages/protocol/time.test-helpers.ts";
 import type { StoredDevice } from "./device-registry.ts";
 import { CODE_TTL_MS, DeviceStore, PAIRING_LINK_MS, PAIRING_USES, PairingFinishingError, PairingRateLimitedError, type PairingFailurePath } from "./devices.ts";
+import { useDeviceFiles, key, type Key, registry, hash, registryFile, rowOnDisk, unreadableRows } from "./device-store.fixture.ts";
 
 const SERVER = "0123456789abcdef0123456789abcdef";
 const ACCOUNT = "acct_1";
 const LISTED_AT = "2026-11-01T00:00:00.000Z";
 const T = Date.UTC(2026, 10, 2, 12);
 const iso = (at: number) => new Date(at).toISOString();
-const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const HEX64 = /^[0-9a-f]{64}$/;
 
-const dirs: string[] = [];
-const restores: (() => void)[] = [];
-afterEach(() => {
-  for (const restore of restores.splice(0)) restore();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
-
-function folder(): string {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-device-enrollment-"));
-  dirs.push(dir);
-  return dir;
-}
-
-interface Key { keys: CryptoKeyPair; spki: string }
-async function key(): Promise<Key> {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  return { keys, spki: await exportAccountKey(keys.publicKey) };
-}
-
-/** The real rename, taken before any spy. */
-const rename = privateStateFs.renameSync;
-
-/** Every private-state write, by file, in order; a file in `fail` fails its write as a full disk would. */
-function recordWrites(log: string[], fail: Set<string>): void {
-  const spy = spyOn(privateStateFs, "renameSync").mockImplementation((from: PathLike, to: PathLike) => {
-    const file = basename(String(to));
-    if (fail.has(file)) {
-      log.push(`fail ${file}`);
-      throw Object.assign(new Error(`EIO: planted write failure, ${file}`), { code: "EIO" });
-    }
-    rename(from, to);
-    log.push(`write ${file}`);
-  });
-  restores.push(() => spy.mockRestore());
-}
-
-const registryFile = (dir: string) => JSON.parse(readFileSync(join(dir, "devices.json"), "utf8")) as { gate_closed_at: string | null; devices: StoredDevice[] };
-const rowOnDisk = (dir: string, id: string) => registryFile(dir).devices.find(row => row.id === id);
-const registry = (dir: string, devices: StoredDevice[], gate: string | null = devices[0]?.created_at ?? null) =>
-  writeFileSync(join(dir, "devices.json"), JSON.stringify({ gate_closed_at: gate, devices }), { mode: 0o600 });
+const { folder, recordWrites } = useDeviceFiles("ovis-device-enrollment-");
 
 function cookieRow(id: string, token: string, fields: Partial<StoredDevice> = {}): StoredDevice {
   return { id, label: id, role: "drive", token_hash: hash(token), created_at: iso(T - 86_400_000), last_seen_at: null, ...fields };
@@ -84,7 +42,7 @@ function watch(store: DeviceStore, dir: string) {
     log.push(`paired ${event.label} id ${event.device_id === undefined ? "-" : "ok"} by ${event.approved_by?.label ?? "-"} at ${event.enrolled_at} origin ${origin.join("+") || "-"} disk ${disk}`);
   });
   store.onPairingEnded(() => log.push("code ended"));
-  recordWrites(log, fail);
+  recordWrites({ log, fail });
   return { log, fail };
 }
 
@@ -101,8 +59,6 @@ function blocked(store: DeviceStore, path: PairingFailurePath = "code"): boolean
 
 /** A code other than `code`: one wrong guess. */
 const wrong = (code: string) => code.slice(0, 5) + String((Number(code[5]) + 1) % 10);
-
-const unreadableRows = { blocked: () => "account rows unreadable", missing: () => false, rows: () => [], row: () => null, rowsByKey: () => [] } as unknown as AccountRowSource;
 
 /** A store with the release flag on, in no account, numbering from a fresh account file. */
 function flagOn(dir = folder()): { dir: string; store: DeviceStore; pc: PcAccountState } {
@@ -503,229 +459,6 @@ describe("pairProvisional: a code made for a PC in no account", () => {
     expect(blocked(store)).toBe(false);
     expect(store.pairRelay(wrong(code), "Wrong", (await key()).spki, T)).toBeNull();
     expect(blocked(store)).toBe(true);
-  });
-
-  it("once a key is confirmed under it, pairs no other key and counts nothing", async () => {
-    const { dir, store } = flagOn();
-    store.useClock(new TestClock());
-    const code = store.pairingForNoAccount(null, T).code;
-    const a = await key();
-    const redeemed = store.redeemCode(code, "qr", a.spki, T);
-    if (!redeemed.ok) throw new Error("not redeemed");
-    expect(store.admitConfirmed({ codeId: redeemed.codeId, key: a.spki, label: "A", source: "screen" }, T)?.role).toBe("watch");
-    const { log } = watch(store, dir);
-    oneShort(store);
-    expect(store.pairRelay(code, "B", (await key()).spki, T)).toBeNull();
-    expect(blocked(store)).toBe(false);
-    expect(log).toEqual([]);
-  });
-});
-
-describe("pairRelayApproved: digits approved", () => {
-  it("on this PC: a drive row numbered as digits, seen as it pairs, the code pending kept, the tombstone of its key cleared after the row", async () => {
-    const { dir, store, pc } = flagOn();
-    const k = await key();
-    const first = store.pairRelay(store.startPairing(T).code, "Old", k.spki, T)!.device;
-    store.revoke(first.id);
-    expect(store.isTombstoned(k.spki)).toBe(true);
-    const pending = store.startPairing(T + 1).code;
-    const no = pc.nextAdmission();
-    const { log } = watch(store, dir);
-    const id = "e1e1e1e1e1e1e1e1";
-    const paired = store.pairRelayApproved(" Dig ", k.spki, { path: "code", id, kind: "phone" }, T + 1)!;
-    expect(paired).toEqual({ device: { id, label: "Dig", role: "drive" } });
-    expect(rowOnDisk(dir, id)).toEqual({ id, label: "Dig", role: "drive", kind: "phone", token_hash: rowOnDisk(dir, id)!.token_hash, relay_public_key: k.spki, created_at: iso(T + 1), last_seen_at: iso(T + 1),
-      origin: { from: "remote", how: "digits", by: null, admit_no: no, at: iso(T + 1) } });
-    expect(log[0]).toBe("write account-pc.json");
-    expect(log[1]).toBe("write devices.json");
-    expect(log[2]).toBe(`paired Dig id ok by - at ${iso(T + 1)} origin - disk Dig`);
-    expect(log.slice(3).every(line => line.startsWith("write ") && !line.includes("devices.json"))).toBe(true);
-    expect(log.length).toBeGreaterThan(3);
-    expect(store.isTombstoned(k.spki)).toBe(false);
-    expect(store.activePairing(T + 1)?.code).toBe(pending);
-    // approved again for the row that stands: let in, nothing written
-    log.length = 0;
-    expect(store.pairRelayApproved("Again", k.spki, { path: "code", id }, T + 2)).toEqual({ device: { id, label: "Dig", role: "drive" } });
-    expect(log).toEqual([]);
-  });
-
-  it("counts a key that is no relay key and an id another row holds, and makes nothing; admit's no counts nothing", async () => {
-    const { dir, store } = flagOn();
-    const k = await key();
-    store.pairRelay(store.startPairing(T).code, "Held", k.spki, T);
-    const { log } = watch(store, dir);
-    oneShort(store);
-    expect(store.pairRelayApproved("Bad", "not a key", { path: "code" }, T)).toBeNull();
-    expect(blocked(store)).toBe(true);
-    expect(log).toEqual([]);
-    const second = flagOn();
-    second.store.pairRelay(second.store.startPairing(T).code, "Held", k.spki, T);
-    const id = second.store.list(null)[0]!.id;
-    oneShort(second.store);
-    expect(second.store.pairRelayApproved("Clash", (await key()).spki, { path: "code", id }, T)).toBeNull();
-    expect(blocked(second.store)).toBe(true);
-    const third = flagOn();
-    oneShort(third.store);
-    expect(third.store.pairRelayApproved("No", (await key()).spki, { path: "code" }, T, () => false)).toBeNull();
-    expect(blocked(third.store)).toBe(false);
-    expect(third.store.list(null)).toEqual([]);
-    expect(second.store.list(null).map(row => row.label)).toEqual(["Held"]);
-  });
-
-  it("by a member for another PC of the account: a watching computer row, approved in the account, numbered by the member's key", async () => {
-    const w = await accountWorld();
-    const k = await key();
-    const no = w.pc.nextAdmission();
-    w.log.length = 0;
-    const peer = w.store.pairRelayApproved("Peer", k.spki, { path: "vouched", addedBy: w.ids.M, kind: "phone" }, T)!.device;
-    expect(peer).toEqual({ id: peer.id, label: "Peer", role: "watch" });
-    expect(rowOnDisk(w.dir, peer.id)).toMatchObject({ role: "watch", kind: "computer", added_by: w.ids.M, member_approved_in: ACCOUNT, relay_public_key: k.spki,
-      origin: { from: "remote", how: "digits", by: w.keys.M.spki, admit_no: no, at: iso(T) } });
-    expect(w.log).toEqual(["write account-pc.json", "write devices.json", `paired Peer id ok by M at ${iso(T)} origin - disk P,M,U,Peer`]);
-  });
-
-  it("by a member for a key the account lists: the list row's id, numbered as promoted by the member's key", async () => {
-    const w = await accountWorld();
-    w.log.length = 0;
-    const made = w.store.pairRelayApproved("Listed", w.keys.L1.spki, { path: "account", addedBy: w.ids.M }, T)!.device;
-    expect(made).toEqual({ id: w.ids.L1, label: "Listed", role: "drive" });
-    expect(rowOnDisk(w.dir, w.ids.L1)).toMatchObject({ added_by: w.ids.M, member_approved_in: ACCOUNT, origin: { from: "remote", how: "promoted", by: w.keys.M.spki } });
-    expect(w.log.slice(0, 2)).toEqual(["write account-pc.json", "write devices.json"]);
-    expect(w.log.at(-1)).toBe(`paired Listed id ok by M at ${iso(T)} origin - disk P,M,U,Listed`);
-  });
-
-  it("refuses an approver who is no member (counted), a key the account does not list (not counted), and anything while the PC fails closed", async () => {
-    const w = await accountWorld();
-    w.log.length = 0;
-    oneShort(w.store, "account");
-    expect(w.store.pairRelayApproved("X", (await key()).spki, { path: "account", addedBy: w.ids.U }, T)).toBeNull();
-    expect(blocked(w.store, "account")).toBe(true);
-    expect(w.log).toEqual([]);
-    const v = await accountWorld();
-    oneShort(v.store, "account");
-    expect(v.store.pairRelayApproved("X", (await key()).spki, { path: "account", addedBy: v.ids.M }, T)).toBeNull();
-    expect(blocked(v.store, "account")).toBe(false);
-    v.store.attachAccountRows(unreadableRows);
-    expect(v.store.pairRelayApproved("X", (await key()).spki, { path: "code" }, T)).toBeNull();
-    expect(v.log).toEqual([]);
-  });
-
-  it("with the flag off, a member never approves a key this PC removed, and the try is counted", async () => {
-    const { dir, store, mId, k, kId } = await flagOffMember();
-    store.revoke(kId);
-    expect(store.isTombstoned(k.spki)).toBe(true);
-    const { log } = watch(store, dir);
-    oneShort(store, "vouched");
-    expect(store.pairRelayApproved("Back", k.spki, { path: "vouched", addedBy: mId }, T)).toBeNull();
-    expect(blocked(store, "vouched")).toBe(true);
-    expect(log).toEqual([]);
-  });
-});
-
-describe("admitConfirmed: a key confirmed on this PC's screen or by recover", () => {
-  async function redeemed(at = T) {
-    const f = flagOn();
-    const k = await key();
-    const code = f.store.startPairing(at).code;
-    const r = f.store.redeemCode(code, "qr", k.spki, at);
-    if (!r.ok) throw new Error(`not redeemed: ${r.reason}`);
-    return { ...f, k, code, codeId: r.codeId };
-  }
-
-  it("on the screen: a drive row numbered pc by qr, the account file first, the code ended, then told", async () => {
-    const f = await redeemed();
-    const no = f.pc.nextAdmission();
-    const { log } = watch(f.store, f.dir);
-    const made = f.store.admitConfirmed({ codeId: f.codeId, key: f.k.spki, label: " Ph ", kind: "phone", source: "screen" }, T)!;
-    expect(made).toEqual({ id: made.id, label: "Ph", role: "drive" });
-    expect(rowOnDisk(f.dir, made.id)).toEqual({ id: made.id, label: "Ph", role: "drive", kind: "phone", token_hash: rowOnDisk(f.dir, made.id)!.token_hash, relay_public_key: f.k.spki, created_at: iso(T), last_seen_at: null,
-      origin: { from: "pc", how: "qr", by: null, admit_no: no, at: iso(T) } });
-    expect(log).toEqual(["write account-pc.json", "write devices.json", "code ended", `paired Ph id ok by - at ${iso(T)} origin - disk Ph`]);
-  });
-
-  it("by recover: numbered recover, over nothing", async () => {
-    const f = await redeemed();
-    const made = f.store.admitConfirmed({ codeId: f.codeId, key: f.k.spki, label: "Rec", source: "recover" }, T)!;
-    expect(rowOnDisk(f.dir, made.id)).toMatchObject({ origin: { from: "recover", how: "qr", by: null }, recovered_over: [] });
-  });
-
-  it("refuses a code that is not the one reserved, a key it did not reserve, a recover of a removed key, and a store with the flag off", async () => {
-    const f = await redeemed();
-    const { log } = watch(f.store, f.dir);
-    expect(f.store.admitConfirmed({ codeId: "f".repeat(32), key: f.k.spki, label: "X", source: "screen" }, T)).toBeNull();
-    expect(f.store.admitConfirmed({ codeId: f.codeId, key: (await key()).spki, label: "X", source: "screen" }, T)).toBeNull();
-    expect(log).toEqual([]);
-
-    const g = flagOn();
-    const k = await key();
-    const old = g.store.pairRelay(g.store.startPairing(T).code, "Old", k.spki, T)!.device;
-    g.store.revoke(old.id);
-    const r = g.store.redeemCode(g.store.startPairing(T + 1).code, "code", k.spki, T + 1);
-    if (!r.ok) throw new Error("not redeemed");
-    expect(g.store.admitConfirmed({ codeId: r.codeId, key: k.spki, label: "Rec", source: "recover" }, T + 1)).toBeNull();
-    expect(g.store.hasKey(k.spki)).toBe(false);
-
-    const off = new DeviceStore(folder());
-    off.startPairing(T);
-    expect(off.admitConfirmed({ codeId: off.pairingId()!, key: k.spki, label: "X", source: "screen" }, T)).toBeNull();
-  });
-
-  it("on the screen, brings back a key this PC revoked: the row first, then its tombstone goes", async () => {
-    const g = flagOn();
-    const k = await key();
-    const old = g.store.pairRelay(g.store.startPairing(T).code, "Old", k.spki, T)!.device;
-    g.store.revoke(old.id);
-    const r = g.store.redeemCode(g.store.startPairing(T + 1).code, "code", k.spki, T + 1);
-    if (!r.ok) throw new Error("not redeemed");
-    const { log } = watch(g.store, g.dir);
-    const made = g.store.admitConfirmed({ codeId: r.codeId, key: k.spki, label: "Back", source: "screen" }, T + 1)!;
-    expect(g.store.originOf(made.id)).toMatchObject({ from: "pc", how: "code" });
-    expect(log.slice(0, 4)).toEqual(["write account-pc.json", "write devices.json", "code ended", `paired Back id ok by - at ${iso(T + 1)} origin - disk Back`]);
-    expect(log.length).toBeGreaterThan(4);
-    expect(g.store.isTombstoned(k.spki)).toBe(false);
-  });
-
-  it("a key a row holds already gives that row the new origin, makes no second row and tells no pairing", async () => {
-    const g = flagOn();
-    const k = await key();
-    const row = g.store.pairRelay(g.store.startPairing(T).code, "Held", k.spki, T)!.device;
-    const r = g.store.redeemCode(g.store.startPairing(T + 1).code, "qr", k.spki, T + 1);
-    if (!r.ok) throw new Error("not redeemed");
-    const no = g.pc.nextAdmission();
-    const { log } = watch(g.store, g.dir);
-    expect(g.store.admitConfirmed({ codeId: r.codeId, key: k.spki, label: "Other", kind: "phone", source: "screen" }, T + 1)).toEqual({ id: row.id, label: "Held", role: "drive" });
-    expect(registryFile(g.dir).devices).toHaveLength(1);
-    expect(rowOnDisk(g.dir, row.id)).toMatchObject({ label: "Held", kind: "phone", origin: { from: "pc", how: "qr", by: null, admit_no: no } });
-    expect(log).toEqual(["write account-pc.json", "write devices.json", "code ended"]);
-  });
-
-  it("under a code made for a PC in no account: the confirmed key waits to link, and the code's other reservations end", async () => {
-    const g = flagOn();
-    g.store.useClock(new TestClock());
-    const code = g.store.pairingForNoAccount(null, T).code;
-    const a = await key();
-    const b = await key();
-    const ra = g.store.redeemCode(code, "qr", a.spki, T);
-    const rb = g.store.redeemCode(code, "code", b.spki, T);
-    if (!ra.ok || !rb.ok) throw new Error("not redeemed");
-    const { log } = watch(g.store, g.dir);
-    const waiting = g.store.admitConfirmed({ codeId: ra.codeId, key: a.spki, label: "A", source: "screen" }, T)!;
-    expect(waiting).toEqual({ id: waiting.id, label: "A", role: "watch" });
-    expect(g.store.sessionRow(waiting.id)).toEqual({ role: "watch", key: a.spki, provisional: true });
-    expect(g.store.admitConfirmed({ codeId: rb.codeId, key: b.spki, label: "B", source: "screen" }, T)).toBeNull();
-    expect(log).toEqual([]);
-  });
-
-  it("a failed write leaves the reservation and spends the number; a retry takes the next one", async () => {
-    const f = await redeemed();
-    const no = f.pc.nextAdmission();
-    const { log, fail } = watch(f.store, f.dir);
-    fail.add("devices.json");
-    expect(() => f.store.admitConfirmed({ codeId: f.codeId, key: f.k.spki, label: "Ph", source: "screen" }, T)).toThrow("EIO");
-    expect(log).toEqual(["write account-pc.json", "fail devices.json"]);
-    fail.clear();
-    const made = f.store.admitConfirmed({ codeId: f.codeId, key: f.k.spki, label: "Ph", source: "screen" }, T + 1)!;
-    expect(f.store.originOf(made.id)?.admit_no).toBe(no + 1);
   });
 });
 

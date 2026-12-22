@@ -50,12 +50,6 @@ function summaryStoreFor(agents: AgentController): SummaryStore {
   return store;
 }
 
-export function clearPaneSummaryCacheForTests(agents: AgentController): void {
-  const store = summaryStores.get(agents);
-  store?.reads.clear();
-  store?.cache.clear();
-}
-
 function invalidatePaneSummary(agents: AgentController, paneId: string): void {
   summaryStores.get(agents)?.cache.delete(paneId);
 }
@@ -71,7 +65,7 @@ function cachePaneSummary(store: SummaryStore, paneId: string, value: PaneSummar
 }
 
 const INTEGRATION_BOUND = new Set(["opencode", "grok"]);
-const READ_AGENTS = new Set(["claude", "codex", "pi", "omp", "omo", "gjc", "dsh", "dsh-tui", "kiro", "copilot", "grok", "agy", "gemini", "muse", "letta", "kimi", "kimi-code", "devin", "opencode", "hermes", "cmd", "prime-agent", "codebuddy"]);
+const READ_AGENTS = new Set(["claude", "codex", "pi", "omp", "omo", "gjc", "dsh", "dsh-tui", "kiro", "copilot", "grok", "agy", "gemini", "muse", "kimi", "kimi-code", "devin", "opencode", "hermes", "cmd", "codebuddy"]);
 const LOOK_MS = 2000;
 const INTEGRATION_LIST_TTL_MS = 30_000;
 let integrations: { at: number; list: Promise<Awaited<ReturnType<typeof integrationList>>> } | null = null;
@@ -324,7 +318,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     const historyId = url.searchParams.get("history_id") ?? undefined;
     try {
       const read = (page: ConversationPage) => agents.conversation(paneId, page);
-      return jsonResponse(await searchConversationPages(read, pattern, { before, historyId }), 200, { "cache-control": "no-store" });
+      return jsonResponse(await searchConversationPages(read, pattern, { before, historyId, signal: request.signal }), 200, { "cache-control": "no-store" });
     } catch (error) {
       if (error instanceof HistoryChanged || error instanceof DevinHistoryChanged) return jsonResponse({ error: { code: "history_changed", message: error.message } }, 409);
       if (error instanceof ConversationReadPending) return jsonResponse({ error: { code: "conversation_read_pending", message: error.message } }, 503, { "cache-control": "no-store" });
@@ -458,7 +452,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
       prompts: pagePromptsOf(url.searchParams.get("prompts")),
     };
     try {
-      const { version, ...conversation } = await agents.conversation(paneId, page);
+      const { version, ...conversation } = await agents.conversation(paneId, page, request.signal);
       conversationDiagnostics.recovered(paneId, requestIdContext.getStore()?.id);
       // The live extension knows the current window and fill, which the session file does not record together.
       // Only read omp's status bar if its extension has never reported. An unknown sample leaves the file as-is.

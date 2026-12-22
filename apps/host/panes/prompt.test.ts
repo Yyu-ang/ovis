@@ -3,12 +3,11 @@ import { parseCodexNotes } from "../dialogs/codex.ts";
 
 import { omoEditorRows } from "../dialogs/omo.ts";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InteractivePrompt } from "../../../packages/protocol/protocol.ts";
 
-import { claudeBoxRows, claudeClearableDraft, claudeFoldedPasteMatches, claudeInputBoxText, claudeInputDraft, claudeInputEmpty, claudeSendAnywayMatches, historyEndShowsLive, viewportShowsLive, parseClaudeSuggestion, claudeRestoredDraft } from "../agents/claude/claude-input.ts";
+import { claudeBoxRows, claudeClearableDraft, claudeFoldedPasteMatches, claudeInputBoxText, claudeInputDraft, claudeInputEmpty, claudeSendAnywayMatches, historyEndShowsLive, sameAnsiBottom, samePlainBottom, viewportShowsLive, parseClaudeSuggestion, claudeRestoredDraft } from "../agents/claude/claude-input.ts";
 import { codexQueuedPrompt } from "../agents/codex/codex-queue.ts";
 
 import { openOmoAsks, pendingOmoAsk } from "../agents/omo/omo-questions.ts";
@@ -19,6 +18,7 @@ import { noteSubmitted, lastChatSubmitted } from "./command-sends.ts";
 import { answerKeys } from "./prompt-answer-keys.ts";
 import { codexQuestionsCollapsed, parseInteractivePrompt, waitingKindOf } from "./prompt-read.ts";
 import { handlePromptRequest } from "./prompt.ts";
+import { CODEX_STARTUP_TRUST } from "../fixtures/codex-startup-trust.ts";
 
 import { agentPickerWaits, registry } from "../dialogs/registry.ts";
 import { parseFallbackPrompt } from "../dialogs/fallback.ts";
@@ -26,6 +26,7 @@ import { parseFallbackPrompt } from "../dialogs/fallback.ts";
 import { ANSI_RE } from "../dialogs/shared.ts";
 
 
+import { listenAsHerdr } from "./prompt-socket.fixture.ts";
 import { labels, omo48PendingFixture, omoExtensionTail, omoPendingFixture, omoTaskRows, withOmoExtensionTail } from "./prompt.fixture.ts";
 
 describe("interactive prompt parsing", () => {
@@ -169,8 +170,9 @@ Claude has written up a plan and is ready to execute. Would you like to proceed?
     expect(labels(approval)).toEqual(["Approve", "Deny"]);
   });
 
-  test("recognizes OMP's clipped legacy single-select footer only with its full menu identity", () => {
-    const screen = (footer = "Enter select · n note · ↑/↓ move · Tab/←/→ · Esc can…", rows = ["❯ ○ Local socket", "  ○ Remote relay", "  ○ Other (type your own)"], suffix = "") => `
+  describe("OMP's legacy single-select footer, clipped by its panel", () => {
+    const HINT = "Enter select · n note · ↑/↓ move";
+    const screen = (footer = `${HINT} · Tab/←/→ · Esc can…`, rows = ["❯ ○ Local socket", "  ○ Remote relay", "  ○ Other (type your own)"], suffix = "") => `
 ╭─ Ask ─────────────────────────────────────────────────╮
 │ Which route should carry the fictional session?       │
 ├───────────────────────────────────────────────────────┤
@@ -179,36 +181,45 @@ ${rows.map((row) => `│ ${row.padEnd(52)}│`).join("\n")}
 │ ${footer.padEnd(52)}│
 ╰───────────────────────────────────────────────────────╯${suffix}
 `;
-    const prompt = parseInteractivePrompt("omp", screen());
-    expect(prompt).toMatchObject({ kind: "question", question: "Which route should carry the fictional session?", custom_option_index: 2 });
-    expect(labels(prompt)).toEqual(["Local socket", "Remote relay"]);
-    expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
-    for (const clipped of ["c…", "ca…", "can…", "canc…", "cance…"]) {
-      expect(parseInteractivePrompt("omp", screen(`Enter select · n note · ↑/↓ move · Tab/←/→ · Esc ${clipped}`))).not.toBeNull();
-    }
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Esc ca…"))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Esc…"))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→…"))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→..."))).not.toBeNull();
 
-    expect(parseInteractivePrompt("omp", screen("Enter select · ↑/↓ move · Tab/←/→ · Esc can…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · Tab/←/→ · Esc can…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · ↑/↓ move · Tab/←/→…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/…"))).toBeNull();
-    for (const unmarked of ["c", "ca", "can"]) {
-      expect(parseInteractivePrompt("omp", screen(`Enter select · n note · ↑/↓ move · Tab/←/→ · Esc ${unmarked}`))).toBeNull();
-    }
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Esc"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen("Enter select · n note · ↑/↓ move · Tab/←/→ · Esc cypress…"))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", "❯ ○ Remote relay", "  ○ Other (type your own)"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay", "  Other (type your own)"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["❯ ○ Local socket", " ○ Remote relay", "  ○ Other (type your own)"]))).toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, ["   ❯ ○ Local socket", "     ○ Remote relay", "     ○ Other (type your own)"]))).not.toBeNull();
-    expect(parseInteractivePrompt("omp", screen(undefined, undefined, "\nUnrelated output\n"))).toBeNull();
+    test.each([
+      ["Esc c…", screen(`${HINT} · Tab/←/→ · Esc c…`)],
+      ["Esc ca…", screen(`${HINT} · Tab/←/→ · Esc ca…`)],
+      ["Esc can…", screen(`${HINT} · Tab/←/→ · Esc can…`)],
+      ["Esc canc…", screen(`${HINT} · Tab/←/→ · Esc canc…`)],
+      ["Esc cance…", screen(`${HINT} · Tab/←/→ · Esc cance…`)],
+      ["Esc ca… with no Tab", screen(`${HINT} · Esc ca…`)],
+      ["Esc… with no Tab", screen(`${HINT} · Esc…`)],
+      ["Tab/←/→…", screen(`${HINT} · Tab/←/→…`)],
+      ["Tab/←/→...", screen(`${HINT} · Tab/←/→...`)],
+      ["Esc can…, under rows set further in", screen(undefined, ["   ❯ ○ Local socket", "     ○ Remote relay", "     ○ Other (type your own)"])],
+    ])("reads the menu over a footer that ends at %s", (_end, drawn) => {
+      const prompt = parseInteractivePrompt("omp", drawn);
+      expect(prompt).toMatchObject({ kind: "question", question: "Which route should carry the fictional session?", custom_option_index: 2 });
+      expect(labels(prompt)).toEqual(["Local socket", "Remote relay"]);
+      expect(answerKeys(prompt!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    });
+
+    test.each([
+      ["no note key", screen("Enter select · ↑/↓ move · Tab/←/→ · Esc can…")],
+      ["no note key, cut after Tab", screen("Enter select · ↑/↓ move · Tab/←/→…")],
+      ["no move keys", screen("Enter select · n note · Tab/←/→ · Esc can…")],
+      ["Tab's own keys cut", screen(`${HINT} · Tab/←/…`)],
+      ["an end not marked as cut: Tab/←/→", screen(`${HINT} · Tab/←/→`)],
+      ["an end not marked as cut: Esc", screen(`${HINT} · Esc`)],
+      ["an end not marked as cut: Esc c", screen(`${HINT} · Tab/←/→ · Esc c`)],
+      ["an end not marked as cut: Esc ca", screen(`${HINT} · Tab/←/→ · Esc ca`)],
+      ["an end not marked as cut: Esc can", screen(`${HINT} · Tab/←/→ · Esc can`)],
+      ["another word after Esc", screen(`${HINT} · Tab/←/→ · Esc cypress…`)],
+      ["no typed-answer row", screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay"])],
+      ["a typed-answer row without its mark", screen(undefined, ["❯ ○ Local socket", "  ○ Remote relay", "  Other (type your own)"])],
+      ["two cursors", screen(undefined, ["❯ ○ Local socket", "❯ ○ Remote relay", "  ○ Other (type your own)"])],
+      ["a row out of its column", screen(undefined, ["❯ ○ Local socket", " ○ Remote relay", "  ○ Other (type your own)"])],
+      ["output under the panel", screen(undefined, undefined, "\nUnrelated output\n")],
+    ])("offers no card for %s", (_why, drawn) => {
+      expect(parseInteractivePrompt("omp", drawn)).toBeNull();
+    });
   });
-
 
   test("parses current OMP question hints and keeps descriptions out of the answer rows", () => {
     const screen = `
@@ -962,6 +973,18 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     expect(answerKeys(trust!, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
   });
 
+  test.each([CODEX_STARTUP_TRUST, CODEX_STARTUP_TRUST.replace("Back to Agent Command Center", "Go back to Agent Command Center")
+    .replace("esc back · ^c quit", "esc back\n  · ^C quit")])("recognizes the Codex 0.177.4 trust footer and no stale copy", (screen) => {
+    const trust = parseInteractivePrompt("codex", screen);
+    expect(trust).toMatchObject({ kind: "approval", title: "Trust this folder?" });
+    expect(waitingKindOf(trust!)).toBe("permission");
+    expect(answerKeys(trust!, { option_index: 0 })).toEqual([{ keys: ["enter"] }]);
+    expect(answerKeys(trust!, { option_index: 1 })).toEqual([{ keys: ["down"] }, { keys: ["enter"] }]);
+    expect(parseInteractivePrompt("codex", screen + "\n› Ask Codex to do anything\n")).toBeNull();
+    expect(parseInteractivePrompt("codex", screen.replace("Trust this folder?", "Would you like to run the following command?"))).toBeNull();
+    expect(parseInteractivePrompt("codex", screen.replace("Trust and continue", "Apply changes"))).toBeNull();
+  });
+
   test("does not read Codex's update prompt as an approval under a question-like line", () => {
     expect(parseInteractivePrompt("codex", `
 • Would you like to continue with the tests next?
@@ -1632,16 +1655,14 @@ ${footer}
     ["with a · in its folder", phone.replace("   ~/.claude/plans/plan-add-a-heading-to-th\n   e-readme-mellow-pike.md", "   ~/claude·work/plans/plan-add-a-heading-t\n   o-the-readme-mellow-pike.md")],
   ];
 
-  test.each(screens)("reads the plan with its footer %s", (_footer, screen) => {
+  test.each(screens)("reads a plan only until output follows its footer %s", (_footer, screen) => {
     const prompt = parseInteractivePrompt("claude", screen);
     expect(prompt).toMatchObject({
       kind: "plan", title: "Ready to code?", custom_option_index: 2,
       options: [{ label: "Yes, and use auto mode" }, { label: "Yes, manually approve edits" }, { label: "Tell Claude what to change" }],
     });
     expect(prompt?.body).toContain("Add a heading line");
-  });
-
-  test.each(screens)("reads no plan once output follows its footer %s", (_footer, screen) => {
+    // After the response, the still-visible choices no longer accept input (#2737).
     expect(parseInteractivePrompt("claude", `${screen}\n⏺ User approved Claude's plan\n`)).toBeNull();
     expect(parseInteractivePrompt("claude", `${screen}\n⏺ Updated README.md\n`)).toBeNull();
     expect(parseInteractivePrompt("claude", `${screen}\nREADME.md\n`)).toBeNull();
@@ -1684,9 +1705,10 @@ cancel
       custom_option_index: 2,
     });
     expect(prompt?.question).toStartWith("재현용 테스트 질문입니다.");
-  });
-
-  test("does not take an answered menu above later output for an open one", () => {
+    for (const end of ["\n· Esc to cancel", " · Esc\n  to cancel"]) {
+      const screen = narrow.replace(" · Esc to\ncancel", end);
+      expect(parseInteractivePrompt("claude", screen)?.options).toEqual(prompt!.options);
+    }
     expect(parseInteractivePrompt("claude", narrow + "\n● Done.\n\n> ")).toBeNull();
   });
 });
@@ -1831,6 +1853,11 @@ Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questi
 
   test("reads the options without the preview box and offers no typed answer", () => {
     const prompt = parseInteractivePrompt("claude", withPreview);
+    // Screens with the same preview box in all the narrow pane columns from #485.
+    for (let column = 24; column <= 45; column++) {
+      const shifted = withPreview.replace(/^(.{0,10}) {24,}(?=[┌│└])/gm, (_, label: string) => label.trimEnd().padEnd(column));
+      expect(parseInteractivePrompt("claude", shifted)?.options, String(column)).toEqual(prompt!.options);
+    }
     expect(prompt).toMatchObject({
       kind: "question", title: "Layout · 1 of 2", question: "Which layout?",
       options: [{ label: "Grid", description: null }, { label: "List", description: null }],
@@ -2166,7 +2193,7 @@ ${footer}
     const narrow = "─".repeat(20);
     const box = (...rows: string[]) => [narrow, ...rows, narrow, "  ? for shortcuts"].join("\n");
     expect(claudeSendAnywayMatches(box("! echo 1234567890", "  chat"), "! echo 1234567890", " chat")).toBe(true);
-    expect(claudeSendAnywayMatches(box("! echo 1234567890abc", "  def"), "! echo 1234567890", "abcdef")).toBe(true);
+    expect(claudeSendAnywayMatches(box("! echo", "  1234567890abcdef"), "! echo 1234567890", "abcdef")).toBe(true);
     expect(claudeSendAnywayMatches(box("! echo foo", "  bar"), "! echo foo", " bar")).toBe(false);
     expect(claudeSendAnywayMatches(box("! echo foo bar "), "! echo foo", " bar")).toBe(false);
     expect(claudeSendAnywayMatches(box("! something else"), "! echo foo", " bar")).toBe(false);
@@ -2865,8 +2892,20 @@ describe("Claude's suggested next prompt", () => {
     expect(parseClaudeSuggestion(screen('❯ \u001b[2mTry "how does <filepath> work?"\u001b[0m'))).toBeNull();
   });
 
+  test("reads it under a named session's rule, which holds the name", () => {
+    const named = (input: string, top = "─".repeat(47) + " my-session ─") =>
+      screen(input).replace(RULE, `\u001b[0m\u001b[38;2;136;136;136m${top}\u001b[0m`);
+    expect(parseClaudeSuggestion(named("❯\u00a0\u001b[0m\u001b[2mrun the tests\u001b[0m"))).toBe("run the tests");
+    expect(parseClaudeSuggestion(named("❯\u00a0\u001b[0m\u001b[38;2;95;95;95mrun the tests\u001b[0m"))).toBe("run the tests");
+    expect(parseClaudeSuggestion(named("❯\u00a0run the tests"))).toBeNull();
+    expect(parseClaudeSuggestion(named('❯ \u001b[2mTry "fix typecheck errors"\u001b[0m'))).toBeNull();
+    // a labeled line shorter than the box's bottom rule, or an indented one, is output, not the box's rule
+    expect(parseClaudeSuggestion(named("❯ \u001b[2mrun the tests\u001b[0m", "── results ──"))).toBeNull();
+    expect(parseClaudeSuggestion(named("❯ \u001b[2mrun the tests\u001b[0m", "  " + "─".repeat(47) + " my-session ─"))).toBeNull();
+  });
+
   test("a truecolor foreground is not dim: its 2 is the color mode", () => {
-    expect(parseClaudeSuggestion(screen("❯ \u001b[38;2;153;153;153mnot a suggestion\u001b[0m"))).toBeNull();
+    expect(parseClaudeSuggestion(screen("❯ \u001b[38;2;215;119;87mnot a suggestion\u001b[0m"))).toBeNull();
   });
 
   test("only the input box: not a ❯ line without its rules, nor a box of several lines", () => {
@@ -2905,6 +2944,20 @@ describe("Claude's suggested next prompt", () => {
     // a named session labels its rule
     expect(draft(screen("❯ typed", "──── my-session ─"))).toBe(true);
     expect(draft("❯ loose text\nmore")).toBe(false);
+  });
+
+  test("Claude's tip and suggestion in a grey foreground (Claude Code 2.1.350) are no draft; typed words are", () => {
+    // the input row as herdr's ANSI read gave it on 2.1.350: the tip in 38;2;95;95;95, not dim
+    const draft = (ansi: string) => claudeInputDraft(ansi.replace(ANSI_RE, ""), ansi);
+    expect(draft(screen('\u276f\u00a0\u001b[0m\u001b[38;2;95;95;95mTry "fix typecheck errors"\u001b[0m'))).toBe(false);
+    expect(draft(screen("\u276f \u001b[38;5;244mrun the tests\u001b[39m"))).toBe(false);
+    expect(draft(screen("\u276f \u001b[90mrun the tests\u001b[0m"))).toBe(false);
+    expect(parseClaudeSuggestion(screen("\u276f \u001b[38;2;153;153;153mrun the tests\u001b[0m"))).toBe("run the tests");
+    // typed text: default foreground, a color that is not grey, or grey only up to a reset
+    expect(draft(screen('\u276f Try "fix typecheck errors"'))).toBe(true);
+    expect(draft(screen("\u276f \u001b[38;2;255;255;255mtyped\u001b[0m"))).toBe(true);
+    expect(draft(screen("\u276f \u001b[38;2;95;95;96mtyped\u001b[0m"))).toBe(true);
+    expect(draft(screen("\u276f \u001b[38;2;95;95;95mgrey\u001b[39m typed"))).toBe(true);
   });
 
   test("Claude's tip drawn without colors (NO_COLOR, #926) is no draft; other plain words are", () => {
@@ -3015,6 +3068,31 @@ describe("Claude's suggested next prompt", () => {
     const named = colors.replace(rule, "\u2500\u2500 main " + "\u2500".repeat(4));
     expect(named).not.toBe(colors);
     expect(viewportShowsLive(null, null, named, live, live, claudeBoxRows(live))).toBe(false);
+  });
+
+  test("a Claude at work that counts on below its box shows the same box, and nothing else that changes does (#7442)", () => {
+    const strip = (ansi: string): string => Bun.stripANSI(ansi);
+    const rule = "\u2500".repeat(60);
+    const at = (tasks: number, { box = "\u276f \u001b[2mfix 2 tests\u001b[0m", label = "session 1", tail = [] as string[], color = "38;5;244" } = {}) => [
+      `\u2722 Crunching\u2026 (${tasks}s)`, `${"\u2500".repeat(48)} ${label} \u2500`, box, rule,
+      `  \u001b[${color}m${tasks} background tasks\u001b[0m \u00b7 esc to interrupt`, `  \u25ef general-purpose  waiting on ${tasks % 7} shells`, ...tail,
+    ].join("\r\n");
+    const same = (a: string, b: string): boolean[] => {
+      const from = claudeBoxRows(strip(b));
+      return [samePlainBottom(strip(a), strip(b), from), viewportShowsLive(null, null, a, strip(a), strip(b), from), sameAnsiBottom(a, b, from)];
+    };
+    expect(same(at(9), at(263))).toEqual([true, true, true]);
+    // the box and its rules are compared number for number
+    expect(same(at(263), at(264, { box: "\u276f \u001b[2mfix 3 tests\u001b[0m" }))).toEqual([false, false, false]);
+    expect(same(at(263), at(264, { label: "session 2" }))).toEqual([false, false, false]);
+    // a row that comes or goes, and another word
+    expect(same(at(263), at(264, { tail: ["  /review"] }))).toEqual([false, false, false]);
+    expect(same(at(263), at(264).replace("esc to interrupt", "? for shortcuts"))).toEqual([false, false, false]);
+    // colors only the colored read tells: a tip taken over with Tab, and a color below the box
+    expect(same(at(263), at(264, { box: "\u276f fix 2 tests" }))).toEqual([true, true, false]);
+    expect(same(at(263), at(264, { color: "38;5;245" }))).toEqual([true, true, false]);
+    // without a box on one of them there is nothing below it
+    expect(samePlainBottom("2 tasks", "3 tasks", 1)).toBe(false);
   });
 
   test("the history's last rows lend their colors only when they are the unchanged live screen, colors included", () => {
@@ -3227,11 +3305,17 @@ Which approach?
     expect(labels(parseFallbackPrompt("claude", `Pick one:\n\n❯ Alpha\n  Beta\n${footer}\n`))).toEqual(generic);
   });
 
-  test("hashes a framed GJC question without the transcript or ticking status above it", () => {
+  test("hashes a framed GJC question without the transcript or ticking status above it (#1020)", () => {
     const dialog = "──────────────\n\nUse staging only.\n\nWhich approach?\n\n──────────────\n│❯ First     │\n│  Second    │\n──────────────\n\nup/down navigate  enter select  esc cancel\n\n──────────────\n";
     const first = parseFallbackPrompt("gjc", `Earlier output\n◷ 12h23m\n${dialog}`);
     const later = parseFallbackPrompt("gjc", `New output\n◷ 12h24m\n${dialog}`);
     expect(later.id).toBe(first.id);
+    for (let width = 14; width <= 70; width++) {
+      const framed = dialog.replaceAll("─".repeat(14), "─".repeat(width));
+      const before = parseFallbackPrompt("gjc", `Earlier output 9\n◷ 12h9m\n${framed}`);
+      expect(parseFallbackPrompt("gjc", `New output 10\n◷ 12h10m\n${framed}`).id, String(width)).toBe(before.id);
+      expect(parseFallbackPrompt("gjc", framed.replace("approach", "workspace")).id, String(width)).not.toBe(before.id);
+    }
     expect(first.question).toBe("Which approach?");
     expect(first.body).toBe("Use staging only.");
     expect(parseFallbackPrompt("gjc", dialog.replace("Use staging only.", "Use production.")).id).not.toBe(first.id);
@@ -3390,20 +3474,23 @@ Which approach?
   ].join("\n");
   const idOf = (screen: string) => parseFallbackPrompt("claude", screen).id;
 
-  test("keeps its id while only Claude's working line ticks", () => {
+  test("keeps its id while only Claude's working line ticks (#377)", () => {
     // the spinner, the time and the token count move on every second; the prompt does not
     const first = parseFallbackPrompt("claude", underWorkingLine("✢ Tempering… (1m 55s · ↓ 10.0k tokens)"));
     expect(idOf(underWorkingLine("✻ Tempering… (1m 58s · ↓ 10.4k tokens)"))).toBe(first.id);
     expect(idOf(underWorkingLine("· Tempering… (2h 3m 1s · ↑ 1,204 tokens)"))).toBe(first.id);
     expect(idOf(underWorkingLine("* Running the tests… (5s · ↓ 12 tokens · esc to interrupt)"))).toBe(idOf(underWorkingLine("✶ Running the tests… (9s · ↓ 3.1k tokens · esc to interrupt)")));
     expect(first.body).toBe("✢ Tempering… (1m 55s · ↓ 10.0k tokens)");
+    const checking = idOf(underWorkingLine("✢ Checking… (9s · ↓ 9 tokens)"));
+    expect(idOf(underWorkingLine("✶ Checking… (10s · ↓ 19 tokens)"))).toBe(checking);
+    expect(idOf(underWorkingLine("✢ Building… (9s · ↓ 9 tokens)"))).not.toBe(checking);
     const keys = (working: string) => ["Apply the migration to the staging database", working, "Proceed? (y/n)"].join("\n");
     expect(idOf(keys("✢ Tempering… (5s · ↓ 1.0k tokens)"))).toBe(idOf(keys("✶ Tempering… (9s · ↓ 1.3k tokens)")));
     const asked = (working: string) => ["Pick one", "", "❯ 1. One", "  2. Two", working, "Enter to select"].join("\n");
     expect(idOf(asked("✢ Tempering… (5s · ↓ 1.0k tokens)"))).toBe(idOf(asked("✶ Tempering… (9s · ↓ 1.3k tokens)")));
   });
 
-  test("keeps its id while only omp's status row ticks (#3412)", () => {
+  test("keeps its id while only omp's status row ticks (#3412, #3413)", () => {
     // omp's status row under its panel, as omp 18.12.6 draws it: spinner, elapsed time, then the model, folder and context
     const row = (lead: string, model = "Ask fixture") => ` ${lead} · ⬢ ${model} · 🗑 …PsA/home/fixture · ◫ 5.7%/131K ⟲`;
     const underStatus = (status: string, cursor = 0) => [
@@ -3413,10 +3500,13 @@ Which approach?
     ].join("\n");
     const ompId = (screen: string) => parseFallbackPrompt("omp", screen).id;
     // the spinner and the elapsed time move every second; the question does not
-    expect(ompId(underStatus(row("⠋ 6m 0s")))).toBe(ompId(underStatus(row("⠙ 6m 1s"))));
+    const initial = underStatus(row("⠋ 6m 0s"));
+    const id = ompId(initial);
+    for (const tick of ["⠙ 6m 1s", "⠋ 6m 9s", "⠙ 6m 10s", "⠙ 6m 59s"]) expect(ompId(underStatus(row(tick)))).toBe(id);
+    expect(ompId(initial.replace("Run the tests?", "Run the build?"))).not.toBe(id);
     expect(ompId(underStatus(row("⠸ 1h 2m 3s")))).toBe(ompId(underStatus(row("⠋ 0s"))));
-    expect(ompId(underStatus(row("⠋ 6m 0s"), 0))).not.toBe(ompId(underStatus(row("⠋ 6m 0s"), 1)));
-    expect(ompId(underStatus(row("⠋ 6m 0s")))).not.toBe(ompId(underStatus(row("⠋ 6m 0s", "Other model"))));
+    expect(id).not.toBe(ompId(underStatus(row("⠋ 6m 0s"), 1)));
+    expect(id).not.toBe(ompId(underStatus(row("⠋ 6m 0s", "Other model"))));
     // only the last line is omp's status row: one shaped like it inside the question is read as written
     const asking = (line: string) => [line, "", "❯ 1. Yes", "  2. No", "", "Enter to select · ↑/↓ to navigate · Esc to cancel"].join("\n");
     expect(ompId(asking(row("⠋ 1m 0s")))).not.toBe(ompId(asking(row("⠋ 2m 0s"))));
@@ -3500,34 +3590,17 @@ describe("Claude's suggestion on a prompt poll", () => {
     const root = mkdtempSync(join(tmpdir(), "herdr-prompt-suggestion-"));
     const path = join(root, "herdr.sock");
     const reads: string[] = [];
-    const sockets = new Set<Socket>();
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => undefined);
-      let input = "";
-      socket.on("data", (chunk) => {
-        input += chunk.toString();
-        if (!input.includes("\n")) return;
-        const request = JSON.parse(input.split("\n")[0]!) as { id: string; method: string; params: { format?: string } };
-        const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-        if (request.method === "session.snapshot") {
-          return answer({ snapshot: { panes: [{ pane_id: "p_1", agent: "claude", agent_status: status }], layouts: [] } });
-        }
-        if (request.method === "pane.process_info") return answer({ process_info: { pane_id: "p_1", foreground_processes: [] } });
-        if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
-        reads.push(request.params.format ?? "");
-        if (request.params.format === "text") answer({ read: { text: "Done.\n\n────────\n❯ \n────────\n" } });
-      });
+    const stopHerdr = await listenAsHerdr(path, (request, answer) => {
+      if (request.method === "session.snapshot") {
+        return answer({ snapshot: { panes: [{ pane_id: "p_1", agent: "claude", agent_status: status }], layouts: [] } });
+      }
+      if (request.method === "pane.process_info") return answer({ process_info: { pane_id: "p_1", foreground_processes: [] } });
+      if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
+      reads.push(request.params.format ?? "");
+      if (request.params.format === "text") answer({ read: { text: "Done.\n\n────────\n❯ \n────────\n" } });
     });
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-    const previous = process.env["HERDR_SOCKET"];
-    process.env["HERDR_SOCKET"] = path;
     try { await run(reads); } finally {
-      if (previous === undefined) delete process.env["HERDR_SOCKET"];
-      else process.env["HERDR_SOCKET"] = previous;
-      for (const socket of sockets) socket.destroy();
-      server.close();
+      stopHerdr();
       rmSync(root, { recursive: true, force: true });
     }
   }
@@ -3570,41 +3643,24 @@ describe("gjc's and omp's suggestion on a prompt poll", () => {
     const root = mkdtempSync(join(tmpdir(), "herdr-prompt-suggestion-"));
     const path = join(root, "herdr.sock");
     const reads: string[] = [];
-    const sockets = new Set<Socket>();
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => undefined);
-      let input = "";
-      socket.on("data", (chunk) => {
-        input += chunk.toString();
-        if (!input.includes("\n")) return;
-        const request = JSON.parse(input.split("\n")[0]!) as { id: string; method: string; params: { format?: string } };
-        const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-        const scrollAt = (rows: number | null) => rows === null ? null : { offset_from_bottom: rows, max_offset_from_bottom: 100, viewport_rows: 40 };
-        if (request.method === "session.snapshot") {
-          return answer({ snapshot: { panes: [{ pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(offset) }], layouts: [] } });
-        }
-        if (request.method === "pane.get") {
-          reads.push("scroll");
-          if (after === "stall") return;
-          if (after === "fail") return socket.end(`${JSON.stringify({ id: request.id, error: { code: "herdr_unavailable", message: "no answer" } })}\n`);
-          return answer({ pane: { pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(after) } });
-        }
-        if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
-        reads.push(request.params.format ?? "");
-        const text = request.params.format === "ansi" ? screen : screen.replace(ANSI_RE, "");
-        answer({ read: { text } });
-      });
+    const stopHerdr = await listenAsHerdr(path, (request, answer, socket) => {
+      const scrollAt = (rows: number | null) => rows === null ? null : { offset_from_bottom: rows, max_offset_from_bottom: 100, viewport_rows: 40 };
+      if (request.method === "session.snapshot") {
+        return answer({ snapshot: { panes: [{ pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(offset) }], layouts: [] } });
+      }
+      if (request.method === "pane.get") {
+        reads.push("scroll");
+        if (after === "stall") return;
+        if (after === "fail") return socket.end(`${JSON.stringify({ id: request.id, error: { code: "herdr_unavailable", message: "no answer" } })}\n`);
+        return answer({ pane: { pane_id: "p_1", agent, agent_status: status, scroll: scrollAt(after) } });
+      }
+      if (request.method !== "pane.read") throw new Error(`unexpected fixture RPC: ${request.method}`);
+      reads.push(request.params.format ?? "");
+      const text = request.params.format === "ansi" ? screen : screen.replace(ANSI_RE, "");
+      answer({ read: { text } });
     });
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-    const previous = process.env["HERDR_SOCKET"];
-    process.env["HERDR_SOCKET"] = path;
     try { await run(reads); } finally {
-      if (previous === undefined) delete process.env["HERDR_SOCKET"];
-      else process.env["HERDR_SOCKET"] = previous;
-      for (const socket of sockets) socket.destroy();
-      server.close();
+      stopHerdr();
       rmSync(root, { recursive: true, force: true });
     }
   }

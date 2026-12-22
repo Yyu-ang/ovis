@@ -116,6 +116,7 @@ describe("a desktop link to a pane the cached roster lacks", () => {
   let page: Page;
   let take: (target: NotificationTarget) => void;
   let pick: (machineId: string, paneId: string | null) => void;
+  let deliver: (roster: Machine[]) => void;
   let shown: { pane: string | null; note: LinkNote | "copied" | null };
   let misses: number;
   let reads = 0;
@@ -167,7 +168,10 @@ describe("a desktop link to a pane the cached roster lacks", () => {
         if (!value) waiting = true;
         else if (waiting) settle();
       };
-      const machinesRef = useRef(machines);
+      const [roster, setRoster] = useState(machines);
+      deliver = setRoster;
+      const machinesRef = useRef(roster);
+      machinesRef.current = roster;
       const pendingLink = useRef<AppLink | null>(null);
       const pendingFile = useRef<string | null>(null);
       const selectionHint = useRef(null);
@@ -175,7 +179,7 @@ describe("a desktop link to a pane the cached roster lacks", () => {
       const rosterSeq = useRef(0);
       const selectionSince = useRef(0);
       const movingPanes = useRef(new Set<string>());
-      const selectedMachine = machines.find((machine) => machine.id === selectedMachineId);
+      const selectedMachine = roster.find((machine) => machine.id === selectedMachineId);
       const { selectTargetRef, selectTarget } = useSelectTarget({
         selectedMachineId, setConnected: noop, setConnectedBefore: noop, setSelectedMachineId, setSelectedPaneId, setAutoSelected: noop,
         setDrawerOpen: noop, setOutputStopped: noop, setNotificationViewTarget: noop, setTerminalPeek: noop, pendingLink, pendingFile,
@@ -223,12 +227,28 @@ describe("a desktop link to a pane the cached roster lacks", () => {
     expect(misses).toBe(1);
   });
 
-  it("opens the link's workspace when its id holds hyphens, as the address writes it, with the pane's note", async () => {
+  it("selects no pane, and says so, for a link that names only a pane this PC does not have", async () => {
     answer("roster");
     await mount();
-    await open(`?ws=${gamma}-gamma&pane=t99`);
-    expect(shown).toEqual({ pane: "t5", note: "pane-closed" });
+    await act(async () => { pick("local", null); });
+    await open("?pane=t99");
+    expect(shown).toEqual({ pane: null, note: "workspace-closed" });
     expect(misses).toBe(1);
+    // a later roster does not put another pane in its place; a pick does
+    await act(async () => { deliver([{ ...machines[0]!, snapshot: { ...machines[0]!.snapshot!, panes: [...machines[0]!.snapshot!.panes] } }]); });
+    expect(shown.pane).toBeNull();
+    await act(async () => { pick("local", "t2"); });
+    expect(shown.pane).toBe("t2");
+  });
+
+  it("selects no pane for a tapped notification that names only a pane this PC does not have, until this PC itself is picked", async () => {
+    answer("roster");
+    await mount();
+    await act(async () => { take({ machine_id: "local", pane_id: "t99", view: "chat" }); });
+    await act(async () => { await landed; });
+    expect(shown).toEqual({ pane: null, note: "workspace-closed" });
+    await act(async () => { pick("local", null); });
+    expect(shown.pane).toBe("t4");
   });
 
   it("opens the link's workspace when its hyphenated id comes with no slug, with the pane's note", async () => {
@@ -262,11 +282,16 @@ describe("a desktop link to a pane the cached roster lacks", () => {
     expect(misses).toBe(0);
   });
 
-  it("keeps a landing's note while the same link comes again, as a tapped notification's second delivery does, though its own read fails", async () => {
+  async function landOnMissingPane() {
     answer("roster");
     await mount();
     await open(`?ws=${gamma}-gamma&pane=t99`);
     expect(shown).toEqual({ pane: "t5", note: "pane-closed" });
+    expect(misses).toBe(1);
+  }
+
+  it("keeps a landing's note while the same link comes again, as a tapped notification's second delivery does, though its own read fails", async () => {
+    await landOnMissingPane();
     const asked = reads;
     answer("fails");
     await act(async () => { take(linkTarget(`?ws=${gamma}-gamma&pane=t99`)!); });
@@ -275,38 +300,26 @@ describe("a desktop link to a pane the cached roster lacks", () => {
   });
 
   it("keeps a landing's note when a link the roster lists selects another pane: a link selects, not the user", async () => {
-    answer("roster");
-    await mount();
-    await open(`?ws=${gamma}-gamma&pane=t99`);
-    expect(shown).toEqual({ pane: "t5", note: "pane-closed" });
+    await landOnMissingPane();
     await act(async () => { take(linkTarget("?ws=3-alpha&pane=t2")!); });
     expect(shown).toEqual({ pane: "t2", note: "pane-closed" });
   });
 
   it("keeps a landing's note through a tapped notification's second delivery, though that delivery's read fails", async () => {
-    answer("roster");
-    await mount();
-    await open(`?ws=${gamma}-gamma&pane=t99`);
-    expect(shown).toEqual({ pane: "t5", note: "pane-closed" });
+    await landOnMissingPane();
     answer("fails");
     await act(async () => { take({ machine_id: "local", pane_id: "t99", view: "chat", workspace_id: gamma }); });
     expect(shown.note).toBe("pane-closed");
   });
 
   it("keeps a landing's note when a tapped notification names a pane the roster lists: a notification selects, not the user", async () => {
-    answer("roster");
-    await mount();
-    await open(`?ws=${gamma}-gamma&pane=t99`);
-    expect(shown).toEqual({ pane: "t5", note: "pane-closed" });
+    await landOnMissingPane();
     await act(async () => { take({ machine_id: "local", pane_id: "t2", view: "chat", workspace_id: "3" }); });
     expect(shown).toEqual({ pane: "t2", note: "pane-closed" });
   });
 
   it("keeps a landing's note when the user picks the pane already shown, and takes it away when they pick another", async () => {
-    answer("roster");
-    await mount();
-    await open(`?ws=${gamma}-gamma&pane=t99`);
-    expect(shown).toEqual({ pane: "t5", note: "pane-closed" });
+    await landOnMissingPane();
     await act(async () => { pick("local", "t5"); });
     expect(shown).toEqual({ pane: "t5", note: "pane-closed" });
     await act(async () => { pick("local", "t2"); });

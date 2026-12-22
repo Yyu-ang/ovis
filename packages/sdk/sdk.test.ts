@@ -5,7 +5,6 @@ import {
   type FileTextOptions,
   OvisError,
   type OvisTransport,
-  type OvisWebSocketLike,
   createFilesApi,
   createHttpTransport,
   createOvisClient,
@@ -13,51 +12,12 @@ import {
   createUsageApi,
   createWorkspacesApi,
   encodeBase64,
-  fapSocketPath,
   openOvisEvents,
   toSafeErrorPayload,
   wsEventsPath,
 } from "./index.ts";
 import { connectLocalHc, fromHcError } from "./local.ts";
-
-class MockSocket implements OvisWebSocketLike {
-  readonly CONNECTING = 0 as const;
-  readonly OPEN = 1 as const;
-  readonly CLOSING = 2 as const;
-  readonly CLOSED = 3 as const;
-  readyState = 0;
-  onopen: ((event: unknown) => void) | null = null;
-  onmessage: ((event: { readonly data: unknown }) => void) | null = null;
-  onclose: ((event: { readonly code?: number; readonly reason?: string }) => void) | null = null;
-  onerror: ((event: unknown) => void) | null = null;
-  readonly sent: Record<string, unknown>[] = [];
-  closed = false;
-
-  constructor(private readonly onSend?: (frame: Record<string, unknown>, socket: MockSocket) => void) {}
-
-  open(): void {
-    this.readyState = this.OPEN;
-    this.onopen?.({});
-  }
-
-  receive(frame: object): void {
-    this.onmessage?.({ data: JSON.stringify(frame) });
-  }
-
-  send(data: string | ArrayBufferLike | ArrayBufferView): void {
-    const raw = typeof data === "string" ? data : new TextDecoder().decode(ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data));
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    this.sent.push(parsed);
-    this.onSend?.(parsed, this);
-  }
-
-  close(code?: number, reason?: string): void {
-    if (this.readyState === this.CLOSED) return;
-    this.readyState = this.CLOSED;
-    this.closed = true;
-    this.onclose?.({ ...(code !== undefined ? { code } : {}), ...(reason !== undefined ? { reason } : {}) });
-  }
-}
+import { FakeSocket } from "./socket.fixture.ts";
 
 function jsonResp(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -105,7 +65,7 @@ describe("createHttpTransport", () => {
     expect(seen[2]?.headers.get("x-herdr-machine")).toBe("1");
 
     let wsArgs: { url: string; options: unknown } | undefined;
-    class CapturingWs extends MockSocket {
+    class CapturingWs extends FakeSocket {
       constructor(url: string, options?: unknown) {
         super();
         wsArgs = { url, options };
@@ -161,7 +121,7 @@ describe("createHttpTransport", () => {
     }) as typeof fetch;
 
     const wsSeen: { url: string; options: unknown }[] = [];
-    class CapturingWs extends MockSocket {
+    class CapturingWs extends FakeSocket {
       constructor(url: string, options?: unknown) {
         super();
         wsSeen.push({ url, options });
@@ -184,8 +144,8 @@ describe("createHttpTransport", () => {
     expect(new Headers(seen[1]?.init?.headers).get("authorization")).toBeNull();
     expect(new Headers(seen[1]?.init?.headers).get("x-herdr-machine")).toBeNull();
 
-    transport.openSocket("/ws/fap");
-    transport.openSocket("https://evil.example/ws/fap");
+    transport.openSocket("/ws");
+    transport.openSocket("https://evil.example/ws");
     expect(wsSeen[0]?.options).toEqual({
       headers: { Origin: "https://ovis.example:8443", Authorization: "Bearer SENTINEL_ORIGIN_TOKEN" },
     });
@@ -214,7 +174,7 @@ describe("createHttpTransport", () => {
     const transport: OvisTransport = {
       fetch: async () => jsonResp({ ok: true }),
       openSocket() {
-        const ws = new MockSocket((frame, s) => {
+        const ws = new FakeSocket((frame, s) => {
           if (frame["type"] === "attach") {
             s.receive({ type: "error", code: "ghp_SENTINELCODE0123456789", message: "SENTINEL_PEER_TEXT", pane_id: "w1:p1" });
           }
@@ -234,63 +194,21 @@ describe("createHttpTransport", () => {
     expect(JSON.parse(safe)).toMatchObject({ code: "upstream_error", kind: "conflict" });
   });
 
-  it("keeps operate and read FAP links isolated inside OvisClient", async () => {
-    const openedPaths: string[] = [];
-    const transport: OvisTransport = {
-      fetch: async () => jsonResp({ ok: true }),
-      openSocket(path) {
-        openedPaths.push(path);
-        const ws = new MockSocket((frame, s) => {
-          if (frame["method"] === "hello") {
-            const isRead = path.includes("mode=read");
-            s.receive({
-              jsonrpc: "2.0",
-              id: frame["id"],
-              result: {
-                link: 1,
-                wire: 1,
-                ops: isRead ? ["thread_list", "thread_read", "harnesses"] : ["thread_list", "thread_create"],
-                access: isRead ? "read" : "operate",
-                preset_ceiling: "auto",
-              },
-            });
-          }
-        });
-        queueMicrotask(() => ws.open());
-        return ws;
-      },
-    };
-
-    await using operateClient = createOvisClient({ transport });
-    const opLink = operateClient.fapLink();
-    const readLink = operateClient.fapLink(undefined, "read");
-    expect(opLink).not.toBe(readLink);
-    expect((await opLink.hello()).access).toBe("operate");
-    expect((await readLink.hello()).access).toBe("read");
-    expect(openedPaths).toEqual(["/ws/fap", "/ws/fap?mode=read"]);
-
-    await using readOnlyClient = createOvisClient({ transport, fapMode: "read" });
-    expect(() => readOnlyClient.fapLink(undefined, "operate")).toThrow(/read_only|operate/);
-    expect((await readOnlyClient.fapLink().hello()).access).toBe("read");
-  });
-
   it("validates machineId strictly against traversal, encoding, and control chars", () => {
     const transport: OvisTransport = {
       fetch: async () => jsonResp({ ok: true }),
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
     // an explicit empty id is invalid too, never silently the local host
     for (const bad of [".", "..", "a/b", "../x", "a\\b", "%2e%2e", "a%2fb", "a b", "a\x00b", ""]) {
       for (const create of [createFilesApi, createTerminalsApi, createUsageApi, createWorkspacesApi]) {
         expect(() => create(transport, bad)).toThrow(OvisError);
       }
-      expect(() => fapSocketPath(bad)).toThrow(OvisError);
       expect(() => wsEventsPath(bad)).toThrow(OvisError);
     }
     const client = createOvisClient({ transport });
     for (const bad of ["", ".", "..", "a/b", "%2e%2e", "a b", "a\nb"]) {
       expect(() => client.machine(bad)).toThrow(OvisError);
-      expect(() => client.fapLink(bad)).toThrow(OvisError);
       expect(() => client.machines.list({ verifySourceBoot: bad })).toThrow(OvisError);
     }
   });
@@ -314,7 +232,7 @@ describe("createHttpTransport", () => {
     });
     const transport: OvisTransport = {
       fetch: async () => new Response(stream, { status: 200, headers: { "content-type": "text/plain" } }),
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
     await using client = createOvisClient({ transport });
     await expect(client.files.read({ path: "/big.txt", maxBytes: 100 })).rejects.toMatchObject({
@@ -345,7 +263,7 @@ describe("createHttpTransport", () => {
     const transport: OvisTransport = {
       // a custom transport that hands back the body without wiring the signal to it
       fetch: async () => new Response(stream, { status: 200, headers: { "content-type": "text/plain" } }),
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
     await using client = createOvisClient({ transport });
     const controller = new AbortController();
@@ -368,7 +286,7 @@ describe("createHttpTransport", () => {
     let body = stuckCleanup(1);
     const transport: OvisTransport = {
       fetch: async () => new Response(body, { status: 200, headers: { "content-type": "text/plain" } }),
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
     await using client = createOvisClient({ transport });
     const aborted = new AbortController();
@@ -394,7 +312,7 @@ describe("createHttpTransport", () => {
     let next: () => Response = () => bodyless;
     const transport: OvisTransport = {
       fetch: async () => next(),
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
     await using client = createOvisClient({ transport });
     const first = client.files.read({ path: "/empty.txt", signal: controller.signal });
@@ -437,7 +355,7 @@ describe("createHttpTransport", () => {
           snapshot: { protocol: 22, version: "1.0", workspaces: [], tabs: [], panes: [], agents: [], layouts: [] },
         });
       },
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
 
     await using client = createOvisClient({ transport });
@@ -477,7 +395,7 @@ describe("createHttpTransport", () => {
         }
         return jsonResp(sample);
       },
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
 
     await using client = createOvisClient({ transport });
@@ -514,11 +432,9 @@ describe("createHttpTransport", () => {
 });
 
 describe("createOvisClient domain APIs", () => {
-  it("routes agents, terminals, workspaces, files, usage, and machine-scoped calls", async () => {
+  it("routes terminals, workspaces, files, usage, and machine-scoped calls", async () => {
     const requests: { method: string; path: string; body?: unknown }[] = [];
     const socketPaths: string[] = [];
-    const fapOps: { op: string; params: unknown }[] = [];
-    let activeFapSocket: MockSocket | undefined;
 
     const transport: OvisTransport = {
       async fetch(path, init) {
@@ -606,70 +522,7 @@ describe("createOvisClient domain APIs", () => {
       },
       openSocket(path) {
         socketPaths.push(path);
-        const ws = new MockSocket((frame, s) => {
-          if (frame["method"] === "hello") {
-            s.receive({
-              jsonrpc: "2.0",
-              id: frame["id"],
-              result: {
-                link: 1,
-                wire: 1,
-                vocabularies: [1, 2],
-                ops: [
-                  "harnesses",
-                  "models",
-                  "thread_list",
-                  "thread_create",
-                  "thread_read",
-                  "thread_send",
-                  "thread_interrupt",
-                  "thread_retract",
-                  "thread_set_model",
-                  "thread_set_reasoning",
-                  "thread_config_get",
-                  "thread_config_set",
-                  "thread_rename",
-                  "thread_close",
-                  "request_answer",
-                  "entity_cancel",
-                  "sessions",
-                ],
-                access: "operate",
-                preset_ceiling: "auto",
-              },
-            });
-          } else if (frame["method"] === "call") {
-            const params = frame["params"] as { op: string; params: Record<string, unknown> };
-            fapOps.push({ op: params.op, params: params.params });
-            if (params.op === "thread_create") {
-              s.receive({ jsonrpc: "2.0", id: frame["id"], result: { kind: "ok", thread: { thread: "th-1" } } });
-            } else if (params.op === "thread_send") {
-              s.receive({ jsonrpc: "2.0", id: frame["id"], result: { kind: "ok", turn_id: "turn-99" } });
-              if (activeFapSocket !== undefined && subIdForStream > 0) {
-                activeFapSocket.receive({
-                  jsonrpc: "2.0",
-                  method: "event",
-                  params: { sub: subIdForStream, event: { kind: "assistant", seq: 1, turn_id: "turn-99", at: "2026-12-11T00:00:00Z", text: "hi!" } },
-                });
-                activeFapSocket.receive({
-                  jsonrpc: "2.0",
-                  method: "event",
-                  params: { sub: subIdForStream, event: { kind: "turn_ended", seq: 2, turn_id: "turn-99", at: "2026-12-11T00:00:01Z", status: "success", response: "hi!" } },
-                });
-              }
-            } else {
-              s.receive({ jsonrpc: "2.0", id: frame["id"], result: { kind: "ok", op: params.op } });
-            }
-          } else if (frame["method"] === "subscribe") {
-            subIdForStream = frame["id"] as number;
-            s.receive({ jsonrpc: "2.0", id: subIdForStream, result: { sub: subIdForStream } });
-            s.receive({ jsonrpc: "2.0", method: "event", params: { sub: subIdForStream, event: { kind: "cursor", seq: 0 } } });
-          }
-        });
-        let subIdForStream = 0;
-        activeFapSocket = ws;
-        queueMicrotask(() => ws.open());
-        return ws;
+        throw new Error("Unexpected socket");
       },
     };
 
@@ -678,101 +531,6 @@ describe("createOvisClient domain APIs", () => {
     // Machines
     const roster = await client.machines.list();
     expect(roster.machines.length).toBe(1);
-
-    // Agents + ThreadHandle + sendAndStream
-    await client.agents.harnesses({ account: true, refresh: false });
-    await client.agents.models({ harness: "codex", refresh: true });
-    await client.agents.list({ all_scope: true, state: ["running", "idle"] });
-    await client.agents.sessions({ harness: "codex", cwd: "/repo", cursor: "p1", surface: "app-server" });
-    const { thread } = await client.agents.create({
-      harness: "codex",
-      cwd: "/repo",
-      permission_preset: "auto",
-      reasoning: "medium",
-      requests: "wait",
-      name: "demo",
-      idempotency_key: "create-1",
-    });
-    expect(thread.id).toBe("th-1");
-    await thread.read({ cursor: "c1", max_bytes: 8192, wait_ms: 500, limit: 25, view: "full" });
-    await thread.interrupt({ turn_id: "t0" });
-    await thread.retract({ turn_id: "t1", idempotency_key: "ret-1" });
-    await thread.setModel("gpt-5", { provider: "openai", idempotency_key: "mod-1" });
-    await thread.setReasoning("medium", { scope: "session", idempotency_key: "rsn-1" });
-    await thread.getConfig({ all_scope: true });
-    await thread.setConfig("sandbox_mode", "workspace-write");
-    await thread.setConfig("auto_approve", null);
-    await thread.rename("Renamed", { alias: "rn", idempotency_key: "ren-1" });
-    await thread.answerRequest("req-1", { approved: true }, { option_id: "allow", comment: "ok", digest: "sha256:abc" });
-    await thread.cancelEntity("ent-1", "subagent");
-
-    const streamed: string[] = [];
-    for await (const ev of thread.sendAndStream({
-      message: "hello",
-      delivery: "steer",
-      expected_turn_id: "turn-0",
-      idempotency_key: "send-1",
-    })) {
-      streamed.push(ev.kind);
-    }
-    expect(streamed).toEqual(["cursor", "assistant", "turn_ended"]);
-
-    await thread.close({ graceful: true, wait_ms: 1000 });
-
-    // Assert exact upstream FAP wire payloads for all ops
-    expect(fapOps).toEqual([
-      { op: "harnesses", params: { account: true, refresh: false } },
-      { op: "models", params: { harness: "codex", refresh: true } },
-      { op: "thread_list", params: { all_scope: true, state: ["running", "idle"] } },
-      { op: "sessions", params: { harness: "codex", cwd: "/repo", cursor: "p1", surface: "app-server" } },
-      {
-        op: "thread_create",
-        params: {
-          harness: "codex",
-          cwd: "/repo",
-          permission_preset: "auto",
-          reasoning: "medium",
-          requests: "wait",
-          name: "demo",
-          idempotency_key: "create-1",
-        },
-      },
-      {
-        op: "thread_read",
-        params: { thread: "th-1", cursor: "c1", max_bytes: 8192, wait_ms: 500, limit: 25, view: "full" },
-      },
-      { op: "thread_interrupt", params: { thread: "th-1", turn_id: "t0" } },
-      { op: "thread_retract", params: { thread: "th-1", idempotency_key: "ret-1", turn_id: "t1" } },
-      { op: "thread_set_model", params: { thread: "th-1", idempotency_key: "mod-1", model: "gpt-5", provider: "openai" } },
-      { op: "thread_set_reasoning", params: { thread: "th-1", idempotency_key: "rsn-1", level: "medium", scope: "session" } },
-      { op: "thread_config_get", params: { thread: "th-1", all_scope: true } },
-      { op: "thread_config_set", params: { thread: "th-1", config_id: "sandbox_mode", value: "workspace-write" } },
-      { op: "thread_config_set", params: { thread: "th-1", config_id: "auto_approve", value: null } },
-      { op: "thread_rename", params: { thread: "th-1", idempotency_key: "ren-1", name: "Renamed", alias: "rn" } },
-      {
-        op: "request_answer",
-        params: {
-          thread: "th-1",
-          request_id: "req-1",
-          option_id: "allow",
-          answer: { approved: true },
-          comment: "ok",
-          digest: "sha256:abc",
-        },
-      },
-      { op: "entity_cancel", params: { thread: "th-1", entity: "subagent", entity_id: "ent-1" } },
-      {
-        op: "thread_send",
-        params: {
-          thread: "th-1",
-          message: "hello",
-          delivery: "steer",
-          expected_turn_id: "turn-0",
-          idempotency_key: "send-1",
-        },
-      },
-      { op: "thread_close", params: { thread: "th-1", graceful: true, wait_ms: 1000 } },
-    ]);
 
     // Terminals (including expect match & mismatch & force)
     const panes = await client.terminals.list();
@@ -826,105 +584,19 @@ describe("createOvisClient domain APIs", () => {
     await client.usage.removeAccount("claude:u1");
     await client.usage.restoreAccount("codex:u2");
 
-    // Machine-scoped client routes HTTP through /api/machines/:id/... and refuses remote FAP cleanly
+    // Machine-scoped client routes HTTP through /api/machines/:id/...
     const remote = client.machine("east-1");
     await remote.terminals.list();
     // a remote PC's passive roster goes through the proxy's passive route, never the active one with a query
+    expect(socketPaths).toEqual([]);
     expect(requests.some((r) => r.path === "/api/machines/east-1/session/passive")).toBe(true);
     expect(requests.some((r) => r.path.startsWith("/api/machines/east-1/session?"))).toBe(false);
-    await expect(remote.agents.harnesses()).rejects.toMatchObject({
-      kind: "unsupported",
-      code: "remote_fap_unsupported",
-    });
-    expect(socketPaths).toEqual(["/ws/fap"]);
-    expect(fapOps.length).toBeGreaterThanOrEqual(18);
-  });
-
-  it("rejects deprecated/invalid FAP option keys and missing required parameters client-side", async () => {
-    const transport: OvisTransport = {
-      fetch: async () => jsonResp({ ok: true }),
-      openSocket: () => new MockSocket(),
-    };
-    await using client = createOvisClient({ transport });
-    const thread = client.agents.get("th-validate");
-
-    // Deprecated keys rejected via assertKnownKeys
-    expect(() => client.agents.list({ limit: 5 } as never)).toThrow(OvisError);
-    expect(() => client.agents.list({ all: true } as never)).toThrow(OvisError);
-    await expect(client.agents.create({ preset: "auto" } as never)).rejects.toBeInstanceOf(OvisError);
-    expect(() => thread.read({ from_seq: 1, tail: 5, turns: 2 } as never)).toThrow(OvisError);
-    await expect(thread.send({ message: "hi", steer: true } as never)).rejects.toBeInstanceOf(OvisError);
-    await expect(thread.send({ message: "hi", expected_turn: "t1" } as never)).rejects.toBeInstanceOf(OvisError);
-    expect(() => thread.setModel("gpt-5", { reasoning: "high" } as never)).toThrow(OvisError);
-    expect(() => client.agents.sessions({ harness: "codex", limit: 10 } as never)).toThrow(OvisError);
-
-    // Missing required fields rejected
-    expect(() => client.agents.models({} as never)).toThrow(OvisError);
-    expect(() => client.agents.sessions({} as never)).toThrow(OvisError);
-    expect(() => thread.retract({} as never)).toThrow(OvisError);
-    expect(() => thread.cancelEntity("ent-1", "bogus" as never)).toThrow(OvisError);
-    expect(() => thread.setConfig("opt", { nested: true } as never)).toThrow(OvisError);
-  });
-
-  it("sendAndStream ignores pre-send idle emitted before thread_send settles", async () => {
-    const transport: OvisTransport = {
-      fetch: async () => jsonResp({ ok: true }),
-      openSocket() {
-        let subId = 0;
-        const ws = new MockSocket((frame, s) => {
-          if (frame["method"] === "hello") {
-            s.receive({
-              jsonrpc: "2.0",
-              id: frame["id"],
-              result: {
-                link: 1,
-                wire: 1,
-                vocabularies: [1, 2],
-                ops: ["thread_send"],
-                access: "operate",
-                preset_ceiling: "auto",
-              },
-            });
-          } else if (frame["method"] === "subscribe") {
-            subId = frame["id"] as number;
-            s.receive({ jsonrpc: "2.0", id: subId, result: { sub: subId } });
-            // Simulate an idle thread emitting cursor + initial idle before thread_send completes.
-            s.receive({ jsonrpc: "2.0", method: "event", params: { sub: subId, event: { kind: "cursor", seq: 0 } } });
-            s.receive({ jsonrpc: "2.0", method: "event", params: { sub: subId, event: { kind: "idle" } } });
-          } else if (frame["method"] === "call") {
-            const params = frame["params"] as { op: string };
-            if (params.op === "thread_send") {
-              s.receive({ jsonrpc: "2.0", id: frame["id"], result: { kind: "ok", turn_id: "turn-2" } });
-              s.receive({
-                jsonrpc: "2.0",
-                method: "event",
-                params: { sub: subId, event: { kind: "assistant", seq: 1, turn_id: "turn-2", at: "2026-12-11T00:00:00Z", text: "after idle" } },
-              });
-              s.receive({
-                jsonrpc: "2.0",
-                method: "event",
-                params: { sub: subId, event: { kind: "turn_ended", seq: 2, turn_id: "turn-2", at: "2026-12-11T00:00:01Z", status: "success", response: "after idle" } },
-              });
-            }
-          }
-        });
-        queueMicrotask(() => ws.open());
-        return ws;
-      },
-    };
-
-    await using client = createOvisClient({ transport });
-    const events: string[] = [];
-    for await (const ev of client.agents.get("th-idle").sendAndStream("wake up")) {
-      events.push(ev.kind);
-    }
-    expect(events).toEqual(["cursor", "assistant", "turn_ended"]);
   });
 
   it("machines.fanout bounds concurrency, enforces per-item timeouts, and skips items after abort", async () => {
     const transport: OvisTransport = {
       fetch: async () => jsonResp({ ok: true }),
-      openSocket: () => new MockSocket(),
+      openSocket: () => new FakeSocket(),
     };
     await using client = createOvisClient({ transport });
 
@@ -974,7 +646,7 @@ describe("createOvisClient domain APIs", () => {
   });
 
   it("openOvisEvents is snapshot-first, collapses overflow to missed + resync, and aborts cleanly", async () => {
-    let ws!: MockSocket;
+    let ws!: FakeSocket;
     let resyncCalls = 0;
     let markResyncStarted: (() => void) | undefined;
     const resyncStarted = new Promise<void>((resolve) => {
@@ -993,7 +665,7 @@ describe("createOvisClient domain APIs", () => {
         return jsonResp({}, 404);
       },
       openSocket() {
-        ws = new MockSocket();
+        ws = new FakeSocket();
         queueMicrotask(() => {
           ws.open();
           // Send features and an early frame BEFORE snapshot to verify snapshot-first ordering.
@@ -1042,12 +714,12 @@ describe("createOvisClient domain APIs", () => {
     controller.abort();
     const ended = await iter.next();
     expect(ended.done).toBe(true);
-    expect(ws.closed).toBe(true);
+    expect(ws.readyState).toBe(ws.CLOSED);
   });
 
   it("openOvisEvents ends with a typed error when the resync snapshot cannot be read, and fetches it once", async () => {
     // the stream closing its socket is the signal that the failed resync was handled
-    class WatchedSocket extends MockSocket {
+    class WatchedSocket extends FakeSocket {
       readonly gone = Promise.withResolvers<void>();
       override close(code?: number, reason?: string): void {
         super.close(code, reason);
@@ -1086,7 +758,7 @@ describe("createOvisClient domain APIs", () => {
     expect(failed).toBeInstanceOf(OvisError);
     expect((failed as OvisError).code).toBe("resync_failed");
     expect(resyncCalls).toBe(1);
-    expect(ws.closed).toBe(true);
+    expect(ws.readyState).toBe(ws.CLOSED);
     // the stream stays ended
     expect((await iter.next()).done).toBe(true);
   });

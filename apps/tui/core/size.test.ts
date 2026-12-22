@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { FRAME_CLOSE, FRAME_DATA, FRAME_FACTS, FRAME_FOCUS, FRAME_RESIZE } from "../../../packages/hc/connection.ts";
-import { type FakeCoreOptions, FakeHcCore, FEATURES_0_1_17, HEADLESS } from "../../../packages/hc/core.fake.ts";
+import { type FakeCoreOptions, FakeHcCore, NO_AUTOMATIC_INPUT, HEADLESS } from "../../../packages/hc/core.fake.ts";
 import { REATTACH_SETTLE_MS, RESIZE_SETTLE_MS } from "../model/deadlines.ts";
 import { type Screen, Stage } from "../testing/pane-harness.ts";
 import type { PaneView } from "./pane.ts";
@@ -24,7 +24,7 @@ async function scene(options: FakeCoreOptions & { terminals?: number } = {}) {
   return { core, stage, screen, t: terminals[0]!, terminals };
 }
 
-const OLD = { version: "0.1.17", features: FEATURES_0_1_17 } as const;
+const INPUT_MODES = [{}, NO_AUTOMATIC_INPUT] as const;
 const SIZE_FRAMES = [FRAME_RESIZE, FRAME_FOCUS, FRAME_FACTS, FRAME_DATA];
 /** the attaches, CLOSE frames, RESIZE frames and `size` events the core has seen so far */
 const traffic = (core: FakeHcCore) => ({
@@ -35,33 +35,41 @@ const traffic = (core: FakeHcCore) => ({
 });
 /** the sizes a screen's attaches of `terminal` advertised, in order */
 const asked = (screen: Screen, terminal: string) => screen.asked(terminal).map((params) => `${String(params["cols"])}x${String(params["rows"])}`);
-/** ten deadline steps with a frame pass each: what a screen does when it is left alone */
-const rest = async (stage: Stage, seen?: () => void) => {
-  for (let step = 0; step < 10; step++) {
-    await stage.advance(REATTACH_SETTLE_MS);
-    await stage.pass();
-    seen?.();
-  }
-};
+/** After the first deadline, dormant panes have no reason to wake until the next input. */
+async function rest(stage: Stage, duration = 10 * REATTACH_SETTLE_MS) {
+  await stage.advance(REATTACH_SETTLE_MS);
+  await stage.pass();
+  const before = traffic(stage.core);
+  expect(stage.screens.every(screen => screen.panes.deadlines().size === 0)).toBe(true);
+  await stage.advance(duration - REATTACH_SETTLE_MS);
+  await stage.pass();
+  expect(traffic(stage.core)).toEqual(before);
+}
+
+async function steady(stage: Stage, terminal: string, attaches: number, size: string, viewers?: number) {
+  await rest(stage);
+  expect([traffic(stage.core).attaches, stage.core.size(terminal)]).toEqual([attaches, size]);
+  if (viewers !== undefined) expect(stage.core.viewers(terminal)).toHaveLength(viewers);
+}
 
 describe("the size rules of a pane", () => {
-  it("attach never stamps", async () => {
+  it("fits each unclaimed pane without stamping it or sending frames on an idle redraw", async () => {
     const { core, stage, screen, terminals } = await scene({ terminals: 3 });
-    await stage.live(screen, [terminals[0]!, 80, 24], [terminals[1]!, 60, 20], [terminals[2]!, 40, 10]);
-    screen.show([terminals[0]!, 90, 30], [terminals[1]!, 60, 20], [terminals[2]!, 40, 10]);
+    const [a, b, c] = terminals as [string, string, string];
+    await stage.live(screen, [a, 100, 50], [b, 50, 25], [c, 49, 24]);
+    expect(terminals.map(id => core.size(id))).toEqual(["100x50", "50x25", "49x24"]);
+    expect(terminals.map(id => screen.view(id).sizedBy)).toEqual([null, null, null]);
+    const before = traffic(core);
+    screen.show([a, 100, 50], [b, 50, 25], [c, 49, 24]);
+    screen.pass();
+    await rest(stage, 100 * REATTACH_SETTLE_MS);
+    expect(traffic(core)).toEqual(before);
+    expect(terminals.map(id => screen.sent(id))).toEqual([[], [], []]);
+    screen.show([a, 90, 30], [b, 50, 25], [c, 49, 24]);
     await stage.advance(REATTACH_SETTLE_MS);
-    const attaches = core.calls().filter((call) => call.method === "terminal.attach").map((call) => call.params);
-    expect(attaches.length).toBe(4);
-    expect(attaches.map((params) => [params["resumed"], "observe" in params, "resize_notifications" in params])).toEqual(Array(4).fill([true, false, false]));
-    expect(core.viewers().map((viewer) => [viewer.stamped, viewer.observe])).toEqual(Array(3).fill([false, false]));
-  });
-
-  it("alone fits", async () => {
-    const { core, stage, screen, terminals } = await scene({ terminals: 3 });
-    await stage.live(screen, [terminals[0]!, 100, 50], [terminals[1]!, 50, 25], [terminals[2]!, 49, 24]);
-    expect(terminals.map((terminal) => core.size(terminal))).toEqual(["100x50", "50x25", "49x24"]);
-    expect(terminals.map((terminal) => screen.sent(terminal))).toEqual([[], [], []]);
-    expect(terminals.map((terminal) => screen.view(terminal).sizedBy)).toEqual([null, null, null]);
+    // pane.test.ts checks the full attach params on both resize and repaint.
+    expect(traffic(core).attaches).toBe(4);
+    expect(core.viewers().map(viewer => [viewer.stamped, viewer.observe])).toEqual(Array(3).fill([false, false]));
   });
 
   it("beside an active viewer", async () => {
@@ -102,14 +110,14 @@ describe("the size rules of a pane", () => {
     await stage.pass();
     // zero RESIZE and one reattach, with the last rectangle
     expect([screen.state(t), screen.did(t), screen.sent(t), core.size(t)]).toEqual(["Live", ["CLOSE"], [], "85x24"]);
-    expect(screen.asked(t).map((params) => `${String(params["cols"])}x${String(params["rows"])}`)).toEqual(["80x24", "85x24"]);
+    expect(asked(screen, t)).toEqual(["80x24", "85x24"]);
     await stage.advance(10_000);
     expect(screen.attaches.length).toBe(2);
   });
 
   it("take order", async () => {
     // a core without automatic input: the focus-in travels with the user's first input
-    const old = await scene({ ...OLD, terminals: 2 });
+    const old = await scene({ ...NO_AUTOMATIC_INPUT, terminals: 2 });
     const [, p2] = old.terminals;
     await old.stage.live(old.screen, [old.t, 80, 24], [p2!, 80, 24]);
     // another viewer takes the terminal; the pane repaints at that size and advertises it
@@ -140,19 +148,6 @@ describe("the size rules of a pane", () => {
     expect([screen.sent(q2!), core.size(q2!)]).toEqual([["RESIZE 80x24", "DATA 61"], "80x24"]);
   });
 
-  it("no idle RESIZE", async () => {
-    const { core, stage, screen, terminals } = await scene({ terminals: 2 });
-    await stage.live(screen, [terminals[0]!, 80, 24], [terminals[1]!, 60, 20]);
-    const before = traffic(core);
-    for (let pass = 0; pass < 100; pass++) {
-      screen.show([terminals[0]!, 80, 24], [terminals[1]!, 60, 20]);
-      screen.pass();
-      await stage.advance(REATTACH_SETTLE_MS);
-    }
-    expect(traffic(core)).toEqual(before);
-    expect(terminals.map((terminal) => screen.sent(terminal))).toEqual([[], []]);
-  });
-
   it("focus reports on a pane switch", async () => {
     const { core, stage, screen, terminals: [p1, p2] } = await scene({ terminals: 2 });
     await stage.live(screen, [p1!, 80, 24], [p2!, 80, 24]);
@@ -175,7 +170,7 @@ describe("the size rules of a pane", () => {
     expect([screen.sent(p1!), screen.sent(p2!)]).toEqual([["AUTOMATIC_INPUT 1b5b4f"], ["AUTOMATIC_INPUT 1b5b49", "AUTOMATIC_INPUT 1b5b4f"]]);
 
     // a core without automatic input: the switch sends no bytes, and the focus-in comes with the first key, once
-    const old = await scene({ ...OLD, terminals: 2 });
+    const old = await scene({ ...NO_AUTOMATIC_INPUT, terminals: 2 });
     const [o1, o2] = old.terminals;
     await old.stage.live(old.screen, [o1!, 80, 24], [o2!, 80, 24]);
     old.core.program(o1!).output("\x1b[?1004h");
@@ -253,34 +248,6 @@ describe("the size rules of a pane", () => {
     expect([core.size(a), core.size(d)]).toEqual([`${HEADLESS.cols}x${HEADLESS.rows}`, "80x24"]);
   });
 
-  it("two screens", async () => {
-    const { core, stage, screen, t } = await scene();
-    const second = await stage.screen();
-    second.panes.focus(t);
-    await stage.live(screen, [t, 80, 24]);
-    await stage.live(second, [t, 120, 40]);
-    await stage.advance(REATTACH_SETTLE_MS);
-    await stage.pass();
-    const before = traffic(core);
-    // both idle for ten simulated seconds: zero frames from either
-    for (let elapsed = 0; elapsed < 10; elapsed++) {
-      await stage.advance(1_000);
-      await stage.pass();
-    }
-    expect(traffic(core)).toEqual(before);
-    expect([screen.sent(t), second.sent(t)]).toEqual([[], []]);
-    // the one typed into last holds the size
-    screen.type("a");
-    await stage.advance(REATTACH_SETTLE_MS);
-    await stage.pass();
-    expect(core.size(t)).toBe("80x24");
-    second.type("b");
-    await stage.advance(REATTACH_SETTLE_MS);
-    await stage.pass();
-    expect(core.size(t)).toBe("120x40");
-    expect([screen.view(t).sizedBy, second.view(t).sizedBy]).toEqual([{ cols: 120, rows: 40 }, null]);
-  });
-
   it("grid follows the record", async () => {
     const { core, stage, screen, terminals } = await scene({ terminals: 2 });
     const [a, b] = terminals as [string, string];
@@ -310,37 +277,33 @@ describe("the size rules of a pane", () => {
     expect([screen.state(a), screen.state(b)]).toEqual(["Live", "Live"]);
   });
 
-  it("two idle screens settle", async () => {
+  it("two idle screens settle once, then the last keystroke chooses the size", async () => {
     const { core, stage, screen: first, t } = await scene();
     const second = await stage.screen();
     second.panes.focus(t);
     await stage.live(first, [t, 80, 24]);
     await stage.live(second, [t, 120, 40]);
-    const after: ReturnType<typeof traffic>[] = [];
-    for (let step = 0; step < 10; step++) {
-      await stage.advance(REATTACH_SETTLE_MS);
-      await stage.pass();
-      after.push(traffic(core));
-    }
-    // after the first step nothing more happens: no attach, CLOSE, RESIZE or size change
-    expect(after.slice(1)).toEqual(Array(9).fill(after[0]));
-    expect(after[0]).toEqual({ attaches: 3, closes: 1, resizes: 0, sizes: 2 });
+    await rest(stage, 10_000);
+    expect(traffic(core)).toEqual({ attaches: 3, closes: 1, resizes: 0, sizes: 2 });
     expect(core.size(t)).toBe("120x40");
+    expect([first.sent(t), second.sent(t)]).toEqual([[], []]);
     expect([first.view(t).advertised, first.view(t).sizedBy, first.state(t)]).toEqual([{ cols: 120, rows: 40 }, { cols: 120, rows: 40 }, "Live"]);
     expect([second.view(t).advertised, second.view(t).sizedBy]).toEqual([{ cols: 120, rows: 40 }, null]);
-    // a key in the first screen takes the terminal for its rectangle; the second repaints once, asking for nothing
     expect(first.type("k")).toEqual([{ sent: true }]);
     expect(first.sent(t)).toEqual(["RESIZE 80x24", "DATA 6b"]);
-    for (let step = 0; step < 10; step++) {
-      await stage.advance(REATTACH_SETTLE_MS);
-      await stage.pass();
-    }
-    expect(second.asked(t).map((params) => `${String(params["cols"])}x${String(params["rows"])}`)).toEqual(["120x40", "80x24"]);
+    await stage.settle();
+    await rest(stage);
+    expect(asked(second, t)).toEqual(["120x40", "80x24"]);
     expect([core.size(t), traffic(core).attaches, first.attaches.length, second.sent(t)]).toEqual(["80x24", 4, 2, []]);
+    expect(second.type("b")).toEqual([{ sent: true }]);
+    await stage.settle();
+    await rest(stage);
+    expect(core.size(t)).toBe("120x40");
+    expect([first.view(t).sizedBy, second.view(t).sizedBy]).toEqual([{ cols: 120, rows: 40 }, null]);
   });
 
   it("take during a waiting reattach advertises first", async () => {
-    const { core, stage, screen, t } = await scene(OLD);
+    const { core, stage, screen, t } = await scene(NO_AUTOMATIC_INPUT);
     await stage.live(screen, [t, 80, 24]);
     const driver = stage.rival();
     await driver.attach(t, 120, 40);
@@ -361,7 +324,7 @@ describe("the size rules of a pane", () => {
   });
 
   it("same size is not ownership", async () => {
-    for (const options of [{}, OLD]) {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen, terminals: [t, elsewhere] } = await scene({ ...options, terminals: 2 });
       // a second viewer drives the terminal at exactly the pane's rectangle
       const browser = stage.rival();
@@ -387,7 +350,7 @@ describe("the size rules of a pane", () => {
   });
 
   it("focus pass-through takes nothing", async () => {
-    for (const options of [{}, OLD]) {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen, terminals } = await scene({ ...options, terminals: 3 });
       // another viewer drives the middle terminal
       const browser = stage.rival();
@@ -423,7 +386,7 @@ describe("the size rules of a pane", () => {
     expect(screen.sent(t)).toEqual(["AUTOMATIC_INPUT 1b5b4f", "AUTOMATIC_INPUT 1b5b49"]);
     expect([core.size(t), screen.attaches.length]).toEqual(["120x40", 1]);
 
-    const old = await scene(OLD);
+    const old = await scene(NO_AUTOMATIC_INPUT);
     const other = old.stage.rival();
     await other.attach(old.t, 120, 40);
     other.type("x");
@@ -436,8 +399,8 @@ describe("the size rules of a pane", () => {
     expect([old.screen.sent(old.t), old.core.size(old.t)]).toEqual([[], "120x40"]);
   });
 
-  it("sends changed FACTS without another key or a size take on both cores", async () => {
-    for (const options of [{}, OLD]) {
+  it("sends changed FACTS without another key or a size take with or without automatic input", async () => {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen, t } = await scene(options);
       screen.panes.setDisplay({ fg: "#123456", bg: "#abcdef", cell: [9, 20] });
       await stage.live(screen, [t, 80, 24]);
@@ -473,62 +436,38 @@ describe("the size rules of a pane", () => {
 });
 
 describe("a pane forgets what no longer waits", () => {
-  it("a rectangle that came back inside the wait leaves nothing behind", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t } = await scene(options);
-      await stage.live(screen, [t, 80, 24]);
-      screen.show([t, 90, 24]);
-      await stage.advance(RESIZE_SETTLE_MS - 10);
-      screen.show([t, 80, 24]);
-      await stage.advance(5_000);
-      expect(asked(screen, t)).toEqual(["80x24"]);
-      // five seconds later another viewer takes the terminal: one repaint at its size, and that is all
-      const rival = stage.rival();
-      await rival.attach(t, 120, 40);
-      rival.type("x");
-      await stage.settle();
-      await rest(stage);
-      expect([asked(screen, t), screen.view(t).advertised, core.size(t)]).toEqual([["80x24", "120x40"], { cols: 120, rows: 40 }, "120x40"]);
-    }
+  // The model also checks both cancellations after arbitrary moves, focus changes and failures.
+  it.each(["rectangle restored", "key pressed"])("cancels a resize with no later reattach (%s)", async (reason) => {
+    const { core, stage, screen, t } = await scene();
+    await stage.live(screen, [t, 80, 24]);
+    screen.show([t, 100, 30]);
+    await stage.advance(RESIZE_SETTLE_MS - 10);
+    if (reason === "rectangle restored") screen.show([t, 80, 24]);
+    else expect(screen.type("k")).toEqual([{ sent: true }]);
+    await stage.advance(5_000);
+    expect(asked(screen, t)).toEqual(["80x24"]);
+    expect(core.size(t)).toBe(reason === "rectangle restored" ? "80x24" : "100x30");
+    const rival = stage.rival();
+    await rival.attach(t, 120, 40);
+    rival.type("x");
+    await stage.settle();
+    await rest(stage);
+    expect([asked(screen, t), screen.view(t).advertised, core.size(t)]).toEqual([["80x24", "120x40"], { cols: 120, rows: 40 }, "120x40"]);
   });
 
   it("two idle screens settle after a rectangle flickered", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen: first, t } = await scene(options);
-      const second = await stage.screen();
-      second.panes.focus(t);
-      await stage.live(first, [t, 80, 24]);
-      first.show([t, 81, 24]);
-      await stage.advance(RESIZE_SETTLE_MS - 10);
-      first.show([t, 80, 24]);
-      await stage.advance(5_000);
-      await stage.live(second, [t, 120, 40]);
-      const seen: string[] = [];
-      await rest(stage, () => seen.push(`${traffic(core).attaches}/${core.size(t)}`));
-      // nobody typed: the terminal keeps the size of the screen that attached last, and no attach follows the one repaint
-      expect(seen).toEqual(Array(10).fill("3/120x40"));
-      expect([asked(first, t), asked(second, t), core.events(t, "size")]).toEqual([["80x24", "120x40"], ["120x40"], ["size 80x24", "size 120x40"]]);
-      expect([first.view(t).sizedBy, second.view(t).sizedBy]).toEqual([{ cols: 120, rows: 40 }, null]);
-    }
-  });
-
-  it("a take inside the wait leaves nothing behind", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t } = await scene(options);
-      await stage.live(screen, [t, 80, 24]);
-      screen.show([t, 100, 30]);
-      await stage.advance(RESIZE_SETTLE_MS - 10);
-      expect(screen.type("k")).toEqual([{ sent: true }]);
-      await stage.advance(5_000);
-      expect([asked(screen, t), core.size(t)]).toEqual([["80x24"], "100x30"]);
-      const rival = stage.rival();
-      await rival.attach(t, 120, 40);
-      rival.type("x");
-      await stage.settle();
-      await rest(stage);
-      // one attach more, the repaint, not two
-      expect([asked(screen, t), screen.view(t).advertised, core.size(t)]).toEqual([["80x24", "120x40"], { cols: 120, rows: 40 }, "120x40"]);
-    }
+    const { core, stage, screen: first, t } = await scene();
+    const second = await stage.screen();
+    second.panes.focus(t);
+    await stage.live(first, [t, 80, 24]);
+    first.show([t, 81, 24]);
+    await stage.advance(RESIZE_SETTLE_MS - 10);
+    first.show([t, 80, 24]);
+    await stage.advance(5_000);
+    await stage.live(second, [t, 120, 40]);
+    await steady(stage, t, 3, "120x40");
+    expect([asked(first, t), asked(second, t), core.events(t, "size")]).toEqual([["80x24", "120x40"], ["120x40"], ["size 80x24", "size 120x40"]]);
+    expect([first.view(t).sizedBy, second.view(t).sizedBy]).toEqual([{ cols: 120, rows: 40 }, null]);
   });
 
   it("a size event that was undone inside the wait leaves nothing behind", async () => {
@@ -648,12 +587,6 @@ describe("a pane forgets what no longer waits", () => {
 describe("a repaint changes no terminal's size", () => {
   const headless = `${HEADLESS.cols}x${HEADLESS.rows}`;
   const big = { cols: 120, rows: 40 };
-  /** what a screen left alone does over ten deadline steps: the attaches the core saw, the terminal's size and its viewers, per step */
-  const alone = async (stage: Stage, core: FakeHcCore, terminal: string) => {
-    const seen: string[] = [];
-    await rest(stage, () => seen.push(`${traffic(core).attaches}/${core.size(terminal)}/${core.viewers(terminal).length}`));
-    return seen;
-  };
   const sizes = (view: PaneView) => [view.actual, view.advertised, view.sizedBy];
   /** the user's next input is where a pane left alone gets its rectangle back: RESIZE first, no attach */
   const takesBack = async (stage: Stage, core: FakeHcCore, screen: Screen, terminal: string, focusFirst: boolean) => {
@@ -666,7 +599,7 @@ describe("a repaint changes no terminal's size", () => {
   };
 
   it("the other viewer took the pane's own size and left: nothing is repainted, and the terminal keeps what this attach advertises", async () => {
-    for (const options of [{}, OLD]) {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen, t } = await scene(options);
       await stage.live(screen, [t, 80, 24]);
       // another client drives the terminal at 120x40: the pane repaints once and advertises that size
@@ -682,17 +615,17 @@ describe("a repaint changes no terminal's size", () => {
       // it leaves: the core hands the terminal to the one viewer left, at the 120x40 its attach advertises
       await rival.detach();
       await stage.settle();
-      expect(await alone(stage, core, t)).toEqual(Array(10).fill("3/120x40/1"));
+      await steady(stage, t, 3, "120x40", 1);
       expect([asked(screen, t), core.events(t, "size")]).toEqual([["80x24", "120x40"], ["size 80x24", "size 120x40", "size 80x24", "size 120x40"]]);
       expect([core.events(t, "size").includes(`size ${headless}`), screen.sent(t, SIZE_FRAMES)]).toEqual([false, []]);
       // drawn clipped at the size the other viewer chose, until the user types here
       expect([screen.state(t), ...sizes(screen.view(t))]).toEqual(["Live", big, big, big]);
-      await takesBack(stage, core, screen, t, "version" in options);
+      await takesBack(stage, core, screen, t, options === NO_AUTOMATIC_INPUT);
     }
   });
 
   it("two idle screens, one takes the other's size and leaves: the one left repaints nothing", async () => {
-    for (const options of [{}, OLD]) {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen: a, t } = await scene(options);
       const b = await stage.screen();
       b.panes.focus(t);
@@ -705,15 +638,15 @@ describe("a repaint changes no terminal's size", () => {
       expect([asked(a, t), asked(b, t), core.size(t)]).toEqual([["80x24", "120x40"], ["120x40", "80x24"], "80x24"]);
       b.show();
       await stage.settle();
-      expect(await alone(stage, core, t)).toEqual(Array(10).fill("4/120x40/1"));
+      await steady(stage, t, 4, "120x40", 1);
       expect([asked(a, t), core.events(t, "size")]).toEqual([["80x24", "120x40"], ["size 80x24", "size 120x40", "size 80x24", "size 120x40"]]);
       expect([a.state(t), ...sizes(a.view(t))]).toEqual(["Live", big, big, big]);
-      await takesBack(stage, core, a, t, "version" in options);
+      await takesBack(stage, core, a, t, options === NO_AUTOMATIC_INPUT);
     }
   });
 
   it("the other viewer resized and left while the pane was under a zoom: nothing waits when the zoom ends", async () => {
-    for (const options of [{}, OLD]) {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen, t } = await scene(options);
       await stage.live(screen, [t, 80, 24]);
       const rival = stage.rival();
@@ -729,15 +662,15 @@ describe("a repaint changes no terminal's size", () => {
       await stage.settle();
       await stage.advance(2 * REATTACH_SETTLE_MS);
       screen.show([t, 80, 24]);
-      expect(await alone(stage, core, t)).toEqual(Array(10).fill("3/120x40/1"));
+      await steady(stage, t, 3, "120x40", 1);
       expect([asked(screen, t), core.events(t, "size")]).toEqual([["80x24", "120x40"], ["size 80x24", "size 120x40", "size 100x30", "size 120x40"]]);
       expect([screen.state(t), ...sizes(screen.view(t))]).toEqual(["Live", big, big, big]);
-      await takesBack(stage, core, screen, t, "version" in options);
+      await takesBack(stage, core, screen, t, options === NO_AUTOMATIC_INPUT);
     }
   });
 
   it("a repaint by the only viewer left puts the terminal back where it was when the repaint was decided", async () => {
-    for (const options of [{}, OLD]) {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen, t } = await scene(options);
       await stage.live(screen, [t, 80, 24]);
       const rival = stage.rival();
@@ -754,10 +687,10 @@ describe("a repaint changes no terminal's size", () => {
       screen.release();
       await stage.settle();
       await stage.pass();
-      expect(await alone(stage, core, t)).toEqual(Array(10).fill("3/120x40/1"));
+      await steady(stage, t, 3, "120x40", 1);
       expect([asked(screen, t), core.events(t, "size")]).toEqual([["80x24", "120x40"], ["size 80x24", "size 120x40", `size ${headless}`, "size 120x40"]]);
       expect([screen.state(t), ...sizes(screen.view(t)), screen.sent(t, SIZE_FRAMES)]).toEqual(["Live", big, big, big, []]);
-      await takesBack(stage, core, screen, t, "version" in options);
+      await takesBack(stage, core, screen, t, options === NO_AUTOMATIC_INPUT);
     }
   });
 
@@ -825,12 +758,7 @@ describe("a repaint advertises the size the last viewer chose", () => {
   const headless = `${HEADLESS.cols}x${HEADLESS.rows}`;
   /** a `size` event as the link hands one over, made by hand: one the core would not send that way */
   const told = (screen: Screen, terminal: string, data: Record<string, unknown>) => screen.panes.notice({ type: "event", epoch: 1, seq: null, event: { type: "size", terminal, data }, changes: [] });
-  /** ten deadline steps: the attaches the core saw and the terminal's size at each */
-  const steady = async (stage: Stage, core: FakeHcCore, terminal: string) => {
-    const seen: string[] = [];
-    await rest(stage, () => seen.push(`${traffic(core).attaches}/${core.size(terminal)}`));
-    return seen;
-  };
+  // Repaints do not type. Exercise both input modes only at a key or focus transition.
   /** a pane live at 80x24 beside another viewer at 120x40, its repaint begun: the CLOSE is out and the core's answer held */
   const inGap = async (options: FakeCoreOptions, resumed: boolean) => {
     const made = await scene(options);
@@ -845,95 +773,86 @@ describe("a repaint advertises the size the last viewer chose", () => {
   };
 
   it("two idle screens, one window changes twice 150 ms apart: the terminal rests at its last rectangle, whichever screen acts first", async () => {
-    for (const options of [{}, OLD]) {
-      for (const order of ["the changing screen fires first", "the repainting screen fires first"]) {
-        const core = new FakeHcCore(options);
-        const stage = new Stage(core);
-        stages.push(stage);
-        const t = core.spawn().address;
-        // the stage fires its screens in the order they were made
-        const made = [await stage.screen(), await stage.screen()] as const;
-        const [b, a] = order === "the changing screen fires first" ? made : [made[1], made[0]];
-        a.panes.focus(t);
-        b.panes.focus(t);
-        await stage.live(a, [t, 80, 24]);
-        await stage.live(b, [t, 120, 40]);
-        await rest(stage);
-        expect([asked(a, t), core.size(t)]).toEqual([["80x24", "120x40"], "120x40"]);
-        // b's window changes; 150 ms later b attaches with 100x30, a hears of it, and b's window changes once more
-        b.show([t, 100, 30]);
-        await stage.advance(REATTACH_SETTLE_MS);
-        b.show([t, 110, 35]);
-        // both are due in one turn of the clock: a's repaint for 100x30 and b's attach with 110x35
-        await stage.advance(REATTACH_SETTLE_MS);
-        await stage.pass();
-        const seen = await steady(stage, core, t);
-        // b attached with its own rectangle last: the terminal keeps it, a draws it clipped with the notice, and no attach follows
-        expect(seen).toEqual(Array(10).fill(`${traffic(core).attaches}/110x35`));
-        expect([core.size(t), core.viewers(t).length, b.view(t).sizedBy, a.view(t).sizedBy, a.view(t).advertised]).toEqual(["110x35", 2, null, { cols: 110, rows: 35 }, { cols: 110, rows: 35 }]);
-        expect([asked(b, t), asked(a, t).at(-1), a.state(t), b.state(t)]).toEqual([["120x40", "100x30", "110x35"], "110x35", "Live", "Live"]);
-        expect([a.sent(t, SIZE_FRAMES), b.sent(t, SIZE_FRAMES), core.events(t, "size").at(-1)]).toEqual([[], [], "size 110x35"]);
-      }
+    for (const order of ["the changing screen fires first", "the repainting screen fires first"]) {
+      const core = new FakeHcCore();
+      const stage = new Stage(core);
+      stages.push(stage);
+      const t = core.spawn().address;
+      // the stage fires its screens in the order they were made
+      const made = [await stage.screen(), await stage.screen()] as const;
+      const [b, a] = order === "the changing screen fires first" ? made : [made[1], made[0]];
+      a.panes.focus(t);
+      b.panes.focus(t);
+      await stage.live(a, [t, 80, 24]);
+      await stage.live(b, [t, 120, 40]);
+      await rest(stage);
+      expect([asked(a, t), core.size(t)]).toEqual([["80x24", "120x40"], "120x40"]);
+      // b's window changes; 150 ms later b attaches with 100x30, a hears of it, and b's window changes once more
+      b.show([t, 100, 30]);
+      await stage.advance(REATTACH_SETTLE_MS);
+      b.show([t, 110, 35]);
+      // both are due in one turn of the clock: a's repaint for 100x30 and b's attach with 110x35
+      await stage.advance(REATTACH_SETTLE_MS);
+      await stage.pass();
+      await rest(stage);
+      // b attached with its own rectangle last: the terminal keeps it, a draws it clipped with the notice, and no attach follows
+      expect([core.size(t), core.viewers(t).length, b.view(t).sizedBy, a.view(t).sizedBy, a.view(t).advertised]).toEqual(["110x35", 2, null, { cols: 110, rows: 35 }, { cols: 110, rows: 35 }]);
+      expect([asked(b, t), asked(a, t).at(-1), a.state(t), b.state(t)]).toEqual([["120x40", "100x30", "110x35"], "110x35", "Live", "Live"]);
+      expect([a.sent(t, SIZE_FRAMES), b.sent(t, SIZE_FRAMES), core.events(t, "size").at(-1)]).toEqual([[], [], "size 110x35"]);
     }
   });
 
   it("an idle viewer attaches again with a new size inside the pane's gap: that size stays", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t, rival } = await inGap(options, true);
-      await rival.detach();
-      await rival.attach(t, 100, 30, true);
-      await stage.settle();
-      // the pane still shows the picture it had: what it heard in the gap is neither its grid nor its notice
-      expect([core.size(t), screen.view(t).actual, screen.view(t).sizedBy]).toEqual(["100x30", { cols: 120, rows: 40 }, { cols: 120, rows: 40 }]);
-      screen.release();
-      await stage.settle();
-      await stage.pass();
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("4/100x30"));
-      expect([asked(screen, t), core.events(t, "size")]).toEqual([["80x24", "100x30"], ["size 80x24", "size 120x40", `size ${headless}`, "size 100x30"]]);
-      expect([screen.state(t), screen.view(t).sizedBy, screen.view(t).advertised, screen.sent(t, SIZE_FRAMES)]).toEqual(["Live", { cols: 100, rows: 30 }, { cols: 100, rows: 30 }, []]);
-    }
+    const { core, stage, screen, t, rival } = await inGap({}, true);
+    await rival.detach();
+    await rival.attach(t, 100, 30, true);
+    await stage.settle();
+    // the pane still shows the picture it had: what it heard in the gap is neither its grid nor its notice
+    expect([core.size(t), screen.view(t).actual, screen.view(t).sizedBy]).toEqual(["100x30", { cols: 120, rows: 40 }, { cols: 120, rows: 40 }]);
+    screen.release();
+    await stage.settle();
+    await stage.pass();
+    await steady(stage, t, 4, "100x30");
+    expect([asked(screen, t), core.events(t, "size")]).toEqual([["80x24", "100x30"], ["size 80x24", "size 120x40", `size ${headless}`, "size 100x30"]]);
+    expect([screen.state(t), screen.view(t).sizedBy, screen.view(t).advertised, screen.sent(t, SIZE_FRAMES)]).toEqual(["Live", { cols: 100, rows: 30 }, { cols: 100, rows: 30 }, []]);
   });
 
   it("a viewed size heard inside the gap is not awaited as the repaint's own event: the other viewer taking another size and leaving makes nothing attach again", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t, rival } = await inGap(options, true);
-      // the other viewer chooses 110x35 inside the gap, and the pane's repaint advertises it: an attach that changes nothing
-      await rival.detach();
-      await rival.attach(t, 110, 35, true);
-      await stage.settle();
-      screen.release();
-      await stage.settle();
-      expect([asked(screen, t), core.size(t)]).toEqual([["80x24", "110x35"], "110x35"]);
-      // no frame pass: the repaint is in use and not shown yet when the other viewer takes another size and leaves. The core hands
-      // the terminal to the pane at the 110x35 its attach advertises: that event is no sign that the repaint took the terminal
-      // from a choice, so the 100x30 the viewer left behind is not attached for
-      await rival.detach();
-      await rival.attach(t, 100, 30, true);
-      await stage.settle();
-      await rival.detach();
-      await stage.settle();
-      await stage.pass();
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("5/110x35"));
-      expect([asked(screen, t), core.viewers(t).length, screen.state(t), screen.sent(t, SIZE_FRAMES)]).toEqual([["80x24", "110x35"], 1, "Live", []]);
-      expect(core.events(t, "size").slice(-3)).toEqual(["size 110x35", "size 100x30", "size 110x35"]);
-    }
+    const { core, stage, screen, t, rival } = await inGap({}, true);
+    // the other viewer chooses 110x35 inside the gap, and the pane's repaint advertises it: an attach that changes nothing
+    await rival.detach();
+    await rival.attach(t, 110, 35, true);
+    await stage.settle();
+    screen.release();
+    await stage.settle();
+    expect([asked(screen, t), core.size(t)]).toEqual([["80x24", "110x35"], "110x35"]);
+    // no frame pass: the repaint is in use and not shown yet when the other viewer takes another size and leaves. The core hands
+    // the terminal to the pane at the 110x35 its attach advertises: that event is no sign that the repaint took the terminal
+    // from a choice, so the 100x30 the viewer left behind is not attached for
+    await rival.detach();
+    await rival.attach(t, 100, 30, true);
+    await stage.settle();
+    await rival.detach();
+    await stage.settle();
+    await stage.pass();
+    await steady(stage, t, 5, "110x35");
+    expect([asked(screen, t), core.viewers(t).length, screen.state(t), screen.sent(t, SIZE_FRAMES)]).toEqual([["80x24", "110x35"], 1, "Live", []]);
+    expect(core.events(t, "size").slice(-3)).toEqual(["size 110x35", "size 100x30", "size 110x35"]);
   });
 
   it("a driving viewer's resize inside the gap stays, and the repaint advertises it", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t, rival } = await inGap(options, false);
-      rival.resize(100, 30);
-      await stage.settle();
-      screen.release();
-      await stage.settle();
-      await stage.pass();
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("3/100x30"));
-      expect([asked(screen, t), screen.attaches.at(-1)!.reply, screen.view(t).sizedBy, core.events(t, "size").at(-1)]).toEqual([["80x24", "100x30"], "100x30", { cols: 100, rows: 30 }, "size 100x30"]);
-    }
+    const { core, stage, screen, t, rival } = await inGap({}, false);
+    rival.resize(100, 30);
+    await stage.settle();
+    screen.release();
+    await stage.settle();
+    await stage.pass();
+    await steady(stage, t, 3, "100x30");
+    expect([asked(screen, t), screen.attaches.at(-1)!.reply, screen.view(t).sizedBy, core.events(t, "size").at(-1)]).toEqual([["80x24", "100x30"], "100x30", { cols: 100, rows: 30 }, "size 100x30"]);
   });
 
   it("a viewer that resizes and leaves inside the gap: the terminal ends at the size it chose last", async () => {
-    for (const options of [{}, OLD]) {
+    for (const options of INPUT_MODES) {
       const { core, stage, screen, t, rival } = await inGap(options, false);
       rival.resize(100, 30);
       await rival.detach();
@@ -943,7 +862,7 @@ describe("a repaint advertises the size the last viewer chose", () => {
       await stage.settle();
       await stage.pass();
       // alone, the repaint puts the terminal at the last size a viewer chose, not at the one before it and never at 200x120
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("3/100x30"));
+      await steady(stage, t, 3, "100x30");
       expect([asked(screen, t), core.viewers(t).length, screen.view(t).sizedBy, core.events(t, "size").slice(-3)]).toEqual([["80x24", "100x30"], 1, { cols: 100, rows: 30 }, ["size 100x30", `size ${headless}`, "size 100x30"]]);
       // the user's next input takes the rectangle back
       expect(screen.type("k")).toEqual([{ sent: true }]);
@@ -953,129 +872,119 @@ describe("a repaint advertises the size the last viewer chose", () => {
   });
 
   it("a size chosen while the repaint was on its way is heard before its reply: the repaint is made again at once, with that size", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t } = await scene(options);
-      await stage.live(screen, [t, 80, 24]);
-      const rival = stage.rival();
-      await rival.attach(t, 120, 40, true);
-      await stage.settle();
-      // the other idle viewer attaches again at 100x30, and the events of it are still on their way when the repaint leaves
-      screen.faults.holdSizes = true;
-      await rival.detach();
-      await rival.attach(t, 100, 30, true);
-      await stage.settle();
-      screen.hooks.attach = () => {
-        screen.hooks.attach = undefined;
-        screen.sizes();
-      };
-      await stage.advance(REATTACH_SETTLE_MS);
-      await stage.pass();
-      // it advertised 120x40 and took the terminal; the core's event for that told it so, and it gave the terminal back at once
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("5/100x30"));
-      expect([asked(screen, t), core.events(t, "size").slice(-3), screen.view(t).sizedBy]).toEqual([["80x24", "120x40", "100x30"], ["size 100x30", "size 120x40", "size 100x30"], { cols: 100, rows: 30 }]);
-      expect([screen.state(t), screen.sent(t, SIZE_FRAMES), screen.did(t)]).toEqual(["Live", [], ["CLOSE", "CLOSE"]]);
-    }
+    const { core, stage, screen, t } = await scene();
+    await stage.live(screen, [t, 80, 24]);
+    const rival = stage.rival();
+    await rival.attach(t, 120, 40, true);
+    await stage.settle();
+    // the other idle viewer attaches again at 100x30, and the events of it are still on their way when the repaint leaves
+    screen.faults.holdSizes = true;
+    await rival.detach();
+    await rival.attach(t, 100, 30, true);
+    await stage.settle();
+    screen.hooks.attach = () => {
+      screen.hooks.attach = undefined;
+      screen.sizes();
+    };
+    await stage.advance(REATTACH_SETTLE_MS);
+    await stage.pass();
+    // it advertised 120x40 and took the terminal; the core's event for that told it so, and it gave the terminal back at once
+    await steady(stage, t, 5, "100x30");
+    expect([asked(screen, t), core.events(t, "size").slice(-3), screen.view(t).sizedBy]).toEqual([["80x24", "120x40", "100x30"], ["size 100x30", "size 120x40", "size 100x30"], { cols: 100, rows: 30 }]);
+    expect([screen.state(t), screen.sent(t, SIZE_FRAMES), screen.did(t)]).toEqual(["Live", [], ["CLOSE", "CLOSE"]]);
   });
 
   it("another screen that repainted at the size a repaint is taking back does not make that repaint copy it", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t } = await scene(options);
-      await stage.live(screen, [t, 80, 24]);
-      const rival = stage.rival();
-      await rival.attach(t, 120, 40, true);
-      await stage.settle();
-      screen.faults.holdSizes = true;
-      await rival.detach();
-      await rival.attach(t, 100, 30, true);
-      await stage.settle();
-      // the repaint leaves with 120x40 as the choice of 100x30 reaches it; the core's answer to the CLOSE that takes it back is held
-      screen.hooks.attach = () => {
-        screen.hooks.attach = undefined;
-        screen.sizes();
-        screen.faults.holdCloses = true;
-      };
-      await stage.advance(REATTACH_SETTLE_MS);
-      expect([screen.state(t), asked(screen, t), core.size(t)]).toEqual(["Closing", ["80x24", "120x40"], "100x30"]);
-      // a third viewer that only views repaints meanwhile at the 120x40 it had heard, as a second screen would 150 ms later
-      const copy = stage.rival();
-      await copy.attach(t, 120, 40, true);
-      await stage.settle();
-      expect(core.size(t)).toBe("120x40");
-      screen.release();
-      await stage.settle();
-      await stage.pass();
-      // the pane takes the terminal back for the viewer whose choice it was
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("6/100x30"));
-      expect([asked(screen, t), screen.view(t).sizedBy, core.events(t, "size").slice(-2)]).toEqual([["80x24", "120x40", "100x30"], { cols: 100, rows: 30 }, ["size 120x40", "size 100x30"]]);
-    }
+    const { core, stage, screen, t } = await scene();
+    await stage.live(screen, [t, 80, 24]);
+    const rival = stage.rival();
+    await rival.attach(t, 120, 40, true);
+    await stage.settle();
+    screen.faults.holdSizes = true;
+    await rival.detach();
+    await rival.attach(t, 100, 30, true);
+    await stage.settle();
+    // the repaint leaves with 120x40 as the choice of 100x30 reaches it; the core's answer to the CLOSE that takes it back is held
+    screen.hooks.attach = () => {
+      screen.hooks.attach = undefined;
+      screen.sizes();
+      screen.faults.holdCloses = true;
+    };
+    await stage.advance(REATTACH_SETTLE_MS);
+    expect([screen.state(t), asked(screen, t), core.size(t)]).toEqual(["Closing", ["80x24", "120x40"], "100x30"]);
+    // a third viewer that only views repaints meanwhile at the 120x40 it had heard, as a second screen would 150 ms later
+    const copy = stage.rival();
+    await copy.attach(t, 120, 40, true);
+    await stage.settle();
+    expect(core.size(t)).toBe("120x40");
+    screen.release();
+    await stage.settle();
+    await stage.pass();
+    // the pane takes the terminal back for the viewer whose choice it was
+    await steady(stage, t, 6, "100x30");
+    expect([asked(screen, t), screen.view(t).sizedBy, core.events(t, "size").slice(-2)]).toEqual([["80x24", "120x40", "100x30"], { cols: 100, rows: 30 }, ["size 120x40", "size 100x30"]]);
   });
 
   it("a repaint that left a terminal nobody viewed hears a newer choice only behind its reply: made again at once", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t, rival } = await inGap(options, true);
-      // the other idle viewer leaves inside the gap, which the pane hears, and attaches again at 100x30, which it hears late
-      await rival.detach();
-      await stage.settle();
-      screen.faults.holdSizes = true;
-      await rival.attach(t, 100, 30, true);
-      await stage.settle();
-      screen.release();
-      await stage.settle();
-      expect([asked(screen, t), core.size(t), screen.state(t)]).toEqual([["80x24", "120x40"], "120x40", "Painting"]);
-      // behind the reply and ahead of the repaint's own event: what the core said before it applied the repaint
-      screen.sizes();
-      await stage.settle();
-      await stage.pass();
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("5/100x30"));
-      expect([asked(screen, t), screen.view(t).sizedBy, core.events(t, "size").slice(-3)]).toEqual([["80x24", "120x40", "100x30"], { cols: 100, rows: 30 }, ["size 100x30", "size 120x40", "size 100x30"]]);
-    }
+    const { core, stage, screen, t, rival } = await inGap({}, true);
+    // the other idle viewer leaves inside the gap, which the pane hears, and attaches again at 100x30, which it hears late
+    await rival.detach();
+    await stage.settle();
+    screen.faults.holdSizes = true;
+    await rival.attach(t, 100, 30, true);
+    await stage.settle();
+    screen.release();
+    await stage.settle();
+    expect([asked(screen, t), core.size(t), screen.state(t)]).toEqual([["80x24", "120x40"], "120x40", "Painting"]);
+    // behind the reply and ahead of the repaint's own event: what the core said before it applied the repaint
+    screen.sizes();
+    await stage.settle();
+    await stage.pass();
+    await steady(stage, t, 5, "100x30");
+    expect([asked(screen, t), screen.view(t).sizedBy, core.events(t, "size").slice(-3)]).toEqual([["80x24", "120x40", "100x30"], { cols: 100, rows: 30 }, ["size 100x30", "size 120x40", "size 100x30"]]);
   });
 
   it("a choice newer still, heard behind the repaint's own event before its reply was handed over, is the one the repaint is made again with", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t, rival } = await inGap(options, true);
-      await rival.detach();
-      await stage.settle();
-      screen.faults.holdSizes = true;
-      await rival.attach(t, 100, 30, true);
-      await stage.settle();
-      // the CLOSE answer is let through and the repaint leaves with 120x40; its reply is held, with the stream's first bytes in
-      screen.release();
-      screen.faults.holdReplies = true;
-      await stage.settle();
-      expect([screen.state(t), asked(screen, t), core.size(t), screen.attaches.at(-1)!.received.length > 0]).toEqual(["Opening", ["80x24", "120x40"], "120x40", true]);
-      // behind those bytes: the choice of 100x30, the repaint's own event, and then the other viewer's next choice, 110x35
-      screen.sizes();
-      await rival.detach();
-      await rival.attach(t, 110, 35, true);
-      await stage.settle();
-      expect(core.size(t)).toBe("110x35");
-      screen.release();
-      await stage.settle();
-      await stage.pass();
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("6/110x35"));
-      expect([asked(screen, t), screen.view(t).sizedBy, screen.state(t)]).toEqual([["80x24", "120x40", "110x35"], { cols: 110, rows: 35 }, "Live"]);
-    }
+    const { core, stage, screen, t, rival } = await inGap({}, true);
+    await rival.detach();
+    await stage.settle();
+    screen.faults.holdSizes = true;
+    await rival.attach(t, 100, 30, true);
+    await stage.settle();
+    // the CLOSE answer is let through and the repaint leaves with 120x40; its reply is held, with the stream's first bytes in
+    screen.release();
+    screen.faults.holdReplies = true;
+    await stage.settle();
+    expect([screen.state(t), asked(screen, t), core.size(t), screen.attaches.at(-1)!.received.length > 0]).toEqual(["Opening", ["80x24", "120x40"], "120x40", true]);
+    // behind those bytes: the choice of 100x30, the repaint's own event, and then the other viewer's next choice, 110x35
+    screen.sizes();
+    await rival.detach();
+    await rival.attach(t, 110, 35, true);
+    await stage.settle();
+    expect(core.size(t)).toBe("110x35");
+    screen.release();
+    await stage.settle();
+    await stage.pass();
+    await steady(stage, t, 6, "110x35");
+    expect([asked(screen, t), screen.view(t).sizedBy, screen.state(t)]).toEqual([["80x24", "120x40", "110x35"], { cols: 110, rows: 35 }, "Live"]);
   });
 
   it("another viewer that comes and goes while a repaint is not shown yet makes nothing happen again", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t, rival } = await inGap(options, true);
-      screen.release();
-      await stage.settle();
-      // the repaint advertised 120x40 beside the idle viewer and changed nothing; no frame pass has drawn it yet
-      expect([screen.state(t), asked(screen, t), core.size(t)]).toEqual(["Painting", ["80x24", "120x40"], "120x40"]);
-      await rival.detach();
-      await rival.attach(t, 100, 30, true);
-      await stage.settle();
-      await rival.detach();
-      await stage.settle();
-      // the core handed the terminal back at what this attach advertises: that is no sign of this repaint's doing
-      expect([core.size(t), core.events(t, "size").slice(-2), asked(screen, t)]).toEqual(["120x40", ["size 100x30", "size 120x40"], ["80x24", "120x40"]]);
-      await stage.pass();
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("4/120x40"));
-      expect([asked(screen, t), screen.state(t), core.viewers(t).length]).toEqual([["80x24", "120x40"], "Live", 1]);
-    }
+    const { core, stage, screen, t, rival } = await inGap({}, true);
+    screen.release();
+    await stage.settle();
+    // the repaint advertised 120x40 beside the idle viewer and changed nothing; no frame pass has drawn it yet
+    expect([screen.state(t), asked(screen, t), core.size(t)]).toEqual(["Painting", ["80x24", "120x40"], "120x40"]);
+    await rival.detach();
+    await rival.attach(t, 100, 30, true);
+    await stage.settle();
+    await rival.detach();
+    await stage.settle();
+    // the core handed the terminal back at what this attach advertises: that is no sign of this repaint's doing
+    expect([core.size(t), core.events(t, "size").slice(-2), asked(screen, t)]).toEqual(["120x40", ["size 100x30", "size 120x40"], ["80x24", "120x40"]]);
+    await stage.pass();
+    await steady(stage, t, 4, "120x40");
+    expect([asked(screen, t), screen.state(t), core.viewers(t).length]).toEqual([["80x24", "120x40"], "Live", 1]);
   });
 
   it("the one order left open: a choice overtaken by the reply of a repaint that left beside another viewer is not seen", async () => {
@@ -1097,7 +1006,7 @@ describe("a repaint advertises the size the last viewer chose", () => {
     screen.sizes();
     await stage.settle();
     await stage.pass();
-    expect(await steady(stage, core, t)).toEqual(Array(10).fill("4/120x40"));
+    await steady(stage, t, 4, "120x40");
     expect([asked(screen, t), core.viewers(t).map((viewer) => `${viewer.cols}x${viewer.rows}`)]).toEqual([["80x24", "120x40"], ["100x30", "120x40"]]);
     // it ends with the next input or the next change of a window, as before
     rival.type("x");
@@ -1107,21 +1016,19 @@ describe("a repaint advertises the size the last viewer chose", () => {
   });
 
   it("the size of a terminal nobody views is not chosen when it is heard behind a lone repaint's reply", async () => {
-    for (const options of [{}, OLD]) {
-      const { core, stage, screen, t, rival } = await inGap(options, false);
-      // the other viewer leaves in the gap, and the event of it reaches the pane only after its repaint's reply
-      screen.faults.holdSizes = true;
-      await rival.detach();
-      await stage.settle();
-      screen.release();
-      await stage.settle();
-      expect([asked(screen, t), core.size(t), screen.state(t)]).toEqual([["80x24", "120x40"], "120x40", "Painting"]);
-      screen.sizes();
-      await stage.settle();
-      await stage.pass();
-      expect(await steady(stage, core, t)).toEqual(Array(10).fill("3/120x40"));
-      expect([asked(screen, t), screen.view(t).actual, screen.view(t).sizedBy, core.viewers(t).length]).toEqual([["80x24", "120x40"], { cols: 120, rows: 40 }, { cols: 120, rows: 40 }, 1]);
-    }
+    const { core, stage, screen, t, rival } = await inGap({}, false);
+    // the other viewer leaves in the gap, and the event of it reaches the pane only after its repaint's reply
+    screen.faults.holdSizes = true;
+    await rival.detach();
+    await stage.settle();
+    screen.release();
+    await stage.settle();
+    expect([asked(screen, t), core.size(t), screen.state(t)]).toEqual([["80x24", "120x40"], "120x40", "Painting"]);
+    screen.sizes();
+    await stage.settle();
+    await stage.pass();
+    await steady(stage, t, 3, "120x40");
+    expect([asked(screen, t), screen.view(t).actual, screen.view(t).sizedBy, core.viewers(t).length]).toEqual([["80x24", "120x40"], { cols: 120, rows: 40 }, { cols: 120, rows: 40 }, 1]);
   });
 
   it("a viewer that really chose 200x120 is followed on a shown attach and beside a driver; an idle one inside the gap cannot be told from nobody", async () => {
@@ -1141,7 +1048,7 @@ describe("a repaint advertises the size the last viewer chose", () => {
     driven.screen.release();
     await driven.stage.settle();
     await driven.stage.pass();
-    expect(await steady(driven.stage, driven.core, driven.t)).toEqual(Array(10).fill(`3/${headless}`));
+    await steady(driven.stage, driven.t, 3, headless);
     expect([asked(driven.screen, driven.t), driven.screen.attaches.at(-1)!.reply, driven.screen.view(driven.t).sizedBy]).toEqual([["80x24", "120x40"], headless, { ...HEADLESS }]);
 
     // inside the gap an idle viewer attaches at exactly 200x120: the core's record is the one of a terminal nobody views, field for
@@ -1154,7 +1061,7 @@ describe("a repaint advertises the size the last viewer chose", () => {
     idle.screen.release();
     await idle.stage.settle();
     await idle.stage.pass();
-    expect(await steady(idle.stage, idle.core, idle.t)).toEqual(Array(10).fill("4/120x40"));
+    await steady(idle.stage, idle.t, 4, "120x40");
     expect([asked(idle.screen, idle.t), idle.core.viewers(idle.t).map((viewer) => `${viewer.cols}x${viewer.rows}`)]).toEqual([["80x24", "120x40"], [headless, "120x40"]]);
   });
 
@@ -1259,8 +1166,8 @@ describe("three screens on one terminal: what holds when two of them repaint in 
     a.show([t, 100, 30]);
     await stage.settle();
     await stage.advance(REATTACH_SETTLE_MS);
-    // the repaints and their corrections come to rest within twelve steps
-    for (let step = 0; step < 12; step++) {
+    // Stop as soon as all three screens have no more repaint or paint deadlines.
+    for (let step = 0; step < 12 && stage.screens.some(screen => screen.panes.deadlines().size > 0); step++) {
       await stage.advance(REATTACH_SETTLE_MS);
       await stage.pass();
     }
@@ -1271,7 +1178,7 @@ describe("three screens on one terminal: what holds when two of them repaint in 
 
   for (const [order, rests] of [["ACB", "110x35"], ["CAB", "100x30"], ["CBA", "100x30"]] as const) {
     it(`fired ${order}: the terminal rests at ${owner(rests)}'s rectangle ${rests}, never at the size of a terminal nobody views; the wire stays as it is; each screen's next key gives its rectangle back`, async () => {
-      for (const options of [{}, OLD]) {
+      for (const options of INPUT_MODES) {
         const { core, stage, t, a, b, c } = await three(options, order);
         // the row's sentence holds in the orders where A fires after another screen: A attached with its rectangle last, 100x30.
         // Where A fires first, B takes C's repaint at B's older 110x35 for a choice and is made again with it: the limit pinned here
@@ -1279,14 +1186,10 @@ describe("three screens on one terminal: what holds when two of them repaint in 
         // and no attach of any screen advertised the size of a terminal nobody views, which all three heard between their CLOSEs
         expect([a, b, c].flatMap((screen) => asked(screen, t))).not.toContain(`${HEADLESS.cols}x${HEADLESS.rows}`);
         expect(core.events(t, "size")).toContain(`size ${HEADLESS.cols}x${HEADLESS.rows}`);
-        // nothing attaches again and nothing else is sent for fifty steps
-        const wire = () => `${traffic(core).attaches} attaches, ${traffic(core).closes} CLOSE, ${traffic(core).sizes} size events, the terminal ${core.size(t)}`;
-        const still = wire();
-        for (let step = 0; step < 50; step++) {
-          await stage.advance(REATTACH_SETTLE_MS);
-          await stage.pass();
-          expect(wire()).toBe(still);
-        }
+        const before = traffic(core);
+        await rest(stage, 50 * REATTACH_SETTLE_MS);
+        expect(traffic(core)).toEqual(before);
+        expect(core.size(t)).toBe(rests);
         // no RESIZE, FOCUS or FACTS outside the user's input: A sent its key, the others nothing
         expect([a.sent(t, SIZE_FRAMES).filter((frame) => frame !== "FOCUS 1"), b.sent(t, SIZE_FRAMES), c.sent(t, SIZE_FRAMES)]).toEqual([["DATA 66"], [], []]);
         expect([a, b, c].map((screen) => screen.state(t))).toEqual(["Live", "Live", "Live"]);

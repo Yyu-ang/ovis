@@ -19,7 +19,7 @@ import { paneContextPress } from "./lib/paneCanvas.ts";
 import { PaneOpenFile } from "./components/PaneOpenFile.tsx";
 import { DocPanel } from "./components/DocPanel.tsx";
 import { BrowserPanelSlot } from "./components/BrowserPanelSlot.tsx";
-import { webPage as pageFor } from "./lib/webPanel.ts";
+import { keptPage, webPage as pageFor } from "./lib/webPanel.ts";
 import { PANE_DRAG_TYPE, paneDragData, slotSide, type SplitSlot } from "./lib/split.ts";
 import { PaneFollowContext } from "./lib/paneSubmitContext.ts";
 import { SplitDividers } from "./components/SplitDividers.tsx";
@@ -56,8 +56,11 @@ function SlotSessions({ slot, machineIds, children }: { slot: SplitSlot; machine
 
 export interface AppPaneSlotsProps {
   apple: boolean;
-  settings: ReturnType<typeof useSettings>["settings"];
-  resolvedEntry: ReturnType<typeof useSettings>["resolvedEntry"];
+  terminalFontSize: number;
+  terminalLineHeight: number;
+  terminalWheelSpeed: ReturnType<typeof useSettings>["settings"]["terminalWheelSpeed"];
+  terminalFontFamily: ReturnType<typeof useSettings>["settings"]["terminalFontFamily"];
+  terminalColors: ReturnType<typeof useSettings>["resolvedEntry"]["terminal"];
   auth: ReturnType<typeof useAccessState>["auth"];
   machines: ReturnType<typeof useRosterState>["machines"];
   selectedMachineId: ReturnType<typeof useSelectedMachine>["selectedMachineId"];
@@ -71,6 +74,7 @@ export interface AppPaneSlotsProps {
   autoSelected: ReturnType<typeof useLinkLanding>["autoSelected"];
   /** The selected pane takes the keyboard although it is an automatic pick: it took the place of a pane that closed with the keyboard in it. */
   takesKeyboard: boolean;
+  noPane: boolean;
   wideScreen: ReturnType<typeof useSidebarLayout>["wideScreen"];
   viewPicks: ReturnType<typeof usePaneLensState>["viewPicks"];
   split: ReturnType<typeof useSplitState>["split"];
@@ -91,6 +95,8 @@ export interface AppPaneSlotsProps {
   openFile: ReturnType<typeof useFilePanels>["openPaneFile"];
   /** the window has room for a document panel beside a pane (lib/docPanels.ts) */
   docPanels: boolean;
+  /** a list may stand open in it (lib/panelLists.ts) */
+  docLists: boolean;
   fileEditable: boolean;
   setConnected: ReturnType<typeof useConnectionChip>["setConnected"];
   setConnectedBefore: ReturnType<typeof useConnectionChip>["setConnectedBefore"];
@@ -138,9 +144,9 @@ export interface AppPaneSlotsProps {
 
 /** The pane area: one slot per shown half of a split, each with its tab row, its pane and its terminal. */
 export const AppPaneSlots = memo(function AppPaneSlots({
-  apple, settings, resolvedEntry, auth, machines, selectedMachineId, selectedMachine, snapshot, viewOnly, selectedPaneId, terminalPeek, setTerminalPeek, endPeek,
-  autoSelected, takesKeyboard, wideScreen, viewPicks, split, lastKeyAtRef, paneDragging, paneAreaRef, tabDrag, paneControls, findRequest, searchRequest, requestSearch, searchable,
-  renameRequest, clearRenameRequest, closeTabRequest, clearCloseTabRequest, paneActionsRef, openFile, docPanels, fileEditable, setConnected, setConnectedBefore, paneLost, setOutputStopped,
+  apple, terminalFontSize, terminalLineHeight, terminalWheelSpeed, terminalFontFamily, terminalColors, auth, machines, selectedMachineId, selectedMachine, snapshot, viewOnly, selectedPaneId, terminalPeek, setTerminalPeek, endPeek,
+  autoSelected, takesKeyboard, noPane, wideScreen, viewPicks, split, lastKeyAtRef, paneDragging, paneAreaRef, tabDrag, paneControls, findRequest, searchRequest, requestSearch, searchable,
+  renameRequest, clearRenameRequest, closeTabRequest, clearCloseTabRequest, paneActionsRef, openFile, docPanels, docLists, fileEditable, setConnected, setConnectedBefore, paneLost, setOutputStopped,
   setReportedBy, handleServerMessage, picks, selectPane, selectedPane, selectedWorkspace, targetHerdr, selectedTitle, tabPanelLabel, terminalAttach, lenses, view,
   pickView, setView, openUnsent, splitOn, others, shownSlots, rects, follows, activateSlot, closeSlot, selectInSlot, dockSide, splitDragOn, paneDragOver, paneDragLeave,
   paneDrop, dividers, resizeDivider, gridPreview, actions, tabsInHeader, tabSheet, closeTabSheet, classicStripInHeader, paneHeadInMore, paneSplit
@@ -183,10 +189,10 @@ export const AppPaneSlots = memo(function AppPaneSlots({
             event.dataTransfer.setData(PANE_DRAG_TYPE, paneDragData({ machineId, paneId }));
           }}>
           {machines.length > 1 && <span className="pane-slot-machine flex-none text-text-dim">{machine?.name ?? machineId}</span>}
-          {pane && <button type="button" className="icon-button pane-slot-action w-[24px] h-[24px] [@media(pointer:coarse)]:w-[var(--touch-target)] [@media(pointer:coarse)]:h-[var(--touch-target)] [&_svg]:w-[14px] [&_svg]:h-[14px]" aria-label={t(shownView === "chat" ? "Show the terminal" : "Show the chat")} title={t(shownView === "chat" ? "Show the terminal" : "Show the chat")} onClick={toggleSlotView}>
+          {pane && <button type="button" className="icon-button pane-slot-action w-[var(--pointer-target)] h-[var(--pointer-target)] [@media(pointer:coarse)]:w-[var(--touch-target)] [@media(pointer:coarse)]:h-[var(--touch-target)] [&_svg]:w-[var(--icon-size-sm)] [&_svg]:h-[var(--icon-size-sm)]" aria-label={t(shownView === "chat" ? "Show the terminal" : "Show the chat")} title={t(shownView === "chat" ? "Show the terminal" : "Show the chat")} onClick={toggleSlotView}>
             {shownView === "chat" ? <SquareTerminal /> : <MessageSquare />}
           </button>}
-          <button type="button" className="icon-button pane-slot-action w-[24px] h-[24px] [@media(pointer:coarse)]:w-[var(--touch-target)] [@media(pointer:coarse)]:h-[var(--touch-target)] [&_svg]:w-[14px] [&_svg]:h-[14px]" aria-label={t(shownSlots.length > 2 ? "Remove from the split" : "Close this half")} title={t(shownSlots.length > 2 ? "Remove from the split" : "Close this half")} onClick={() => closeSlot(slot)}>
+          <button type="button" className="icon-button pane-slot-action w-[var(--pointer-target)] h-[var(--pointer-target)] [@media(pointer:coarse)]:w-[var(--touch-target)] [@media(pointer:coarse)]:h-[var(--touch-target)] [&_svg]:w-[var(--icon-size-sm)] [&_svg]:h-[var(--icon-size-sm)]" aria-label={t(shownSlots.length > 2 ? "Remove from the split" : "Close this half")} title={t(shownSlots.length > 2 ? "Remove from the split" : "Close this half")} onClick={() => closeSlot(slot)}>
             <X />
           </button>
         </div> : undefined;
@@ -227,9 +233,9 @@ export const AppPaneSlots = memo(function AppPaneSlots({
                   return paneActionsRef.current(target).map((item) => ({ ...item, run: () => paneActionsRef.current?.(target).find((fresh) => fresh.id === item.id)?.run() }));
                 } : undefined} />
             )}
-            <main className={cn("terminal-host relative flex-auto min-w-0 min-h-0 overflow-hidden bg-[var(--term-bg)] pt-0 pr-[env(safe-area-inset-right,0px)] pb-[env(safe-area-inset-bottom,0px)] pl-[env(safe-area-inset-left,0px)] [&.has-composer]:pb-0 [@media(pointer:coarse),(max-width:768px)]:[&.has-key-bar]:pb-0 [:root[data-fold-rail=right]_&]:pr-0 [:root[data-fold-rail=left]_&]:pl-0", paneSplit && !active && "opacity-[0.88]")}>
+            <main className="terminal-host relative flex-auto min-w-0 min-h-0 overflow-hidden bg-[var(--term-bg)] pt-0 pr-[env(safe-area-inset-right,0px)] pb-[env(safe-area-inset-bottom,0px)] pl-[env(safe-area-inset-left,0px)] [&.has-composer]:pb-0 [@media(pointer:coarse),(max-width:768px)]:[&.has-key-bar]:pb-0 [:root[data-fold-rail=right]_&]:pr-0 [:root[data-fold-rail=left]_&]:pl-0">
               <div id={slotPanelId} className="terminal-tabpanel contents" role={slotPanelLabel === null ? undefined : "tabpanel"} aria-label={slotPanelLabel ?? undefined}>
-              <PaneCanvas key={machineId} snapshot={slotSnapshot} pane={pane} selectedPaneId={paneId} onSelect={onSelect} onChanged={actions.refresh} actionsRef={active ? paneActionsRef : undefined} watching={viewOnly(machineId)}
+              <PaneCanvas key={machineId} snapshot={slotSnapshot} pane={pane} selectedPaneId={paneId} noPane={active && noPane} onSelect={onSelect} onChanged={actions.refresh} actionsRef={active ? paneActionsRef : undefined} watching={viewOnly(machineId)}
                 mirrored={herdr?.terminal_attach === false || herdr?.terminal_mirror === true}
                 onOpenInHalf={wideScreen ? (id, side) => dockSide({ machineId, paneId: id }, side) : undefined}
                 onRecoverUnsent={(target) => openUnsent({ machineId, pane: target })}
@@ -240,14 +246,14 @@ export const AppPaneSlots = memo(function AppPaneSlots({
                 tabsInHeader={tabsInHeader} headInMore={active && paneHeadInMore}
                 renameRequest={active && pane && renameRequest?.machineId === machineId && renameRequest.paneId === pane.pane_id ? renameRequest : null}
                 closeTabRequest={active && pane && closeTabRequest?.machineId === machineId && closeTabRequest.paneId === pane.pane_id ? closeTabRequest : null}
-                renderDocPanel={docPanels ? (owner, panel, shown) => <DocPanel pane={owner} panel={panel} shown={shown} editable={fileEditable} watching={auth?.role === "watch"} reachable={machine?.state === "connected"} machineName={machine?.name ?? machineId}
-                  onOpenFile={(path) => openFile({ path, paneId: owner.pane_id, machineId })} onPopup={(path) => openFile({ path, paneId: owner.pane_id, machineId, presentation: "popup" })}
-                  renderPage={(doc, close) => {
+                docLists={docLists} renderDocPanel={docPanels ? (owner, panel, shown, list) => <DocPanel pane={owner} panel={panel} list={list} shown={shown} editable={fileEditable} watching={auth?.role === "watch"} reachable={machine?.state === "connected"} machineName={machine?.name ?? machineId}
+                  onOpenFile={(path, text = false) => openFile({ path, paneId: owner.pane_id, machineId, ...(text ? { presentation: "split" as const } : {}) })} onPopup={(path) => openFile({ path, paneId: owner.pane_id, machineId, presentation: "popup" })}
+                  renderPage={(doc, close, inView) => {
                     // the page as this window frames it; an address it cannot frame has no page to show, and its tab says so.
                     // Its connection is its own PC's, as the roster says: the header's chip speaks for the terminal in front alone
-                    const page = pageFor(doc.url, machineId, window.location, true);
+                    const page = doc.panelId === undefined ? pageFor(doc.url, machineId, window.location, true) : keptPage(doc.url, machineId, window.location);
                     return page === null ? null : <BrowserPanelSlot placed panelId={doc.panelId} page={page} hidden={false} docked covered={false} watching={auth?.role === "watch"} live={machine?.state === "connected"}
-                      machines={machines} machineId={machineId} pane={owner} open={opensNothing} close={close} />;
+                      machines={machines} machineId={machineId} pane={owner} open={opensNothing} close={close} inView={inView} />;
                   }} /> : undefined}
                 renderPane={(item, itemActive, herdrSplit) => <PaneOpenFile paneId={item?.pane_id ?? null} machineId={machineId} open={openFile}>
                   <PaneTerminal
@@ -272,6 +278,7 @@ export const AppPaneSlots = memo(function AppPaneSlots({
                     backgroundTasks={item?.background_tasks ?? 0}
                     plan={machine?.state === "connected" ? (item as HerdrPane | undefined)?.plan ?? null : null}
                     backgroundWait={item?.background_wait === true}
+                    turnFailed={item?.turn_failed === true}
                     cwd={item?.cwd ?? null}
                     workspaceLabel={slotSnapshot?.workspaces.find((workspace) => workspace.workspace_id === item?.workspace_id)?.label ?? null}
                     machineName={machine?.name ?? machineId}
@@ -286,11 +293,12 @@ export const AppPaneSlots = memo(function AppPaneSlots({
                     findRequest={active && findRequest.paneId === item?.pane_id ? findRequest.serial : 0}
                     searchRequest={searchRequest.slot === slot && searchRequest.machineId === machineId && searchRequest.paneId === item?.pane_id ? searchRequest.serial : 0}
                     autoSelected={active ? autoSelected && !takesKeyboard : true}
-                    terminalFontSize={settings.terminalFontSize}
+                    terminalFontSize={terminalFontSize}
+                    terminalLineHeight={terminalLineHeight}
                     split={herdrSplit || paneSplit}
-                    terminalWheelSpeed={settings.terminalWheelSpeed}
-                    terminalFontFamily={settings.terminalFontFamily}
-                    colors={resolvedEntry.terminal}
+                    terminalWheelSpeed={terminalWheelSpeed}
+                    terminalFontFamily={terminalFontFamily}
+                    colors={terminalColors}
                     onConnectionChange={active && itemActive ? (next, before) => { setConnected(next); setConnectedBefore(before); setReportedBy(`${slot}:${machineId}`); if (next) setOutputStopped(false); } : undefined}
                     onServerMessage={active && itemActive ? handleServerMessage : undefined}
                   />

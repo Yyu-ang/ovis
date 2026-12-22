@@ -12,6 +12,7 @@ import * as pi from "./agents/pi/pi.ts";
 import { foregroundChoice } from "./agents/claude/claude-selection.ts";
 import * as claudeStore from "./agents/claude/claude-store.ts";
 import { PtySession } from "./pty/session.ts";
+import { CLAUDE_RECORDER } from "../../scripts/claude-recorder.ts";
 import { closeTestWorkspaces } from "../../scripts/test-herdr.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ovis-submit-"));
@@ -31,6 +32,8 @@ const workspaces: string[] = [];
 const RECORDER = `
 const { appendFileSync, writeFileSync } = require("node:fs");
 const out = process.argv[2];
+${CLAUDE_RECORDER}
+if (process.env.CLAUDE_CONFIG_DIR) echoClaudePaste();
 process.stdin.setRawMode(true);
 process.stdin.resume();
 // bracketed paste on, as agent TUIs have it: herdr passes the paste markers through;
@@ -574,6 +577,45 @@ describe("WebSocket submit", () => {
     }
   }, 30_000);
 
+  // #7389: herdr goes on naming an agent its hooks reported after it exits, and a chat message sent then ran as a command
+  it("runs no chat message in the shell of an agent that has exited while herdr still names it", async () => {
+    const program = join(root, "left", "opencode"), started = join(root, "left-started"), ran = join(root, "left-ran");
+    mkdirSync(dirname(program), { recursive: true });
+    copyFileSync(process.execPath, program);
+    chmodSync(program, 0o755);
+    const script = join(root, "left.cjs");
+    writeFileSync(script, `process.stdin.once("data", () => process.exit(0)); require("node:fs").writeFileSync(process.argv[2], "");`);
+    const created = await herdrRpc<{ workspace: { workspace_id: string }; root_pane: { pane_id: string } }>(
+      "workspace.create", { label: "ovis-test-submit-left", cwd: root, focus: false });
+    workspaces.push(created.workspace.workspace_id);
+    const pane = created.root_pane.pane_id;
+    const socket = await Socket.connect();
+    const type = (text: string) => herdrRpc("pane.send_text", { pane_id: pane, text: `${text}\n` });
+    try {
+      await type(`'${program}' '${script}' '${started}'`);
+      await logged(() => existsSync(started) || undefined, 10_000, () => "the agent did not start");
+      await herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "opencode", state: "idle" });
+      await type("");
+      const inFront = async () => (await herdr.paneProcessInfo(pane))?.foreground_processes?.some((entry) => entry.argv?.includes(script));
+      const deadline = Date.now() + 10_000;
+      while (await inFront() !== false) {
+        if (Date.now() > deadline) throw new Error("the agent did not leave its pane within 10s");
+        await Bun.sleep(25);
+      }
+      expect((await herdr.paneGet(pane)).agent).toBe("opencode");
+      const text = `touch '${ran}'`;
+      socket.send({ type: "submit", id: 22, pane_id: pane, text, payload: text });
+      expect(await socket.result(22)).toMatchObject({ ok: false, code: "agent_not_ready" });
+      // what the terminal types there is the shell's, and lands behind anything the message had left
+      socket.send({ type: "submit", id: 23, pane_id: pane, text: `echo > '${ran}-typed'`, payload: `echo > '${ran}-typed'`, typed: true });
+      expect(await socket.result(23)).toMatchObject({ ok: true });
+      await logged(() => existsSync(`${ran}-typed`) || undefined, 10_000, () => "the terminal's own line did not run");
+      expect(existsSync(ran)).toBe(false);
+    } finally {
+      socket.close();
+    }
+  }, 60_000);
+
   it("closes a trailing @file mention inside the paste markers of a payload typed without agent.prompt", async () => {
     const socket = await Socket.connect();
     try {
@@ -1068,6 +1110,8 @@ describe("WebSocket submit", () => {
       else await received(agent, from, 1);
       expect(typed(agent, from)).toBe(paste("chat") + (replaced ? "" : "\r"));
       expect(text).toHaveBeenCalledTimes(1);
+      // the words left without their Enter go, as a draft would hold every send after this test
+      if (replaced) { await herdrRpc("pane.send_keys", { pane_id: agent.pane, keys: ["Enter"] }); await received(agent, from, 1); }
     } finally {
       text.mockRestore();
       screen.scroll.mockRestore(); screen.read.mockRestore(); socket.close();

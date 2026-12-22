@@ -1,5 +1,5 @@
 import type { HerdrPane } from "../../../packages/protocol/protocol.ts";
-import type { StatusCollectorDeps } from "../../../apps/host/herdr-host/collector.ts";
+import type { CollectorHerdr, StatusCollectorDeps } from "../../../apps/host/herdr-host/collector.ts";
 import { HerdrError, type EventFrame } from "../../../apps/host/herdr/client.ts";
 import { Clock } from "./clock.ts";
 import { Observations } from "./observations.ts";
@@ -50,7 +50,7 @@ export class FakeHerdr {
     this.panes = bounds.initial === 1 ? [pane("p")] : [pane("p"), pane("q")];
   }
 
-  readonly deps: StatusCollectorDeps = {
+  readonly deps: CollectorHerdr & Partial<StatusCollectorDeps> = {
     subscribe: (subs, callbacks) => {
       const c: Connection = {
         id: ++this.serial, types: subs.map(s => s.type),
@@ -81,7 +81,9 @@ export class FakeHerdr {
 
   startLifecycle() {
     const c = [...this.connections].find(c => c.types.includes("pane.created"));
-    if (!c) throw new Error("missing lifecycle subscription");
+    if (!c || !c.types.includes("pane.focused") || !c.types.includes("pane.exited")) {
+      throw new Error("focus and pane exits must share the lifecycle subscription");
+    }
     this.start(c);
   }
 

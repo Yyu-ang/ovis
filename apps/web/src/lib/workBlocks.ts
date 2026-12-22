@@ -1,3 +1,4 @@
+import { isAgentBusy } from "../../../../packages/protocol/agent-status.ts";
 import type { ConversationPart, ConversationTurn } from "../../../../packages/protocol/protocol.ts";
 import { matchPart, searchPattern } from "../../../../packages/protocol/conversation-search.ts";
 import { turnSkills } from "./skillActivity.ts";
@@ -20,14 +21,20 @@ export function splitTurn(parts: ConversationPart[]): SplitTurn {
   return { work: parts.filter(isWork), answer: parts.filter(isAnswer) };
 }
 
-export type TurnSegment = { kind: "work"; start: number; parts: ConversationPart[] } | { kind: "answer"; start: number; parts: TextPart[] };
+export type TurnSegment =
+  | { kind: "work"; start: number; parts: ConversationPart[] }
+  | { kind: "commentary"; start: number; parts: TextPart[] }
+  | { kind: "answer"; start: number; parts: TextPart[] };
 export type WorkSegment = Extract<TurnSegment, { kind: "work" }>;
 
-export function turnSegments(parts: ConversationPart[]): TurnSegment[] {
+export function turnSegments(parts: ConversationPart[], separateUpdates = false): TurnSegment[] {
   const segments: TurnSegment[] = [];
   parts.forEach((part, index) => {
     const last = segments.at(-1);
-    if (isAnswer(part)) {
+    if (separateUpdates && isProse(part) && part.phase === "commentary") {
+      if (last?.kind === "commentary") last.parts.push(part);
+      else segments.push({ kind: "commentary", start: index, parts: [part] });
+    } else if (isAnswer(part)) {
       if (last?.kind === "answer") last.parts.push(part);
       else segments.push({ kind: "answer", start: index, parts: [part] });
     } else if (isWork(part)) {
@@ -77,7 +84,7 @@ export function foldedRequestsMatch(turn: ConversationTurn, match: string): numb
   const part = index === undefined ? undefined : turn.parts[index];
   if (turn.role === "user" || part?.kind !== "text" || part.failed !== true) return null;
   for (const segment of turnSegments(turn.parts)) {
-    if (segment.kind === "work") continue;
+    if (segment.kind !== "answer") continue;
     const row = answerItems(segment.parts, true).find((item) => item.kind === "failed" && item.parts.includes(part));
     if (row?.kind === "failed") return turn.parts.indexOf(row.parts[0]!);
   }
@@ -115,16 +122,20 @@ function categorize(name: string): WorkCategory {
 
 export function workSummary(parts: readonly ConversationPart[]): string {
   const counts: Record<WorkCategory, number> = { edit: 0, read: 0, command: 0, other: 0 };
+  let updates = 0;
   for (const part of parts) {
+    if (isProse(part) && part.phase === "commentary") updates++;
     if (part.kind !== "tool") continue;
     // a todo update is the plan, pinned under the chat, not an edit: TodoWrite would match /write/
     if (!part.skill && !isTodoTool(part.name)) counts[categorize(part.name)] += 1;
   }
   const skills = turnSkills(parts).length;
-  return [...(skills > 0 ? [t(skills === 1 ? "{n} skill" : "{n} skills", { n: skills })] : []), ...(Object.keys(counts) as WorkCategory[])
+  const summary = (Object.keys(counts) as WorkCategory[])
     .filter((category) => counts[category] > 0)
-    .map((category) => t(CATEGORY_LABEL[category][counts[category] === 1 ? 0 : 1], { n: counts[category] }))]
-    .join(" · ");
+    .map((category) => t(CATEGORY_LABEL[category][counts[category] === 1 ? 0 : 1], { n: counts[category] }));
+  if (skills > 0) summary.unshift(t(skills === 1 ? "{n} skill" : "{n} skills", { n: skills }));
+  if (updates > 0) summary.push(t(updates === 1 ? "{n} progress update" : "{n} progress updates", { n: updates }));
+  return summary.join(" · ");
 }
 
 export function workFailed(parts: readonly ConversationPart[]): number {
@@ -152,7 +163,7 @@ export function formatWorkElapsed(seconds: number): string {
 export function isLiveWorkTurn(turn: ConversationTurn, last: boolean, status?: string, sentOver?: ConversationTurn | null): boolean {
   if (turn === sentOver) return false;
   if (status === "working" && endedOnAnswer(turn)) return false;
-  return last && turn.role === "assistant" && (status === "working" || status === "blocked");
+  return last && turn.role === "assistant" && isAgentBusy(status);
 }
 
 export function endedOnAnswer(turn: ConversationTurn): boolean {

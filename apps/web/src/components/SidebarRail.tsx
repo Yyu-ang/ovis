@@ -1,10 +1,11 @@
+import { hasStatusMark, type MarkedStatus } from "../../../../packages/protocol/agent-status.ts";
 import { PanelLeftOpen, Plus, Search, Settings, Terminal } from "lucide-react";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import { rosterPanes } from "../lib/dagPane.ts";
 import { useT } from "../lib/i18n.ts";
 import { machineOnline } from "../lib/relay/pcSession.ts";
 import { useRosterMachines } from "../lib/rosterStore.ts";
-import { useSettings } from "../lib/settings.ts";
+import { useSettingsSelector } from "../lib/settingsSelectors.ts";
 import { useSidebarActivity, type SidebarActivity } from "../lib/sidebarActivity.tsx";
 import { knownStatus } from "../lib/status.ts";
 import { AgentMark } from "./AgentMark.tsx";
@@ -23,7 +24,7 @@ const RAIL_ITEM_CLASS = "sidebar-rail-item group relative inline-flex items-cent
 
 const RAIL_COLUMN_CLASS = "flex flex-col items-center gap-[var(--space-1)] [@media(pointer:coarse)]:gap-[calc(var(--touch-target)-var(--control-h))]";
 
-const RAIL_STATUS_COLOR: Record<RailStatus, string> = {
+const RAIL_STATUS_COLOR: Record<MarkedStatus, string> = {
   working: "text-status-working",
   waiting: "text-status-working",
   blocked: "text-status-blocked",
@@ -44,15 +45,13 @@ export interface SidebarRailProps {
   readonly onSettings: () => void;
 }
 
-type RailStatus = "working" | "blocked" | "done" | "failed" | "waiting";
-
 interface RailEntry {
   readonly key: string;
   readonly machineId: string;
   readonly paneId: string;
   readonly label: string;
   readonly agent: string | null;
-  readonly status: RailStatus | null;
+  readonly status: MarkedStatus | null;
   readonly disabled: boolean;
   readonly current: boolean;
 }
@@ -74,7 +73,7 @@ export function SidebarRail({
   onSettings,
 }: SidebarRailProps) {
   const t = useT();
-  const { settings } = useSettings();
+  const statusIndicators = useSettingsSelector((settings) => settings.statusIndicators);
   const liveMachines = useRosterMachines(machines);
   const contextActivity = useSidebarActivity();
   const resolvedActivity = activity ?? contextActivity;
@@ -93,10 +92,7 @@ export function SidebarRail({
       );
       for (const pane of workspacePanes) {
         const known = online && pane.agent != null ? knownStatus(resolvedActivity.status(machine.id, pane)) : null;
-        const status: RailStatus | null =
-          known === "working" || known === "blocked" || known === "done" || known === "failed" || known === "waiting"
-            ? known
-            : null;
+        const status = hasStatusMark(known) ? known : null;
         const title = displayPaneTitle(pane);
         const stateNote = !online ? offlineWord : status !== null ? statusDescription(status, t) : null;
         const label = [title, title !== workspace.label ? workspace.label : null, machine.name, stateNote]
@@ -143,7 +139,7 @@ export function SidebarRail({
         </button>
       </div>
 
-      <div className="sidebar-rail-divider w-[var(--space-5)] h-[var(--hairline)] my-[var(--space-1)] mx-0 bg-border flex-none" aria-hidden="true" />
+      <div className="sidebar-rail-divider w-[var(--space-5)] h-[var(--hairline)] my-[var(--space-1)] mx-0 bg-border-hairline flex-none" aria-hidden="true" />
 
       <div className={cn("sidebar-rail-list flex-auto w-full min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [@media(pointer:coarse)]:py-[calc((var(--touch-target)-var(--control-h))/2)]", RAIL_COLUMN_CLASS)}>
         {entries.map((entry) => (
@@ -161,7 +157,7 @@ export function SidebarRail({
             {entry.status !== null && (
               <span
                 className={cn(
-                  "sidebar-rail-status pointer-events-none absolute right-[calc(var(--hairline)*2)] bottom-[calc(var(--hairline)*2)] inline-flex items-center justify-center min-w-[var(--icon-size-xs)] h-[var(--icon-size-xs)] px-[calc(var(--hairline)*2)] py-0 rounded-pill bg-nav [box-shadow:0_0_0_var(--hairline)_var(--bg-nav)] group-aria-[current=true]:bg-hover group-aria-[current=true]:[box-shadow:0_0_0_var(--hairline)_var(--bg-hover)] [&_.sidebar-status-mark]:text-2xs [&_.sidebar-status-mark]:font-[var(--fw-bold)] [&_.sidebar-status-mark]:leading-none [&_.sidebar-status-glyph]:text-2xs [&_.sidebar-status-glyph]:font-[var(--fw-bold)] [&_.sidebar-status-glyph]:leading-none",
+                  "sidebar-rail-status pointer-events-none absolute right-[calc(var(--hairline)*2)] bottom-[calc(var(--hairline)*2)] inline-flex items-center justify-center min-w-[var(--icon-size-xs)] h-[var(--icon-size-xs)] px-[calc(var(--hairline)*2)] py-0 rounded-pill bg-nav [box-shadow:0_0_0_var(--hairline)_var(--bg-nav)] group-aria-[current=true]:bg-side-selected group-aria-[current=true]:[box-shadow:0_0_0_var(--hairline)_var(--side-selected)] [&_.sidebar-status-mark]:text-2xs [&_.sidebar-status-mark]:font-[var(--fw-bold)] [&_.sidebar-status-mark]:leading-none [&_.sidebar-status-glyph]:text-2xs [&_.sidebar-status-glyph]:font-[var(--fw-bold)] [&_.sidebar-status-glyph]:leading-none",
                   RAIL_STATUS_COLOR[entry.status],
                   entry.status === "done"
                     ? "[&>.sidebar-status-dot]:w-[var(--space-1)] [&>.sidebar-status-dot]:h-[var(--space-2)] [&>.sidebar-status-dot]:mt-[calc(-1*var(--hairline))]"
@@ -171,12 +167,14 @@ export function SidebarRail({
                 data-status={entry.status}
                 aria-hidden="true"
               >
-                <StatusMark status={entry.status} indicators={settings.statusIndicators} />
+                <StatusMark status={entry.status} indicators={statusIndicators} />
               </span>
             )}
           </button>
         ))}
       </div>
+
+      <div className="sidebar-rail-divider w-[var(--space-5)] h-[var(--hairline)] my-[var(--space-1)] mx-0 bg-border-hairline flex-none" aria-hidden="true" />
 
       <div className={cn("sidebar-rail-footer flex-none", RAIL_COLUMN_CLASS)}>
         <button

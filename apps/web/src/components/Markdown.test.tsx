@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { act, createElement } from "react";
 
-import { openPage, type Page } from "../lib/page.fixture.ts";
+import { actUntil, openPage, type Page } from "../lib/page.fixture.ts";
 
 import { parseMarkdown } from "../../../../packages/protocol/markdown.ts";
 import * as markdown from "../../../../packages/protocol/markdown.ts";
 import * as markdownCache from "../lib/markdownCache.ts";
+import * as mermaid from "../lib/mermaid.ts";
 import { SettingsProvider, useSettings } from "../lib/settings.ts";
 import * as svgFigure from "../lib/svgFigure.ts";
 import { PREVIEW_CHUNK_ELEMENTS } from "../lib/textPreview.ts";
@@ -28,41 +29,36 @@ test("streaming Markdown splits settled prefix blocks, preserves DOM nodes, and 
   const first = "First settled paragraph.";
   const secondInitial = "Second **active";
   const secondNext = "Second **active** line.";
-  const parseSpy = spyOn(markdown, "parseMarkdown");
-  const cacheSpy = spyOn(markdownCache, "parseCachedMarkdown");
-  try {
-    await page.render(createElement(SettingsProvider, {
-      children: createElement(Markdown, { children: first, streaming: true }),
-    }));
-    const firstParagraphNode = page.container.querySelectorAll("p")[0];
-    expect(firstParagraphNode?.textContent).toBe(first);
+  using parseSpy = spyOn(markdown, "parseMarkdown");
+  using cacheSpy = spyOn(markdownCache, "parseCachedMarkdown");
+  await page.render(createElement(SettingsProvider, {
+    children: createElement(Markdown, { children: first, streaming: true }),
+  }));
+  const firstParagraphNode = page.container.querySelectorAll("p")[0];
+  expect(firstParagraphNode?.textContent).toBe(first);
 
-    // Block 1 arrives: block 0 promotes from active -> settled in-place without remounting its <p>.
-    await page.render(createElement(SettingsProvider, {
-      children: createElement(Markdown, { children: `${first}\n\n${secondInitial}`, streaming: true }),
-    }));
+  // Block 1 arrives: block 0 promotes from active -> settled in-place without remounting its <p>.
+  await page.render(createElement(SettingsProvider, {
+    children: createElement(Markdown, { children: `${first}\n\n${secondInitial}`, streaming: true }),
+  }));
 
-    const paragraphsAfterSplit = page.container.querySelectorAll("p");
-    expect(paragraphsAfterSplit).toHaveLength(2);
-    expect(paragraphsAfterSplit[0]).toBe(firstParagraphNode);
-    expect(paragraphsAfterSplit[1]?.querySelector("strong")?.textContent).toBe("active");
+  const paragraphsAfterSplit = page.container.querySelectorAll("p");
+  expect(paragraphsAfterSplit).toHaveLength(2);
+  expect(paragraphsAfterSplit[0]).toBe(firstParagraphNode);
+  expect(paragraphsAfterSplit[1]?.querySelector("strong")?.textContent).toBe("active");
 
-    parseSpy.mockClear();
-    cacheSpy.mockClear();
+  parseSpy.mockClear();
+  cacheSpy.mockClear();
 
-    // Updating the trailing block skips settled prefix blocks completely (memoized).
-    await page.render(createElement(SettingsProvider, {
-      children: createElement(Markdown, { children: `${first}\n\n${secondNext}`, streaming: true }),
-    }));
+  // Updating the trailing block skips settled prefix blocks completely (memoized).
+  await page.render(createElement(SettingsProvider, {
+    children: createElement(Markdown, { children: `${first}\n\n${secondNext}`, streaming: true }),
+  }));
 
-    expect(page.container.querySelectorAll("p")[0]).toBe(firstParagraphNode);
-    expect(cacheSpy).not.toHaveBeenCalled();
-    expect(parseSpy).toHaveBeenCalledTimes(1);
-    expect(parseSpy.mock.calls[0]?.[0]).toBe(secondNext);
-  } finally {
-    parseSpy.mockRestore();
-    cacheSpy.mockRestore();
-  }
+  expect(page.container.querySelectorAll("p")[0]).toBe(firstParagraphNode);
+  expect(cacheSpy).not.toHaveBeenCalled();
+  expect(parseSpy).toHaveBeenCalledTimes(1);
+  expect(parseSpy.mock.calls[0]?.[0]).toBe(secondNext);
 });
 
 test("streaming Markdown keeps the settled prefix node when the reply finishes", async () => {
@@ -132,36 +128,28 @@ test("a live snapshot paints its entire new paragraph in the same commit", async
 
 test("remounting math reuses markup without mixing inline and display modes", async () => {
   const katex = await loadKatex();
-  const typeset = spyOn(katex, "renderToString");
+  using typeset = spyOn(katex, "renderToString");
   const doc = "Inline $u^4 + 7$.\n\n$$\nu^4 + 7\n$$";
   const render = () => page.render(createElement(SettingsProvider, { children: createElement(Markdown, { children: doc }) }));
-  try {
-    await render();
-    expect(typeset).toHaveBeenCalledTimes(2);
-    await page.render(null);
-    await render();
-    expect(page.container.querySelector(".markdown-math .katex")).not.toBeNull();
-    expect(page.container.querySelector(".markdown-math-display .katex-display")).not.toBeNull();
-    expect(typeset).toHaveBeenCalledTimes(2);
-  } finally {
-    typeset.mockRestore();
-  }
+  await render();
+  expect(typeset).toHaveBeenCalledTimes(2);
+  await page.render(null);
+  await render();
+  expect(page.container.querySelector(".markdown-math .katex")).not.toBeNull();
+  expect(page.container.querySelector(".markdown-math-display .katex-display")).not.toBeNull();
+  expect(typeset).toHaveBeenCalledTimes(2);
 });
 
 test("an oversized rendered equation remains visible without occupying the math cache", async () => {
   const katex = await loadKatex();
   const oversized = `<span class="katex">${"w".repeat(2_000_001)}</span>`;
-  const typeset = spyOn(katex, "renderToString").mockReturnValue(oversized);
+  using typeset = spyOn(katex, "renderToString").mockReturnValue(oversized);
   const render = () => page.render(createElement(SettingsProvider, { children: createElement(Markdown, { children: "Inline $z^8 + 23$." }) }));
-  try {
-    await render();
-    await page.render(null);
-    await render();
-    expect(page.container.querySelector(".markdown-math .katex")?.textContent?.length).toBe(2_000_001);
-    expect(typeset).toHaveBeenCalledTimes(2);
-  } finally {
-    typeset.mockRestore();
-  }
+  await render();
+  await page.render(null);
+  await render();
+  expect(page.container.querySelector(".markdown-math .katex")?.textContent?.length).toBe(2_000_001);
+  expect(typeset).toHaveBeenCalledTimes(2);
 });
 
 test("a long Markdown preview is partial until its last chunk commits with all headings", async () => {
@@ -282,4 +270,45 @@ test("streaming Markdown marks its blocks to fade in as they are drawn, except t
   await render("Read before.\n\nNew since.", true);
   expect(page.one(".markdown").getAttribute("data-streaming")).toBe("true");
   expect(page.container.querySelector("p")).toBe(first);
+});
+
+test("a Mermaid block that does not draw says so above its source, but never while its fence is still open", async () => {
+  page.setGlobals({ MutationObserver: page.window.MutationObserver });
+  using render = spyOn(mermaid, "renderMermaid").mockRejectedValue(new Error("Parse error"));
+  const sentence = "This diagram could not be drawn, so its source is shown.";
+  const show = async (source: string, streaming: boolean, key = "reply") => {
+    render.mockClear();
+    await page.render(createElement(SettingsProvider, { children: createElement(Markdown, { key, children: source, streaming }) }));
+    // the wait before a render, then the chunk and the render itself
+    await act(async () => { jest.advanceTimersByTime(300); });
+    await actUntil(() => page.container.querySelector('[data-state="failed"]') !== null, `${key}: the diagram fails`);
+    expect(page.one(".markdown-code").getAttribute("data-state"), key).toBe("failed");
+  };
+  const source = "```mermaid\nflowchart TD\n  A[host (one)] --> B\n```";
+  await show(source, true);
+  expect(render).toHaveBeenCalled();
+  expect(page.container.textContent).not.toContain(sentence);
+  await show(source, false);
+  expect(page.one(".markdown-code-failed").textContent).toBe(sentence);
+  expect(page.one("pre").textContent).toContain("A[host (one)] --> B");
+
+  // half a chart, a blank line in it: no failure yet, however the reply around it is split into blocks
+  const chart = "flowchart TD\n  A[one] --> B\n\n  B --> C[tw";
+  const under = (by: string) => chart.split("\n").map((line) => line && by + line).join("\n");
+  const open = {
+    "a fence": `Here it is.\n\n\`\`\`mermaid\n${chart}`,
+    "a fence that ends in blank lines": `\`\`\`mermaid\n${chart}\n\n`,
+    "a longer fence": `\`\`\`\`mermaid\n${chart}`,
+    "a fence in a list": `1. First\n\n   \`\`\`mermaid\n${under("   ")}`,
+    "a fence in a nested list": `- First\n  - Second\n\n    \`\`\`mermaid\n${under("    ")}`,
+    "a fence in a quote": `> \`\`\`mermaid\n${chart.replace(/^/gm, "> ")}`,
+    "a fence below a link's address": `See [the notes][1].\n\n[1]: https://example.com\n\n\`\`\`mermaid\n${chart}`,
+  };
+  const said: string[] = [];
+  for (const [name, reply] of Object.entries(open)) {
+    await show(reply, true, name);
+    expect(render.mock.calls.map(([drawn]) => drawn.trimEnd()), name).toEqual([chart]);
+    if (page.container.querySelector(".markdown-code-failed") !== null) said.push(name);
+  }
+  expect(said).toEqual([]);
 });

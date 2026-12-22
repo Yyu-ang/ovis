@@ -98,8 +98,6 @@ export function parseConversationMetadata(text: string, source: ConversationResp
   const metadata: ConversationMetadata = before ? { ...before } : { model: null, reasoning_effort: null };
   // Agy's exported rows do not attest the selected model or reasoning effort.
   if (source === "agy-transcript") return metadata;
-  // Letta's transcript names no model or effort
-  if (source === "letta-transcript") return metadata;
   // Hermes's store states no current context; its TUI status line states it when one is supplied
   if (source === "hermes-transcript") {
     const context = hermesStatusContext(text);

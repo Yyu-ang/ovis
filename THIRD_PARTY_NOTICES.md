@@ -25,9 +25,6 @@ The MIT license text below applies, with these copyright notices:
 - `base64-js` 1.5.1: `Copyright (c) 2014 Jameson Little`
 - `jsonc-parser` 3.3.1: `Copyright (c) Microsoft`
 
-It also bundles `tweetnacl` 1.0.3, which its authors released into the public domain (the
-Unlicense).
-
 ## NIST ACVP ML-KEM-768 test vectors
 
 `packages/crypto/fixtures/acvp-ml-kem-768.json` holds the ML-KEM-768 test cases of NIST's
@@ -116,7 +113,7 @@ None of them is in this repository.
 - [herdr-core](https://github.com/herdrdev/herdr-core) 0.1.23 (`hc`), under Apache-2.0, from
   `releases.herdr.dev`. Its `LICENSE` and `THIRD-PARTY-NOTICES` ship beside it, in the app's
   `resources/ovis/licenses/herdr-core/`.
-- [Bun](https://github.com/oven-sh/bun) 1.4.4, under MIT. Its `LICENSE.md` ships beside it, in
+- [Bun](https://github.com/oven-sh/bun) 1.5.0, under MIT. Its `LICENSE.md` ships beside it, in
   `resources/ovis/licenses/bun/`. Bun statically links JavaScriptCore and WebKit (LGPL-2) and the
   other libraries that file lists; the sources of the WebKit it links are at
   [oven-sh/WebKit](https://github.com/oven-sh/WebKit).
@@ -309,15 +306,17 @@ Copyright (c) 2026 T3 Tools Inc.
 - `src/lib/userMessageFold.ts`, `src/components/ChatTurn.tsx` <-
   `apps/web/src/components/chat/MessagesTimeline.logic.ts`,
   `apps/web/src/components/chat/MessagesTimeline.tsx`
-- `src/components/ComposerModel.tsx`, `src/components/ComposerModel.css` <-
+- `src/components/ComposerModel.tsx`, `src/components/ComposerModel.css`,
+  `src/components/ModelPicker.tsx`, `src/components/ModelPickerChoices.tsx`,
+  `src/lib/modelPicker.ts` <-
   `apps/web/src/components/chat/ModelPickerContent.tsx`,
+  `apps/web/src/components/chat/ModelPickerSidebar.tsx`,
   `apps/web/src/components/chat/ModelListRow.tsx`,
   `apps/web/src/components/chat/ComposerModelEffort.tsx`,
   `apps/web/src/components/chat/ProviderModelPicker.tsx`,
   `apps/web/src/components/ui/combobox.tsx`, at revision
-  `571c999606c5aee8f8041f1995a8fbad701832d6`: the model picker's parts and their measures (the
-  search row, a model's row, the reasoning column and its head, the two widths), drawn in this
-  app's own components and tokens
+  `571c999606c5aee8f8041f1995a8fbad701832d6`. Ovis adapts the provider rail, favorites,
+  search, model rows, effort column and keyboard navigation using its own components and theme tokens.
 
 ## fzstd
 
@@ -1728,8 +1727,10 @@ Geist Variable from [Geist](https://github.com/vercel/geist-font) (`@fontsource-
 `src/fonts/pretendard/` is Pretendard Variable from the [pretendard](https://github.com/orioncactus/pretendard)
 1.3.9 npm package: the 92 files of `dist/web/variable/woff2-dynamic-subset/` and the stylesheet
 `dist/web/variable/pretendardvariable-dynamic-subset.css` that gives each its unicode-range, all
-unchanged. It is the app's interface and chat typeface, under the SIL Open Font License 1.1 below
-(the package's `dist/LICENSE.txt`).
+unchanged, plus `pretendard-hangul.css` which aliases the 86 Hangul-bearing chunks (restricted to
+`U+3131-318E` and `U+AC00-D7A3`) as `"Ovis Hangul Mono"` for the terminal and `--font-mono` code
+blocks. It is the app's interface, chat and terminal Hangul typeface, under the SIL Open Font
+License 1.1 below (the package's `dist/LICENSE.txt`).
 
 ```
 Copyright (c) 2021, Kil Hyung-jin (https://github.com/orioncactus/pretendard),
@@ -1939,114 +1940,6 @@ name "JetBrains Mono Web"), under the SIL Open Font License 1.1 below (the relea
 
 ```
 Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
-
-This Font Software is licensed under the SIL Open Font License, Version 1.1.
-This license is copied below, and is also available with a FAQ at:
-https://scripts.sil.org/OFL
-
-
------------------------------------------------------------
-SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
------------------------------------------------------------
-
-PREAMBLE
-The goals of the Open Font License (OFL) are to stimulate worldwide
-development of collaborative font projects, to support the font creation
-efforts of academic and linguistic communities, and to provide a free and
-open framework in which fonts may be shared and improved in partnership
-with others.
-
-The OFL allows the licensed fonts to be used, studied, modified and
-redistributed freely as long as they are not sold by themselves. The
-fonts, including any derivative works, can be bundled, embedded, 
-redistributed and/or sold with any software provided that any reserved
-names are not used by derivative works. The fonts and derivatives,
-however, cannot be released under any other type of license. The
-requirement for fonts to remain under this license does not apply
-to any document created using the fonts or their derivatives.
-
-DEFINITIONS
-"Font Software" refers to the set of files released by the Copyright
-Holder(s) under this license and clearly marked as such. This may
-include source files, build scripts and documentation.
-
-"Reserved Font Name" refers to any names specified as such after the
-copyright statement(s).
-
-"Original Version" refers to the collection of Font Software components as
-distributed by the Copyright Holder(s).
-
-"Modified Version" refers to any derivative made by adding to, deleting,
-or substituting -- in part or in whole -- any of the components of the
-Original Version, by changing formats or by porting the Font Software to a
-new environment.
-
-"Author" refers to any designer, engineer, programmer, technical
-writer or other person who contributed to the Font Software.
-
-PERMISSION & CONDITIONS
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of the Font Software, to use, study, copy, merge, embed, modify,
-redistribute, and sell modified and unmodified copies of the Font
-Software, subject to the following conditions:
-
-1) Neither the Font Software nor any of its individual components,
-in Original or Modified Versions, may be sold by itself.
-
-2) Original or Modified Versions of the Font Software may be bundled,
-redistributed and/or sold with any software, provided that each copy
-contains the above copyright notice and this license. These can be
-included either as stand-alone text files, human-readable headers or
-in the appropriate machine-readable metadata fields within text or
-binary files as long as those fields can be easily viewed by the user.
-
-3) No Modified Version of the Font Software may use the Reserved Font
-Name(s) unless explicit written permission is granted by the corresponding
-Copyright Holder. This restriction only applies to the primary font name as
-presented to the users.
-
-4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
-Software shall not be used to promote, endorse or advertise any
-Modified Version, except to acknowledge the contribution(s) of the
-Copyright Holder(s) and the Author(s) or with their explicit written
-permission.
-
-5) The Font Software, modified or unmodified, in part or in whole,
-must be distributed entirely under this license, and must not be
-distributed under any other license. The requirement for fonts to
-remain under this license does not apply to any document created
-using the Font Software.
-
-TERMINATION
-This license becomes null and void if any of the above conditions are
-not met.
-
-DISCLAIMER
-THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
-OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
-COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
-DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
-OTHER DEALINGS IN THE FONT SOFTWARE.
-```
-
-## D2Coding
-
-`src/fonts/OvisHangulMono-Regular.woff2` and `src/fonts/OvisHangulMono-Bold.woff2` are derived from
-`D2Coding-Ver1.3.2-20180524.ttf` and `D2CodingBold-Ver1.3.2-20180524.ttf` of the
-[D2Coding](https://github.com/naver/d2codingfont) 1.3.2 release: only the Hangul syllables and
-compatibility jamo (U+3131-318E, U+AC00-D7A3) are kept, hinting is removed, and they are renamed
-"Ovis Hangul Mono", since the license reserves the names D2Coding and D2Coding-Bold for the original.
-The terminal draws Korean in them (`src/components/PaneTerminal.css`), under the SIL Open Font
-License 1.1 below (the repository's `LICENSE.md`).
-
-```
-Copyright (c) 2015, NAVER Corporation (http://www.navercorp.com), with Reserved Font Name D2Coding.
-
-Copyright (c) 2015, NAVER Corporation (http://www.navercorp.com), with Reserved Font Name D2Coding-Bold.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:
@@ -3002,18 +2895,15 @@ published on npm and at the link above.
 
 Copyright 2015 Marco Castelluccio.
 
-## FAP link contract
+## Tailwind CSS
 
-`packages/fap-link/link.ts` states the Link (`hello`, `call`, `subscribe`, `close`) and its pipe
-frames as the public FAP specification describes them,
-[sisyphuslabs/fap](https://github.com/sisyphuslabs/fap) at revision
-`4a91ea69030fc625cc74df02824c151fed382f0b` (`docs/protocol/link.mdx`, `docs/protocol/events.mdx`, `schema/ops.json` and `schema/events.json`), under the MIT
-license below. The type shapes follow those documents; no code was copied.
+The client's utility CSS is built with [`tailwindcss`](https://github.com/tailwindlabs/tailwindcss)
+and [`@tailwindcss/vite`](https://github.com/tailwindlabs/tailwindcss) 4.3.5, unmodified:
 
 ```
 MIT License
 
-Copyright (c) 2026 Sisyphus Labs
+Copyright (c) Tailwind Labs, Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -3034,15 +2924,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Tailwind CSS
+## Zod
 
-The client's utility CSS is built with [`tailwindcss`](https://github.com/tailwindlabs/tailwindcss)
-and [`@tailwindcss/vite`](https://github.com/tailwindlabs/tailwindcss) 4.3.5, unmodified:
+SDK surface schema definition and validation uses [`zod`](https://github.com/colinhacks/zod) 4.6.7, unmodified:
 
 ```
 MIT License
 
-Copyright (c) Tailwind Labs, Inc.
+Copyright (c) 2025 Colin McDonnell
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
