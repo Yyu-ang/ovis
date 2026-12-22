@@ -3,6 +3,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   computePlanDiff,
+  formatShellCommand,
+  hasControlChars,
   isSafeEnvRef,
   redactSensitiveText,
   REWORK_TAGS,
@@ -14,6 +16,7 @@ import {
   type PlanDispatchOverrides,
   type ReturnFeedbackInput,
   type ReworkFeedback,
+  type TeamAcpPendingPermission,
   type TeamConfig,
   type TeamMember,
   type TeamTask,
@@ -21,7 +24,7 @@ import {
   type TeamTaskPlan,
 } from "../../../../packages/protocol/team-desk.ts";
 import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
-import { AcpCoordinatorClient, type AcpCoordinatorRunner } from "./acp-coordinator.ts";
+import { AcpCoordinatorClient, type AcpCoordinatorRunner, type AcpPermissionDecision } from "./acp-coordinator.ts";
 
 export interface TeamMachineOption {
   readonly id: string;
@@ -46,6 +49,7 @@ export interface TeamDispatchSender {
   readonly localMachineNames: () => readonly string[];
   peers?: () => readonly { readonly id: string; readonly name: string; readonly url: string; readonly token: string }[];
   createSession?: (workspaceId: string | undefined, workspace: string, label: string, startCommand: string | undefined) => Promise<string | null>;
+  changeModel?: (paneId: string, model: string) => Promise<{ ok: boolean; applied?: boolean; code?: string; reason?: string }>;
   machines?: () => readonly TeamMachineOption[];
 }
 
@@ -64,18 +68,78 @@ interface TeamDocument {
 const MAX_PLAN_HISTORY = 10;
 const MAX_FEEDBACK_HISTORY = 30;
 const MAX_ACTIVITY = 80;
+const ACKABLE_STATUSES: ReadonlySet<DeliveryStatus> = new Set(["delivered", "acknowledged", "processing"]);
+const RETRYABLE_STATUSES: ReadonlySet<DeliveryStatus> = new Set(["failed", "timeout"]);
+
+type PeerInfo = { readonly id: string; readonly name: string; readonly url: string; readonly token: string };
+type ResolvedMachine =
+  | { readonly ok: true; readonly kind: "local" }
+  | { readonly ok: true; readonly kind: "peer"; readonly peer: PeerInfo }
+  | { readonly ok: false; readonly code: "machine_not_found" | "machine_conflict"; readonly message: string };
+
+/**
+ * Resolve a machine target with ID precedence (aligned with PR #18 targets.ts):
+ * an explicit machine_id never falls back to a name match, and ID/name conflicts fail explicitly.
+ */
+export function resolveTeamMachineRoute(
+  target: { readonly machine: string; readonly machine_id?: string | undefined },
+  localNames: readonly string[],
+  peers: readonly PeerInfo[],
+): ResolvedMachine {
+  const machineName = target.machine.trim();
+  const machineId = target.machine_id?.trim() || undefined;
+  const localNameMatches = localNames.includes(machineName);
+  const localIdMatches = machineId === "local" || (machineId !== undefined && localNames.includes(machineId));
+  const peerNameMatches = peers.filter((peer) => peer.name === machineName);
+  if (machineId !== undefined) {
+    const peerIdMatches = peers.filter((peer) => peer.id === machineId);
+    if (localIdMatches && peerIdMatches.length > 0) {
+      return { ok: false, code: "machine_conflict", message: `机器 ID ${machineId} 同时匹配本机与其他机器` };
+    }
+    if (peerIdMatches.length > 1) {
+      return { ok: false, code: "machine_conflict", message: `机器 ID ${machineId} 匹配到多台机器` };
+    }
+    if (localIdMatches) {
+      const nameConflict = peerNameMatches.length > 0 || (machineName !== "" && machineName !== "local" && !localNameMatches);
+      if (nameConflict) {
+        return { ok: false, code: "machine_conflict", message: `机器 ID ${machineId} 指向本机，但名称 ${target.machine} 指向其他机器` };
+      }
+      return { ok: true, kind: "local" };
+    }
+    if (peerIdMatches.length === 1) {
+      const peer = peerIdMatches[0]!;
+      const otherNameMatches = peerNameMatches.filter((item) => item.id !== peer.id).length > 0 || localNameMatches;
+      if (otherNameMatches) {
+        return { ok: false, code: "machine_conflict", message: `机器 ID ${machineId} 与名称 ${target.machine} 指向不同机器` };
+      }
+      return { ok: true, kind: "peer", peer };
+    }
+    return { ok: false, code: "machine_not_found", message: `未找到 ID 为 ${machineId} 的机器（不会改按名称 ${target.machine} 匹配）` };
+  }
+  if (localNames.length === 0) return { ok: true, kind: "local" };
+  if (localNameMatches && peerNameMatches.length > 0) {
+    return { ok: false, code: "machine_conflict", message: `机器名称 ${target.machine} 同时匹配本机与其他机器` };
+  }
+  if (peerNameMatches.length > 1) {
+    return { ok: false, code: "machine_conflict", message: `机器名称 ${target.machine} 匹配到多台机器` };
+  }
+  if (localNameMatches) return { ok: true, kind: "local" };
+  if (peerNameMatches.length === 1) return { ok: true, kind: "peer", peer: peerNameMatches[0]! };
+  return { ok: false, code: "machine_not_found", message: `目标机器 ${target.machine} 不存在或未连接` };
+}
 
 function isAllowedAgent(member: TeamMember): boolean {
   if (member.mode === "acp" && member.agent_id === "acp" && member.acp !== undefined) return true;
   return resolveReportAgent(member.agent_id) !== null;
 }
 
-function formatLaunchCommand(base: string | undefined, launchArgs: readonly string[] | undefined): string | undefined {
-  if (!base || base.trim() === "") return undefined;
-  const trimmed = base.trim();
-  if (!launchArgs || launchArgs.length === 0) return trimmed;
-  const quoted = launchArgs.map((arg) => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg));
-  return `${trimmed} ${quoted.join(" ")}`;
+function sameAcpConfig(a: TeamMember | null, b: TeamMember | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (a.mode ?? "session") === (b.mode ?? "session")
+    && a.enabled === b.enabled
+    && a.machine === b.machine
+    && (a.machine_id ?? "") === (b.machine_id ?? "")
+    && JSON.stringify(a.acp ?? null) === JSON.stringify(b.acp ?? null);
 }
 
 /** Durable Team Desk store: teams + requirement cards in one JSON file under the state dir. */
@@ -85,7 +149,10 @@ export class TeamStore {
   private readonly sender: TeamDispatchSender | null;
   private readonly acp: AcpCoordinatorRunner;
   private readonly prepareRetries = new Map<string, number>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly watchdogs = new Map<string, ReturnType<typeof setInterval>>();
   private readonly pumping = new Set<string>();
+  private closed = false;
 
   constructor(
     stateDir: string,
@@ -112,41 +179,63 @@ export class TeamStore {
     }
     this.doc.active = {};
     for (const task of this.doc.tasks) {
+      if (task.pending_permission !== undefined && task.pending_permission !== null) {
+        const { pending_permission: _drop, coordinator_waiting_permission: _dropWait, ...rest } = task;
+        this.replace({ ...rest, pending_permission: null, coordinator_waiting_permission: null });
+      }
       if (task.state === "refining" && task.plan === null && task.archived_at === null
         && !this.doc.queue.some((q) => q.task_id === task.id)
-        && !Object.values(this.doc.active).some((a) => a.task_id === task.id)) {
-        this.doc.queue.push({ task_id: task.id, team_id: task.team_id, version: task.version ?? 1, rework_note: task.rework_note ?? null, enqueued_at: new Date().toISOString() });
+        && this.doc.teams.some((t) => t.id === task.team_id && t.coordinator?.enabled)) {
+        this.doc.queue.push({ task_id: task.id, team_id: task.team_id, version: task.version ?? 1, rework_note: task.rework_note ?? null, enqueued_at: task.created_at });
       }
     }
-    if (this.doc.queue.length > 0) {
-      const timer = setTimeout(() => { for (const team of this.doc.teams) void this.pump(team.id).catch(() => {}); }, 5_000);
-      (timer as { unref?: () => void }).unref?.();
+    this.save();
+    for (const teamId of new Set(this.doc.queue.map((item) => item.team_id))) {
+      void this.pump(teamId).catch(() => {});
     }
   }
 
-  close(): void { this.acp.close(); }
+  close(): void {
+    this.closed = true;
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
+    for (const wd of this.watchdogs.values()) clearInterval(wd);
+    this.watchdogs.clear();
+    this.acp.close();
+  }
+
+  private clearWatchdog(teamId: string): void {
+    const existing = this.watchdogs.get(teamId);
+    if (existing !== undefined) {
+      clearInterval(existing);
+      this.watchdogs.delete(teamId);
+    }
+  }
+
+  private isActiveTurn(teamId: string, taskId: string, version: number, feedbackId: string | undefined): boolean {
+    if (this.closed) return false;
+    const active = this.doc.active?.[teamId];
+    if (active === undefined) return false;
+    if (active.task_id !== taskId || active.version !== version) return false;
+    if (active.feedback_id !== feedbackId) return false;
+    const task = this.task(taskId);
+    return task !== undefined && task.state === "refining" && (task.version ?? 1) === version && task.archived_at === null;
+  }
 
   private read(): TeamDocument {
     try {
       const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<TeamDocument>;
       if (parsed.version === 1 && Array.isArray(parsed.teams) && Array.isArray(parsed.tasks)) {
-        return {
-          version: 1,
-          teams: parsed.teams.map(teamConfigFrom).filter((item): item is TeamConfig => item !== null),
-          tasks: parsed.tasks as TeamTask[],
-          ...(Array.isArray(parsed.remote_keys) ? { remote_keys: parsed.remote_keys as string[] } : {}),
-          queue: Array.isArray(parsed.queue) ? parsed.queue as QueueItem[] : [],
-          active: typeof parsed.active === "object" && parsed.active !== null ? parsed.active as Record<string, ActivePrepare> : {},
-        };
+        return { version: 1, teams: parsed.teams, tasks: parsed.tasks, remote_keys: parsed.remote_keys ?? [], queue: parsed.queue ?? [], active: parsed.active ?? {} };
       }
-    } catch { /* first run */ }
-    return { version: 1, teams: [], tasks: [], queue: [], active: {} };
+    } catch { /* fresh store */ }
+    return { version: 1, teams: [], tasks: [], remote_keys: [], queue: [], active: {} };
   }
 
   private save(): void {
     mkdirSync(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.doc, null, 2));
+    writeFileSync(tmp, JSON.stringify(this.doc, null, 2), "utf8");
     renameSync(tmp, this.path);
   }
 
@@ -192,11 +281,18 @@ export class TeamStore {
   deleteTask(id: string): TeamOutcome<{ deleted: string }> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    this.doc.tasks = this.doc.tasks.filter((t) => t.id !== id);
-    this.doc.queue = (this.doc.queue ?? []).filter((q) => q.task_id !== id);
-    const activeTeam = Object.entries(this.doc.active ?? {}).find(([, a]) => a.task_id === id)?.[0];
+    this.doc.queue = (this.doc.queue ?? []).filter((item) => item.task_id !== id);
+    const active = this.doc.active?.[task.team_id];
+    if (active !== undefined && active.task_id === id) {
+      delete this.doc.active![task.team_id];
+      this.clearWatchdog(task.team_id);
+      if (active.mode === "acp") this.acp.cancelTeam?.(task.team_id, task.acp_session_id ?? undefined);
+    }
+    const retryTimer = this.retryTimers.get(id);
+    if (retryTimer !== undefined) { clearTimeout(retryTimer); this.retryTimers.delete(id); }
+    this.doc.tasks = this.doc.tasks.filter((item) => item.id !== id);
     this.save();
-    if (activeTeam !== undefined) this.finishActive(activeTeam, id);
+    void this.pump(task.team_id).catch(() => {});
     return { ok: true, value: { deleted: id } };
   }
 
@@ -221,7 +317,7 @@ export class TeamStore {
           }
           const coordinatorStatus = isActive
             ? (coordMode === "acp"
-                ? (task.coordinator_waiting_permission ? "blocked" : (delivery === "processing" || delivery === "acknowledged" ? "working" : (task.coordinator_status ?? "starting")))
+                ? (task.pending_permission ? "blocked" : (delivery === "processing" || delivery === "acknowledged" ? "working" : (task.coordinator_status ?? "starting")))
                 : livePaneStatus)
             : (task.coordinator_status ?? null);
           return {
@@ -241,7 +337,7 @@ export class TeamStore {
 
   options(machineFilter?: string): { machines: TeamMachineOption[]; agents: string[]; local_machines: readonly string[] } {
     const rawMachines = this.sender?.machines?.() ?? [];
-    const filtered = machineFilter ? rawMachines.filter((m) => m.name === machineFilter || m.id === machineFilter) : rawMachines;
+    const filtered = machineFilter ? rawMachines.filter((m) => m.id === machineFilter || m.name === machineFilter) : rawMachines;
     const agents = [...new Set([
       ...rawMachines.flatMap((m) => m.panes.map((p) => p.agent)),
       ...this.doc.teams.flatMap((t) => [t.coordinator, ...t.executors].flatMap((m) => m === null ? [] : [m.agent_id])),
@@ -254,7 +350,7 @@ export class TeamStore {
     if (input.coordinator !== undefined) {
       coordinator = teamMemberFrom(input.coordinator);
       if (coordinator === null) {
-        return { ok: false, mode: "session", code: "invalid_coordinator", warnings: [], error: "Coordinator config is invalid (check id, name, agent_id, machine, and acp.command when mode=acp)." };
+        return { ok: false, mode: "session", code: "invalid_coordinator", warnings: [], error: "Coordinator config is invalid (check id, name, agent_id, machine, and acp.command/env_refs when mode=acp)." };
       }
     } else if (input.team_id !== undefined) {
       const team = this.doc.teams.find((t) => t.id === input.team_id);
@@ -266,14 +362,19 @@ export class TeamStore {
     if (!isAllowedAgent(coordinator)) return { ok: false, mode: coordinator.mode ?? "session", code: "unknown_agent", warnings: [], error: `Unknown agent "${coordinator.agent_id}".` };
     if (coordinator.mode === "acp") {
       if (coordinator.acp === undefined) return { ok: false, mode: "acp", code: "missing_acp_config", warnings: [], error: "ACP coordinator requires acp.command." };
+      if (this.sender !== null) {
+        const route = resolveTeamMachineRoute(coordinator, this.sender.localMachineNames(), this.sender.peers?.() ?? []);
+        if (!route.ok) return { ok: false, mode: "acp", code: route.code, warnings: [], error: route.message };
+        if (route.kind !== "local") {
+          return { ok: false, mode: "acp", code: "acp_remote_unsupported", warnings: [], error: `ACP coordinator currently runs on the local host only; target machine "${coordinator.machine}" resolves to remote peer "${route.peer.name}".` };
+        }
+      }
       return this.acp.probe(coordinator.acp);
     }
     if (this.sender === null) return { ok: false, mode: "session", code: "no_channel", warnings: [], error: "No dispatch channel on this PC." };
-    const localNames = this.sender.localMachineNames();
-    const isLocal = localNames.length === 0 || localNames.includes(coordinator.machine) || coordinator.machine_id === "local";
-    if (!isLocal) {
-      const peer = (this.sender.peers?.() ?? []).find((item) => item.name === coordinator!.machine || item.id === coordinator!.machine_id);
-      if (peer === undefined) return { ok: false, mode: "session", code: "peer_offline", warnings: [], error: `${coordinator.machine} is not a connected peer PC.` };
+    const route = resolveTeamMachineRoute(coordinator, this.sender.localMachineNames(), this.sender.peers?.() ?? []);
+    if (!route.ok) return { ok: false, mode: "session", code: route.code, warnings: [], error: route.message };
+    if (route.kind === "peer") {
       return { ok: true, mode: "session", status: "peer_connected", warnings: ["Session status on remote peer will be verified on send."] };
     }
     const paneId = coordinator.pane_id ?? this.sender.idlePane(coordinator.workspace_id, coordinator.workspace ?? coordinator.workspaces[0] ?? "", coordinator.agent_id);
@@ -308,6 +409,8 @@ export class TeamStore {
 
   deleteTeam(id: string): TeamOutcome<{ deleted: string }> {
     if (!this.doc.teams.some((team) => team.id === id)) return fail(404, "team_unknown", `Unknown team ${id}`);
+    this.clearWatchdog(id);
+    this.acp.closeTeam?.(id);
     this.doc.teams = this.doc.teams.filter((team) => team.id !== id);
     this.save();
     return { ok: true, value: { deleted: id } };
@@ -322,6 +425,10 @@ export class TeamStore {
       }
     }
     const at = this.doc.teams.findIndex((item) => item.id === team.id);
+    const prev = at >= 0 ? this.doc.teams[at]! : null;
+    if (prev !== null && !sameAcpConfig(prev.coordinator, team.coordinator)) {
+      this.acp.closeTeam?.(team.id);
+    }
     if (at >= 0) this.doc.teams[at] = team; else this.doc.teams.push(team);
     this.save();
     return { ok: true, value: team };
@@ -336,6 +443,7 @@ export class TeamStore {
       state: "refining", plan: null, recommended_plan: null, plan_history: [], feedback_history: [],
       confirmed_version: null, dispatched_at: null, dispatch_target: null, note: null, archived_at: null,
       version: 1, rework_note: null, coordinator_delivery: "queued", coordinator_waiting_permission: null,
+      pending_permission: null,
       created_at: now, updated_at: now,
     };
     this.doc.tasks.push(task);
@@ -351,23 +459,24 @@ export class TeamStore {
   submitPlan(id: string, value: unknown): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    const echo = value as Record<string, unknown>;
-    if (task.state === "dispatched" && task.plan !== null && task.confirmed_version === task.plan.version && echo.requirement_version === undefined) {
+    if (task.state === "dispatched") {
       return fail(409, "already_dispatched", "A dispatched card cannot take a new plan; return it for rework first");
     }
-    if (echo.requirement_id !== undefined && echo.requirement_id !== id) {
+    const echo = value as Record<string, unknown>;
+    if (echo.requirement_id !== undefined && (typeof echo.requirement_id !== "string" || echo.requirement_id !== id)) {
       return fail(409, "requirement_mismatch", `Plan echoes ${JSON.stringify(echo.requirement_id)} but was submitted for ${id}; refusing to cross requirements`);
     }
     const expectedVersion = task.version ?? 1;
-    if (echo.requirement_version !== undefined && echo.requirement_version !== expectedVersion) {
+    if (echo.requirement_version !== undefined && (typeof echo.requirement_version !== "number" || !Number.isInteger(echo.requirement_version) || echo.requirement_version !== expectedVersion)) {
       return fail(409, "version_mismatch", `Plan is for ${id} v${JSON.stringify(echo.requirement_version)} but the card is at v${expectedVersion}; stale round refused`);
     }
     const active = this.doc.active?.[task.team_id];
     if (active !== undefined && active.task_id === id && echo.requirement_version === undefined) {
-      return fail(409, "version_required", `Coordinator plan for ${id} must echo requirement_id and requirement_version=${expectedVersion}`);
+      return fail(409, "version_required", `Include requirement_id ("${id}") and requirement_version (${expectedVersion}) from the injection packet`);
     }
-    const plan = teamPlanFrom(value, (task.plan?.version ?? 0) + 1);
-    if (plan === null) return fail(400, "invalid_plan", "Expected title, summary, refined_requirement, prompt, executor_id, machine, workspace");
+    const version = (task.plan?.version ?? 0) + 1;
+    const plan = teamPlanFrom(value, version);
+    if (plan === null) return fail(400, "invalid_plan", "Plan must include title, summary, refined_requirement, prompt, executor_id, machine, workspace");
     const team = this.doc.teams.find((item) => item.id === task.team_id);
     const executor = team?.executors.find((member) => member.id === plan.executor_id && member.enabled);
     if (executor === undefined) return fail(400, "executor_unknown", `Executor ${plan.executor_id} is not an enabled member of team ${task.team_id}`);
@@ -401,7 +510,7 @@ export class TeamStore {
       plan_history: this.pushPlanHistory(task.plan_history, task.plan),
       feedback_history: feedbackHistory, state: "awaiting_confirm", confirmed_version: null, note: null,
       coordinator_delivery: feedbackHistory.length > 0 ? "plan_submitted" : task.coordinator_delivery ?? null,
-      coordinator_waiting_permission: null, updated_at: now,
+      coordinator_waiting_permission: null, pending_permission: null, updated_at: now,
     };
     this.replace(next);
     this.logActivity(id, "plan", `协调员已回交方案 v${linked.version}（需求第 ${expectedVersion} 版），待确认`, {
@@ -411,22 +520,28 @@ export class TeamStore {
     return { ok: true, value: next };
   }
 
-  private finishActive(teamId: string, taskId: string): void {
+  private finishActive(teamId: string, taskId: string, version?: number): void {
     const active = this.doc.active?.[teamId];
-    if (active !== undefined && active.task_id === taskId) { delete this.doc.active![teamId]; this.save(); }
-    void this.pump(teamId).catch(() => {});
+    if (active !== undefined && active.task_id === taskId && (version === undefined || active.version === version)) {
+      this.clearWatchdog(teamId);
+      delete this.doc.active![teamId];
+      this.save();
+    }
+    if (!this.closed) void this.pump(teamId).catch(() => {});
   }
+
   /** Person confirms (or saves edited dispatch config in needs_action) without losing recommended_plan. */
   confirm(id: string, override: PlanDispatchOverrides): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
     if (task.plan === null) return fail(409, "no_plan", "No completed plan to confirm yet");
     if (task.state === "dispatched") return { ok: true, value: task };
-    const hasOverride = override.executor_id !== undefined || override.machine !== undefined || override.workspace !== undefined
-      || override.workspace_id !== undefined || override.pane_id !== undefined || override.agent_id !== undefined
-      || override.model !== undefined || override.session_policy !== undefined || override.start_command !== undefined
-      || override.launch_args !== undefined || override.env_ref !== undefined || override.prompt !== undefined
-      || override.refined_requirement !== undefined || override.constraints !== undefined || override.acceptance !== undefined;
+    const hasOverride = override.executor_id !== undefined || override.machine !== undefined || override.machine_id !== undefined
+      || override.workspace !== undefined || override.workspace_id !== undefined || override.pane_id !== undefined
+      || override.agent_id !== undefined || override.model !== undefined || override.session_policy !== undefined
+      || override.start_command !== undefined || override.launch_args !== undefined || override.env_ref !== undefined
+      || override.prompt !== undefined || override.refined_requirement !== undefined
+      || override.constraints !== undefined || override.acceptance !== undefined;
     let plan: TeamTaskPlan = task.plan;
     const prevPlan = task.plan;
     if (hasOverride) {
@@ -434,50 +549,70 @@ export class TeamStore {
       const targetExecutorId = override.executor_id ?? plan.executor_id;
       const executor = team?.executors.find((member) => member.id === targetExecutorId && member.enabled);
       if (executor === undefined) return fail(400, "executor_unknown", "所选执行者不是该团队已启用的成员。");
-      const targetMachine = override.machine ?? executor.machine;
-      const machineIdMatches = override.machine_id !== undefined && executor.machine_id !== undefined && override.machine_id === executor.machine_id;
-      if (override.machine !== undefined && override.machine !== executor.machine && !machineIdMatches) {
-        return fail(400, "machine_mismatch", `执行者「${executor.name}」位于机器 ${executor.machine}，与所选机器 ${override.machine} 不匹配，请先切换该机器上的执行者。`);
+
+      // Strict machine + machine_id validation against executor (never let conflicting ID/name slip through).
+      const reqMachineId = override.machine_id?.trim() || undefined;
+      const reqMachine = override.machine?.trim() || undefined;
+      if (reqMachineId !== undefined && executor.machine_id !== undefined && reqMachineId !== executor.machine_id) {
+        return fail(400, "machine_mismatch", `所选机器 ID ${reqMachineId} 与执行者「${executor.name}」的机器 ID ${executor.machine_id} 不匹配，请先切换执行者。`);
       }
-      const targetWorkspace = override.workspace ?? plan.workspace;
-      const targetWorkspaceId = override.workspace_id ?? (override.workspace !== undefined && override.workspace !== plan.workspace ? undefined : plan.workspace_id);
+      if (reqMachine !== undefined && reqMachine !== executor.machine) {
+        return fail(400, "machine_mismatch", `执行者「${executor.name}」位于机器 ${executor.machine}，与所选机器 ${reqMachine} 不匹配，请先切换该机器上的执行者。`);
+      }
+      const targetMachine = reqMachine ?? executor.machine;
+      const nextMachineId = reqMachineId ?? executor.machine_id;
+
+      const targetWorkspace = override.workspace !== undefined && override.workspace.trim() !== "" ? override.workspace.trim() : plan.workspace;
+      const targetWorkspaceId = override.workspace_id !== undefined
+        ? (override.workspace_id.trim() || undefined)
+        : (override.workspace !== undefined && targetWorkspace !== plan.workspace ? undefined : plan.workspace_id);
       if (executor.workspaces.length > 0 && !executor.workspaces.includes(targetWorkspace)
         && !(targetWorkspaceId !== undefined && executor.workspaces.includes(targetWorkspaceId))) {
         return fail(400, "workspace_not_allowed", `工作区「${targetWorkspace}」不在执行者「${executor.name}」允许范围内（${executor.workspaces.join(", ")}）。`);
       }
-      if (override.agent_id !== undefined && override.agent_id !== executor.agent_id && resolveReportAgent(override.agent_id) === null) {
+      if (override.agent_id !== undefined && override.agent_id !== "" && override.agent_id !== executor.agent_id && resolveReportAgent(override.agent_id) === null) {
         return fail(400, "unknown_agent", `不支持的 Agent 类型：${override.agent_id}`);
       }
-      if (override.model !== undefined && (override.model.length > 256 || /\s/.test(override.model))) {
-        return fail(400, "invalid_model", "模型名称不能为空白或超过 256 字符。");
+
+      const nextModel = override.model === undefined ? plan.model : (override.model.trim() === "" ? undefined : override.model.trim());
+      if (nextModel !== undefined && (nextModel.length > 256 || hasControlChars(nextModel) || /\s/.test(nextModel))) {
+        return fail(400, "invalid_model", "模型名称不能为空白、包含控制字符或超过 256 字符。");
       }
-      if (override.env_ref !== undefined && !isSafeEnvRef(override.env_ref)) {
-        return fail(400, "invalid_env_ref", "环境配置引用只能是安全标识符（字母开头，仅含字母/数字/_.-），严禁填入明文密钥或赋值语句。");
+      const nextEnvRef = override.env_ref === undefined ? plan.env_ref : (override.env_ref.trim() === "" ? undefined : override.env_ref.trim());
+      if (nextEnvRef !== undefined && !isSafeEnvRef(nextEnvRef)) {
+        return fail(400, "invalid_env_ref", "环境配置引用只能是安全标识符（字母开头，仅含字母/数字/_.-），且不能为危险环境变量名或明文密钥。");
       }
-      if (override.start_command !== undefined && (override.start_command.length > 2000 || /[\r\n]/.test(override.start_command))) {
-        return fail(400, "invalid_start_command", "启动命令必须为单行且不超过 2000 字符。");
+      const nextStartCommand = override.start_command === undefined
+        ? plan.start_command
+        : (override.start_command.trim() === "" ? undefined : override.start_command.trim());
+      if (nextStartCommand !== undefined && (nextStartCommand.length > 2000 || hasControlChars(nextStartCommand))) {
+        return fail(400, "invalid_start_command", "启动命令必须为单行、不含控制字符且不超过 2000 字符。");
       }
-      if (override.launch_args !== undefined && (override.launch_args.length > 20 || override.launch_args.some((a) => a.length > 256))) {
-        return fail(400, "invalid_launch_args", "启动参数最多 20 项，每项不超过 256 字符。");
+      const nextLaunchArgs = override.launch_args === undefined
+        ? plan.launch_args
+        : (override.launch_args.length === 0 ? undefined : override.launch_args);
+      if (nextLaunchArgs !== undefined && (nextLaunchArgs.length > 20 || nextLaunchArgs.some((a) => a.length > 256 || hasControlChars(a)))) {
+        return fail(400, "invalid_launch_args", "启动参数最多 20 项，每项不含控制字符且不超过 256 字符。");
       }
-      const nextMachineId = override.machine_id ?? executor.machine_id;
-      const machineChanged = override.machine !== undefined && override.machine !== plan.machine;
+      const effectivePolicy = override.session_policy ?? plan.session_policy ?? executor.session_policy;
+      const effectiveCmdCheck = formatShellCommand(nextStartCommand ?? executor.start_command, nextLaunchArgs, process.platform);
+      if (!effectiveCmdCheck.ok) {
+        return fail(400, "invalid_launch_args", effectiveCmdCheck.error);
+      }
+
+      const machineChanged = targetMachine !== plan.machine || (nextMachineId !== undefined && plan.machine_id !== undefined && nextMachineId !== plan.machine_id);
       const executorChanged = override.executor_id !== undefined && override.executor_id !== plan.executor_id;
-      const nextPaneId = override.pane_id !== undefined ? override.pane_id : (machineChanged || executorChanged ? executor.pane_id : plan.pane_id);
-      plan = {
+      const nextPaneId = override.pane_id !== undefined
+        ? (override.pane_id.trim() === "" ? undefined : override.pane_id.trim())
+        : (machineChanged || executorChanged ? executor.pane_id : plan.pane_id);
+
+      const base: Record<string, unknown> = {
         ...plan,
         executor_id: executor.id,
         machine: targetMachine,
-        ...(nextMachineId === undefined ? {} : { machine_id: nextMachineId }),
         workspace: targetWorkspace,
-        ...(targetWorkspaceId === undefined ? {} : { workspace_id: targetWorkspaceId }),
-        ...(nextPaneId === undefined ? {} : { pane_id: nextPaneId }),
-        agent_id: override.agent_id ?? executor.agent_id,
-        ...(override.model === undefined ? (plan.model === undefined ? {} : { model: plan.model }) : { model: override.model }),
-        session_policy: override.session_policy ?? plan.session_policy ?? executor.session_policy,
-        ...(override.start_command === undefined ? (plan.start_command === undefined ? {} : { start_command: plan.start_command }) : { start_command: override.start_command }),
-        ...(override.launch_args === undefined ? (plan.launch_args === undefined ? {} : { launch_args: plan.launch_args }) : { launch_args: override.launch_args }),
-        ...(override.env_ref === undefined ? (plan.env_ref === undefined ? {} : { env_ref: plan.env_ref }) : { env_ref: override.env_ref }),
+        agent_id: override.agent_id && override.agent_id !== "" ? override.agent_id : (executorChanged ? executor.agent_id : (plan.agent_id ?? executor.agent_id)),
+        session_policy: effectivePolicy,
         prompt: override.prompt ?? plan.prompt,
         refined_requirement: override.refined_requirement ?? plan.refined_requirement,
         constraints: override.constraints ?? plan.constraints,
@@ -485,14 +620,18 @@ export class TeamStore {
         source: "user",
         version: plan.version + 1,
       };
-      if ((machineChanged || executorChanged) && override.pane_id === undefined && executor.pane_id === undefined) {
-        const { pane_id: _drop, ...rest } = plan;
-        plan = rest;
-      }
-      if (override.workspace !== undefined && override.workspace !== prevPlan.workspace && override.workspace_id === undefined) {
-        const { workspace_id: _dropWs, ...rest } = plan;
-        plan = rest;
-      }
+      const setOpt = (key: string, val: unknown): void => {
+        if (val === undefined) delete base[key];
+        else base[key] = val;
+      };
+      setOpt("machine_id", nextMachineId);
+      setOpt("workspace_id", targetWorkspaceId);
+      setOpt("pane_id", nextPaneId);
+      setOpt("model", nextModel);
+      setOpt("start_command", nextStartCommand);
+      setOpt("launch_args", nextLaunchArgs);
+      setOpt("env_ref", nextEnvRef);
+      plan = base as unknown as TeamTaskPlan;
     }
     const diff = computePlanDiff(prevPlan, plan);
     const nextState = override.save_only === true ? task.state : "awaiting_dispatch";
@@ -550,7 +689,7 @@ export class TeamStore {
       feedback_history: [...(task.feedback_history ?? []), feedback].slice(-MAX_FEEDBACK_HISTORY),
       plan_history: this.pushPlanHistory(task.plan_history, task.plan),
       confirmed_version: null, dispatched_at: null, coordinator_delivery: initialStatus,
-      coordinator_waiting_permission: null, note: null, updated_at: now,
+      coordinator_waiting_permission: null, pending_permission: null, note: null, updated_at: now,
     };
     this.replace(next);
     this.logActivity(
@@ -566,47 +705,143 @@ export class TeamStore {
     if (active !== undefined && active.task_id === id) {
       queue.push({ task_id: id, team_id: task.team_id, version, rework_note: combinedNote || null, feedback_id: feedbackId, enqueued_at: now });
       this.doc.queue = queue; this.save();
+      if (active.mode === "acp") {
+        // Cancel superseded ACP turn so the new rework round can start promptly.
+        this.acp.cancelTeam?.(task.team_id, task.acp_session_id ?? undefined);
+      }
       return { ok: true, value: next };
     }
     void this.prepare(id, feedbackId).catch(() => { /* recorded */ });
     return { ok: true, value: next };
   }
 
-  ackTask(id: string, input: { delivery_id?: string | undefined; message?: string | undefined }): TeamOutcome<TeamTask> {
+  resolvePermission(
+    id: string,
+    input: { permission_id: string; option_id?: string | undefined; action?: "allow" | "deny" | "cancel" | undefined },
+  ): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    if (task.state !== "refining") return fail(409, "invalid_state", "Only a refining task can answer a coordinator permission request.");
+    const pending = task.pending_permission;
+    if (pending === undefined || pending === null || pending.id !== input.permission_id) {
+      return fail(409, "permission_stale", `Permission request ${input.permission_id} is not active on task ${id}.`);
+    }
+    if (!this.acp.resolvePermission) {
+      return fail(501, "permission_unsupported", "Active ACP runner does not support interactive permission responses.");
+    }
+    const decision: AcpPermissionDecision = {
+      ...(input.option_id !== undefined ? { option_id: input.option_id } : {}),
+      ...(input.action !== undefined ? { action: input.action } : {}),
+    };
+    const res = this.acp.resolvePermission(task.team_id, input.permission_id, decision);
+    if (!res.ok) {
+      const status = res.code === "invalid_permission_option" ? 400 : 409;
+      return fail(status, res.code, res.message);
+    }
+    return { ok: true, value: this.task(id) ?? task };
+  }
+
+  ackTask(
+    id: string,
+    input: { delivery_id?: string | undefined; version?: number | undefined; message?: string | undefined },
+  ): TeamOutcome<TeamTask> {
+    const task = this.task(id);
+    if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    if (task.archived_at !== null || task.state !== "refining") {
+      return fail(409, "invalid_state", `Cannot acknowledge task ${id} while state is ${task.state}.`);
+    }
+    const expectedVersion = task.version ?? 1;
+    if (input.version !== undefined && (!Number.isInteger(input.version) || input.version !== expectedVersion)) {
+      return fail(409, "version_mismatch", `Ack is for ${id} v${String(input.version)} but card is at v${expectedVersion}.`);
+    }
     const list = task.feedback_history ?? [];
-    const target = input.delivery_id ? list.find((f) => f.id === input.delivery_id) : list[list.length - 1];
+    let target: ReworkFeedback | undefined;
+    if (input.delivery_id !== undefined) {
+      target = list.find((f) => f.id === input.delivery_id);
+      if (target === undefined) {
+        return fail(404, "feedback_unknown", `Unknown feedback delivery_id ${input.delivery_id} on task ${id}.`);
+      }
+      if (target.version !== expectedVersion) {
+        return fail(409, "version_mismatch", `Feedback ${target.id} belongs to v${target.version}, but card is at v${expectedVersion}.`);
+      }
+      if (!ACKABLE_STATUSES.has(target.delivery_status)) {
+        return fail(409, "invalid_delivery_state", `Cannot acknowledge feedback ${target.id} in state "${target.delivery_status}"; it must be delivered first.`);
+      }
+    } else {
+      const currentVersionFeedbacks = list.filter((f) => f.version === expectedVersion);
+      if (currentVersionFeedbacks.length > 0) {
+        target = currentVersionFeedbacks[currentVersionFeedbacks.length - 1]!;
+        if (!ACKABLE_STATUSES.has(target.delivery_status)) {
+          return fail(409, "invalid_delivery_state", `Cannot acknowledge feedback ${target.id} in state "${target.delivery_status}"; it must be delivered first.`);
+        }
+      } else {
+        const curDelivery = task.coordinator_delivery;
+        if (curDelivery === undefined || curDelivery === null || !ACKABLE_STATUSES.has(curDelivery)) {
+          return fail(409, "invalid_delivery_state", `Cannot acknowledge task ${id} while delivery state is "${String(curDelivery ?? "none")}".`);
+        }
+      }
+    }
     const now = new Date().toISOString();
     if (target !== undefined) {
       this.updateFeedback(id, target.id, {
-        delivery_status: target.delivery_status === "plan_submitted" ? "plan_submitted" : "acknowledged",
-        acknowledged_at: now,
+        delivery_status: "acknowledged",
+        acknowledged_at: target.acknowledged_at ?? now,
         ...(input.message ? { coordinator_response: input.message } : {}),
       });
     } else {
       this.replace({ ...task, coordinator_delivery: "acknowledged", updated_at: now });
     }
     this.logActivity(id, "acknowledged", input.message ? `协调员已确认收到：${input.message}` : "协调员已确认收到反馈", {
-      version: task.version ?? 1, ...(target ? { delivery_id: target.id } : {}),
+      version: expectedVersion, ...(target ? { delivery_id: target.id } : {}),
     });
     return { ok: true, value: this.task(id)! };
   }
 
-  async retryFeedback(id: string): Promise<TeamOutcome<TeamTask>> {
+  async retryFeedback(id: string, input: { delivery_id?: string | undefined } = {}): Promise<TeamOutcome<TeamTask>> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    const latest = task.feedback_history?.[task.feedback_history.length - 1];
-    if (latest !== undefined) {
-      this.updateFeedback(id, latest.id, { delivery_status: "queued", failure_reason: undefined });
-      this.logActivity(id, "retry_feedback", "正在重发退回意见给协调员", { version: task.version ?? 1, delivery_id: latest.id });
+    if (task.archived_at !== null || task.state !== "refining") {
+      return fail(409, "invalid_state", `Cannot retry feedback while task ${id} is in state ${task.state}.`);
+    }
+    const active = this.doc.active?.[task.team_id];
+    if (active !== undefined && active.task_id === id) {
+      return fail(409, "already_active", `Task ${id} is already actively refining with the coordinator.`);
+    }
+    const expectedVersion = task.version ?? 1;
+    const list = task.feedback_history ?? [];
+    let target: ReworkFeedback | undefined;
+    if (input.delivery_id !== undefined) {
+      target = list.find((f) => f.id === input.delivery_id);
+      if (target === undefined) return fail(404, "feedback_unknown", `Unknown feedback delivery_id ${input.delivery_id} on task ${id}.`);
+      if (target.version !== expectedVersion) {
+        return fail(409, "version_mismatch", `Feedback ${target.id} belongs to v${target.version}, but card is at v${expectedVersion}.`);
+      }
+      if (!RETRYABLE_STATUSES.has(target.delivery_status)) {
+        return fail(409, "retry_not_allowed", `Feedback ${target.id} is in state "${target.delivery_status}" and cannot be retried.`);
+      }
+    } else {
+      target = list[list.length - 1];
+      if (target !== undefined) {
+        if (target.version !== expectedVersion) {
+          return fail(409, "version_mismatch", `Latest feedback ${target.id} belongs to v${target.version}, but card is at v${expectedVersion}.`);
+        }
+        if (!RETRYABLE_STATUSES.has(target.delivery_status)) {
+          return fail(409, "retry_not_allowed", `Feedback ${target.id} is in state "${target.delivery_status}" and cannot be retried.`);
+        }
+      } else if (task.coordinator_delivery === undefined || task.coordinator_delivery === null || !RETRYABLE_STATUSES.has(task.coordinator_delivery)) {
+        return fail(409, "retry_not_allowed", `Task ${id} delivery state "${String(task.coordinator_delivery ?? "none")}" is not retryable.`);
+      }
+    }
+    if (target !== undefined) {
+      this.updateFeedback(id, target.id, { delivery_status: "queued", failure_reason: undefined });
+      this.logActivity(id, "retry_feedback", "正在重发退回意见给协调员", { version: expectedVersion, delivery_id: target.id });
     }
     const queue = this.doc.queue ?? [];
     if (!queue.some((q) => q.task_id === id)) {
       queue.push({
-        task_id: id, team_id: task.team_id, version: task.version ?? 1,
-        rework_note: latest?.note || task.rework_note || null,
-        ...(latest ? { feedback_id: latest.id } : {}),
+        task_id: id, team_id: task.team_id, version: expectedVersion,
+        rework_note: target?.note || task.rework_note || null,
+        ...(target ? { feedback_id: target.id } : {}),
         enqueued_at: new Date().toISOString(),
       });
       this.doc.queue = queue; this.save();
@@ -646,10 +881,11 @@ export class TeamStore {
   }
 
   async pump(teamId: string): Promise<void> {
-    if (this.pumping.has(teamId)) return;
+    if (this.closed || this.pumping.has(teamId)) return;
     this.pumping.add(teamId);
     try { await this.pumpInner(teamId); } finally { this.pumping.delete(teamId); }
   }
+
   private buildCoordinatorPrompt(team: TeamConfig, task: TeamTask, head: QueueItem): string {
     const version = head.version;
     const feedback = head.feedback_id ? task.feedback_history?.find((f) => f.id === head.feedback_id) : undefined;
@@ -666,13 +902,14 @@ export class TeamStore {
       `团队可用执行者（只能推荐启用的，工作区须在其允许范围）：${JSON.stringify(team.executors.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name, agent_id: m.agent_id, machine: m.machine, capabilities: m.capabilities, workspaces: m.workspaces })))}`,
       ...(team.coordinator?.mode === "acp"
         ? [`请直接回复一个结构化 JSON 方案（可用 \`\`\`json 代码块），或调用 ovis task submit-plan ${task.id} --file <plan.json>。`]
-        : [`收到后可先回执：ovis task ack ${task.id}${head.feedback_id ? ` --delivery ${head.feedback_id}` : ""}；只读调查后回交：ovis task submit-plan ${task.id} --file <plan.json>`]),
+        : [`收到后可先回执：ovis task ack ${task.id}${head.feedback_id ? ` --delivery ${head.feedback_id}` : ""} --version ${version}；只读调查后回交：ovis task submit-plan ${task.id} --file <plan.json>`]),
       `plan.json 字段：title, summary, refined_requirement, prompt（完整执行提示词）, constraints[], acceptance[], executor_id, machine, workspace, coordinator_response（可选，说明如何回应返工意见）, 以及必须原样回显的 requirement_id: "${task.id}", requirement_version: ${version}（版本对不上会被拒绝，防串需求）。`,
       `无法确定的关键事项写进 summary 说明，不要猜。回交后停下等用户确认。`,
     ].join("\n");
   }
 
   private async pumpInner(teamId: string): Promise<void> {
+    if (this.closed) return;
     this.doc.queue ??= [];
     this.doc.active ??= {};
     if (this.doc.active[teamId] !== undefined) return;
@@ -704,94 +941,195 @@ export class TeamStore {
     this.updateFeedback(task.id, head.feedback_id, { delivery_status: "sending", attempts: (curFb?.attempts ?? 0) + 1, failure_reason: undefined });
 
     if (coordinator.mode === "acp" && coordinator.acp !== undefined) {
+      if (this.sender !== null) {
+        const route = resolveTeamMachineRoute(coordinator, this.sender.localMachineNames(), this.sender.peers?.() ?? []);
+        if (!route.ok || route.kind !== "local") {
+          const reason = !route.ok ? route.message : `ACP 协调员目前仅支持在本机运行，不能定位到远端机器 ${route.peer.name}`;
+          this.doc.queue = this.doc.queue.filter((item) => item !== head);
+          this.save();
+          this.updateFeedback(task.id, head.feedback_id, { delivery_status: "failed", failure_reason: reason });
+          const cur = this.task(task.id);
+          if (cur !== undefined && cur.state === "refining") {
+            this.replace({ ...cur, coordinator_delivery: "failed", coordinator_status: "error", note: redactSensitiveText(reason), updated_at: new Date().toISOString() });
+          }
+          this.logActivity(task.id, "delivery_failed", reason, { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}) });
+          return;
+        }
+      }
       this.doc.queue = this.doc.queue.filter((item) => item !== head);
       this.doc.active[teamId] = { task_id: task.id, version, started_at: now, mode: "acp", ...(head.feedback_id ? { feedback_id: head.feedback_id } : {}) };
+      const curStart = this.task(task.id);
+      if (curStart !== undefined && curStart.state === "refining") {
+        this.replace({ ...curStart, coordinator_delivery: "sending", coordinator_status: "starting", coordinator_waiting_permission: null, pending_permission: null, updated_at: now });
+      }
       this.save();
       this.logActivity(task.id, "sending", `正在通过 ACP 协调员 ${coordinator.name} 发送完善请求`, { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}) });
+      let sawReceipt = false;
       const outcome = await this.acp.runPrompt({
         teamId, config: coordinator.acp, prompt, existingSessionId: task.acp_session_id ?? null,
         callbacks: {
           onSessionReady: ({ sessionId, reused, warnings }) => {
+            if (!this.isActiveTurn(teamId, task.id, version, head.feedback_id)) return;
             const cur = this.task(task.id); if (cur === undefined) return;
-            this.replace({ ...cur, acp_session_id: sessionId, coordinator_delivery: "delivered", coordinator_status: "working", coordinator_waiting_permission: null, updated_at: new Date().toISOString() });
-            this.updateFeedback(task.id, head.feedback_id, { delivery_status: "delivered", delivered_at: new Date().toISOString(), delivery_receipt: `acp:${sessionId}`, target_mode: "acp", target_ref: coordinator.name });
-            this.logActivity(task.id, "delivered", `已送达 ACP 会话 ${sessionId}${reused ? "（复用）" : "（新建）"}`, { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}), ...(warnings.length > 0 ? { detail: warnings.join(" | ") } : {}) });
+            // Session ready does NOT mean the prompt was delivered; keep delivery status at "sending".
+            this.replace({ ...cur, acp_session_id: sessionId, coordinator_status: "starting", updated_at: new Date().toISOString() });
+            this.logActivity(task.id, "session_ready", `ACP 会话已就绪：${sessionId}${reused ? "（复用）" : "（新建）"}，等待投递回执`, {
+              version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}), ...(warnings.length > 0 ? { detail: warnings.join(" | ") } : {}),
+            });
           },
-          onUpdate: ({ phase }) => {
-            const cur = this.task(task.id); if (cur === undefined) return;
+          onPromptSent: ({ sessionId, requestId }) => {
+            if (!this.isActiveTurn(teamId, task.id, version, head.feedback_id)) return;
+            this.logActivity(task.id, "prompt_sent", `已向 ACP 会话 ${sessionId} 发送请求 #${requestId}，等待响应回执`, {
+              version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}),
+            });
+          },
+          onUpdate: ({ phase, sessionId, requestId }) => {
+            if (!this.isActiveTurn(teamId, task.id, version, head.feedback_id)) return;
             const at = new Date().toISOString();
-            this.updateFeedback(task.id, head.feedback_id, { delivery_status: phase, ...(phase === "acknowledged" ? { acknowledged_at: at } : { processing_at: at }) });
-            if (phase === "acknowledged") this.logActivity(task.id, "acknowledged", "ACP 协调员已开始处理", { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}) });
+            const receipt = `acp:${sessionId}:req:${requestId}`;
+            if (!sawReceipt) {
+              sawReceipt = true;
+              this.updateFeedback(task.id, head.feedback_id, {
+                delivery_status: phase,
+                delivered_at: at,
+                delivery_receipt: receipt,
+                target_mode: "acp",
+                target_ref: coordinator.name,
+                ...(phase === "acknowledged" ? { acknowledged_at: at } : { processing_at: at }),
+              });
+              const cur = this.task(task.id);
+              if (cur !== undefined) this.replace({ ...cur, coordinator_delivery: phase, coordinator_status: "working", updated_at: at });
+              this.logActivity(task.id, "delivered", `已收到 ACP 响应回执（${receipt}）`, { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}) });
+            } else {
+              this.updateFeedback(task.id, head.feedback_id, {
+                delivery_status: phase,
+                ...(phase === "acknowledged" ? { acknowledged_at: at } : { processing_at: at }),
+              });
+            }
           },
-          onPermissionWait: (desc) => {
+          onPermissionRequest: (req: TeamAcpPendingPermission) => {
+            if (!this.isActiveTurn(teamId, task.id, version, head.feedback_id)) return;
             const cur = this.task(task.id); if (cur === undefined) return;
-            this.replace({ ...cur, coordinator_waiting_permission: desc, coordinator_status: "blocked", updated_at: new Date().toISOString() });
-            this.logActivity(task.id, "permission_wait", `ACP 协调员等待授权（最小权限策略已拒绝自动执行）：${desc}`, { version });
+            this.replace({ ...cur, pending_permission: req, coordinator_waiting_permission: req.description, coordinator_status: "blocked", updated_at: new Date().toISOString() });
+            this.logActivity(task.id, "permission_wait", `ACP 协调员请求人工批准：${req.description}`, { version });
+          },
+          onPermissionResolved: ({ outcome: permOutcome, description }) => {
+            if (!this.isActiveTurn(teamId, task.id, version, head.feedback_id)) return;
+            const cur = this.task(task.id); if (cur === undefined) return;
+            this.replace({ ...cur, pending_permission: null, coordinator_waiting_permission: null, coordinator_status: "working", updated_at: new Date().toISOString() });
+            this.logActivity(task.id, "permission_resolved", `ACP 权限请求已${permOutcome === "allowed" ? "批准" : permOutcome === "denied" ? "拒绝" : "取消"}：${description}`, { version });
+          },
+          onPermissionDenied: (desc) => {
+            if (!this.isActiveTurn(teamId, task.id, version, head.feedback_id)) return;
+            this.logActivity(task.id, "permission_denied", `最小权限策略已自动拒绝：${desc}`, { version });
           },
         },
       });
+      if (!this.isActiveTurn(teamId, task.id, version, head.feedback_id)) {
+        this.finishActive(teamId, task.id, version);
+        return;
+      }
       if (!outcome.ok) {
         const status: DeliveryStatus = outcome.timed_out ? "timeout" : "failed";
         const reason = outcome.reason ?? "ACP coordinator unavailable";
         this.updateFeedback(task.id, head.feedback_id, { delivery_status: status, failure_reason: reason });
         const cur = this.task(task.id);
         if (cur !== undefined && cur.state === "refining") {
-          this.replace({ ...cur, coordinator_delivery: status, coordinator_status: "error", coordinator_waiting_permission: null, note: `ACP 协调员${outcome.timed_out ? "超时" : "调用失败"}：${redactSensitiveText(reason)}。反馈已保留，可重试或恢复协调员。`, updated_at: new Date().toISOString() });
+          this.replace({
+            ...cur, coordinator_delivery: status, coordinator_status: "error",
+            coordinator_waiting_permission: null, pending_permission: null,
+            note: `ACP 协调员${outcome.timed_out ? "超时" : "调用失败"}：${redactSensitiveText(reason)}。反馈已保留，可重试或恢复协调员。`,
+            updated_at: new Date().toISOString(),
+          });
         }
         this.logActivity(task.id, status === "timeout" ? "timeout" : "delivery_failed", `ACP 协调员${outcome.timed_out ? "超时" : "失败"}：${reason}`, { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}) });
-        this.finishActive(teamId, task.id);
+        this.finishActive(teamId, task.id, version);
         return;
+      }
+      if (!sawReceipt && outcome.session_id) {
+        const at = new Date().toISOString();
+        const receipt = `acp:${outcome.session_id}:req:${outcome.request_id ?? 0}`;
+        this.updateFeedback(task.id, head.feedback_id, {
+          delivery_status: "delivered", delivered_at: at, delivery_receipt: receipt,
+          target_mode: "acp", target_ref: coordinator.name,
+        });
       }
       const after = this.task(task.id);
       if (after !== undefined && after.state === "refining") {
         if (outcome.plan !== undefined) {
-          const submitted = this.submitPlan(task.id, { ...outcome.plan, requirement_id: task.id, requirement_version: version });
+          // Preserve agent-echoed requirement_id / requirement_version so mismatched echoes are refused by submitPlan.
+          const planPayload = {
+            ...outcome.plan,
+            requirement_id: outcome.plan["requirement_id"] !== undefined ? outcome.plan["requirement_id"] : task.id,
+            requirement_version: outcome.plan["requirement_version"] !== undefined ? outcome.plan["requirement_version"] : version,
+          };
+          const submitted = this.submitPlan(task.id, planPayload);
           if (!submitted.ok) {
             this.updateFeedback(task.id, head.feedback_id, { delivery_status: "failed", failure_reason: submitted.error.message });
-            setNote(`ACP 协调员返回的方案未通过校验：${submitted.error.message}。请重试或退回修改。`);
+            const cur = this.task(task.id);
+            if (cur !== undefined && cur.state === "refining") {
+              this.replace({ ...cur, pending_permission: null, coordinator_waiting_permission: null, coordinator_delivery: "failed", note: `ACP 协调员返回的方案未通过校验：${submitted.error.message}。请重试或退回修改。`, updated_at: new Date().toISOString() });
+            }
             this.logActivity(task.id, "delivery_failed", `ACP 方案校验失败：${submitted.error.message}`, { version });
-            this.finishActive(teamId, task.id);
+            this.finishActive(teamId, task.id, version);
           }
         } else {
           this.updateFeedback(task.id, head.feedback_id, { delivery_status: "failed", failure_reason: "ACP coordinator did not return a structured JSON plan" });
-          setNote("ACP 协调员已回应但未返回结构化 JSON 方案，可重试或切换回会话模式。");
+          const cur = this.task(task.id);
+          if (cur !== undefined && cur.state === "refining") {
+            this.replace({ ...cur, pending_permission: null, coordinator_waiting_permission: null, coordinator_delivery: "failed", note: "ACP 协调员已回应但未返回结构化 JSON 方案，可重试或切换回会话模式。", updated_at: new Date().toISOString() });
+          }
           this.logActivity(task.id, "delivery_failed", "ACP 协调员未返回结构化 JSON 方案", { version });
-          this.finishActive(teamId, task.id);
+          this.finishActive(teamId, task.id, version);
         }
       }
       return;
     }
 
     const sent = await this.sendToMember(coordinator, prompt, `prepare:${task.id}:v${version}${head.feedback_id ? `:${head.feedback_id}` : ""}`);
-    if (!sent.ok) {
+    if (this.closed) return;
+    if (!sent.ok || sent.receipt === undefined) {
       const attempts = (this.prepareRetries.get(task.id) ?? 0) + 1;
       this.prepareRetries.set(task.id, attempts);
-      const reason = sent.reason ?? "unavailable";
+      const reason = sent.reason ?? (sent.ok ? "coordinator send returned no verifiable receipt" : "unavailable");
       this.updateFeedback(task.id, head.feedback_id, { delivery_status: "failed", failure_reason: reason });
       const cur = this.task(task.id);
       if (cur !== undefined && cur.state === "refining") {
         this.replace({ ...cur, coordinator_delivery: "failed", note: `协调员 ${coordinator.name} 暂时联系不上（${redactSensitiveText(reason)}），反馈与需求已保留，恢复后自动继续或点击重发。`, updated_at: new Date().toISOString() });
       }
       this.logActivity(task.id, "delivery_failed", `投递失败（将自动重试）：${reason}`, { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}) });
-      if (attempts <= 120) {
-        const timer = setTimeout(() => { void this.pump(teamId).catch(() => {}); }, 30_000);
+      if (attempts <= 120 && !this.closed) {
+        const prevTimer = this.retryTimers.get(task.id);
+        if (prevTimer !== undefined) clearTimeout(prevTimer);
+        const timer = setTimeout(() => {
+          this.retryTimers.delete(task.id);
+          if (!this.closed) void this.pump(teamId).catch(() => {});
+        }, 30_000);
         (timer as { unref?: () => void }).unref?.();
+        this.retryTimers.set(task.id, timer);
       }
       return;
     }
     this.prepareRetries.delete(task.id);
+    const prevTimer = this.retryTimers.get(task.id);
+    if (prevTimer !== undefined) { clearTimeout(prevTimer); this.retryTimers.delete(task.id); }
     this.doc.queue = this.doc.queue.filter((item) => item !== head);
     const chosenPane = sent.pane_id ?? coordinator.pane_id;
-    const receipt = sent.receipt ?? (chosenPane ? `pane:${chosenPane}` : "session:sent");
+    const receipt = sent.receipt;
     this.doc.active[teamId] = { task_id: task.id, version, started_at: new Date().toISOString(), mode: "session", ...(chosenPane ? { pane_id: chosenPane } : {}), ...(head.feedback_id ? { feedback_id: head.feedback_id } : {}) };
     this.updateFeedback(task.id, head.feedback_id, { delivery_status: "delivered", delivered_at: new Date().toISOString(), delivery_receipt: receipt, target_mode: "session", target_ref: chosenPane ?? coordinator.name });
     this.logActivity(task.id, "delivered", `已送达协调员 ${coordinator.name}（回执：${receipt}）`, { version, ...(head.feedback_id ? { delivery_id: head.feedback_id } : {}) });
     this.save();
     const current = this.task(task.id);
     if (current !== undefined) this.replace({ ...current, note: null, coordinator_delivery: "delivered", updated_at: new Date().toISOString() });
+    this.clearWatchdog(teamId);
     const watchdog = setInterval(() => {
+      if (this.closed) { this.clearWatchdog(teamId); return; }
       const active = this.doc.active?.[teamId];
-      if (active === undefined || active.task_id !== task.id) { clearInterval(watchdog); return; }
+      if (active === undefined || active.task_id !== task.id || active.version !== version || active.feedback_id !== head.feedback_id) {
+        this.clearWatchdog(teamId);
+        return;
+      }
       const started = Date.parse(active.started_at);
       const paneId = active.pane_id ?? coordinator.pane_id;
       const status = paneId !== undefined && this.sender !== null ? this.sender.paneStatus(paneId) : null;
@@ -813,38 +1151,50 @@ export class TeamStore {
       }
       const idleLong = status !== null && status !== "working" && status !== "blocked" && Date.now() - started > 10 * 60_000;
       if (idleLong || Date.now() - started > 60 * 60_000) {
-        clearInterval(watchdog);
+        this.clearWatchdog(teamId);
         const stuck = this.task(task.id);
         if (stuck !== undefined && stuck.state === "refining") {
           this.updateFeedback(task.id, active.feedback_id, { delivery_status: "timeout", failure_reason: "等待协调员回交超时" });
           this.replace({ ...stuck, coordinator_delivery: "timeout", note: "协调员这一轮超时未回交方案，已释放队列；反馈已保留，可点击重发。", updated_at: new Date().toISOString() });
           this.logActivity(task.id, "timeout", "等待协调员回交超时，已释放队列", { version, ...(active.feedback_id ? { delivery_id: active.feedback_id } : {}) });
         }
-        this.finishActive(teamId, task.id);
+        this.finishActive(teamId, task.id, version);
       }
     }, 30_000);
     (watchdog as { unref?: () => void }).unref?.();
+    this.watchdogs.set(teamId, watchdog);
   }
 
   private async sendToMember(
-    member: { machine: string; machine_id?: string; pane_id?: string; workspace_id?: string; workspace?: string; workspaces: readonly string[]; agent_id: string },
+    member: { machine: string; machine_id?: string; pane_id?: string; workspace_id?: string; workspace?: string; workspaces: readonly string[]; agent_id: string; model?: string; session_policy?: "reuse_idle" | "create"; start_command?: string },
     text: string, idempotencyKey: string,
   ): Promise<{ ok: boolean; reason?: string; pane_id?: string; receipt?: string }> {
     if (this.sender === null) return { ok: false, reason: "no dispatch channel on this PC" };
-    const localNames = this.sender.localMachineNames();
-    const isLocal = localNames.length === 0 || localNames.includes(member.machine) || member.machine_id === "local";
-    if (!isLocal) {
-      const peer = (this.sender.peers?.() ?? []).find((item) => item.name === member.machine || item.id === member.machine_id);
-      if (peer === undefined) return { ok: false, reason: `${member.machine} is not a connected peer PC` };
+    const route = resolveTeamMachineRoute(member, this.sender.localMachineNames(), this.sender.peers?.() ?? []);
+    if (!route.ok) return { ok: false, reason: route.message };
+    if (route.kind === "peer") {
+      const peer = route.peer;
       try {
         const response = await fetch(`${peer.url.replace(/\/$/, "")}/api/team/remote-send`, {
           method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${peer.token}` },
-          body: JSON.stringify({ pane_id: member.pane_id, workspace_id: member.workspace_id, workspace: member.workspace ?? member.workspaces[0], agent_id: member.agent_id, text, idempotency_key: idempotencyKey }),
+          body: JSON.stringify({
+            pane_id: member.pane_id, workspace_id: member.workspace_id, workspace: member.workspace ?? member.workspaces[0],
+            agent_id: member.agent_id, text, idempotency_key: idempotencyKey,
+            ...(member.model === undefined ? {} : { model: member.model }),
+            ...(member.session_policy === undefined ? {} : { session_policy: member.session_policy }),
+            ...(member.start_command === undefined ? {} : { start_command: member.start_command }),
+          }),
         });
         const body = await response.json().catch(() => null) as { ok?: boolean; reason?: string; pane_id?: string; duplicate?: boolean } | null;
-        if (response.ok && body?.ok) return { ok: true, ...(body.pane_id === undefined ? {} : { pane_id: body.pane_id }), receipt: body.duplicate ? `remote:${peer.name}:dup` : `remote:${peer.name}:${body.pane_id ?? "ok"}` };
-        return { ok: false, reason: body?.reason ?? `peer answered ${response.status}` };
-      } catch (error) { return { ok: false, reason: `peer unreachable: ${error instanceof Error ? error.message : String(error)}` }; }
+        if (response.ok && body?.ok) {
+          if (body.duplicate === true) return { ok: true, ...(body.pane_id === undefined ? {} : { pane_id: body.pane_id }), receipt: `remote:${peer.name}:dup` };
+          if (typeof body.pane_id === "string" && body.pane_id !== "") return { ok: true, pane_id: body.pane_id, receipt: `remote:${peer.name}:${body.pane_id}` };
+          return { ok: false, reason: `peer ${peer.name} returned ok without a verifiable pane_id receipt` };
+        }
+        return { ok: false, reason: redactSensitiveText(body?.reason ?? `peer answered ${response.status}`) };
+      } catch (error) {
+        return { ok: false, reason: `peer unreachable: ${redactSensitiveText(error instanceof Error ? error.message : String(error))}` };
+      }
     }
     let paneId = member.pane_id ?? null;
     if (paneId !== null) {
@@ -857,7 +1207,7 @@ export class TeamStore {
     const chosenStatus = this.sender.paneStatus(paneId);
     if (chosenStatus === "working" || chosenStatus === "blocked") return { ok: false, reason: `session ${paneId} is ${chosenStatus}` };
     const sent = await this.sender.send(paneId, text);
-    return sent.ok ? { ok: true, pane_id: paneId, receipt: `pane:${paneId}` } : sent;
+    return sent.ok ? { ok: true, pane_id: paneId, receipt: `pane:${paneId}` } : { ok: false, ...(sent.reason === undefined ? {} : { reason: redactSensitiveText(sent.reason) }) };
   }
 
   async remoteSend(value: { pane_id?: string | undefined; workspace_id?: string | undefined; workspace?: string | undefined; agent_id?: string | undefined; text?: string | undefined; idempotency_key?: string | undefined }): Promise<{ ok: boolean; reason?: string; pane_id?: string; duplicate?: boolean }> {
@@ -888,8 +1238,9 @@ export class TeamStore {
     }
     const plan = task.plan;
     const needsAction = (note: string): TeamOutcome<TeamTask> => {
-      const next: TeamTask = { ...task, state: "needs_action", note: redactSensitiveText(note), updated_at: new Date().toISOString() };
-      this.replace(next); this.logActivity(id, "needs_action", note, { version: task.version ?? 1 });
+      const safe = redactSensitiveText(note);
+      const next: TeamTask = { ...task, state: "needs_action", note: safe, updated_at: new Date().toISOString() };
+      this.replace(next); this.logActivity(id, "needs_action", safe, { version: task.version ?? 1 });
       return { ok: true, value: next };
     };
     if (this.sender === null) return needsAction("No dispatch channel on this PC yet.");
@@ -897,40 +1248,87 @@ export class TeamStore {
     const executor = team?.executors.find((member) => member.id === plan.executor_id);
     const targetAgent = plan.agent_id ?? executor?.agent_id ?? "agent";
     const sessionPolicy = plan.session_policy ?? executor?.session_policy ?? "reuse_idle";
-    const launchCmd = formatLaunchCommand(plan.start_command ?? executor?.start_command, plan.launch_args);
-    const localNames = this.sender.localMachineNames();
-    if (localNames.length > 0 && !localNames.includes(plan.machine) && plan.machine_id !== "local") {
+    const launchCmdResult = formatShellCommand(plan.start_command ?? executor?.start_command, plan.launch_args, process.platform);
+    if (!launchCmdResult.ok) return needsAction(`启动配置无效：${launchCmdResult.error}`);
+    const launchCmd = launchCmdResult.command;
+
+    const route = resolveTeamMachineRoute(plan, this.sender.localMachineNames(), this.sender.peers?.() ?? []);
+    if (!route.ok) return needsAction(`目标机器定位失败：${route.message}`);
+    if (route.kind === "peer") {
       if (executor === undefined) return needsAction("Executor is no longer a team member.");
       const sent = await this.sendToMember(
-        { ...executor, agent_id: targetAgent, machine: plan.machine, ...(plan.machine_id === undefined ? {} : { machine_id: plan.machine_id }), ...(plan.pane_id === undefined ? {} : { pane_id: plan.pane_id }), ...(plan.workspace_id === undefined ? {} : { workspace_id: plan.workspace_id }), workspace: plan.workspace },
+        {
+          ...executor,
+          agent_id: targetAgent,
+          machine: plan.machine,
+          ...(plan.machine_id === undefined ? {} : { machine_id: plan.machine_id }),
+          ...(plan.pane_id === undefined ? {} : { pane_id: plan.pane_id }),
+          ...(plan.workspace_id === undefined ? {} : { workspace_id: plan.workspace_id }),
+          workspace: plan.workspace,
+          ...(plan.model === undefined ? {} : { model: plan.model }),
+          session_policy: sessionPolicy,
+          ...(launchCmd === undefined ? {} : { start_command: launchCmd }),
+        },
         this.executorPrompt(task, plan), `dispatch:${task.id}:v${plan.version}`,
       );
       if (!sent.ok) return needsAction(`Cross-PC dispatch to ${plan.machine} failed: ${sent.reason ?? "unavailable"}. Card kept; retry or edit target config.`);
       const next: TeamTask = { ...task, state: "dispatched", dispatched_at: new Date().toISOString(), note: null, dispatch_target: { machine: plan.machine, workspace: plan.workspace, ...(sent.pane_id === undefined ? {} : { pane_id: sent.pane_id }) }, updated_at: new Date().toISOString() };
-      this.replace(next); this.logActivity(id, "dispatched", `已派发至 ${plan.machine} / ${plan.workspace}${sent.pane_id ? ` / ${sent.pane_id}` : ""}`, { version: task.version ?? 1 });
+      this.replace(next);
+      this.logActivity(id, "dispatched", `已派发至 ${plan.machine} / ${plan.workspace}${sent.pane_id ? ` / ${sent.pane_id}` : ""}`, { version: task.version ?? 1 });
       return { ok: true, value: next };
     }
+
     let paneId = plan.pane_id ?? null;
+    let createdSession = false;
     if (paneId !== null) {
       const status = this.sender.paneStatus(paneId);
       if (status === null) paneId = null;
       else if (status === "working" || status === "blocked") return needsAction(`Target session ${paneId} is ${status}; wait for it or pick another executor/session.`);
     }
-    if (paneId === null && executor !== undefined && executor.pane_id !== undefined && executor.agent_id === targetAgent) {
+    // Only reuse an existing pane when session_policy is NOT explicitly "create".
+    if (paneId === null && sessionPolicy !== "create" && executor !== undefined && executor.pane_id !== undefined && executor.agent_id === targetAgent) {
       const status = this.sender.paneStatus(executor.pane_id);
       if (status !== null && status !== "working" && status !== "blocked") paneId = executor.pane_id;
     }
-    if (paneId === null && executor !== undefined && (sessionPolicy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true))) {
+    if (paneId === null && sessionPolicy !== "create" && executor !== undefined && (team?.preferences.reuse_idle_session ?? true)) {
       paneId = this.sender.idlePane(plan.workspace_id, plan.workspace, targetAgent);
     }
     if (paneId === null && executor !== undefined && (sessionPolicy === "create" || (team?.preferences.allow_new_session ?? true)) && this.sender.createSession !== undefined) {
       paneId = await this.sender.createSession(plan.workspace_id, plan.workspace, executor.name, launchCmd);
+      createdSession = paneId !== null;
     }
     if (paneId === null) return needsAction(`No idle ${targetAgent} session in workspace ${plan.workspace} and none could be created; open one or edit target config.`);
+
+    const warnings: string[] = [];
+    if (!createdSession && (plan.start_command !== undefined || (plan.launch_args !== undefined && plan.launch_args.length > 0))) {
+      warnings.push("复用现有会话时未重新执行启动命令/参数（如需生效请选「创建新会话」）。");
+    }
+    if (plan.env_ref !== undefined) {
+      warnings.push(`env_ref「${plan.env_ref}」仅作为引用标识传入提示词，宿主不会向已运行会话注入明文凭据。`);
+    }
+    if (plan.model !== undefined) {
+      if (this.sender.changeModel !== undefined) {
+        const switched = await this.sender.changeModel(paneId, plan.model);
+        if (!switched.ok || switched.applied === false) {
+          return needsAction(`未能将目标会话 ${paneId} 切换至模型 ${plan.model}：${switched.reason ?? switched.code ?? "model switch not applied"}。请留空模型或换支持切换的会话。`);
+        }
+      } else {
+        warnings.push(`宿主未挂载模型切换能力，目标模型「${plan.model}」仅写入执行提示词。`);
+      }
+    }
+
     const sent = await this.sender.send(paneId, this.executorPrompt(task, plan));
     if (!sent.ok) return needsAction(sent.reason ?? "Could not send the prompt to the target session.");
-    const next: TeamTask = { ...task, state: "dispatched", dispatched_at: new Date().toISOString(), note: null, dispatch_target: { machine: plan.machine, workspace: plan.workspace, pane_id: paneId }, updated_at: new Date().toISOString() };
-    this.replace(next); this.logActivity(id, "dispatched", `已派发至 ${plan.machine} / ${plan.workspace} / ${paneId}${plan.model ? `（模型：${plan.model}）` : ""}`, { version: task.version ?? 1 });
+    const noteText = warnings.length > 0 ? warnings.join(" ") : null;
+    const next: TeamTask = {
+      ...task, state: "dispatched", dispatched_at: new Date().toISOString(), note: noteText,
+      dispatch_target: { machine: plan.machine, workspace: plan.workspace, pane_id: paneId },
+      updated_at: new Date().toISOString(),
+    };
+    this.replace(next);
+    this.logActivity(id, "dispatched", `已派发至 ${plan.machine} / ${plan.workspace} / ${paneId}${plan.model ? `（模型：${plan.model}${this.sender.changeModel ? "，已应用" : "，仅提示"}）` : ""}`, {
+      version: task.version ?? 1, ...(noteText ? { detail: noteText } : {}),
+    });
     return { ok: true, value: next };
   }
 

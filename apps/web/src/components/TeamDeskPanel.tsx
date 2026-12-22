@@ -4,6 +4,8 @@ import "./TeamDeskPanel.css";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import {
   computePlanDiff,
+  isSafeEnvRef,
+  splitCommandArgs,
   type CoordinatorProbeResult,
   type DeliveryStatus,
   type PlanDispatchOverrides,
@@ -479,9 +481,17 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                               <input className={INPUT} value={acp.command} placeholder="例如 hermes / bun"
                                 onChange={(e) => setCoord({ ...coord, acp: { ...acp, command: e.target.value } })} />
                             </label>
-                            <label className={LABEL}>命令参数（空格分隔）
-                              <input className={INPUT} value={(acp.args ?? []).join(" ")} placeholder="例如 acp"
-                                onChange={(e) => setCoord({ ...coord, acp: { ...acp, args: e.target.value.split(/\s+/).filter(Boolean) } })} />
+                            <label className={LABEL}>命令参数（支持引号）
+                              <input className={INPUT} value={(acp.args ?? []).map((a) => /\s/.test(a) ? `"${a}"` : a).join(" ")} placeholder="例如 acp"
+                                onChange={(e) => {
+                                  const parsed = splitCommandArgs(e.target.value);
+                                  if (parsed.ok) {
+                                    setCoord({ ...coord, acp: { ...acp, args: parsed.args } });
+                                    setNotice(null);
+                                  } else {
+                                    setNotice(parsed.error);
+                                  }
+                                }} />
                             </label>
                             <label className={LABEL}>工作目录（最小权限边界）
                               <input className={INPUT} value={acp.cwd ?? ""} placeholder="留空使用宿主默认目录"
@@ -501,18 +511,24 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                             <label className={LABEL}>权限策略（最小权限）
                               <select className={INPUT} value={acp.permission_mode ?? "read_only"}
                                 onChange={(e) => setCoord({ ...coord, acp: { ...acp, permission_mode: e.target.value as "read_only" | "ask" | "auto_read" } })}>
-                                <option value="read_only">仅只读（拒绝写操作）</option>
-                                <option value="ask">需人工授权（遇请求暂停提示）</option>
-                                <option value="auto_read">自动允许只读操作</option>
+                                <option value="read_only">仅只读（自动拒绝权限请求）</option>
+                                <option value="ask">需人工授权（暂停等待批准/拒绝）</option>
+                                <option value="auto_read">自动允许只读操作（allow_once）</option>
                               </select>
                             </label>
                             <label className={LABEL}>首选模型（若协议支持）
                               <input className={INPUT} value={acp.model ?? ""} placeholder="留空由 Agent 决定"
                                 onChange={(e) => { const { model: _drop, ...rest } = acp; setCoord({ ...coord, acp: e.target.value ? { ...rest, model: e.target.value } : rest }); }} />
                             </label>
-                            <label className={LABEL}>环境变量名引用（逗号分隔，严禁填密钥）
+                            <label className={LABEL}>环境变量名引用（逗号分隔，严禁填密钥或危险变量）
                               <input className={INPUT} value={(acp.env_refs ?? []).join(", ")} placeholder="如 OPENAI_BASE_URL"
-                                onChange={(e) => setCoord({ ...coord, acp: { ...acp, env_refs: splitList(e.target.value) } })} />
+                                onChange={(e) => {
+                                  const refs = splitList(e.target.value);
+                                  const bad = refs.find((r) => !isSafeEnvRef(r));
+                                  setCoord({ ...coord, acp: { ...acp, env_refs: refs } });
+                                  if (bad) setNotice(`环境变量引用「${bad}」不合法或被禁止（不能为明文密钥、赋值语句或 loader/Ovis 敏感变量）。`);
+                                  else setNotice(null);
+                                }} />
                             </label>
                           </div>
                           <span className="team-hint">通过标准 ACP (JSON-RPC 2.0 over stdio) 协商能力；若 Agent 不支持 loadSession 或模型选择，会给出兼容提示。</span>
@@ -708,8 +724,24 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
             {detail.references.length > 0 && (
               <div><div className="team-section-label">{t("References")}</div><p className="team-section-body">{detail.references.join(" · ")}</p></div>
             )}
-            {detail.coordinator_waiting_permission && (
-              <p className="team-perm-alert">ACP 协调员等待授权（最小权限策略已拦截自动执行）：{detail.coordinator_waiting_permission}</p>
+            {detail.pending_permission ? (
+              <div className="team-perm-alert" data-testid="team-pending-permission">
+                <div><b>ACP 协调员等待人工授权：</b>{detail.pending_permission.description}</div>
+                <div className="team-detail-actions" style={{ marginTop: 6 }}>
+                  {detail.pending_permission.options.map((opt) => (
+                    <button key={opt.option_id} type="button" className={opt.kind?.startsWith("allow") ? BTN_PRIMARY : BTN} disabled={busy}
+                      onClick={() => void act(`/api/team/tasks/${detail.id}/permission`, { permission_id: detail.pending_permission!.id, option_id: opt.option_id })}>
+                      {opt.name ?? opt.option_id}{opt.kind ? ` (${opt.kind})` : ""}
+                    </button>
+                  ))}
+                  <button type="button" className={BTN} disabled={busy}
+                    onClick={() => void act(`/api/team/tasks/${detail.id}/permission`, { permission_id: detail.pending_permission!.id, action: "cancel" })}>
+                    取消请求
+                  </button>
+                </div>
+              </div>
+            ) : detail.coordinator_waiting_permission && (
+              <p className="team-perm-alert">ACP 协调员等待授权：{detail.coordinator_waiting_permission}</p>
             )}
             {detail.note !== null && <p className="team-card-note">{detail.note}</p>}
             {(detail.feedback_history ?? []).length > 0 && (
@@ -728,9 +760,12 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                       {fb.delivered_at && <div className="team-hint">送达：{new Date(fb.delivered_at).toLocaleTimeString()}{fb.acknowledged_at ? ` · 已接收：${new Date(fb.acknowledged_at).toLocaleTimeString()}` : ""}{fb.completed_at ? ` · 已回交：${new Date(fb.completed_at).toLocaleTimeString()}` : ""}</div>}
                       {fb.coordinator_response && <div className="team-hint"><b>协调员回应</b>：{fb.coordinator_response}</div>}
                       {fb.failure_reason && <div className="team-inline-err">{fb.failure_reason}</div>}
-                      {(fb.delivery_status === "failed" || fb.delivery_status === "timeout") && (
+                      {detail.state === "refining"
+                        && fb.version === (detail.version ?? 1)
+                        && fb.id === detail.feedback_history?.[detail.feedback_history.length - 1]?.id
+                        && (fb.delivery_status === "failed" || fb.delivery_status === "timeout") && (
                         <button type="button" className={BTN + " self-start"} disabled={busy}
-                          onClick={() => void act(`/api/team/tasks/${detail.id}/retry-feedback`)}>重发反馈</button>
+                          onClick={() => void act(`/api/team/tasks/${detail.id}/retry-feedback`, { delivery_id: fb.id })}>重发反馈</button>
                       )}
                     </div>
                   ))}

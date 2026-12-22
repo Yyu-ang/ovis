@@ -236,13 +236,13 @@ describe("Issues #8 #9 #10 coordination workflows", () => {
         agent_info: { name: "mock-acp", version: "1.0" },
         supports_load_session: true, supports_model: false, warnings: ["no model"],
       }),
-      runPrompt: async (opts: { callbacks?: { onSessionReady?: (i: { sessionId: string; reused: boolean; warnings: string[] }) => void; onUpdate?: (e: { phase: "acknowledged" | "processing" }) => void; onPermissionWait?: (d: string) => void } }) => {
+      runPrompt: async (opts: { callbacks?: { onSessionReady?: (i: { sessionId: string; reused: boolean; warnings: string[] }) => void; onUpdate?: (e: { phase: "acknowledged" | "processing"; sessionId: string; requestId: number }) => void; onPermissionDenied?: (d: string) => void } }) => {
         if (failNext) return { ok: false, code: "acp_failed", reason: "process exited token=sk-secretvalue12345", warnings: [] };
         opts.callbacks?.onSessionReady?.({ sessionId: "acp-s1", reused: false, warnings: [] });
-        opts.callbacks?.onUpdate?.({ phase: "acknowledged" });
-        opts.callbacks?.onPermissionWait?.("write: blocked");
-        opts.callbacks?.onUpdate?.({ phase: "processing" });
-        return { ok: true, session_id: "acp-s1", plan: { ...plan, coordinator_response: "ACP generated" }, warnings: [] };
+        opts.callbacks?.onUpdate?.({ phase: "acknowledged", sessionId: "acp-s1", requestId: 1 });
+        opts.callbacks?.onPermissionDenied?.("write: blocked");
+        opts.callbacks?.onUpdate?.({ phase: "processing", sessionId: "acp-s1", requestId: 1 });
+        return { ok: true, session_id: "acp-s1", request_id: 1, plan: { ...plan, coordinator_response: "ACP generated" }, warnings: [] };
       },
       close: () => {},
     };
@@ -345,5 +345,245 @@ describe("Issues #8 #9 #10 coordination workflows", () => {
     expect(reloaded.feedback_history?.length).toBe(2);
     expect(reloaded.plan_history?.length).toBeGreaterThanOrEqual(1);
     expect(reloaded.activity?.some((a) => a.kind === "acknowledged")).toBe(true);
+  });
+});
+describe("PR #20 review fixes", () => {
+  it("does not mark delivery complete on session_ready alone when prompt fails", async () => {
+    const mockAcp = {
+      probe: async () => ({ ok: true, mode: "acp" as const, warnings: [] }),
+      runPrompt: async (opts: { callbacks?: { onSessionReady?: (i: { sessionId: string; reused: boolean; warnings: string[] }) => void } }) => {
+        opts.callbacks?.onSessionReady?.({ sessionId: "acp-ready-only", reused: false, warnings: [] });
+        return { ok: false, code: "acp_failed", reason: "crash after session/new", warnings: [] };
+      },
+      close: () => {},
+    };
+    const ts = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-ready-")), {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1", send: async () => ({ ok: true }),
+    }, { acpClient: mockAcp });
+    ts.saveTeam({
+      ...team,
+      coordinator: {
+        id: "coord-acp", name: "ACP", agent_id: "acp", machine: "PC",
+        capabilities: [], workspaces: [], session_policy: "create", enabled: true,
+        mode: "acp", acp: { command: "mock", lifecycle: "on_demand", permission_mode: "read_only" },
+      },
+    });
+    const created = ts.createTask("main", "fail after ready", []);
+    if (!created.ok) throw new Error("create failed");
+    await new Promise((r) => setTimeout(r, 30));
+    const after = ts.getTask(created.value.id)!;
+    expect(after.acp_session_id).toBe("acp-ready-only");
+    expect(after.coordinator_delivery).toBe("failed");
+    expect(after.activity?.some((a) => a.kind === "session_ready")).toBe(true);
+    expect(after.activity?.some((a) => a.kind === "delivered")).toBe(false);
+    ts.close();
+  });
+
+  it("enforces strict machine ID precedence, conflicts, and blocks remote ACP coordinators", async () => {
+    const ts = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-mach-")), {
+      localMachineNames: () => ["PC", "local"],
+      peers: () => [
+        { id: "peer-1", name: "REMOTE", url: "http://127.0.0.1:1", token: "tok" },
+        { id: "peer-2", name: "PC", url: "http://127.0.0.1:2", token: "tok2" },
+      ],
+      paneStatus: () => "idle", idlePane: () => "w1:p1", send: async () => ({ ok: true }),
+    });
+    ts.saveTeam(team);
+    // Remote ACP coordinator refused cleanly
+    const probeRemoteAcp = await ts.testCoordinator({
+      coordinator: {
+        id: "c", name: "RemoteACP", agent_id: "acp", machine: "REMOTE", machine_id: "peer-1",
+        capabilities: [], workspaces: [], session_policy: "create", enabled: true,
+        mode: "acp", acp: { command: "hermes", args: ["acp"] },
+      },
+    });
+    expect(probeRemoteAcp.ok).toBe(false);
+    expect(probeRemoteAcp.code).toBe("acp_remote_unsupported");
+
+    // machine_id "local" with conflicting peer name refused
+    const conflictProbe = await ts.testCoordinator({
+      coordinator: { ...team.coordinator, machine: "REMOTE", machine_id: "local" },
+    });
+    expect(conflictProbe.ok).toBe(false);
+    expect(conflictProbe.code).toBe("machine_conflict");
+
+    // Unknown machine_id never falls back to matching local name
+    const unknownProbe = await ts.testCoordinator({
+      coordinator: { ...team.coordinator, machine: "PC", machine_id: "does-not-exist" },
+    });
+    expect(unknownProbe.ok).toBe(false);
+    expect(unknownProbe.code).toBe("machine_not_found");
+
+    // confirm rejects mismatched machine_id even when machine name matches
+    const execTeam = { ...team, coordinator: null, executors: [{ ...team.executors[0]!, machine_id: "local" }] };
+    ts.saveTeam(execTeam);
+    const created = ts.createTask("main", "m", []);
+    if (!created.ok) throw new Error("create failed");
+    ts.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
+    expect(ts.confirm(created.value.id, { machine_id: "peer-1" }).ok).toBe(false);
+    ts.close();
+  });
+
+  it("validates ack ID, version, and delivery state and restricts retryFeedback to failed/timeout refining tasks", async () => {
+    let online = false;
+    const ts = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-ack-")), {
+      localMachineNames: () => ["PC"],
+      paneStatus: () => (online ? "idle" : null),
+      idlePane: () => (online ? "w1:p1" : null),
+      send: async () => (online ? { ok: true } : { ok: false, reason: "offline" }),
+    });
+    ts.saveTeam(team);
+    const created = ts.createTask("main", "ack strict", []);
+    if (!created.ok) throw new Error("create failed");
+    await new Promise((r) => setTimeout(r, 20));
+    ts.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
+    // return while offline -> feedback failed
+    ts.returnToCoordinator(created.value.id, { note: "revise", tags: ["prompt"] });
+    await new Promise((r) => setTimeout(r, 20));
+    const fb = ts.getTask(created.value.id)!.feedback_history![0]!;
+    expect(fb.delivery_status).toBe("failed");
+
+    // Cannot ack unknown ID, stale version, or failed feedback
+    expect(ts.ackTask(created.value.id, { delivery_id: "fb-wrong" }).ok).toBe(false);
+    expect(ts.ackTask(created.value.id, { delivery_id: fb.id, version: 1 }).ok).toBe(false);
+    expect(ts.ackTask(created.value.id, { delivery_id: fb.id, version: 2 }).ok).toBe(false);
+
+    // Retry while failed succeeds once online -> delivered
+    online = true;
+    expect((await ts.retryFeedback(created.value.id, { delivery_id: fb.id })).ok).toBe(true);
+    // Cannot retry already delivered feedback
+    expect((await ts.retryFeedback(created.value.id, { delivery_id: fb.id })).ok).toBe(false);
+    // Valid ack succeeds
+    expect(ts.ackTask(created.value.id, { delivery_id: fb.id, version: 2, message: "got it" }).ok).toBe(true);
+
+    // Submit v2 plan -> cannot ack or retry once awaiting_confirm
+    expect(ts.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 2 }).ok).toBe(true);
+    expect(ts.ackTask(created.value.id, { delivery_id: fb.id, version: 2 }).ok).toBe(false);
+    expect((await ts.retryFeedback(created.value.id)).ok).toBe(false);
+    ts.confirm(created.value.id, {});
+    expect((await ts.dispatch(created.value.id)).ok).toBe(true);
+    // Cannot overwrite a dispatched task even when echoing requirement_version
+    expect(ts.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 2 }).ok).toBe(false);
+    ts.close();
+  });
+
+  it("applies model override honestly, honors session_policy=create, and clears optional fields", async () => {
+    let createdCount = 0;
+    let modelAttempted = "";
+    let failModel = true;
+    const ts = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-model-")), {
+      localMachineNames: () => ["PC"],
+      paneStatus: () => "idle",
+      idlePane: () => "w1:idle",
+      createSession: async () => { createdCount++; return "w9:new"; },
+      changeModel: async (_pane, m) => {
+        modelAttempted = m;
+        return failModel ? { ok: false, applied: false, code: "model_change_failed", reason: "unsupported" } : { ok: true, applied: true };
+      },
+      send: async () => ({ ok: true }),
+    });
+    ts.saveTeam({ ...team, coordinator: null, executors: [{ ...team.executors[0]!, pane_id: "w1:bound" }] });
+    const created = ts.createTask("main", "model check", []);
+    if (!created.ok) throw new Error("create failed");
+    ts.submitPlan(created.value.id, { ...plan, pane_id: undefined, model: "gpt-5.4", session_policy: "create" });
+    ts.confirm(created.value.id, {});
+    const d1 = await ts.dispatch(created.value.id);
+    expect(createdCount).toBe(1); // did NOT reuse w1:idle or w1:bound
+    expect(modelAttempted).toBe("gpt-5.4");
+    expect(d1.ok && d1.value.state).toBe("needs_action");
+
+    failModel = false;
+    const d2 = await ts.dispatch(created.value.id);
+    expect(d2.ok && d2.value.state).toBe("dispatched");
+    expect(d2.ok && d2.value.dispatch_target?.pane_id).toBe("w9:new");
+
+    // Verify explicit empty clear removes optional fields
+    const t2 = ts.createTask("main", "clear check", []);
+    if (!t2.ok) throw new Error("create failed");
+    ts.submitPlan(t2.value.id, { ...plan, model: "m1", env_ref: "prof_a", start_command: "pi", launch_args: ["--x"] });
+    const c2 = ts.confirm(t2.value.id, { model: "", env_ref: "", start_command: "", launch_args: [], pane_id: "" });
+    expect(c2.ok).toBe(true);
+    if (c2.ok) {
+      expect(c2.value.plan?.model).toBeUndefined();
+      expect(c2.value.plan?.env_ref).toBeUndefined();
+      expect(c2.value.plan?.start_command).toBeUndefined();
+      expect(c2.value.plan?.launch_args).toBeUndefined();
+      expect(c2.value.plan?.pane_id).toBeUndefined();
+    }
+    ts.close();
+  });
+
+  it("closes persistent ACP coordinator on saveTeam/deleteTeam and cancels active turn on rework", async () => {
+    const closedTeams: string[] = [];
+    const cancelledTeams: string[] = [];
+    let releasePrompt!: () => void;
+    const mockAcp = {
+      probe: async () => ({ ok: true, mode: "acp" as const, warnings: [] }),
+      runPrompt: async (opts: { teamId: string; callbacks?: { onSessionReady?: (i: { sessionId: string; reused: boolean; warnings: string[] }) => void; onUpdate?: (e: { phase: "acknowledged" | "processing"; sessionId: string; requestId: number }) => void } }) => {
+        opts.callbacks?.onSessionReady?.({ sessionId: "acp-live", reused: false, warnings: [] });
+        await new Promise<void>((r) => { releasePrompt = r; });
+        // Late stale callback after rework bumped version must be ignored
+        opts.callbacks?.onUpdate?.({ phase: "acknowledged", sessionId: "acp-live", requestId: 1 });
+        return { ok: false, code: "acp_cancelled", reason: "cancelled", warnings: [] };
+      },
+      cancelTeam: (teamId: string) => { cancelledTeams.push(teamId); releasePrompt?.(); },
+      closeTeam: (teamId: string) => { closedTeams.push(teamId); },
+      close: () => {},
+    };
+    const ts = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-clean-")), {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1", send: async () => ({ ok: true }),
+    }, { acpClient: mockAcp });
+    const acpCoord = {
+      id: "coord-acp", name: "ACP", agent_id: "acp", machine: "PC",
+      capabilities: [], workspaces: [], session_policy: "create", enabled: true,
+      mode: "acp", acp: { command: "mock", lifecycle: "persistent", permission_mode: "read_only" },
+    };
+    ts.saveTeam({ ...team, coordinator: acpCoord });
+    const created = ts.createTask("main", "cancel test", []);
+    if (!created.ok) throw new Error("create failed");
+    await new Promise((r) => setTimeout(r, 20));
+    ts.returnToCoordinator(created.value.id, { note: "new round" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(cancelledTeams).toContain("main");
+
+    // Preserve wrong echo from ACP plan instead of overwriting
+    ts.saveTeam({ ...team, coordinator: { ...acpCoord, acp: { ...acpCoord.acp, timeout_ms: 5000 } } });
+    expect(closedTeams).toContain("main");
+    closedTeams.length = 0;
+    ts.deleteTeam("main");
+    expect(closedTeams).toContain("main");
+    ts.close();
+  });
+
+  it("refuses cross-task ACP plan echo instead of overwriting requirement_id/version", async () => {
+    const mockAcp = {
+      probe: async () => ({ ok: true, mode: "acp" as const, warnings: [] }),
+      runPrompt: async () => ({
+        ok: true, session_id: "acp-x", request_id: 1,
+        plan: { ...plan, requirement_id: "REQ-OTHER", requirement_version: 99 },
+        warnings: [],
+      }),
+      close: () => {},
+    };
+    const ts = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-echo-")), {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1", send: async () => ({ ok: true }),
+    }, { acpClient: mockAcp });
+    ts.saveTeam({
+      ...team,
+      coordinator: {
+        id: "coord-acp", name: "ACP", agent_id: "acp", machine: "PC",
+        capabilities: [], workspaces: [], session_policy: "create", enabled: true,
+        mode: "acp", acp: { command: "mock", lifecycle: "on_demand", permission_mode: "read_only" },
+      },
+    });
+    const created = ts.createTask("main", "echo guard", []);
+    if (!created.ok) throw new Error("create failed");
+    await new Promise((r) => setTimeout(r, 30));
+    const after = ts.getTask(created.value.id)!;
+    expect(after.state).toBe("refining");
+    expect(after.plan).toBeNull();
+    expect(after.coordinator_delivery).toBe("failed");
+    expect(after.note).toContain("未通过校验");
+    ts.close();
   });
 });

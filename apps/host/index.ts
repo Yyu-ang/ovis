@@ -39,6 +39,7 @@ import { CodexServers, codexSession } from "./approvals/codex-servers.ts";
 import { SeenStore } from "./services/notify/seen.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
 import { TeamStore } from "./services/team/team.ts";
+import { changeApplied, offersChange } from "../../packages/protocol/pane-model.ts";
 import type { SeenFinish } from "../../packages/protocol/seen.ts";
 import { TailnetIdentitySource } from "./services/access/tailscale.ts";
 import { SHELL_AGENTS, ShellAgentLocator } from "./agents/shell-agents.ts";
@@ -641,23 +642,45 @@ export function createServer(
       try {
         const proc = Bun.spawn(
           [process.env["OVIS_HERDR_BIN"] || "herdr", "tab", "create", "--workspace", ws.workspace_id, "--label", label, "--no-focus"],
-          { stdout: "pipe", stderr: "pipe" },
+          { stdout: "pipe", stderr: "pipe", windowsHide: true },
         );
         const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
         if (code !== 0) return null;
         const paneId = /"pane_id"\s*:\s*"([^"]+)"/.exec(out)?.[1]
           ?? /\b(w[0-9A-Za-z]+:p[0-9A-Za-z]+)\b/.exec(out)?.[1] ?? null;
         if (paneId !== null && startCommand !== undefined && startCommand.trim() !== "") {
-          const launch = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, startCommand], { stdout: "pipe", stderr: "pipe" });
+          const launch = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, startCommand], { stdout: "pipe", stderr: "pipe", windowsHide: true });
           await launch.exited;
           await new Promise((resolve) => setTimeout(resolve, 2500));
         }
         return paneId;
       } catch { return null; }
     },
+    changeModel: async (paneId, model) => {
+      try {
+        const services = core.readPaneServices();
+        const interaction = core.agents.interaction({
+          approvals, openCodeState, serialize: core.serialize, readOnly: false,
+          claudeTranscript: (id: string) => services.claudeAgents.sessionOf(id)?.path ?? null,
+        });
+        const control = await interaction.model(paneId, AbortSignal.timeout(10_000));
+        const before = await control?.read();
+        if (!control || !before) return { ok: false, applied: false, code: "no_model_control", reason: "该会话 Agent 不支持宿主模型切换" };
+        if (before.current.model === model) return { ok: true, applied: true };
+        if (!offersChange(before, { model })) {
+          return { ok: false, applied: false, code: "invalid_model_choice", reason: `模型「${model}」不在当前会话可用列表中` };
+        }
+        await control.change({ model });
+        const after = await control.read();
+        if (after && changeApplied(after, { model })) return { ok: true, applied: true };
+        return { ok: false, applied: false, code: "outcome_unknown", reason: `已发送模型切换请求「${model}」，但未能从会话确认已生效` };
+      } catch (error) {
+        return { ok: false, applied: false, code: "model_change_failed", reason: error instanceof Error ? error.message : String(error) };
+      }
+    },
     send: async (paneId, prompt) => {
       try {
-        const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe" });
+        const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe", windowsHide: true });
         const code = await proc.exited;
         return code === 0 ? { ok: true } : { ok: false, reason: `herdr pane run exited ${code}` };
       } catch (error) {
@@ -721,6 +744,7 @@ export function createServer(
     accountMove?.stop();
     accountMailbox.stop();
     inbox.stop();
+    team.close();
     accountRows?.stop();
     devices.stop();
     void ovisRelay.shutdown();

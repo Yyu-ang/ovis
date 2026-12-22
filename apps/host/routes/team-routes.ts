@@ -1,11 +1,26 @@
 import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import type { TeamStore } from "../services/team/team.ts";
 
+export interface TeamRouteAuth {
+  /** True only when the caller is the owner or an authorized peer bridge that may drive/execute on this PC. */
+  readonly canExecute: boolean;
+}
+
 /** Team Desk （团队需求中心）: teams, requirement cards, coordinator plans, confirm, dispatch, feedback, archive. */
-export async function handleTeamRequest(request: Request, url: URL, pathname: string, store: TeamStore, readOnly: boolean): Promise<Response> {
+export async function handleTeamRequest(
+  request: Request,
+  url: URL,
+  pathname: string,
+  store: TeamStore,
+  readOnly: boolean,
+  auth: TeamRouteAuth = { canExecute: false },
+): Promise<Response> {
   setRequestRoute(pathname);
   const mutation = request.method !== "GET" && request.method !== "HEAD";
   if (mutation && readOnly) return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
+  if (mutation && !auth.canExecute) {
+    return jsonResponse({ error: { code: "owner_only", message: "Only the owner or an authorized driving peer can run Team Desk mutations or launch coordinators." } }, 403);
+  }
   const body = async (): Promise<Record<string, unknown> | null> => {
     const value = await request.json().catch(() => null);
     return isJsonObject(value) ? value as Record<string, unknown> : null;
@@ -14,6 +29,9 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: outcome.error }, outcome.status);
   const text = (obj: Record<string, unknown>, key: string): string | undefined =>
     typeof obj[key] === "string" && (obj[key] as string).trim() !== "" ? obj[key] as string : undefined;
+  /** Preserve explicit empty strings so confirm overrides can clear optional fields. */
+  const textOrEmpty = (obj: Record<string, unknown>, key: string): string | undefined =>
+    typeof obj[key] === "string" ? obj[key] as string : undefined;
   const strArr = (obj: Record<string, unknown>, key: string): string[] | undefined =>
     Array.isArray(obj[key]) ? (obj[key] as unknown[]).filter((item): item is string => typeof item === "string") : undefined;
 
@@ -53,7 +71,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const references = strArr(value, "references") ?? [];
     return answer(store.createTask(value.team_id, value.requirement, references));
   }
-  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|ack|retry-feedback|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
+  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|ack|retry-feedback|permission|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
   if (match !== null) {
     const id = decodeURIComponent(match[1]!);
     const action = match[2];
@@ -75,14 +93,14 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
         machine: text(value, "machine"),
         machine_id: text(value, "machine_id"),
         workspace: text(value, "workspace"),
-        workspace_id: text(value, "workspace_id"),
-        pane_id: text(value, "pane_id"),
+        workspace_id: textOrEmpty(value, "workspace_id"),
+        pane_id: textOrEmpty(value, "pane_id"),
         agent_id: text(value, "agent_id"),
-        model: text(value, "model"),
+        model: textOrEmpty(value, "model"),
         session_policy: policy,
-        start_command: text(value, "start_command"),
+        start_command: textOrEmpty(value, "start_command"),
         launch_args: strArr(value, "launch_args"),
-        env_ref: text(value, "env_ref"),
+        env_ref: textOrEmpty(value, "env_ref"),
         prompt: text(value, "prompt"),
         refined_requirement: text(value, "refined_requirement"),
         constraints: strArr(value, "constraints"),
@@ -102,12 +120,31 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     }
     if (action === "ack") {
       const value = (await body()) ?? {};
+      const rawVersion = value.requirement_version ?? value.version;
+      const version = rawVersion === undefined ? undefined : (typeof rawVersion === "number" ? rawVersion : Number.NaN);
       return answer(store.ackTask(id, {
         delivery_id: text(value, "delivery_id"),
+        ...(version === undefined ? {} : { version }),
         message: text(value, "message"),
       }));
     }
-    if (action === "retry-feedback") return answer(await store.retryFeedback(id));
+    if (action === "retry-feedback") {
+      const value = (await body()) ?? {};
+      return answer(await store.retryFeedback(id, { delivery_id: text(value, "delivery_id") }));
+    }
+    if (action === "permission") {
+      const value = await body();
+      const permissionId = value ? text(value, "permission_id") : undefined;
+      if (value === null || permissionId === undefined) {
+        return badRequest("invalid_permission", "Expected { permission_id, option_id? | action?: allow|deny|cancel }");
+      }
+      const permAction = value.action === "allow" || value.action === "deny" || value.action === "cancel" ? value.action : undefined;
+      return answer(store.resolvePermission(id, {
+        permission_id: permissionId,
+        option_id: text(value, "option_id"),
+        action: permAction,
+      }));
+    }
     if (action === "queue-cancel") return answer(store.cancelQueue(id));
     if (action === "queue-up") return answer(store.moveQueue(id));
     if (action === "archive") return answer(store.archive(id));

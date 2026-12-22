@@ -12,7 +12,7 @@ requirement card. Do not use for ordinary chat tasks with no card.
 ## Workflow
 
 1. `ovis task prepare <REQ-id>` (or read the injection packet; in session mode, send an
-   honest receipt when starting work: `ovis task ack <REQ-id> --delivery <fb-id>`).
+   honest receipt when starting work: `ovis task ack <REQ-id> --delivery <fb-id> --version <n>`).
 2. Investigate read-only context (repo, docs, current state). Do not edit the target
    project and do not dispatch anything.
 3. Choose only an **enabled** executor from the team, on their machine, inside their

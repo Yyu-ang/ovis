@@ -9,7 +9,7 @@ import { USER_FONTS_PATH } from "../../../packages/protocol/user-fonts.ts";
 import { handleUserFontsRequest } from "../services/user-fonts.ts";
 import { handleSharedUsageRequest, handleStatuslineRequest, handleUsageRequest, legacyGrokPlaceKey } from "../services/usage/usage.ts";
 import { bearerMatches } from "../services/access/auth.ts";
-import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.ts";
+import { NO_ROUTE, stillDrives, type RouteAnswer, type RouteRequest } from "./route-request.ts";
 
 /** What this PC keeps for its browsers: connection reports, telemetry, preferences, finishes seen, its load and fonts. */
 export function serviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer> {
@@ -24,7 +24,7 @@ export function serviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteA
   // AI report center: local reports and synced PC reports live in one durable local store
   if (pathname === "/api/inbox" || pathname.startsWith("/api/inbox/")) { setRequestRoute(pathname); return handleInboxRequest(request, url, pathname, ctx.services.inbox, route.readOnly); }
   // team desk: requirement cards, coordinator plans and confirmed dispatch
-  if (pathname === "/api/team" || pathname.startsWith("/api/team/")) { setRequestRoute(pathname); return handleTeamRequest(request, url, pathname, ctx.services.team, route.readOnly); }
+  if (pathname === "/api/team" || pathname.startsWith("/api/team/")) { setRequestRoute(pathname); return handleTeamRequest(request, url, pathname, ctx.services.team, route.readOnly, { canExecute: !route.readOnly && (route.permissions.owner || route.bridgeAuthorized) && stillDrives(route) }); }
 
   if (pathname === "/api/system") { setRequestRoute(pathname); return handleSystemRequest(request, ctx.services.systemSampler); }
   if (pathname === USER_FONTS_PATH || pathname.startsWith(`${USER_FONTS_PATH}/`)) return handleUserFontsRequest(request, pathname, ctx.services.fontsDir, url.search);

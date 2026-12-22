@@ -1,8 +1,9 @@
 /**
- * `ovis task ...` — Team Desk （团队需求中心） from the terminal.
- * prepare prints a requirement + team for the coordinator; submit-plan sends the
- * coordinator's completed plan; confirm/dispatch are the person's gates (dispatch
- * before confirm is refused by the host, and repeat dispatch is idempotent).
+ * `ovis task ...` — Team Desk CLI. Thin client over `/api/team/*`; same token/URL handling as
+ * `ovis report`. Never bypasses the confirm step.
+ *   ovis task create --team <id> "需求" [--ref <link>]...
+ *   ovis task prepare <REQ-id> [--print]
+ *   ovis task submit-plan <REQ-id> --file <plan.json>
  */
 import { readFileSync } from "node:fs";
 
@@ -16,34 +17,34 @@ export const TASK_USAGE = `Usage: ovis task list
        ovis task team --file <team.json>
        ovis task test-coordinator (--team <team_id> | --file <coordinator.json>)
        ovis task return <REQ-id> [--note "返工意见"] [--tag <tag>]... [--no-note]
-       ovis task ack <REQ-id> [--delivery <id>] [--message "..."]
-       ovis task retry-feedback <REQ-id>
+       ovis task ack <REQ-id> [--delivery <id>] [--version <n>] [--message "..."]
+       ovis task retry-feedback <REQ-id> [--delivery <id>]
+       ovis task permission <REQ-id> --id <perm-id> (--option <opt-id> | --action allow|deny|cancel)
        ovis task archive|queue-cancel|queue-up|delete <REQ-id>
        ovis task read <REQ-id>
        ovis task report <REQ-id> "汇报内容" [--type delivery|progress|finding|decision|blocked|error]
-Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
-export const TASK_HELP = `${TASK_USAGE}\nTeam Desk requirement cards: refine, confirm, then dispatch.\n`;
 
-type Transport = (path: string, init?: RequestInit) => Promise<Response>;
+export interface TaskCliDeps {
+  readonly transport?: (path: string, init?: RequestInit) => Promise<Response>;
+  readonly stdout?: (text: string) => void;
+  readonly stderr?: (text: string) => void;
+  readonly token?: string;
+}
 
 export async function runTaskCommand(
   args: readonly string[],
-  deps: { transport?: Transport; env?: Readonly<Record<string, string | undefined>>; stdout?: (t: string) => void; stderr?: (t: string) => void } = {},
+  deps: TaskCliDeps = {},
 ): Promise<number> {
-  const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text));
-  const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text));
-  const [command, ...rest] = args;
-  if (command === undefined || command === "--help" || command === "-h" || command === "help") { stdout(TASK_HELP); return 0; }
+  const stdout = deps.stdout ?? ((text: string) => { process.stdout.write(text); });
+  const stderr = deps.stderr ?? ((text: string) => { process.stderr.write(text); });
+  const token = deps.token ?? process.env["OVIS_TOKEN"];
   let transport = deps.transport;
-  let env = deps.env;
-  if (transport === undefined || env === undefined) {
-    const context = await import("./plugin-context.ts");
-    const server = await import("./plugin-server.ts");
-    env ??= context.env;
-    transport ??= (path, init) => server.serverFetch(path, init);
+  if (transport === undefined) {
+    const base = (process.env["OVIS_URL"] || "http://127.0.0.1:7317").replace(/\/$/, "");
+    transport = (path, init) => fetch(`${base}${path}`, init);
   }
-  const token = (env["OVIS_TOKEN"] ?? "").trim() || undefined;
+  const [command, ...rest] = args;
   const call = async (path: string, init: RequestInit = {}): Promise<{ status: number; body: unknown }> => {
     const response = await transport!(path, {
       ...init,
@@ -96,19 +97,24 @@ export async function runTaskCommand(
       }
       case "report": {
         const words = rest.slice(1).filter((w, i, a) => w !== "--type" && a[i - 1] !== "--type");
-        if (rest[0] === undefined || words.join(" ").trim() === "") { stderr(TASK_USAGE); return 2; }
-        return done(await call("/api/inbox/reports", { method: "POST", body: JSON.stringify({ machine: "local", workspace: "team", ai: "pi", type: flag("--type") ?? "progress", body: words.join(" "), action: false, requirement_id: rest[0] }) }));
+        if (rest[0] === undefined || words.length === 0) { stderr(TASK_USAGE); return 2; }
+        const type = flag("--type") ?? "progress";
+        const bodyText = words.join(" ");
+        return done(await call("/api/inbox/reports", {
+          method: "POST",
+          body: JSON.stringify({ agent_id: process.env["OVIS_AGENT"] || "cli", source: "cli", type, title: bodyText.slice(0, 80), body: bodyText, requirement_id: rest[0] }),
+        }));
       }
       case "create": {
         const team = flag("--team");
         const refs: string[] = [];
         const words: string[] = [];
         for (let i = 0; i < rest.length; i++) {
-          if (rest[i] === "--team") i++;
-          else if (rest[i] === "--ref") { if (rest[i + 1]) refs.push(rest[i + 1]!); i++; }
-          else words.push(rest[i]!);
+          if (rest[i] === "--team") { i++; continue; }
+          if (rest[i] === "--ref") { if (rest[i + 1] !== undefined) refs.push(rest[++i]!); continue; }
+          words.push(rest[i]!);
         }
-        if (team === undefined || words.join(" ").trim() === "") { stderr(TASK_USAGE); return 2; }
+        if (team === undefined || words.length === 0) { stderr(TASK_USAGE); return 2; }
         return done(await call("/api/team/tasks", { method: "POST", body: JSON.stringify({ team_id: team, requirement: words.join(" "), references: refs }) }));
       }
       case "prepare": {
@@ -118,12 +124,11 @@ export async function runTaskCommand(
         }
         const state = await call("/api/team/state");
         if (state.status !== 200) return done(state);
-        const data = state.body as { teams: unknown[]; tasks: { id: string; team_id: string }[] };
-        const task = data.tasks.find((item) => item.id === rest[0]);
-        if (task === undefined) { stdout(`${JSON.stringify({ error: { code: "task_unknown", message: `Unknown task ${rest[0]}` } })}\n`); return 1; }
-        const team = (data.teams as { id: string }[]).find((item) => item.id === task.team_id);
-        stdout(`${JSON.stringify({ task, team })}\n`);
-        return 0;
+        const doc = state.body as { teams: { id: string; executors: unknown[] }[]; tasks: { id: string; team_id: string }[] };
+        const task = doc.tasks.find((item) => item.id === rest[0]);
+        if (task === undefined) { stdout(`{"error":{"code":"task_unknown","message":"Unknown task"}}\n`); return 1; }
+        const team = doc.teams.find((item) => item.id === task.team_id);
+        return done({ status: 200, body: { task, team, instruction: "Complete into plan JSON (title, summary, refined_requirement, prompt, constraints[], acceptance[], executor_id, machine, workspace) and run: ovis task submit-plan <REQ-id> --file <plan.json>. Never dispatch before the person confirms." } });
       }
       case "submit-plan": {
         const file = flag("--file");
@@ -155,10 +160,17 @@ export async function runTaskCommand(
       case "delete":
       case "archive":
       case "queue-cancel":
-      case "queue-up":
-      case "retry-feedback": {
+      case "queue-up": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/${command}`, { method: "POST", body: "{}" }));
+      }
+      case "retry-feedback": {
+        if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        const delivery = flag("--delivery");
+        return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/retry-feedback`, {
+          method: "POST",
+          body: JSON.stringify(delivery === undefined ? {} : { delivery_id: delivery }),
+        }));
       }
       case "return": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
@@ -174,9 +186,27 @@ export async function runTaskCommand(
       }
       case "ack": {
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        const versionRaw = flag("--version");
+        const version = versionRaw === undefined ? undefined : Number(versionRaw);
         return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/ack`, {
           method: "POST",
-          body: JSON.stringify({ delivery_id: flag("--delivery"), message: flag("--message") }),
+          body: JSON.stringify({
+            delivery_id: flag("--delivery"),
+            ...(version === undefined ? {} : { version }),
+            message: flag("--message"),
+          }),
+        }));
+      }
+      case "permission": {
+        const permId = flag("--id");
+        const optionId = flag("--option");
+        const action = flag("--action");
+        if (rest[0] === undefined || permId === undefined || (optionId === undefined && action === undefined)) {
+          stderr(TASK_USAGE); return 2;
+        }
+        return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/permission`, {
+          method: "POST",
+          body: JSON.stringify({ permission_id: permId, ...(optionId === undefined ? {} : { option_id: optionId }), ...(action === undefined ? {} : { action }) }),
         }));
       }
       case "team": {
@@ -185,6 +215,7 @@ export async function runTaskCommand(
         const team = JSON.parse(readFileSync(file, "utf8")) as unknown;
         return done(await call("/api/team/teams", { method: "POST", body: JSON.stringify(team) }));
       }
+      case undefined:
       default:
         stderr(TASK_USAGE);
         return 2;

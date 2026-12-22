@@ -3,6 +3,7 @@ import { Maximize2, RefreshCw, Send, X } from "lucide-react";
 import {
   computePlanDiff,
   isSafeEnvRef,
+  splitCommandArgs,
   type PlanDispatchOverrides,
   type TeamConfig,
   type TeamTask,
@@ -41,14 +42,15 @@ const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
 const LABEL = "team-field";
 
-function parseArgs(text: string): string[] {
-  return text.split(/\s+/).map((item) => item.trim()).filter((item) => item !== "");
+function formatArgsInput(args: readonly string[] | undefined): string {
+  if (!args || args.length === 0) return "";
+  return args.map((arg) => (/\s|"/.test(arg) ? `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : arg)).join(" ");
 }
 
 /**
  * Issue #8: Editable dispatch configuration preview shown before confirming or retrying a failed dispatch.
- * Uses coordinator recommendation as default, links machine → executor → workspace → pane/model,
- * never fabricates unsupported model lists, and shows a live diff before confirming.
+ * Uses coordinator recommendation as default, links machine (by id when available) → executor → workspace → pane/model,
+ * never fabricates unsupported model lists, supports clearing optional fields explicitly, and uses quote-aware args parsing.
  */
 export function TeamDispatchEditor({
   task, team, machines, agents, busy, onConfirmAndDispatch, onSaveAndRetry,
@@ -57,6 +59,7 @@ export function TeamDispatchEditor({
   const recommended = task.recommended_plan ?? plan;
   const enabledExecutors = useMemo(() => (team?.executors ?? []).filter((m) => m.enabled), [team]);
 
+  const [machineId, setMachineId] = useState(plan.machine_id ?? "");
   const [machineName, setMachineName] = useState(plan.machine);
   const [executorId, setExecutorId] = useState(plan.executor_id);
   const [workspace, setWorkspace] = useState(plan.workspace);
@@ -66,7 +69,7 @@ export function TeamDispatchEditor({
   const [customModel, setCustomModel] = useState(false);
   const [sessionPolicy, setSessionPolicy] = useState<"reuse_idle" | "create">(plan.session_policy ?? "reuse_idle");
   const [startCommand, setStartCommand] = useState(plan.start_command ?? "");
-  const [launchArgsText, setLaunchArgsText] = useState((plan.launch_args ?? []).join(" "));
+  const [launchArgsText, setLaunchArgsText] = useState(formatArgsInput(plan.launch_args));
   const [envRef, setEnvRef] = useState(plan.env_ref ?? "");
   const [prompt, setPrompt] = useState(plan.prompt);
   const [promptModal, setPromptModal] = useState(false);
@@ -79,6 +82,7 @@ export function TeamDispatchEditor({
   useEffect(() => {
     const nextPlan = task.plan!;
     const exec = enabledExecutors.find((m) => m.id === nextPlan.executor_id);
+    setMachineId(nextPlan.machine_id ?? exec?.machine_id ?? "");
     setMachineName(nextPlan.machine);
     setExecutorId(nextPlan.executor_id);
     setWorkspace(nextPlan.workspace);
@@ -87,19 +91,26 @@ export function TeamDispatchEditor({
     setModel(nextPlan.model ?? "");
     setSessionPolicy(nextPlan.session_policy ?? exec?.session_policy ?? "reuse_idle");
     setStartCommand(nextPlan.start_command ?? exec?.start_command ?? "");
-    setLaunchArgsText((nextPlan.launch_args ?? []).join(" "));
+    setLaunchArgsText(formatArgsInput(nextPlan.launch_args));
     setEnvRef(nextPlan.env_ref ?? "");
     setPrompt(nextPlan.prompt);
     setCustomModel(false);
   }, [task.id, task.plan?.version, enabledExecutors]);
 
-  const selectedMachine = useMemo(
-    () => machines.find((m) => m.name === machineName) ?? null,
-    [machines, machineName],
-  );
+  const selectedMachine = useMemo(() => {
+    if (machineId !== "") {
+      const byId = machines.find((m) => m.id === machineId);
+      if (byId !== undefined) return byId;
+      return null;
+    }
+    const byName = machines.filter((m) => m.name === machineName);
+    return byName.length === 1 ? byName[0]! : null;
+  }, [machines, machineId, machineName]);
+
   const executorsOnMachine = useMemo(
-    () => enabledExecutors.filter((m) => m.machine === machineName),
-    [enabledExecutors, machineName],
+    () => enabledExecutors.filter((m) =>
+      machineId !== "" && m.machine_id !== undefined ? m.machine_id === machineId : m.machine === machineName),
+    [enabledExecutors, machineId, machineName],
   );
   const selectedExecutor = useMemo(
     () => enabledExecutors.find((m) => m.id === executorId) ?? null,
@@ -122,11 +133,16 @@ export function TeamDispatchEditor({
     [agents, selectedExecutor, agentId],
   );
 
+  const parsedLaunchArgs = useMemo(() => {
+    if (launchArgsText.trim() === "") return { ok: true as const, args: [] as string[] };
+    return splitCommandArgs(launchArgsText);
+  }, [launchArgsText]);
+
   // Query live model choices from /api/pane/model for the chosen target session.
   useEffect(() => {
     if (paneId === "") {
       setModelState(null);
-      setModelNote("未指定具体会话：无法实时枚举模型；如需指定请填自定义值（取决于执行环境支持情况）。");
+      setModelNote("未指定具体会话：无法实时枚举模型；如需指定请填自定义值（派发时将按宿主能力校验是否生效）。");
       return;
     }
     let live = true;
@@ -149,9 +165,41 @@ export function TeamDispatchEditor({
     return () => { live = false; };
   }, [paneId]);
 
-  const handleMachineChange = (nextMachine: string): void => {
-    setMachineName(nextMachine);
-    const matches = enabledExecutors.filter((m) => m.machine === nextMachine);
+  const machineEntries = useMemo(() => {
+    const out: { key: string; id: string; name: string; info: TeamMachineOption | null }[] = [];
+    const seen = new Set<string>();
+    for (const m of machines) {
+      out.push({ key: `id:${m.id}`, id: m.id, name: m.name, info: m });
+      seen.add(m.id);
+      seen.add(`name:${m.name}`);
+    }
+    for (const exec of enabledExecutors) {
+      if (exec.machine_id && !seen.has(exec.machine_id)) {
+        out.push({ key: `id:${exec.machine_id}`, id: exec.machine_id, name: exec.machine, info: null });
+        seen.add(exec.machine_id);
+      } else if (!exec.machine_id && !seen.has(`name:${exec.machine}`)) {
+        out.push({ key: `name:${exec.machine}`, id: "", name: exec.machine, info: null });
+        seen.add(`name:${exec.machine}`);
+      }
+    }
+    if (machineName !== "" && !out.some((item) => (machineId !== "" ? item.id === machineId : item.name === machineName))) {
+      out.push({ key: machineId ? `id:${machineId}` : `name:${machineName}`, id: machineId, name: machineName, info: null });
+    }
+    return out;
+  }, [machines, enabledExecutors, machineId, machineName]);
+
+  const currentMachineValue = useMemo(() => {
+    const found = machineEntries.find((item) => (machineId !== "" ? item.id === machineId : item.name === machineName));
+    return found?.key ?? "";
+  }, [machineEntries, machineId, machineName]);
+
+  const handleMachineChange = (selectedKey: string): void => {
+    const entry = machineEntries.find((item) => item.key === selectedKey);
+    if (entry === undefined) return;
+    setMachineId(entry.id);
+    setMachineName(entry.name);
+    const matches = enabledExecutors.filter((m) =>
+      entry.id !== "" && m.machine_id !== undefined ? m.machine_id === entry.id : m.machine === entry.name);
     const nextExec = matches[0];
     if (nextExec !== undefined) {
       setExecutorId(nextExec.id);
@@ -159,8 +207,7 @@ export function TeamDispatchEditor({
       setPaneId(nextExec.pane_id ?? "");
       setSessionPolicy(nextExec.session_policy);
       setStartCommand(nextExec.start_command ?? "");
-      const mOpt = machines.find((m) => m.name === nextMachine);
-      const nextWs = nextExec.workspaces[0] ?? mOpt?.workspaces[0]?.label ?? "";
+      const nextWs = nextExec.workspaces[0] ?? entry.info?.workspaces[0]?.label ?? "";
       setWorkspace(nextWs);
     } else {
       setExecutorId("");
@@ -173,6 +220,7 @@ export function TeamDispatchEditor({
     setExecutorId(nextId);
     const nextExec = enabledExecutors.find((m) => m.id === nextId);
     if (nextExec === undefined) return;
+    setMachineId(nextExec.machine_id ?? "");
     setMachineName(nextExec.machine);
     setAgentId(nextExec.agent_id);
     setPaneId(nextExec.pane_id ?? "");
@@ -184,30 +232,44 @@ export function TeamDispatchEditor({
   };
 
   const validationError = useMemo((): string | null => {
+    if (machineId !== "" && selectedMachine === null) {
+      return `目标机器 ID「${machineId}」当前不存在或未连接（不会改按名称匹配）。`;
+    }
     if (selectedMachine !== null && !selectedMachine.enabled) return `目标机器「${selectedMachine.name}」已禁用，无法派发。`;
     if (selectedMachine !== null && selectedMachine.state !== "connected") {
       return `目标机器「${selectedMachine.name}」当前离线/未连接（${selectedMachine.state}${selectedMachine.error ? `: ${selectedMachine.error}` : ""}）。`;
     }
     if (selectedExecutor === null) return "所选机器上没有可用的启用执行者，请先在团队配置中添加或切换机器。";
-    if (selectedExecutor.machine !== machineName) return `执行者「${selectedExecutor.name}」位于机器 ${selectedExecutor.machine}，与所选机器 ${machineName} 不匹配。`;
+    if (machineId !== "" && selectedExecutor.machine_id !== undefined && selectedExecutor.machine_id !== machineId) {
+      return `执行者「${selectedExecutor.name}」的机器 ID（${selectedExecutor.machine_id}）与所选机器 ID（${machineId}）不匹配。`;
+    }
+    if (selectedExecutor.machine !== machineName) {
+      return `执行者「${selectedExecutor.name}」位于机器 ${selectedExecutor.machine}，与所选机器 ${machineName} 不匹配。`;
+    }
     if (workspace.trim() === "") return "请选择有效的目标工作区。";
     if (selectedExecutor.workspaces.length > 0 && !selectedExecutor.workspaces.includes(workspace)) {
       return `工作区「${workspace}」不在执行者「${selectedExecutor.name}」允许范围内（${selectedExecutor.workspaces.join(", ")}）。`;
     }
     if (model.trim() !== "" && /\s/.test(model.trim())) return "模型名称不能包含空白字符。";
     if (envRef.trim() !== "" && !isSafeEnvRef(envRef.trim())) {
-      return "环境配置引用只能是安全标识符（字母开头，仅含字母/数字/_.-），严禁填入明文密钥。";
+      return "环境配置引用只能是安全标识符（字母开头，仅含字母/数字/_.-），且不能为危险环境变量名或明文密钥。";
     }
-    if (/[\r\n]/.test(startCommand)) return "启动命令必须为单行。";
+    if (/[\r\n\0]/.test(startCommand)) return "启动命令必须为单行且不含控制字符。";
     if (startCommand.length > 2000) return "启动命令不能超过 2000 字符。";
+    if (!parsedLaunchArgs.ok) return parsedLaunchArgs.error;
+    if (parsedLaunchArgs.args.length > 0 && startCommand.trim() === "" && (selectedExecutor.start_command ?? "").trim() === "") {
+      return "填写启动参数时必须同时指定启动命令，否则参数无法生效。";
+    }
     if (prompt.trim() === "") return "任务执行提示词不能为空。";
     return null;
-  }, [selectedMachine, selectedExecutor, machineName, workspace, model, envRef, startCommand, prompt]);
+  }, [machineId, selectedMachine, selectedExecutor, machineName, workspace, model, envRef, startCommand, parsedLaunchArgs, prompt]);
+
+  const effectiveLaunchArgs = parsedLaunchArgs.ok ? parsedLaunchArgs.args : [];
 
   const previewPlan: TeamTaskPlan = useMemo(() => ({
     ...plan,
     machine: machineName,
-    ...(selectedMachine ? { machine_id: selectedMachine.id } : {}),
+    ...(machineId ? { machine_id: machineId } : {}),
     executor_id: executorId,
     workspace,
     ...(paneId ? { pane_id: paneId } : {}),
@@ -215,34 +277,30 @@ export function TeamDispatchEditor({
     ...(model.trim() ? { model: model.trim() } : {}),
     session_policy: sessionPolicy,
     ...(startCommand.trim() ? { start_command: startCommand.trim() } : {}),
-    ...(launchArgsText.trim() ? { launch_args: parseArgs(launchArgsText) } : {}),
+    ...(effectiveLaunchArgs.length > 0 ? { launch_args: effectiveLaunchArgs } : {}),
     ...(envRef.trim() ? { env_ref: envRef.trim() } : {}),
     prompt,
-  }), [plan, machineName, selectedMachine, executorId, workspace, paneId, agentId, model, sessionPolicy, startCommand, launchArgsText, envRef, prompt]);
+  }), [plan, machineName, machineId, executorId, workspace, paneId, agentId, model, sessionPolicy, startCommand, effectiveLaunchArgs, envRef, prompt]);
 
   const diffFromRecommended = useMemo(() => computePlanDiff(recommended, previewPlan), [recommended, previewPlan]);
 
+  // Send explicit "" / [] when optional fields are cleared so confirm() removes old values instead of keeping them.
   const buildOverrides = (): PlanDispatchOverrides => ({
     executor_id: executorId,
     machine: machineName,
-    ...(selectedMachine ? { machine_id: selectedMachine.id } : {}),
+    ...(machineId ? { machine_id: machineId } : {}),
     workspace,
-    ...(paneId ? { pane_id: paneId } : {}),
+    pane_id: paneId,
     ...(agentId ? { agent_id: agentId } : {}),
-    ...(model.trim() ? { model: model.trim() } : {}),
+    model: model.trim(),
     session_policy: sessionPolicy,
-    ...(startCommand.trim() ? { start_command: startCommand.trim() } : {}),
-    ...(launchArgsText.trim() ? { launch_args: parseArgs(launchArgsText) } : {}),
-    ...(envRef.trim() ? { env_ref: envRef.trim() } : {}),
+    start_command: startCommand.trim(),
+    launch_args: effectiveLaunchArgs,
+    env_ref: envRef.trim(),
     prompt,
   });
 
-  const machineNames = useMemo(() => [...new Set([
-    ...machines.map((m) => m.name),
-    ...enabledExecutors.map((m) => m.machine),
-    machineName,
-  ].filter((x) => x !== ""))], [machines, enabledExecutors, machineName]);
-
+  const modelMatchesList = model === "" || (modelState?.models.some((m) => m.id === model) ?? false);
   const allSameAsRec = diffFromRecommended.length === 0;
 
   return (
@@ -256,11 +314,13 @@ export function TeamDispatchEditor({
 
       <div className="team-dispatch-grid">
         <label className={LABEL}>目标机器
-          <select className={INPUT} value={machineName} onChange={(e) => handleMachineChange(e.target.value)}>
-            {machineNames.map((name) => {
-              const info = machines.find((m) => m.name === name);
-              const reason = info === undefined ? "" : !info.enabled ? "（已禁用）" : info.state !== "connected" ? `（离线: ${info.state}）` : "（在线）";
-              return <option key={name} value={name}>{name}{reason}</option>;
+          <select className={INPUT} value={currentMachineValue} onChange={(e) => handleMachineChange(e.target.value)}>
+            {machineEntries.map((entry) => {
+              const info = entry.info;
+              const reason = info === null
+                ? (entry.id ? `（离线/未发现: ${entry.id}）` : "")
+                : !info.enabled ? "（已禁用）" : info.state !== "connected" ? `（离线: ${info.state}）` : "（在线）";
+              return <option key={entry.key} value={entry.key}>{entry.name}{reason}</option>;
             })}
           </select>
         </label>
@@ -271,7 +331,7 @@ export function TeamDispatchEditor({
             {executorsOnMachine.map((m) => (
               <option key={m.id} value={m.id}>{m.name} ({m.agent_id})</option>
             ))}
-            {enabledExecutors.filter((m) => m.machine !== machineName).map((m) => (
+            {enabledExecutors.filter((m) => !executorsOnMachine.some((item) => item.id === m.id)).map((m) => (
               <option key={m.id} value={m.id}>{m.name} ({m.agent_id} · {m.machine})</option>
             ))}
           </select>
@@ -295,7 +355,7 @@ export function TeamDispatchEditor({
 
         <label className={LABEL}>目标会话（可选）
           <select className={INPUT} value={paneId} onChange={(e) => setPaneId(e.target.value)}>
-            <option value="">自动选择空闲或按策略新建</option>
+            <option value="">{sessionPolicy === "create" ? "按策略新建会话" : "自动选择空闲或按策略新建"}</option>
             {paneOptions.map((p) => (
               <option key={p.pane_id} value={p.pane_id}>{p.pane_id} · {p.agent} ({p.status})</option>
             ))}
@@ -306,7 +366,7 @@ export function TeamDispatchEditor({
         </label>
 
         <label className={LABEL}>模型{loadingModels ? "（加载中…）" : ""}
-          {!customModel && modelState !== null && modelState.models.length > 0 ? (
+          {!customModel && modelMatchesList && modelState !== null && modelState.models.length > 0 ? (
             <select className={INPUT} value={model} onChange={(e) => {
               if (e.target.value === "__custom__") { setCustomModel(true); }
               else setModel(e.target.value);
@@ -334,12 +394,13 @@ export function TeamDispatchEditor({
           </label>
           <label className={LABEL}>环境配置引用（仅标识符，严禁明文密钥）
             <input className={INPUT} value={envRef} placeholder="例如: prod_profile" onChange={(e) => setEnvRef(e.target.value)} />
+            <span className="team-hint">仅作为引用名传递；宿主不会向已运行会话注入明文凭据。</span>
           </label>
-          <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动命令（新建会话时生效，遵循授权限制）
+          <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动命令（仅「创建新会话」时生效）
             <input className={INPUT} value={startCommand} placeholder="留空沿用执行者默认命令" onChange={(e) => setStartCommand(e.target.value)} />
           </label>
-          <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动参数（空格分隔）
-            <input className={INPUT} value={launchArgsText} placeholder="例如: --verbose --safe" onChange={(e) => setLaunchArgsText(e.target.value)} />
+          <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动参数（支持引号包裹含空格参数）
+            <input className={INPUT} value={launchArgsText} placeholder='例如: --verbose --label "my task"' onChange={(e) => setLaunchArgsText(e.target.value)} />
           </label>
         </div>
         <div className={LABEL} style={{ marginTop: 8 }}>

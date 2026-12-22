@@ -38,6 +38,19 @@ export interface TeamAcpConfig {
   readonly timeout_ms?: number;
 }
 
+export interface TeamAcpPermissionOption {
+  readonly option_id: string;
+  readonly name?: string;
+  readonly kind?: string;
+}
+
+export interface TeamAcpPendingPermission {
+  readonly id: string;
+  readonly description: string;
+  readonly options: readonly TeamAcpPermissionOption[];
+  readonly requested_at: string;
+}
+
 export interface TeamMember {
   readonly id: string;
   readonly name: string;
@@ -197,6 +210,7 @@ export interface TeamTask {
   readonly coordinator_mode?: TeamMemberMode | null;
   readonly coordinator_delivery?: DeliveryStatus | null;
   readonly coordinator_waiting_permission?: string | null;
+  readonly pending_permission?: TeamAcpPendingPermission | null;
   readonly acp_session_id?: string | null;
   readonly refine_sent_at?: string | null;
   readonly created_at: string;
@@ -221,31 +235,131 @@ const strList = (row: Record<string, unknown>, key: string, maxItems = 50, maxLe
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Environment variable names that must never be overridden via env_refs (hijack/loader or host secrets). */
+const BLOCKED_ENV_REFS = new Set([
+  "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+  "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+  "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+  "BUN_OPTIONS", "BUN_CONFIG_VERBOSE_FETCH",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+  "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE",
+  "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "PERLLIB",
+  "BASH_ENV", "ENV", "PROMPT_COMMAND", "IFS", "SHELL",
+  "OVIS_TOKEN", "OVIS_AUTH_TOKEN", "OVIS_BRIDGE_TOKEN", "OVIS_RELAY_TOKEN", "OVIS_PEER_TOKEN", "OVIS_HERDR_BIN",
+]);
+
+export function hasControlChars(value: string): boolean {
+  return value.includes("\0") || /[\r\n]/.test(value);
+}
+
 export function isSafeEnvRef(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed === "" || trimmed.length > 64) return false;
-  if (trimmed.includes("=") || /\s/.test(trimmed)) return false;
-  if (/^(sk-|ghp_|gho_|glpat-|xox[baprs]-|AKIA|Bearer)/i.test(trimmed)) return false;
-  return /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(trimmed);
+  if (trimmed.includes("=") || /\s/.test(trimmed) || hasControlChars(trimmed)) return false;
+  if (/^(sk-|ghp_|gho_|glpat-|github_pat_|xox[baprs]-|AKIA|ASIA|AIza|xai-|nvapi-|hf_|Bearer|Basic|eyJ)/i.test(trimmed)) return false;
+  if (!/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(trimmed)) return false;
+  if (BLOCKED_ENV_REFS.has(trimmed.toUpperCase())) return false;
+  return true;
 }
 
 export function redactSensitiveText(text: string): string {
   return text
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g, "[REDACTED]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xai-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,})\b/g, "[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*/gi, "$1[REDACTED]")
-    .replace(/([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|KEY)[A-Z0-9_]*\s*[=:]\s*)([^\s,;]+)/gi, "$1[REDACTED]");
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[REDACTED]")
+    .replace(/([?&](?:token|key|api_?key|access_?token|secret|password|auth)=)([^&\s"']+)/gi, "$1[REDACTED]")
+    .replace(/("(?:[^"]*(?:token|secret|password|api_?key|credential|authorization)[^"]*)"\s*:\s*")([^"]*)(")/gi, "$1[REDACTED]$3")
+    .replace(/([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL|AUTHORIZATION|KEY)[A-Z0-9_]*\s*[=:]\s*)(["']?)([^\s,;}"']+)\2/gi, "$1$2[REDACTED]$2");
+}
+
+/**
+ * Quote-aware command argument tokenizer supporting "..." and '...'.
+ * Rejects unclosed quotes and control characters (\0, \r, \n).
+ */
+export function splitCommandArgs(text: string): { ok: true; args: string[] } | { ok: false; error: string } {
+  if (hasControlChars(text)) return { ok: false, error: "参数中不允许包含换行或 NUL 控制字符。" };
+  const args: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === "\\")) {
+        current += text[++i]!;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) { args.push(current); current = ""; inToken = false; }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (quote !== null) return { ok: false, error: `参数中存在未闭合的引号（${quote}）。` };
+  if (inToken) args.push(current);
+  return { ok: true, args };
+}
+
+function quoteShellArg(arg: string, platform: string): string {
+  if (platform === "win32") {
+    if (arg !== "" && /^[A-Za-z0-9_./:@=,+-]+$/.test(arg)) return arg;
+    // PowerShell single-quoted literal prevents variable/subexpression/metacharacter expansion.
+    return `'${arg.replace(/'/g, "''")}'`;
+  }
+  if (arg !== "" && /^[A-Za-z0-9_./:@=,+-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Safely combine start_command and launch_args into a single shell command line.
+ * Rejects control chars and rejects launch_args when start_command is empty (no silent drop).
+ */
+export function formatShellCommand(
+  base: string | undefined,
+  launchArgs: readonly string[] | undefined,
+  platform = "linux",
+): { ok: true; command?: string } | { ok: false; error: string } {
+  const trimmed = base?.trim() ?? "";
+  if (trimmed !== "" && hasControlChars(trimmed)) {
+    return { ok: false, error: "启动命令不能包含换行或 NUL 控制字符。" };
+  }
+  const args = launchArgs ?? [];
+  for (const arg of args) {
+    if (hasControlChars(arg)) return { ok: false, error: "启动参数不能包含换行或 NUL 控制字符。" };
+  }
+  if (trimmed === "") {
+    if (args.length > 0) return { ok: false, error: "填写启动参数时必须同时指定启动命令，否则参数无法生效。" };
+    return { ok: true };
+  }
+  if (args.length === 0) return { ok: true, command: trimmed };
+  return { ok: true, command: `${trimmed} ${args.map((arg) => quoteShellArg(arg, platform)).join(" ")}` };
 }
 
 export function teamAcpConfigFrom(value: unknown): TeamAcpConfig | null {
   if (!isObject(value)) return null;
   const command = str(value, "command", 512);
-  if (command === null || /[\r\n]/.test(command)) return null;
+  if (command === null || hasControlChars(command)) return null;
   const args = strList(value, "args", 32, 512);
-  if (args === null) return null;
+  if (args === null || args.some((arg) => hasControlChars(arg))) return null;
   const cwd = optStr(value, "cwd", 512);
   const model = optStr(value, "model", 256);
   const envRefs = strList(value, "env_refs", 16, 64);
   if (cwd === null || model === null || envRefs === null) return null;
+  if (cwd !== undefined && hasControlChars(cwd)) return null;
+  if (model !== undefined && (hasControlChars(model) || /\s/.test(model))) return null;
   if (envRefs.some((name) => !isSafeEnvRef(name))) return null;
   if (value.lifecycle !== undefined && value.lifecycle !== "on_demand" && value.lifecycle !== "persistent") return null;
   if (value.permission_mode !== undefined && value.permission_mode !== "read_only" && value.permission_mode !== "ask" && value.permission_mode !== "auto_read") return null;
@@ -257,7 +371,7 @@ export function teamAcpConfigFrom(value: unknown): TeamAcpConfig | null {
     ...(cwd === undefined ? {} : { cwd }),
     ...(model === undefined ? {} : { model }),
     ...(value.lifecycle === undefined ? {} : { lifecycle: value.lifecycle }),
-    ...(envRefs.length > 0 ? { env_refs: envRefs } : {}),
+    ...(envRefs.length > 0 ? { env_refs: envRefs.map((n) => n.trim()) } : {}),
     ...(value.permission_mode === undefined ? {} : { permission_mode: value.permission_mode }),
     ...(timeout === undefined ? {} : { timeout_ms: Math.round(timeout) }),
   };
@@ -274,6 +388,7 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
   const model = optStr(value, "model", 256);
   if (paneId === null || workspaceId === null || workspace === null || startCommand === null || model === null) return null;
   if (id === null || name === null || agentId === null || machine === null || machineId === null || capabilities === null || workspaces === null) return null;
+  if (startCommand !== undefined && hasControlChars(startCommand)) return null;
   if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") return null;
   if (value.mode !== undefined && value.mode !== "session" && value.mode !== "acp") return null;
@@ -304,28 +419,31 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
 export function teamConfigFrom(value: unknown): TeamConfig | null {
   if (!isObject(value)) return null;
   const id = str(value, "id", 64); const name = str(value, "name", 128);
-  if (id === null || name === null || !Array.isArray(value.executors) || value.executors.length > 100) return null;
+  if (id === null || name === null) return null;
+  const coordinator = value.coordinator === null || value.coordinator === undefined ? null : teamMemberFrom(value.coordinator);
+  if (value.coordinator !== null && value.coordinator !== undefined && coordinator === null) return null;
+  if (!Array.isArray(value.executors) || value.executors.length > 50) return null;
   const executors: TeamMember[] = [];
-  for (const item of value.executors) {
-    const member = teamMemberFrom(item);
+  for (const row of value.executors) {
+    const member = teamMemberFrom(row);
     if (member === null) return null;
     executors.push(member);
   }
-  const coordinator = value.coordinator === undefined || value.coordinator === null ? null : teamMemberFrom(value.coordinator);
-  if (value.coordinator !== undefined && value.coordinator !== null && coordinator === null) return null;
-  const rawPrefs = isObject(value.preferences) ? value.preferences : {};
-  const preferences: TeamPreferences = {
-    reuse_idle_session: rawPrefs.reuse_idle_session !== false,
-    allow_new_session: rawPrefs.allow_new_session !== false,
-    allow_new_workspace: rawPrefs.allow_new_workspace === true,
+  const prefs = isObject(value.preferences) ? value.preferences : {};
+  return {
+    id, name, coordinator, executors,
+    preferences: {
+      reuse_idle_session: prefs.reuse_idle_session !== false,
+      allow_new_session: prefs.allow_new_session !== false,
+      allow_new_workspace: prefs.allow_new_workspace === true,
+    },
   };
-  return { id, name, coordinator, executors, preferences };
 }
 
 export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | null {
   if (!isObject(value)) return null;
-  const title = str(value, "title", 256); const summary = str(value, "summary", 1000);
-  const refined = str(value, "refined_requirement", 20000); const prompt = str(value, "prompt", 60000);
+  const title = str(value, "title", 200); const summary = str(value, "summary", 2000);
+  const refined = str(value, "refined_requirement", 20000); const prompt = str(value, "prompt", 40000);
   const executorId = str(value, "executor_id", 64); const machine = str(value, "machine", 256);
   const workspace = str(value, "workspace", 256);
   const machineId = optStr(value, "machine_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
@@ -343,8 +461,9 @@ export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | nu
     || constraints === null || acceptance === null || launchArgs === null) return null;
   if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
   if (envRef !== undefined && !isSafeEnvRef(envRef)) return null;
-  if (startCommand !== undefined && /[\r\n]/.test(startCommand)) return null;
-  if (model !== undefined && /\s/.test(model)) return null;
+  if (startCommand !== undefined && hasControlChars(startCommand)) return null;
+  if (launchArgs !== undefined && launchArgs.some((arg) => hasControlChars(arg))) return null;
+  if (model !== undefined && (hasControlChars(model) || /\s/.test(model))) return null;
   const source = value.source === "user" ? "user" : value.source === "coordinator" ? "coordinator" : undefined;
   return {
     title, summary, refined_requirement: refined, prompt, constraints, acceptance,
@@ -368,11 +487,14 @@ export function computePlanDiff(prev: TeamTaskPlan | null, next: TeamTaskPlan | 
   if (prev === null || next === null) return [];
   const entries: PlanDiffEntry[] = [];
   const compare = (field: string, label: string, before: string, after: string): void => {
-    if (before !== after) entries.push({ field, label, before: before || "—", after: after || "—" });
+    const safeBefore = redactSensitiveText(before);
+    const safeAfter = redactSensitiveText(after);
+    if (safeBefore !== safeAfter) entries.push({ field, label, before: safeBefore || "—", after: safeAfter || "—" });
   };
   compare("title", "标题", prev.title, next.title);
   compare("executor_id", "执行者", prev.executor_id, next.executor_id);
   compare("machine", "目标机器", prev.machine, next.machine);
+  compare("machine_id", "机器 ID", prev.machine_id ?? "", next.machine_id ?? "");
   compare("workspace", "目标工作区", prev.workspace, next.workspace);
   compare("pane_id", "目标会话", prev.pane_id ?? "", next.pane_id ?? "");
   compare("agent_id", "Agent", prev.agent_id ?? "", next.agent_id ?? "");
