@@ -24,6 +24,7 @@ export const SLOW_START_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_0
 export interface SlowStartRetry {
   delays?: readonly number[];
   sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
   stopping?: () => boolean;
   onRetry?: (retry: number, delayMs: number, error: SlowStart) => void;
 }
@@ -34,7 +35,8 @@ export interface SlowStartRetry {
  */
 export async function retrySlowStart<T>(attempt: () => Promise<T>, retry: SlowStartRetry = {}): Promise<T> {
   const delays = retry.delays ?? SLOW_START_RETRY_DELAYS_MS;
-  const sleep = retry.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const sleep = retry.sleep ?? Bun.sleep;
+  const now = retry.now ?? Date.now;
   for (let tries = 0; ; tries++) {
     try {
       return await attempt();
@@ -42,7 +44,9 @@ export async function retrySlowStart<T>(attempt: () => Promise<T>, retry: SlowSt
       const delay = delays[tries];
       if (!(error instanceof SlowStart) || delay === undefined || retry.stopping?.()) throw error;
       retry.onRetry?.(tries + 1, delay, error);
-      await sleep(delay);
+      // the wait is for the host to settle, bounded by its deadline and cut short by a stop
+      const deadline = now() + delay;
+      while (!retry.stopping?.() && now() < deadline) await sleep(Math.min(100, deadline - now()));
       if (retry.stopping?.()) throw error;
     }
   }
