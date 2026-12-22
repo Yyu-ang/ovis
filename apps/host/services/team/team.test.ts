@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TeamStore } from "./team.ts";
+import { paneMatchesAgent, resolveMachineRoute, resolveWorkspaceTarget } from "./targets.ts";
 
 const team = {
   id: "main", name: "Main",
@@ -67,7 +68,7 @@ describe("TeamStore", () => {
     teamStore.saveTeam(team);
     const created = teamStore.createTask("main", "x", []);
     if (!created.ok) throw new Error("create failed");
-    expect(teamStore.submitPlan(created.value.id, { ...plan, workspace: "elsewhere" }).ok).toBe(false);
+    expect(teamStore.submitPlan(created.value.id, { ...plan, workspace: "elsewhere", requirement_id: created.value.id, requirement_version: 1 }).ok).toBe(false);
   });
 });
 
@@ -91,25 +92,24 @@ describe("TeamStore full-spec paths", () => {
     expect(second).toEqual({ ok: true, duplicate: true });
     expect(sent).toEqual(["hello"]);
   });
-  it("creates a session when policy allows and none is idle", async () => {
+  it("reports session_missing when no idle pane exists (auto-creation belongs to the session-provision PR)", async () => {
     const sent: string[] = [];
     const teamStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-")), {
       localMachineNames: () => ["PC"],
       paneStatus: () => null,
       idlePane: () => null,
-      createSession: async () => "w9:p1",
       send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
     });
     teamStore.saveTeam({ ...team, coordinator: null, executors: [{ ...team.executors[0]!, session_policy: "create" }] });
     const created = teamStore.createTask("main", "x", []);
     if (!created.ok) throw new Error("create failed");
-    teamStore.submitPlan(created.value.id, { ...plan, pane_id: undefined });
+    const submitted = teamStore.submitPlan(created.value.id, { ...plan, pane_id: undefined, requirement_id: created.value.id, requirement_version: 1 });
+    expect(submitted.ok).toBe(true);
     teamStore.confirm(created.value.id, {});
     const result = await teamStore.dispatch(created.value.id);
-    expect(result.ok && result.value.state).toBe("dispatched");
-    expect(result.ok && result.value.dispatch_target?.pane_id).toBe("w9:p1");
-    expect(sent.length).toBe(1);
-    expect(sent[0]).toContain("Do the jump fix");
+    expect(result.ok && result.value.state).toBe("needs_action");
+    expect(result.ok ? result.value.dispatch_records?.[0]?.failure?.code : undefined).toBe("session_missing");
+    expect(sent).toEqual([]);
   });
 });
 
@@ -174,14 +174,14 @@ const preflightOk = (paneId = "w1:p1") => ({
   pane_id: paneId,
 });
 
-async function confirmedStore(sender: ConstructorParameters<typeof TeamStore>[1], teamValue: unknown = team) {
+async function confirmedStore(sender: ConstructorParameters<typeof TeamStore>[1], teamValue: unknown = team, planValue: Record<string, unknown> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ovis-team-"));
   const store = new TeamStore(dir, sender);
   store.saveTeam({ ...(teamValue as Record<string, unknown>), coordinator: null });
   const created = store.createTask("main", "keep original requirement", []);
   if (!created.ok) throw new Error("create failed");
   await new Promise((resolve) => setTimeout(resolve, 10));
-  const submitted = store.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
+  const submitted = store.submitPlan(created.value.id, { ...plan, ...planValue, requirement_id: created.value.id, requirement_version: 1 });
   if (!submitted.ok) throw new Error(`submit failed: ${submitted.error.message}`);
   const confirmed = store.confirm(created.value.id, {});
   if (!confirmed.ok) throw new Error("confirm failed");
@@ -276,9 +276,12 @@ describe("TeamStore dispatch preflight, failures and idempotency", () => {
       ],
     };
     const sent: string[] = [];
+    const changedModels: string[] = [];
     const { store, id } = await confirmedStore({
       localMachineNames: () => ["PC", "PC2"], paneStatus: () => "idle", idlePane: () => "w1:p1",
       send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+      readModel: () => ({ ok: true, models: [{ id: "gpt-5" }], currentModel: "gpt-4" }),
+      changeModel: (_pane, model) => { changedModels.push(model); return { ok: true, applied: true, currentModel: model }; },
       preflight: (target) => target.executor_id === "exec1" ? {
         ok: false, checked_at: new Date().toISOString(), code: "agent_unavailable",
         message: "Agent pi 未安装", checks: [{ name: "agent", ok: false, code: "agent_unavailable", message: "missing" }],
@@ -294,23 +297,25 @@ describe("TeamStore dispatch preflight, failures and idempotency", () => {
     expect(retried.ok && retried.value.plan?.executor_id).toBe("exec2");
     expect(retried.ok && retried.value.plan?.machine).toBe("PC2");
     expect(retried.ok && retried.value.plan?.model).toBe("gpt-5");
+    expect(changedModels).toEqual(["gpt-5"]);
   });
 
-  it("session creation failure is actionable needs_action", async () => {
+  it("missing idle session is actionable needs_action without auto-creating a session", async () => {
     const noSession = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-")), {
       localMachineNames: () => ["PC"], paneStatus: () => null, idlePane: () => null,
-      createSession: async () => null, send: async () => ({ ok: true }),
+      send: async () => ({ ok: true }),
     });
     noSession.saveTeam({ ...team, coordinator: null, executors: [{ ...team.executors[0]!, session_policy: "create" }] });
     const created = noSession.createTask("main", "x", []);
     if (!created.ok) throw new Error("create failed");
-    noSession.submitPlan(created.value.id, { ...plan, pane_id: undefined });
+    const submitted = noSession.submitPlan(created.value.id, { ...plan, pane_id: undefined, requirement_id: created.value.id, requirement_version: 1 });
+    expect(submitted.ok).toBe(true);
     noSession.confirm(created.value.id, {});
     const result = await noSession.dispatch(created.value.id);
     expect(result.ok && result.value.state).toBe("needs_action");
     const failure = result.ok ? result.value.dispatch_records?.[0]?.failure : undefined;
-    expect(failure?.code).toBe("session_create_failed");
-    expect(failure?.hints.some((hint) => hint.includes("启动命令"))).toBe(true);
+    expect(failure?.code).toBe("session_missing");
+    expect(failure?.hints.some((hint) => hint.includes("空闲会话"))).toBe(true);
   });
 
   it("delivery timeout does not duplicate and explicit new attempt recovers", async () => {
@@ -476,5 +481,227 @@ describe("TeamStore dispatch preflight, failures and idempotency", () => {
     const task = store.getTask(id);
     expect(task?.state).toBe("awaiting_dispatch");
     expect(task?.dispatch_records ?? []).toEqual([]);
+  });
+});
+
+describe("target resolution, identity, model and pane races", () => {
+  it("prefers IDs and refuses machine/workspace ID-name conflicts", () => {
+    const peers = [{ id: "m1", name: "Alpha" }, { id: "m2", name: "Beta" }];
+    const peer = resolveMachineRoute({ machine: "Alpha", machine_id: "m1" }, ["PC"], peers);
+    expect(peer.ok && peer.kind === "peer" && peer.peer.id).toBe("m1");
+    const conflict = resolveMachineRoute({ machine: "Alpha", machine_id: "m2" }, ["PC"], peers);
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) expect(conflict.code).toBe("machine_conflict");
+    const missing = resolveMachineRoute({ machine: "Alpha", machine_id: "gone" }, ["PC"], peers);
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.code).toBe("machine_not_found");
+    const nameConflict = resolveMachineRoute({ machine: "PC" }, ["PC"], [...peers, { id: "m3", name: "PC" }]);
+    expect(nameConflict.ok).toBe(false);
+    if (!nameConflict.ok) expect(nameConflict.code).toBe("machine_conflict");
+
+    const workspaces = [{ workspace_id: "w1", label: "alpha" }, { workspace_id: "w2", label: "beta" }];
+    const byId = resolveWorkspaceTarget({ workspace: "alpha", workspace_id: "w1" }, workspaces);
+    expect(byId.ok && byId.workspace.workspace_id).toBe("w1");
+    const wsConflict = resolveWorkspaceTarget({ workspace: "beta", workspace_id: "w1" }, workspaces);
+    expect(wsConflict.ok).toBe(false);
+    if (!wsConflict.ok) expect(wsConflict.code).toBe("workspace_conflict");
+    const wsMissing = resolveWorkspaceTarget({ workspace: "alpha", workspace_id: "gone" }, workspaces);
+    expect(wsMissing.ok).toBe(false);
+    if (!wsMissing.ok) expect(wsMissing.code).toBe("workspace_missing");
+    const colliding = [{ workspace_id: "w1", label: "w2" }, { workspace_id: "w2", label: "other" }];
+    const ambiguous = resolveWorkspaceTarget({ workspace: "w2" }, colliding);
+    expect(ambiguous.ok).toBe(false);
+    if (!ambiguous.ok) expect(ambiguous.code).toBe("workspace_conflict");
+  });
+
+  it("checks canonical agent identity and ignores display_agent spoofing", () => {
+    expect(paneMatchesAgent({ agent: "claude", display_agent: "pi" }, "pi")).toBe(false);
+    expect(paneMatchesAgent({ agent: "claude" }, "Claude Code")).toBe(true);
+  });
+
+  it("rejects a specified pane whose agent is not the executor agent before sending", async () => {
+    const sent: string[] = [];
+    const { store, id } = await confirmedStore({
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      preflight: () => preflightOk(),
+      validatePane: () => ({ ok: false, code: "agent_mismatch", reason: "pane runs claude, not pi" }),
+      send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+    });
+    const result = await store.dispatch(id);
+    expect(result.ok && result.value.state).toBe("needs_action");
+    expect(result.ok ? result.value.dispatch_records?.[0]?.failure?.code : undefined).toBe("agent_mismatch");
+    expect(sent).toEqual([]);
+  });
+
+  it("never treats a model preflight as passing when the session cannot confirm it", async () => {
+    const sent: string[] = [];
+    const { store, id } = await confirmedStore({
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      preflight: () => preflightOk(),
+      send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+    }, team, { model: "gpt-5" });
+    const preflight = await store.preflightTask(id);
+    expect(preflight.ok).toBe(true);
+    if (preflight.ok) {
+      expect(preflight.value.targets[0]?.preflight.ok).toBe(false);
+      expect(preflight.value.targets[0]?.preflight.code).toBe("model_unavailable");
+    }
+    const result = await store.dispatch(id);
+    expect(result.ok && result.value.state).toBe("needs_action");
+    expect(result.ok ? result.value.dispatch_records?.[0]?.failure?.code : undefined).toBe("model_unavailable");
+    expect(sent).toEqual([]);
+  });
+
+  it("switches the model through the pane model control before sending", async () => {
+    const order: string[] = [];
+    const { store, id } = await confirmedStore({
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      preflight: () => preflightOk(),
+      validatePane: () => ({ ok: true, status: "idle" }),
+      readModel: () => ({ ok: true, models: [{ id: "gpt-5" }, { id: "gpt-4" }], currentModel: "gpt-4" }),
+      changeModel: (_pane, model) => { order.push(`change:${model}`); return { ok: true, applied: true, currentModel: model }; },
+      send: async () => { order.push("send"); return { ok: true }; },
+    }, team, { model: "gpt-5" });
+    const result = await store.dispatch(id);
+    expect(result.ok && result.value.state).toBe("dispatched");
+    expect(order).toEqual(["change:gpt-5", "send"]);
+  });
+
+  it("fails preflight when the model is not offered by the session", async () => {
+    const sent: string[] = [];
+    const { store, id } = await confirmedStore({
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      preflight: () => preflightOk(),
+      readModel: () => ({ ok: true, models: [{ id: "gpt-4" }], currentModel: "gpt-4" }),
+      send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+    }, team, { model: "gpt-5" });
+    const result = await store.dispatch(id);
+    expect(result.ok && result.value.state).toBe("needs_action");
+    expect(result.ok ? result.value.dispatch_records?.[0]?.failure?.code : undefined).toBe("model_unavailable");
+    expect(sent).toEqual([]);
+  });
+
+  it("two different tasks competing for the same pane send only once", async () => {
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const dir = mkdtempSync(join(tmpdir(), "ovis-team-"));
+    const store = new TeamStore(dir, {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      preflight: () => preflightOk(),
+      validatePane: () => ({ ok: true, status: "idle" }),
+      send: async () => { calls += 1; await gate; return { ok: true }; },
+    });
+    store.saveTeam({ ...team, coordinator: null });
+    const created = [store.createTask("main", "task A", []), store.createTask("main", "task B", [])];
+    const ids = created.map((item) => { if (!item.ok) throw new Error("create failed"); return item.value.id; });
+    for (const id of ids) {
+      expect(store.submitPlan(id, { ...plan, requirement_id: id, requirement_version: 1 }).ok).toBe(true);
+      expect(store.confirm(id, {}).ok).toBe(true);
+    }
+    const first = store.dispatch(ids[0]!);
+    const second = store.dispatch(ids[1]!);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
+    release();
+    const results = await Promise.all([first, second]);
+    expect(calls).toBe(1);
+    const states = results.map((result) => result.ok ? result.value.state : "error").sort();
+    expect(states).toEqual(["dispatch_failed", "dispatched"]);
+    const loser = results.find((result) => result.ok && result.value.state === "dispatch_failed");
+    expect(loser && loser.ok ? loser.value.dispatch_records?.[0]?.failure?.code : undefined).toBe("session_busy");
+  });
+
+  it("remote-send keeps the idempotency receipt after delivery_unknown", async () => {
+    let calls = 0;
+    const store = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-")), {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      validatePane: () => ({ ok: true, status: "idle" }),
+      send: async () => { calls += 1; return { ok: false, code: "delivery_unknown", retryable: true, reason: "outcome lost" }; },
+    });
+    const first = await store.remoteSend({ pane_id: "w1:p1", workspace: "ovis", agent_id: "pi", text: "once", idempotency_key: "remote-unknown" });
+    expect(first.ok).toBe(false);
+    expect(first.code).toBe("delivery_unknown");
+    expect(calls).toBe(1);
+    const second = await store.remoteSend({ pane_id: "w1:p1", workspace: "ovis", agent_id: "pi", text: "once", idempotency_key: "remote-unknown" });
+    expect(second.ok).toBe(false);
+    expect(second.code).toBe("delivery_unknown");
+    expect(calls).toBe(1);
+  });
+
+  it("remote-send rejects concurrent deliveries to the same pane", async () => {
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const store = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-")), {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      validatePane: () => ({ ok: true, status: "idle" }),
+      send: async () => { calls += 1; await gate; return { ok: true }; },
+    });
+    const first = store.remoteSend({ pane_id: "w1:p1", workspace: "ovis", agent_id: "pi", text: "A", idempotency_key: "race-A" });
+    const second = store.remoteSend({ pane_id: "w1:p1", workspace: "ovis", agent_id: "pi", text: "B", idempotency_key: "race-B" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
+    release();
+    const results = await Promise.all([first, second]);
+    expect(calls).toBe(1);
+    expect(results.filter((item) => item.ok).length).toBe(1);
+    expect(results.find((item) => !item.ok)?.code).toBe("session_busy");
+  });
+
+  it("remote dispatch preserves a local unknown receipt and blocks the same-key retry", async () => {
+    const teamRemote = {
+      ...team,
+      executors: [{ ...team.executors[0]!, machine: "PC2", machine_id: "m2" }],
+    };
+    let fetches = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetches += 1;
+      return new Response(JSON.stringify({ ok: false, code: "delivery_unknown", retryable: true, reason: "outcome unknown" }), {
+        status: 409, headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    try {
+      const dir = mkdtempSync(join(tmpdir(), "ovis-team-"));
+      const store = new TeamStore(dir, {
+        localMachineNames: () => ["PC"], paneStatus: () => null, idlePane: () => null,
+        peers: () => [{ id: "m2", name: "PC2", url: "http://peer.test", token: "t" }],
+        preflight: () => ({ ok: true, checked_at: new Date().toISOString(), checks: [{ name: "machine", ok: true, message: "ok" }, { name: "session", ok: true, message: "w2:p1" }], pane_id: "w2:p1" }),
+        send: async () => ({ ok: true }),
+      });
+      store.saveTeam({ ...teamRemote, coordinator: null });
+      const created = store.createTask("main", "remote task", []);
+      if (!created.ok) throw new Error("create failed");
+      const submitted = store.submitPlan(created.value.id, {
+        ...plan, machine: "PC2", machine_id: "m2", pane_id: undefined,
+        requirement_id: created.value.id, requirement_version: 1,
+      });
+      expect(submitted.ok).toBe(true);
+      store.confirm(created.value.id, {});
+      const first = await store.dispatch(created.value.id);
+      expect(first.ok && first.value.state).toBe("dispatch_failed");
+      expect(fetches).toBe(1);
+      const retried = await store.retryDispatch(created.value.id, { target_id: "t1" });
+      expect(retried.ok && retried.value.state).toBe("needs_action");
+      expect(retried.ok ? retried.value.dispatch_records?.[0]?.failure?.code : undefined).toBe("delivery_unknown");
+      expect(fetches).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("requires exact requirement_id and integer requirement_version on submitted plans", async () => {
+    const { teamStore } = store();
+    teamStore.saveTeam({ ...team, coordinator: null });
+    const created = teamStore.createTask("main", "strict version", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    expect(teamStore.submitPlan(id, { ...plan }).ok).toBe(false);
+    expect(teamStore.submitPlan(id, { ...plan, requirement_id: id }).ok).toBe(false);
+    expect(teamStore.submitPlan(id, { ...plan, requirement_id: id, requirement_version: "1" }).ok).toBe(false);
+    expect(teamStore.submitPlan(id, { ...plan, requirement_id: id, requirement_version: 1.5 }).ok).toBe(false);
+    expect(teamStore.submitPlan(id, { ...plan, requirement_id: "other", requirement_version: 1 }).ok).toBe(false);
+    expect(teamStore.submitPlan(id, { ...plan, requirement_id: id, requirement_version: 1 }).ok).toBe(true);
   });
 });
