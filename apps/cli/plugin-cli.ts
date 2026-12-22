@@ -103,14 +103,17 @@ const SPECS: Readonly<Record<string, Spec>> = {
   },
   report: {
     command: "report", passThrough: true,
-    summary: "Send a short AI report to the Ovis report center",
-    usage: "ovis report \"内容\" [--type delivery|progress|finding|decision|blocked|error] [--action]",
+    summary: "Send a short result-first AI report to the Ovis notification center",
+    usage: "ovis report \"结果简述\" [--type delivery|progress|finding|decision|blocked|error] [--action] [--next <建议>] [--link <label>=<url>]... [--requirement <REQ-id>]",
     flags: [
       ["--type <type>", "delivery (default), progress, finding, decision, blocked or error"],
       ["--action", "Mark the report as needing a person's action"],
+      ["--next <text>", "Optional concrete next step (<= 80 chars), shown separately from the summary"],
+      ["--link <label>=<url>", "Optional real PR/issue/artifact link (http/https), repeatable up to 5"],
+      ["--requirement <REQ-id>", "Link the report to a Team Desk requirement card"],
       ["--context", "Print the detected machine, workspace, AI, pane and session"],
     ],
-    more: "Reports are at most 100 visible characters (machine + workspace + AI + body + jump label).\nPrints one JSON line: delivered, queued, duplicate or failed.",
+    more: "The visible summary is at most 100 characters (machine + workspace + AI + body + jump label).\n--next and --link are structured fields outside that limit. Prints one JSON line: delivered, queued, duplicate or failed.",
   },
   task: {
     command: "task", passThrough: true,

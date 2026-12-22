@@ -14,6 +14,19 @@ CLI: `ovis inbox summary|list|read|mark|mark-all-read`,
 
 HTTP: `/api/inbox/*`, `/api/team/*` as in apps/host/routes/{inbox,team}-routes.ts.
 
+## Notification center (issues #11 / #14 / #15)
+Reports carry a short result-first summary (machine + workspace + AI + body + jump label <= 100
+chars) plus optional structured fields: `next_step` (<= 80 chars, shown separately, omit when there
+is no real next action) and `links` (up to 5 `{label, url}` http/https quick actions for PR / Issue /
+artifact). CLI flags: `ovis report ... --next "..." --link "查看 PR=https://..."` and
+`ovis task report <REQ-id> ... --action --next ... --link ...`. `inbox.list?view=pending` returns
+unhandled, non-archived items (read-but-unhandled stays; handled leaves), ordered with action items
+and linked deliveries first. `inbox.summary` counts `pending` (unhandled) and `needs_action`
+separately. An action report linked to a dispatched Team Desk card returns the card to
+`needs_action`; other reports never change card state. Team Desk UI defaults to active cards
+(refining / awaiting_confirm / awaiting_dispatch / needs_action), with dispatched and archived cards
+available under All.
+
 ## Auth scope (minimal viable)
 Reuses the existing host credential: owner socket locally, or `OVIS_TOKEN`
 (Bearer) / device token remotely. Read tools are marked readOnly in the surface
