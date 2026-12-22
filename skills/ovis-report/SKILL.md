@@ -88,4 +88,3 @@ For clients without skill support, add one line to their standing instructions:
 "When work is delivered, blocked, needs a decision or PR review, or fails, run
 `ovis report \"<result-first sentence>\" --type <delivery|decision|blocked|error|finding|progress>`
 and add `--next` or `--link` only for a real next action or a real URL."
-
