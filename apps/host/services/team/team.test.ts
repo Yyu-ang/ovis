@@ -175,7 +175,6 @@ describe("TeamStore linked action reports", () => {
     teamStore.saveTeam(team);
     const created = teamStore.createTask("main", "jump is hard", []);
     if (!created.ok) throw new Error("create failed");
-    await new Promise((resolve) => setTimeout(resolve, 10));
     teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
     teamStore.confirm(created.value.id, {});
     const dispatched = await teamStore.dispatch(created.value.id);
@@ -193,7 +192,6 @@ describe("TeamStore linked action reports", () => {
     teamStore.saveTeam(team);
     const created = teamStore.createTask("main", "jump is hard", []);
     if (!created.ok) throw new Error("create failed");
-    await new Promise((resolve) => setTimeout(resolve, 10));
     teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
     teamStore.confirm(created.value.id, {});
     await teamStore.dispatch(created.value.id);

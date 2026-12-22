@@ -18,7 +18,7 @@ HTTP: `/api/inbox/*`, `/api/team/*` as in apps/host/routes/{inbox,team}-routes.t
 Reports carry a short result-first summary (machine + workspace + AI + body + jump label <= 100
 chars) plus optional structured fields: `next_step` (<= 80 chars, shown separately, omit when there
 is no real next action) and `links` (up to 5 `{label, url}` http/https quick actions for PR / Issue /
-artifact). CLI flags: `ovis report ... --next "..." --link "查看 PR=https://..."` and
+artifact). CLI flags: `ovis report ... --next "Check test results" --link "View PR=https://..."` and
 `ovis task report <REQ-id> ... --action --next ... --link ...`. `inbox.list?view=pending` returns
 unhandled, non-archived items (read-but-unhandled stays; handled leaves), ordered with action items
 and linked deliveries first. `inbox.summary` counts `pending` (unhandled) and `needs_action`

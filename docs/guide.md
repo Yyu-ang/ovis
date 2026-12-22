@@ -306,12 +306,12 @@ Codex's `update_plan`) and its done count (`2/5`). A turn that ends while such w
 ### AI report center
 
 Agents can send you a short report instead of waiting for you to open their session:
-`ovis report "看板功能已完成，可以验收。"`, with `--type` one of `delivery`, `progress`,
+`ovis report "Dashboard feature completed and ready for acceptance."`, with `--type` one of `delivery`, `progress`,
 `finding`, `decision`, `blocked` or `error` (the last three, and anything sent with
 `--action`, wait for you to handle them). The whole visible report fits in 100
 characters; longer reports are refused, never truncated. Machine, workspace, AI and
 pane are detected from the agent's herdr session, and `ovis report --context` shows
-what will be attached. Lead with the result and skip filler or internal steps. Optional `--next "建议"` adds one concrete next step shown separately, and repeatable `--link "查看 PR=https://..."` adds real http(s) PR, issue or artifact quick actions; omit them when there is no real next action or URL.
+what will be attached. Lead with the result and skip filler or internal steps. Optional `--next "Check test results"` adds one concrete next step shown separately, and repeatable `--link "View PR=https://..."` adds real http(s) PR, issue or artifact quick actions; omit them when there is no real next action or URL.
 
 Reports collect in one notification center: the header entry, the standalone
 `?inbox=1` page, and in the desktop app a 420x680 **AI Reports** window from the tray
@@ -331,7 +331,7 @@ sent when the host is back; the command answers `delivered`, `queued`, `duplicat
 `failed` so an agent never claims you saw something that only queued. The
 `skills/ovis-report` skill teaches agents when to report and when to stay quiet.
 
-### Team desk （需求中心）
+### Team desk
 
 The team desk turns a plain-words requirement into a dispatched task without you
 copying prompts between sessions. Open it from the header, the standalone `?team=1`

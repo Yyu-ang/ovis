@@ -14,7 +14,7 @@ first; the 100-character limit only keeps the summary scannable.
 
 - One sentence says the result or current problem. Add a real PR/Issue number, artifact or decision
   only when it helps the user act.
-- Remove filler ("我完成了以下工作", "已进行相关操作", "请您查看上述内容"), internal steps, command
+- Remove filler ("I completed the following work", "related operations were performed", "please review the above"), internal steps, command
   logs, repeated metadata and routine status updates. Do not turn every internal step into a notice.
 - Never report unverified, unfinished or failed work as success. A failure or blocker must say what
   is blocked; a simple finished task may be one sentence with no extra suggestion.
@@ -23,13 +23,13 @@ first; the 100-character limit only keeps the summary scannable.
 
 | Situation | Report |
 | --- | --- |
-| PR ready for review | `ovis report "PR #42 已就绪，可以审阅。" --type decision --action --next "先检查测试结果和关键代码变更" --link "查看 PR=https://github.com/OWNER/REPO/pull/42"` |
-| Simple task finished | `ovis report "提交 Issue 任务已完成：#18。" --type delivery` |
-| Delivery with artifact | `ovis report "数据分析完成，结果报告已生成。" --type delivery --action --next "打开报告并确认结论" --link "打开报告=https://example.test/report"` |
-| Dispatch blocked | `ovis report "派发阻塞：目标工作区不可用。" --type blocked --next "选择可用工作区后重试"` |
-| Build failed | `ovis report "构建失败：类型检查有 3 个错误。" --type error --next "先修复类型错误再重新构建"` |
-| Decision needed | `ovis report "需要确认是否保留旧接口。" --type decision --next "选择保留或删除旧接口"` |
-| Team Desk requirement | `ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx --type delivery` |
+| PR ready for review | `ovis report "PR #42 is ready for review." --type decision --action --next "Check test results and key code changes first" --link "View PR=https://github.com/OWNER/REPO/pull/42"` |
+| Simple task finished | `ovis report "Issue task completed: #18." --type delivery` |
+| Delivery with artifact | `ovis report "Data analysis complete; result report generated." --type delivery --action --next "Open the report and confirm the findings" --link "Open report=https://example.test/report"` |
+| Dispatch blocked | `ovis report "Dispatch blocked: target workspace unavailable." --type blocked --next "Pick an available workspace and retry"` |
+| Build failed | `ovis report "Build failed: 3 type errors." --type error --next "Fix type errors before rebuilding"` |
+| Decision needed | `ovis report "Confirmation needed: keep or remove the legacy API?" --type decision --next "Choose keep or remove for the legacy API"` |
+| Team Desk requirement | `ovis report "Requirement complete and ready for acceptance." --requirement REQ-xxxxxxxx --type delivery` |
 
 ## Types and when to report
 
@@ -88,3 +88,4 @@ For clients without skill support, add one line to their standing instructions:
 "When work is delivered, blocked, needs a decision or PR review, or fails, run
 `ovis report \"<result-first sentence>\" --type <delivery|decision|blocked|error|finding|progress>`
 and add `--next` or `--link` only for a real next action or a real URL."
+
