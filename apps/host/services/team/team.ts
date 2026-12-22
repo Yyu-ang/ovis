@@ -26,7 +26,7 @@ export type TeamOutcome<T> = { readonly ok: true; readonly value: T } | Fail;
 const fail = (status: number, code: string, message: string): Fail => ({ ok: false, status, error: { code, message } });
 
 interface QueueItem { task_id: string; team_id: string; version: number; rework_note: string | null; enqueued_at: string }
-interface ActivePrepare { task_id: string; version: number; started_at: string }
+interface ActivePrepare { task_id: string; version: number; started_at: string; pane_id?: string; resent?: boolean }
 interface TeamDocument {
   version: 1; teams: TeamConfig[]; tasks: TeamTask[]; remote_keys?: string[];
   /** FIFO coordinator queue (persisted): one active refine per team, the rest wait their turn. */
@@ -57,6 +57,14 @@ export class TeamStore {
       }
     }
     this.doc.active = {};
+    // Orphan refining cards (created before the queue existed, or lost active state) re-enter the queue.
+    for (const task of this.doc.tasks) {
+      if (task.state === "refining" && task.plan === null && task.archived_at === null
+        && !this.doc.queue.some((q) => q.task_id === task.id)
+        && !Object.values(this.doc.active).some((a) => a.task_id === task.id)) {
+        this.doc.queue.push({ task_id: task.id, team_id: task.team_id, version: task.version ?? 1, rework_note: task.rework_note ?? null, enqueued_at: new Date().toISOString() });
+      }
+    }
     if (this.doc.queue.length > 0) {
       const timer = setTimeout(() => { for (const team of this.doc.teams) void this.pump(team.id).catch(() => {}); }, 5_000);
       (timer as { unref?: () => void }).unref?.();
@@ -87,6 +95,23 @@ export class TeamStore {
     renameSync(tmp, this.path);
   }
 
+  private logActivity(id: string, kind: string, text: string): void {
+    const task = this.task(id); if (task === undefined) return;
+    const activity = [...(task.activity ?? []), { at: new Date().toISOString(), kind, text }].slice(-60);
+    this.replace({ ...task, activity });
+  }
+
+  deleteTask(id: string): TeamOutcome<{ deleted: string }> {
+    const task = this.task(id);
+    if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    this.doc.tasks = this.doc.tasks.filter((t) => t.id !== id);
+    this.doc.queue = (this.doc.queue ?? []).filter((q) => q.task_id !== id);
+    const activeTeam = Object.entries(this.doc.active ?? {}).find(([, a]) => a.task_id === id)?.[0];
+    this.save();
+    if (activeTeam !== undefined) this.finishActive(activeTeam, id);
+    return { ok: true, value: { deleted: id } };
+  }
+
   state(includeArchived = false): { teams: TeamConfig[]; tasks: TeamTask[]; queue: QueueItem[] } {
     const positions = new Map<string, number>();
     (this.doc.queue ?? []).forEach((item, index) => positions.set(item.task_id, index + 1));
@@ -94,7 +119,15 @@ export class TeamStore {
       teams: this.doc.teams,
       tasks: this.doc.tasks
         .filter((task) => includeArchived || task.archived_at === null)
-        .map((task) => ({ ...task, version: task.version ?? 1, queue_position: positions.get(task.id) ?? null })),
+        .map((task) => {
+          const active = this.doc.active?.[task.team_id];
+          const isActive = active?.task_id === task.id;
+          const team = this.doc.teams.find((t) => t.id === task.team_id);
+          const paneId = isActive ? (active.pane_id ?? team?.coordinator?.pane_id ?? null) : null;
+          return { ...task, version: task.version ?? 1, queue_position: positions.get(task.id) ?? null,
+            coordinator_status: isActive && paneId !== null && this.sender !== null ? this.sender.paneStatus(paneId) : null,
+            coordinator_pane_id: paneId, refine_sent_at: isActive ? active.started_at : null };
+        }),
       queue: this.doc.queue ?? [],
     };
   }
@@ -151,6 +184,7 @@ export class TeamStore {
     };
     this.doc.tasks.push(task);
     this.save();
+    this.logActivity(task.id, "created", "需求已创建并入队");
     void this.prepare(task.id).catch(() => { /* note is recorded by prepare itself */ });
     return { ok: true, value: task };
   }
@@ -197,6 +231,7 @@ export class TeamStore {
     const linked: TeamTaskPlan = { ...plan, requirement_id: id, requirement_version: expectedVersion };
     const next: TeamTask = { ...task, plan: linked, state: "awaiting_confirm", confirmed_version: null, note: null, updated_at: new Date().toISOString() };
     this.replace(next);
+    this.logActivity(id, "plan", "协调员已回交方案，待确认");
     this.finishActive(task.team_id, id);
     return { ok: true, value: next };
   }
@@ -353,7 +388,8 @@ export class TeamStore {
     }
     this.prepareRetries.delete(task.id);
     this.doc.queue = this.doc.queue.filter((item) => item !== head);
-    this.doc.active[teamId] = { task_id: task.id, version, started_at: new Date().toISOString() };
+    this.doc.active[teamId] = { task_id: task.id, version, started_at: new Date().toISOString(), ...(sent.pane_id ?? coordinator.pane_id ? { pane_id: sent.pane_id ?? coordinator.pane_id } : {}) };
+    this.logActivity(task.id, "sent", `已发送完善请求给协调员 ${coordinator.name}`);
     this.save();
     const current = this.task(task.id);
     if (current !== undefined) this.replace({ ...current, note: null, updated_at: new Date().toISOString() });
@@ -364,6 +400,22 @@ export class TeamStore {
       const started = Date.parse(active.started_at);
       const paneId = coordinator.pane_id;
       const status = paneId !== undefined && this.sender !== null ? this.sender.paneStatus(paneId) : null;
+      const idleMs = Date.now() - started;
+      if (status !== null && status !== "working" && status !== "blocked" && idleMs > 2 * 60_000 && !active.resent) {
+        active.resent = true; this.save();
+        const stuck = this.task(task.id);
+        if (stuck !== undefined && stuck.state === "refining") {
+          this.replace({ ...stuck, note: "协调员会话空闲超过 2 分钟未处理，已自动重发完善请求；仍无响应可点「再次请协调员完善」或删除卡片。", updated_at: new Date().toISOString() });
+          this.logActivity(task.id, "resent", "协调员空闲未响应，自动重发完善请求");
+        }
+        void this.sendToMember(coordinator, prompt, `prepare:${task.id}:v${version}:resend`).catch(() => {});
+      }
+      if (status === "working" && idleMs > 15 * 60_000) {
+        const cur = this.task(task.id);
+        if (cur !== undefined && cur.state === "refining" && !(cur.note ?? "").includes("处理较久")) {
+          this.replace({ ...cur, note: "协调员工作中，处理较久（超过 15 分钟），可继续等待或退回重排。", updated_at: new Date().toISOString() });
+        }
+      }
       const idleLong = status !== null && status !== "working" && status !== "blocked" && Date.now() - started > 10 * 60_000;
       if (idleLong || Date.now() - started > 60 * 60_000) {
         clearInterval(watchdog);
@@ -373,7 +425,7 @@ export class TeamStore {
         }
         this.finishActive(teamId, task.id);
       }
-    }, 60_000);
+    }, 30_000);
     (watchdog as { unref?: () => void }).unref?.();
   }
 

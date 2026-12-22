@@ -14,7 +14,7 @@ export const TASK_USAGE = `Usage: ovis task list
        ovis task dispatch <REQ-id>
        ovis task team --file <team.json>
        ovis task return <REQ-id> [--note "返工意见"]
-       ovis task archive|queue-cancel|queue-up <REQ-id>
+       ovis task archive|queue-cancel|queue-up|delete <REQ-id>
        ovis task read <REQ-id>
        ovis task report <REQ-id> "汇报内容" [--type delivery|progress|finding|decision|blocked|error]
 Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
@@ -113,6 +113,7 @@ export async function runTaskCommand(
         }));
       }
       case "dispatch":
+      case "delete":
       case "archive":
       case "queue-cancel":
       case "queue-up": {

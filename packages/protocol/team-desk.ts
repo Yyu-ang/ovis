@@ -81,6 +81,10 @@ export interface TeamTask {
   readonly queue_position?: number | null;
   /** Latest rework feedback from the person, carried into the next refining round. */
   readonly rework_note?: string | null;
+  readonly activity?: { at: string; kind: string; text: string }[];
+  readonly coordinator_status?: string | null;
+  readonly coordinator_pane_id?: string | null;
+  readonly refine_sent_at?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }

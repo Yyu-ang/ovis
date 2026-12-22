@@ -41,7 +41,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const references = Array.isArray(value.references) ? value.references.filter((item): item is string => typeof item === "string") : [];
     return answer(store.createTask(value.team_id, value.requirement, references));
   }
-  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive|prepare|queue-cancel|queue-up))?$/.exec(pathname);
+  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
   if (match !== null) {
     const id = decodeURIComponent(match[1]!);
     const action = match[2];
@@ -72,6 +72,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     if (action === "queue-cancel") return answer(store.cancelQueue(id));
     if (action === "queue-up") return answer(store.moveQueue(id));
     if (action === "archive") return answer(store.archive(id));
+    if (action === "delete") return answer(store.deleteTask(id));
   }
   return jsonResponse({ error: { code: "not_found", message: `No team route ${pathname}` } }, 404);
 }

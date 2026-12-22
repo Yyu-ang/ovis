@@ -489,6 +489,12 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                 {linked[task.id] !== undefined && (
                   <p className="team-linked">关联汇报 {linked[task.id]!.count} 条{linked[task.id]!.delivery ? " · 有交付汇报" : ""}：{linked[task.id]!.latest}</p>
                 )}
+                {task.state === "refining" && task.queue_position == null && (
+                  <p className="team-coord-status">
+                    <span className={"team-live-dot" + (task.coordinator_status === "working" ? "" : " is-busy")} />
+                    {task.refine_sent_at ? `已发送完善请求 ${new Date(task.refine_sent_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · 协调员${task.coordinator_status === "working" ? "工作中" : task.coordinator_status === "blocked" ? "等待回应" : "空闲未响应"} · 已用时 ${Math.max(0, Math.round((Date.now() - Date.parse(task.refine_sent_at)) / 60000))} 分钟` : "等待发送完善请求…"}
+                  </p>
+                )}
                 {task.note !== null && <p className="team-card-note">{task.note.replace(/Coordinator .* not reached: session \S+ is working\..*/, "协调员正忙，空闲后会自动继续完善，不用手动重试。").replace(/Coordinator .* not reached:.*/, "暂时联系不上协调员，恢复后会自动继续完善。")}</p>}
                 <div className="team-meta">
                   <span className="team-meta-row">
@@ -511,6 +517,8 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                     <button type="button" className={BTN} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${task.id}/prepare`)}>{t("Ask coordinator again")}</button>
                   )}
+                  <button type="button" className={BTN} disabled={busy}
+                    onClick={() => { if (window.confirm(`删除需求 ${task.id}？此操作不可恢复。`)) void act(`/api/team/tasks/${task.id}/delete`); }}>删除</button>
                   {task.state === "dispatched" && task.archived_at === null && (
                     <button type="button" className={BTN} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${task.id}/archive`)}>{t("Archive")}</button>
@@ -540,6 +548,14 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
               <div><div className="team-section-label">{t("References")}</div><p className="team-section-body">{detail.references.join(" · ")}</p></div>
             )}
             {detail.note !== null && <p className="team-card-note">{detail.note}</p>}
+            <div><div className="team-section-label">活动时间线</div>
+              {(detail.activity ?? [{ at: detail.created_at, kind: "created", text: "需求已创建" }]).map((a, i) => (
+                <p key={i} className="team-section-body">{new Date(a.at).toLocaleString()} · {a.text}</p>
+              ))}
+              {detail.refine_sent_at && <p className="team-section-body">协调员会话 {detail.coordinator_pane_id ?? "—"} · 当前状态 {detail.coordinator_status ?? "未知"} · 发送于 {new Date(detail.refine_sent_at).toLocaleString()}</p>}
+              <button type="button" className={BTN} disabled={busy}
+                onClick={() => { if (window.confirm(`删除需求 ${detail.id}？此操作不可恢复。`)) { void act(`/api/team/tasks/${detail.id}/delete`); setDetailId(null); } }}>删除需求</button>
+            </div>
             {detail.queue_position != null && <p className="team-card-note">协调员队列第 {detail.queue_position} 位（第 {detail.version ?? 1} 版）</p>}
             {linked[detail.id] !== undefined && (
               <div><div className="team-section-label">关联汇报（{linked[detail.id]!.count}）</div>
