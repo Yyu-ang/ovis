@@ -12,6 +12,7 @@ export const SERVED: Readonly<Record<RoutePath, string>> = {
   "access/tailscale/open": "POST",
   "access/tailscale/serve": "POST",
   "account/enroll": "POST",
+  "account/introduce": "POST",
   "account/link": "POST",
   "account/move": "GET POST",
   "account/one-press": "POST",

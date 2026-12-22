@@ -17,7 +17,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     return isJsonObject(value) ? value as Record<string, unknown> : null;
   };
   const answer = <T,>(outcome: { ok: true; value: T } | { ok: false; status: number; error: { code: string; message: string } }): Response =>
-    outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: outcome.error }, outcome.status);
+    outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: { code: outcome.error.code, message: outcome.error.message } }, outcome.status);
 
   if (pathname === "/api/team/state" && request.method === "GET") {
     const q = url.searchParams;

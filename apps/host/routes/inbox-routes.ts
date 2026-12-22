@@ -73,7 +73,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
     const input = reportInputFrom(body);
     if (input === null) return jsonResponse({ error: { code: "invalid_report", message: "Expected a report with machine, workspace, ai, type, body and optional action/jump/detail fields" } }, 400);
     const result = store.post(input);
-    if (!result.ok) return jsonResponse({ error: result.error }, result.status);
+    if (!result.ok) return jsonResponse({ error: { code: result.error.code, message: result.error.message } }, result.status);
     return jsonResponse({ outcome: result.outcome, report: present(result.report, true) }, result.outcome === "delivered" ? 201 : 200);
   }
 

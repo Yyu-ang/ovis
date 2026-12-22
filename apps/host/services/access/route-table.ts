@@ -44,6 +44,7 @@ export const ROUTES = {
   "access/tailscale/open": { pc: null, local: false, watcher: "passes" },
   "access/tailscale/serve": { pc: null, local: false, watcher: "passes" },
   "account/enroll": { pc: null, local: false, watcher: "passes" },
+  "account/introduce": { pc: null, local: false, watcher: "passes" },
   "account/link": { pc: null, local: false, watcher: "passes" },
   "account/move": { pc: null, local: false, watcher: "passes" },
   "account/one-press": { pc: null, local: false, watcher: "passes" },
