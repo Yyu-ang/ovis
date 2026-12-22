@@ -118,6 +118,7 @@ type Responder =
   | "pi-input"
   | "pi-model"
   | "pi-thinking"
+  | "pi-guardrails"
   | "pi-ask-question"
   | "pi-ask-submit"
   | "pi-ask-user"

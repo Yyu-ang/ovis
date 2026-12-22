@@ -34,6 +34,7 @@ const snapshot: Record<string, readonly [DialogReader["reread"], DialogReader["l
   "omo-pending": ["none", "none"],
   "pi-model": ["before-commit", "none"],
   "pi-thinking": ["before-commit", "none"],
+  "pi-guardrails": ["none", "none"],
   "pi-questionnaire-question": ["each-move", "none"],
   "pi-questionnaire-submit": ["each-move", "none"],
   "pi-ask-question": ["before-commit", "none"],
@@ -107,10 +108,10 @@ const order: Record<string, readonly string[]> = {
   kiro: ["kiro-approval", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
   letta: ["letta-model", "letta-effort", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
   hermes: ["hermes-question", "hermes-input", "hermes-approval", "hermes-status", "hermes-version", "hermes-profile", "hermes-reload-skills", "hermes-help", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
-  omo: ["omo-model", "pi-question", "pi-confirm", "pi-input", "omo-question", "omo-typing", "omo-review", "omo-pending", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
+  omo: ["pi-guardrails", "omo-model", "pi-question", "pi-confirm", "pi-input", "omo-question", "omo-typing", "omo-review", "omo-pending", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
   omp: ["omp-question", "omp-submit", "omp-form", "omp-approval", "omp-model", "omp-handoff", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
   opencode: ["opencode-question", "opencode-permission", "opencode-v1-question", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
-  pi: ["pi-thinking", "pi-model", "omo-model", "pi-questionnaire-question", "pi-questionnaire-submit", "pi-ask-question", "pi-ask-submit", "pi-ask-user", "pi-question", "pi-confirm", "pi-input", "omo-question", "omo-typing", "omo-review", "omo-pending", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
+  pi: ["pi-thinking", "pi-model", "pi-guardrails", "omo-model", "pi-questionnaire-question", "pi-questionnaire-submit", "pi-ask-question", "pi-ask-submit", "pi-ask-user", "pi-question", "pi-confirm", "pi-input", "omo-question", "omo-typing", "omo-review", "omo-pending", "fallback-menu", "fallback-gjc-menu", "fallback-keys"],
 };
 
 describe("dialog reader order", () => {

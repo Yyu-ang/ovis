@@ -234,6 +234,47 @@ export function parsePiDialog(screen: string, moved = false): ParsedPrompt | nul
   }, text(uncounted(block.title)));
 }
 
+/**
+ * pi-guardrails (and similar ctx.ui.custom approval widgets) draw their own key-driven
+ * approval instead of pi's native menu: no cursor rows, the hint names single keys
+ * (`y/enter: allow • a: session • n/esc: deny • s: decline & stop`). Without this reader
+ * the pane reports blocked/permission yet the chat shows no answerable card (issue #3).
+ * The four options answer by sending the widget's own keys.
+ */
+const PI_GUARDRAILS_HINT_RE = /y\/enter:\s*allow\b.*\ba:\s*session\b.*\bn\/esc:\s*deny\b.*\bs:\s*decline/i;
+
+export function parsePiGuardrails(screen: string): ParsedPrompt | null {
+  const lines = plainLines(screen);
+  const hintIndex = findLastIndex(lines, (_, index) => PI_GUARDRAILS_HINT_RE.test(wrapped(lines, index)));
+  if (hintIndex < 0) return null;
+  const above = lines.slice(0, hintIndex).map(cleanLine);
+  const heading = findLastIndex(above, (line) => /dangerous command detected/i.test(line) || /^allow execution\?$/i.test(line));
+  if (heading < 0) return null;
+  const block = above.slice(Math.max(0, heading - 2));
+  const reason = block.find((line) => /^this command contains/i.test(line));
+  const command = block
+    .map((line) => line.replace(/^[┌└│]\s*/, "").replace(/\s*[┐┘│]$/, "").trim())
+    .filter((line) => /^\d+\s+\S/.test(line))
+    .map((line) => line.replace(/^\d+\s+/, ""))
+    .join("\n");
+  const labels = ["Allow once", "Allow for session", "Deny", "Decline and stop"];
+  return finishPrompt("pi", {
+    kind: "approval",
+    title: "Dangerous Command Detected",
+    question: reason ?? "Allow execution?",
+    body: command || null,
+    options: labels.map((label) => ({ label, description: null })),
+    multi_select: false,
+    custom_option_index: null,
+  }, {
+    responder: "pi-guardrails",
+    menuLabels: labels,
+    selectedIndex: 0,
+    optionSteps: [[{ text: "y" }], [{ text: "a" }], [{ text: "n" }], [{ text: "s" }]],
+    ...(command ? { approvalCommand: command } : {}),
+  });
+}
+
 const dialogRead = onePerPass((screen) => parsePiDialog(screen));
 
 /** herdr names an OmO pane pi while it waits on its user; herdr-core names it omo all along. */
@@ -242,6 +283,7 @@ const DIALOG_AGENTS = ["pi", "omo"];
 export const readers: readonly DialogReader[] = [
   dialogReader("pi-thinking", ["pi"], 10, parsePiThinking, { reread: "before-commit", interaction: menuPickerInteraction(parsePiThinking) }),
   dialogReader("pi-model", ["pi"], 10, parsePiModel, { reread: "before-commit", interaction: menuPickerInteraction(parsePiModel) }),
+  dialogReader("pi-guardrails", DIALOG_AGENTS, 20, parsePiGuardrails),
   dialogReader("pi-question", DIALOG_AGENTS, 90, dialogRead),
   dialogReader("pi-confirm", DIALOG_AGENTS, 90, dialogRead),
   dialogReader("pi-input", DIALOG_AGENTS, 90, dialogRead),
