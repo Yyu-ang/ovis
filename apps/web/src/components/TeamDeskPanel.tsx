@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Plus, Settings2, Trash2, X } from "lucide-react";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type { TeamConfig, TeamMember, TeamTask, TeamTaskState } from "../../../../packages/protocol/team-desk.ts";
@@ -518,7 +518,7 @@ export function TeamDeskPage({ machines }: { readonly machines?: readonly Machin
   useEffect(() => {
     if (machines !== undefined) return;
     let live = true;
-    const pull = (): void => { void getJson<Machine[]>("/api/machines").then((rows) => { if (live) setFetched(rows); }).catch(() => {}); };
+    const pull = (): void => { void getJson<{ machines: Machine[] }>("/api/machines").then((rows) => { if (live) setFetched(rows.machines ?? []); }).catch(() => {}); };
     pull();
     const timer = setInterval(pull, 8000);
     return () => { live = false; clearInterval(timer); };
@@ -531,3 +531,4 @@ export function TeamDeskPage({ machines }: { readonly machines?: readonly Machin
     </div>
   );
 }
+

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+﻿import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ExternalLink, Pin, RefreshCw, X } from "lucide-react";
 import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
 import {
@@ -619,7 +619,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
               {report.state.archived && <span>{t("Archived")}</span>}
             </div>
             <div className="flex flex-wrap gap-[var(--space-1)] pt-[var(--space-1)]">
-              <button type="button" className={BTN_CLS + " bg-accent text-on-accent border-transparent font-semibold"} onClick={() => void jump(report)}>\u2197 {report.jump_label}</button>
+              <button type="button" className={BTN_CLS + " bg-accent text-on-accent border-transparent font-semibold"} onClick={() => void jump(report)}>{report.jump_label}</button>
               <button type="button" className={BTN_CLS} onClick={() => void mark(report, { read: !report.state.read })}>
                 {report.state.read ? t("Mark unread") : t("Mark read")}
               </button>
@@ -681,3 +681,4 @@ export function InboxPage() {
     </div>
   );
 }
+
