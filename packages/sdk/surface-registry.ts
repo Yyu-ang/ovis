@@ -1,7 +1,7 @@
 import { SESSION_HISTORY_AGENTS } from "../protocol/session-history.ts";
 import { DEFAULT_MAX_FILE_READ_BYTES } from "./files.ts";
 
-export type SurfaceCategory = "machines" | "sessions" | "agents" | "terminals" | "workspaces" | "files" | "usage";
+export type SurfaceCategory = "machines" | "sessions" | "agents" | "terminals" | "workspaces" | "files" | "usage" | "inbox" | "team";
 export type SurfaceAccess = "read" | "write";
 
 export interface JsonSchemaObject {
@@ -996,4 +996,20 @@ export const OVIS_SDK_SURFACE: readonly OvisSurfaceEntry[] = [
       additionalProperties: false,
     },
   },
+
+  // inbox.* — AI report center (issue #2). Read entries are readOnly; writes need operate access.
+  { name: "inbox.summary", category: "inbox", access: "read", readOnly: true, description: "Unread / pending / needs-action counts of the AI report inbox.", inputSchema: { type: "object", properties: MACHINE_ID_PROP, additionalProperties: false } },
+  { name: "inbox.list", category: "inbox", access: "read", readOnly: true, description: "List inbox reports; filter by view/type/machine/workspace/ai/requirement_id, keyword q, archived.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, view: { type: "string", enum: ["all", "unread", "pending"] }, type: { type: "string" }, machine: { type: "string" }, workspace: { type: "string" }, ai: { type: "string" }, requirement_id: { type: "string" }, q: { type: "string" }, archived: { type: "boolean" }, limit: { type: "integer", minimum: 1, maximum: 500 } }, additionalProperties: false } },
+  { name: "inbox.read", category: "inbox", access: "read", readOnly: true, description: "Read one inbox report by id.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false } },
+  { name: "inbox.mark", category: "inbox", access: "write", description: "Mark a report read/unread, handled, or archived.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 }, read: { type: "boolean" }, handled: { type: "boolean" }, archived: { type: "boolean" } }, required: ["id"], additionalProperties: false } },
+  { name: "inbox.mark_all_read", category: "inbox", access: "write", description: "Mark every inbox report read.", inputSchema: { type: "object", properties: MACHINE_ID_PROP, additionalProperties: false } },
+  { name: "inbox.delete", category: "inbox", access: "write", description: "Delete an inbox report by id.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false } },
+
+  // team.* — Team Desk requirement cards (issue #2).
+  { name: "team.teams_list", category: "team", access: "read", readOnly: true, description: "List Team Desk teams with coordinator/executors.", inputSchema: { type: "object", properties: MACHINE_ID_PROP, additionalProperties: false } },
+  { name: "team.tasks_list", category: "team", access: "read", readOnly: true, description: "List requirement cards; filter by team_id/state/q, archived.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, team_id: { type: "string" }, state: { type: "string" }, q: { type: "string" }, archived: { type: "boolean" } }, additionalProperties: false } },
+  { name: "team.task_read", category: "team", access: "read", readOnly: true, description: "Read one requirement card (stable contract: requirement, references, plan, state, version, queue_position, dispatch_target, note) plus its linked reports.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false } },
+  { name: "team.task_create", category: "team", access: "write", description: "Create a requirement card; the coordinator queue refines it.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, team_id: { type: "string", minLength: 1 }, requirement: { type: "string", minLength: 1 }, references: { type: "array", items: { type: "string" } } }, required: ["team_id", "requirement"], additionalProperties: false } },
+  { name: "team.plan_submit", category: "team", access: "write", description: "Coordinator submits a structured plan; must echo requirement_id and requirement_version.", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 }, plan: { type: "object" } }, required: ["id", "plan"], additionalProperties: false } },
+  { name: "team.task_report", category: "team", access: "write", description: "Post a report linked to a requirement card (display only; never changes card state).", inputSchema: { type: "object", properties: { ...MACHINE_ID_PROP, id: { type: "string", minLength: 1 }, body: { type: "string", minLength: 1 }, type: { type: "string" }, workspace: { type: "string" }, ai: { type: "string" }, machine: { type: "string" }, action: { type: "boolean" } }, required: ["id", "body"], additionalProperties: false } },
 ];

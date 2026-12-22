@@ -15,6 +15,8 @@ export const TASK_USAGE = `Usage: ovis task list
        ovis task team --file <team.json>
        ovis task return <REQ-id> [--note "返工意见"]
        ovis task archive|queue-cancel|queue-up <REQ-id>
+       ovis task read <REQ-id>
+       ovis task report <REQ-id> "汇报内容" [--type delivery|progress|finding|decision|blocked|error]
 Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
 export const TASK_HELP = `${TASK_USAGE}\nTeam Desk requirement cards: refine, confirm, then dispatch.\n`;
@@ -57,6 +59,18 @@ export async function runTaskCommand(
     switch (command) {
       case "list":
         return done(await call("/api/team/state"));
+      case "read": {
+        if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        const task = await call(`/api/team/tasks/${encodeURIComponent(rest[0])}`);
+        if (task.status !== 200) return done(task);
+        const linked = await call(`/api/inbox/reports?archived=1&requirement_id=${encodeURIComponent(rest[0])}`);
+        return done({ status: 200, body: { task: task.body, linked_reports: (linked.body as any)?.reports ?? [] } });
+      }
+      case "report": {
+        const words = rest.slice(1).filter((w, i, a) => w !== "--type" && a[i - 1] !== "--type");
+        if (rest[0] === undefined || words.join(" ").trim() === "") { stderr(TASK_USAGE); return 2; }
+        return done(await call("/api/inbox/reports", { method: "POST", body: JSON.stringify({ machine: "local", workspace: "team", ai: "pi", type: flag("--type") ?? "progress", body: words.join(" "), action: false, requirement_id: rest[0] }) }));
+      }
       case "create": {
         const team = flag("--team");
         const refs: string[] = [];

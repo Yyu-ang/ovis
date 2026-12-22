@@ -23,6 +23,8 @@ import type { SessionsApi } from "./sessions.ts";
 import type { TerminalDelivery, TerminalsApi } from "./terminals.ts";
 import type { OvisTransport } from "./transport.ts";
 import type { UsageApi } from "./usage.ts";
+import { machinePath } from "../protocol/machines.ts";
+import { requestJson, sendJson } from "./transport.ts";
 import type { WorkspaceAgentLaunch, WorkspacesApi } from "./workspaces.ts";
 import {
   OVIS_SDK_SURFACE,
@@ -983,5 +985,59 @@ export async function invokeSurface(
         code: "unhandled_tool",
         message: `Tool "${toolName}" is registered in OVIS_SDK_SURFACE but has no dispatcher handler.`,
       });
+    // inbox.* / team.* (issue #2): thin HTTP over the host routes; auth is the
+    // existing host token/owner socket (see docs/sdk-inbox-team.md).
+    case "inbox.summary":
+    case "inbox.list":
+    case "inbox.read":
+    case "inbox.mark":
+    case "inbox.mark_all_read":
+    case "inbox.delete":
+    case "team.teams_list":
+    case "team.tasks_list":
+    case "team.task_read":
+    case "team.task_create":
+    case "team.plan_submit":
+    case "team.task_report": {
+      const transport = client.transport;
+      if (!transport) throw new OvisError({ kind: "unsupported", code: "transport_required", message: `${toolName} needs an HTTP transport client.` });
+      const pc = scopeId ?? "local";
+      const pathOf = (path: string) => machinePath(pc, path);
+      const get = (path: string) => requestJson(transport, path, { method: "GET", ...(signal && { signal }) });
+      const post = (path: string, body: unknown) => sendJson(transport, "POST", path, body, signal);
+      if (toolName === "inbox.summary") return get(pathOf("inbox/summary"));
+      if (toolName === "inbox.list") {
+        const q = new URLSearchParams();
+        for (const key of ["view", "type", "machine", "workspace", "ai", "requirement_id", "q"]) { const v = readString(args, key, toolName); if (v) q.set(key, v); }
+        if (readBoolean(args, "archived", toolName)) q.set("archived", "1");
+        const limit = readNumber(args, "limit", toolName); if (limit) q.set("limit", String(limit));
+        return get(`${pathOf("inbox/reports")}${q.size ? `?${q}` : ""}`);
+      }
+      if (toolName === "inbox.read") {
+        const data = await get(`${pathOf("inbox/reports")}?archived=1`) as { reports: { id: string }[] };
+        const found = data.reports.find((r) => r.id === readString(args, "id", toolName, true));
+        if (!found) throw new OvisError({ kind: "not_found", code: "report_not_found", message: "No such inbox report." });
+        return found;
+      }
+      if (toolName === "inbox.mark") return post(pathOf("inbox/mark"), { id: readString(args, "id", toolName, true), read: readBoolean(args, "read", toolName), handled: readBoolean(args, "handled", toolName), archived: readBoolean(args, "archived", toolName) });
+      if (toolName === "inbox.mark_all_read") return post(pathOf("inbox/mark-all-read"), {});
+      if (toolName === "inbox.delete") return post(pathOf("inbox/delete"), { id: readString(args, "id", toolName, true) });
+      if (toolName === "team.teams_list") { const d = await get(pathOf("team/state")) as { teams: unknown }; return { teams: d.teams }; }
+      if (toolName === "team.tasks_list") {
+        const d = await get(`${pathOf("team/state")}${readBoolean(args, "archived", toolName) ? "?archived=1" : ""}`) as { tasks: Record<string, unknown>[]; queue?: unknown };
+        const teamId = readString(args, "team_id", toolName); const state = readString(args, "state", toolName); const kw = readString(args, "q", toolName)?.toLowerCase();
+        return { tasks: d.tasks.filter((t) => (!teamId || t.team_id === teamId) && (!state || t.state === state) && (!kw || JSON.stringify(t).toLowerCase().includes(kw))), queue: d.queue ?? [] };
+      }
+      if (toolName === "team.task_read") {
+        const id = readString(args, "id", toolName, true);
+        const task = await get(pathOf(`team/tasks/${encodeURIComponent(id)}`));
+        const linked = await get(`${pathOf("inbox/reports")}?archived=1&requirement_id=${encodeURIComponent(id)}`).catch(() => ({ reports: [] }));
+        return { task, linked_reports: (linked as { reports: unknown }).reports };
+      }
+      if (toolName === "team.task_create") return post(pathOf("team/tasks"), { team_id: readString(args, "team_id", toolName, true), requirement: readString(args, "requirement", toolName, true), references: readStringArray(args, "references", toolName) ?? [] });
+      if (toolName === "team.plan_submit") return post(pathOf(`team/tasks/${encodeURIComponent(readString(args, "id", toolName, true))}/plan`), args.plan);
+      return post(pathOf("inbox/reports"), { machine: readString(args, "machine", toolName) ?? "local", workspace: readString(args, "workspace", toolName) ?? "team", ai: readString(args, "ai", toolName) ?? "pi", type: readString(args, "type", toolName) ?? "progress", body: readString(args, "body", toolName, true), action: readBoolean(args, "action", toolName) ?? false, requirement_id: readString(args, "id", toolName, true) });
+    }
+
   }
 }

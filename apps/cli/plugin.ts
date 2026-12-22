@@ -5,7 +5,7 @@
  * daemons (https://herdr.dev/docs/plugins/), so this script owns the process:
  * `start` detaches the server and records its pid under HERDR_PLUGIN_STATE_DIR,
  * `stop` takes it down, `status` reports, `pair` prints a pairing code for another device, `phone`
- * publishes the app to the user's tailnet and prints its address as a QR code. Start is idempotent â€” a server that is
+ * publishes the app to the user's tailnet and prints its address as a QR code. Start is idempotent â€?a server that is
  * already answering on the port is left alone, which is what makes it safe as
  * both a startup hook and a hand-invoked action.
  *
@@ -564,7 +564,7 @@ async function startForm(program: string, args: string[], log: number, logged: n
     if (await health()) {
       process.stdout.write(`Ovis listening at ${origin}\n`);
       if ((env["OVIS_TOKEN"] ?? "") === "") {
-        process.stdout.write(`no token set: your own Tailscale devices get in as you; pair any other device in Settings â†’ Devices, or put OVIS_TOKEN=<token> in ${join(CONFIG_DIR, "env")}\n`);
+        process.stdout.write(`no token set: your own Tailscale devices get in as you; pair any other device in Settings â†?Devices, or put OVIS_TOKEN=<token> in ${join(CONFIG_DIR, "env")}\n`);
       }
       return 0;
     }
@@ -771,7 +771,7 @@ async function status(args: readonly string[] = []): Promise<number> {
   // the app lets the command in without one. Nothing proves which program holds a TCP port, so no token goes there
   const devices = answer?.devices ?? null;
   if (devices !== null) {
-    // relay rows only: a browser paired on the PC's own address is outside the account too, and listed in Settings â†’ Devices
+    // relay rows only: a browser paired on the PC's own address is outside the account too, and listed in Settings â†?Devices
     process.stdout.write(deviceLine("relay devices outside the account", devices.unlinked));
     process.stdout.write(deviceLine("devices that joined the account on their own word", devices.own_word));
   } else if (answer !== null) {
@@ -859,7 +859,7 @@ export async function runPlugin(): Promise<void> {
     process.exit(2);
   }
   const { command, args } = parsed;
-  // run from the release Settings â†’ Updates installed: its checkout starts and stops it, as herdr's Start does, so the
+  // run from the release Settings â†?Updates installed: its checkout starts and stops it, as herdr's Start does, so the
   // server runs and updates that checkout rather than taking the release's folder for it
   const checkout = command === "start" || command === "stop" ? releaseCheckout(ROOT, port, APP_STATE_DIR) : null;
   // a HERDR_PLUGIN_ROOT naming the release would make the checkout's run take the release for its root again
@@ -878,6 +878,7 @@ export async function runPlugin(): Promise<void> {
     case "mcp": process.exit(await (await import("./mcp-server.ts")).runMcpCommand(args));
     case "report": process.exit(await (await import("./report-cmd.ts")).runReportCommand(args));
     case "task": process.exit(await (await import("./task-cmd.ts")).runTaskCommand(args));
+    case "inbox": process.exit(await (await import("./inbox-cmd.ts")).runInboxCommand(args));
     case "skill": process.exit(await (await import("./skill-cmd.ts")).runSkillCommand(args));
   }
 }

@@ -9,7 +9,7 @@
 import { mcpHelp } from "./mcp-server.ts";
 import { sdkHelp } from "./sdk-cmd.ts";
 
-export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp" | "report" | "task" | "skill";
+export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp" | "report" | "task" | "skill" | "inbox";
 
 export type Parsed =
   | { readonly kind: "help"; readonly text: string }
@@ -114,8 +114,13 @@ const SPECS: Readonly<Record<string, Spec>> = {
   },
   task: {
     command: "task", passThrough: true,
-    summary: "Team Desk requirement cards: create, refine, confirm, dispatch",
+    summary: "Team Desk requirement cards: create, refine, dispatch",
     usage: "ovis task <list|create|prepare|submit-plan|confirm|dispatch> [arguments]",
+  },
+  inbox: {
+    command: "inbox", passThrough: true,
+    summary: "Read and mark AI inbox reports",
+    usage: "ovis inbox <summary|list|read|mark|mark-all-read> [arguments]",
   },
   skill: {
     command: "skill", passThrough: true,
@@ -134,7 +139,7 @@ const SPECS: Readonly<Record<string, Spec>> = {
 const GROUPS: readonly (readonly [string, readonly string[]])[] = [
   ["Connect", ["login", "logout", "pair", "approve", "phone"]],
   ["Run", ["status", "start", "stop", "tui"]],
-  ["Tools", ["report", "task", "skill", "sdk", "mcp"]],
+  ["Tools", ["report", "inbox", "task", "skill", "sdk", "mcp"]],
 ];
 
 export const GUIDE = "https://github.com/ovis-sh/ovis/blob/main/docs/guide.md";
@@ -189,7 +194,7 @@ export function parseCommand(words: readonly string[], context: CliContext): Par
   }
   if (!Object.hasOwn(SPECS, word)) return { kind: "unknown", word };
   const spec = SPECS[word]!;
-  if (spec.command === "sdk" || spec.command === "mcp" || spec.command === "report" || spec.command === "task" || spec.command === "skill") {
+  if (spec.command === "sdk" || spec.command === "mcp" || spec.command === "report" || spec.command === "task" || spec.command === "skill" || spec.command === "inbox") {
     if (rest.length === 1 && HELP.has(rest[0]!)) return { kind: "help", text: commandHelp(word, spec) };
     return { kind: "run", command: spec.command, args: rest };
   }
