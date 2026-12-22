@@ -48,7 +48,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const [notice, setNotice] = useState<string | null>(null);
   const [executorId, setExecutorId] = useState("");
   const [workspace, setWorkspace] = useState("");
-  const [tab, setTab] = useState<"all" | TeamTaskState>("all");
+  const [tab, setTab] = useState<"active" | "all" | TeamTaskState>("active");
   const [showArchived, setShowArchived] = useState(false);
   const [creating, setCreating] = useState(false);
   const [requirement, setRequirement] = useState("");
@@ -141,10 +141,12 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const team = state.teams.find((item) => item.id === teamId);
   const detail = state.tasks.find((task) => task.id === detailId) ?? null;
   const detailTeam = detail === null ? team : state.teams.find((item) => item.id === detail.team_id);
+  const activeTasks = state.tasks.filter((task) =>
+    (teamId === "" || task.team_id === teamId) && task.archived_at === null && task.state !== "dispatched");
   const cards = state.tasks.filter((task) =>
     (teamId === "" || task.team_id === teamId)
-    && (showArchived || task.archived_at === null)
-    && (tab === "all" || task.state === tab));
+    && (tab === "active" ? task.archived_at === null && task.state !== "dispatched" : (showArchived || task.archived_at === null))
+    && (tab === "all" || tab === "active" || task.state === tab));
 
   const create = async (): Promise<void> => {
     if (teamId === "" || requirement.trim() === "") return;
@@ -415,6 +417,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
           <span className="team-subtitle block">
             {team === undefined ? t("No team yet — open Team configuration to add a coordinator and executors.")
               : `${t("Coordinator")}: ${team.coordinator?.name ?? "—"} · ${t("Executors")}: ${team.executors.filter((m) => m.enabled).map((m) => m.name).join(", ") || "—"}`}
+            {` · ${t("Pending")} ${activeTasks.length}`}
           </span>
         </span>
         {state.teams.length > 1 && (
@@ -438,14 +441,17 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
       </div>
       <div className="team-toolbar">
         <div className="team-segmented">
-          {(["all", "refining", "awaiting_confirm", "awaiting_dispatch", "dispatched", "needs_action"] as const).map((option) => {
+          {(["active", "refining", "awaiting_confirm", "awaiting_dispatch", "needs_action", "dispatched", "all"] as const).map((option) => {
             const count = state.tasks.filter((task) => (teamId === "" || task.team_id === teamId)
-              && (showArchived || task.archived_at === null) && (option === "all" || task.state === option)).length;
+              && (option === "active" ? task.archived_at === null && task.state !== "dispatched" : (showArchived || task.archived_at === null))
+              && (option === "all" || option === "active" || task.state === option)).length;
+            const urgent = option === "active" && state.tasks.some((task) => (teamId === "" || task.team_id === teamId)
+              && task.archived_at === null && task.state === "needs_action");
             return (
               <button key={option} type="button" aria-pressed={tab === option}
                 className={"team-seg" + (tab === option ? " is-active" : "")} onClick={() => setTab(option)}>
-                {option === "all" ? t("All") : STATE_LABEL[option]}
-                <span className="team-seg-count">{count}</span>
+                {option === "all" ? t("All") : option === "active" ? t("Pending") : STATE_LABEL[option]}
+                <span className={"team-seg-count" + (urgent ? " is-urgent" : "")}>{count}</span>
               </button>
             );
           })}
@@ -461,8 +467,8 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
           {cards.length === 0 && (
             <div className="team-empty">
               <span className="team-empty-icon"><ClipboardList aria-hidden="true" /></span>
-              <span className="team-empty-title">{t("No requirement cards here yet.")}</span>
-              <span className="team-empty-sub">{teamId === "" ? "还没有团队：点「团队配置」用快速组队三步建好。" : t("What should the team do?")}</span>
+              <span className="team-empty-title">{tab === "active" ? t("No pending requirement cards.") : t("No requirement cards here yet.")}</span>
+              <span className="team-empty-sub">{tab === "active" ? t("Open All to view dispatched or archived cards.") : teamId === "" ? "还没有团队：点「团队配置」用快速组队三步建好。" : t("What should the team do?")}</span>
               <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
                 <Plus size={15} />{t("New requirement")}
               </button>
@@ -471,7 +477,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
           {cards.map((task) => {
             const executor = state.teams.find((item) => item.id === task.team_id)?.executors.find((m) => m.id === task.plan?.executor_id);
             return (
-              <article key={task.id} className="team-card" onClick={() => openDetail(task)}>
+              <article key={task.id} className={"team-card" + (task.state === "needs_action" ? " is-urgent" : "")} onClick={() => openDetail(task)}>
                 <div className="team-card-top">
                   <span className={"team-badge team-badge-" + task.state}>{STATE_LABEL[task.state]}{task.archived_at !== null ? ` · ${t("Archived card")}` : ""}</span>
                   <button type="button" className="team-ghost" onClick={(event) => { event.stopPropagation(); openDetail(task); }}>

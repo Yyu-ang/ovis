@@ -60,4 +60,6 @@ export const TEAM_ZH: Record<string, string> = {
   "Include archived": "显示已归档",
   "Target machine": "目标机器",
   "Archived card": "已归档",
+  "No pending requirement cards.": "没有待处理的需求。",
+  "Open All to view dispatched or archived cards.": "可在「全部」查看已派发或已归档的卡片。",
 };

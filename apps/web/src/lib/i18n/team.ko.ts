@@ -60,4 +60,6 @@ export const TEAM_KO: Record<string, string> = {
   "Include archived": "보관됨 표시",
   "Target machine": "대상 머신",
   "Archived card": "보관됨",
+  "No pending requirement cards.": "대기 중인 요구사항 카드가 없습니다.",
+  "Open All to view dispatched or archived cards.": "기록은 전체에서 확인하세요.",
 };

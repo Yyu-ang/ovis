@@ -150,3 +150,5 @@ textarea.team-input { line-height:1.6; resize:vertical; }
 .team-member-advanced summary{cursor:pointer;font-size:12px;color:var(--text-dim)}
 
 .team-coord-status{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-dim);margin:0}
+.team-seg-count.is-urgent { background:var(--danger-tint); color:var(--status-blocked); }
+.team-card.is-urgent { border-color:color-mix(in srgb, var(--status-blocked) 42%, var(--border)); background:color-mix(in srgb, var(--bg-elevated) 90%, var(--danger-tint) 10%); }

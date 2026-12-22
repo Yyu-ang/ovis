@@ -1,4 +1,4 @@
-﻿export const INBOX_JA: Record<string, string> = {
+export const INBOX_JA: Record<string, string> = {
   "Unread": "未読",
   "Filters": "絞り込み",
   "Machine": "マシン",
@@ -38,4 +38,10 @@
   "Check you are signed in, then retry.": "サインイン状態を確認して再試行してください。",
   "AI reports sent with ovis report will appear here.": "ovis report で送信された AI 報告がここに表示されます。",
   "Open requirement": "要件を開く",
+  "No pending items.": "未処理の項目はありません。",
+  "Everything is handled. Open All to view history.": "すべて対応済みです。履歴は「すべて」から確認できます。",
+  "Important delivery": "重要な納品",
+  "Suggested next step": "次の一手",
+  "This link is unavailable.": "このリンクは利用できません。",
+  "Could not open the link.": "リンクを開けませんでした。確認して再試行してください。",
 };

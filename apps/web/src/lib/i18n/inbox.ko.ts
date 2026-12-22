@@ -1,4 +1,4 @@
-﻿export const INBOX_KO: Record<string, string> = {
+export const INBOX_KO: Record<string, string> = {
   "Unread": "읽지 않음",
   "Filters": "필터",
   "Machine": "PC",
@@ -38,4 +38,10 @@
   "Check you are signed in, then retry.": "로그인 상태를 확인한 뒤 다시 시도하세요.",
   "AI reports sent with ovis report will appear here.": "ovis report로 보낸 AI 보고가 여기에 표시됩니다.",
   "Open requirement": "요구사항 열기",
+  "No pending items.": "대기 중인 항목이 없습니다.",
+  "Everything is handled. Open All to view history.": "모두 처리되었습니다. 기록은 전체에서 확인하세요.",
+  "Important delivery": "중요 납품",
+  "Suggested next step": "다음 단계",
+  "This link is unavailable.": "이 링크를 사용할 수 없습니다.",
+  "Could not open the link.": "링크를 열지 못했습니다. 확인 후 다시 시도하세요.",
 };

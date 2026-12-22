@@ -1,4 +1,4 @@
-﻿export const INBOX_ZH: Record<string, string> = {
+export const INBOX_ZH: Record<string, string> = {
   "Unread": "未读",
   "Filters": "筛选",
   "Machine": "机器",
@@ -38,4 +38,10 @@
   "Check you are signed in, then retry.": "请确认已登录后重试。",
   "AI reports sent with ovis report will appear here.": "AI 用 ovis report 发送的汇报会出现在这里。",
   "Open requirement": "打开需求",
+  "No pending items.": "没有待处理事项。",
+  "Everything is handled. Open All to view history.": "所有事项都已处理，可在「全部」查看历史。",
+  "Important delivery": "重要交付",
+  "Suggested next step": "下一步建议",
+  "This link is unavailable.": "链接不可用。",
+  "Could not open the link.": "无法打开链接，请检查后重试。",
 };
