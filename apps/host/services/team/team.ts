@@ -346,11 +346,11 @@ export class TeamStore {
     if (task.state === "dispatching") return fail(409, "dispatching", `Task ${id} is dispatching; wait for it to finish before replacing the plan`);
     const echo = value as Record<string, unknown>;
     if (echo.requirement_id !== undefined && echo.requirement_id !== id) {
-      return fail(409, "requirement_mismatch", `Plan echoes ${String(echo.requirement_id)} but was submitted for ${id}; refusing to cross requirements`);
+      return fail(409, "requirement_mismatch", `Plan echoes ${typeof echo.requirement_id === "string" || typeof echo.requirement_id === "number" || typeof echo.requirement_id === "boolean" ? echo.requirement_id : JSON.stringify(echo.requirement_id)} but was submitted for ${id}; refusing to cross requirements`);
     }
     const expectedVersion = task.version ?? 1;
     if (echo.requirement_version !== undefined && echo.requirement_version !== expectedVersion) {
-      return fail(409, "version_mismatch", `Plan is for ${id} v${String(echo.requirement_version)} but the card is at v${expectedVersion}; stale round refused`);
+      return fail(409, "version_mismatch", `Plan is for ${id} v${typeof echo.requirement_version === "string" || typeof echo.requirement_version === "number" || typeof echo.requirement_version === "boolean" ? echo.requirement_version : JSON.stringify(echo.requirement_version)} but the card is at v${expectedVersion}; stale round refused`);
     }
     const active = this.doc.active?.[task.team_id];
     if (active !== undefined && active.task_id === id && echo.requirement_version === undefined) {
@@ -1415,7 +1415,7 @@ export class TeamStore {
       this.replace(next);
     }
     const result = await this.runDispatchRecords(id, plan, selected.map((record) => record.dispatch_id));
-    void this.logActivitySafely(id, "retry_result", result.state === "dispatched" ? "所有目标已派发成功" : "部分目标仍需处理");
+    this.logActivitySafely(id, "retry_result", result.state === "dispatched" ? "所有目标已派发成功" : "部分目标仍需处理");
     return { ok: true, value: this.task(id) ?? result };
   }
 

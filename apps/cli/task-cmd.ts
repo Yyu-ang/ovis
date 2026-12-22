@@ -45,7 +45,7 @@ export async function runTaskCommand(
   const call = async (path: string, init: RequestInit = {}): Promise<{ status: number; body: unknown }> => {
     const response = await transport!(path, {
       ...init,
-      headers: { "content-type": "application/json", ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...(init.headers ?? {}) },
+      headers: { "content-type": "application/json", ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...(init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : Array.isArray(init.headers) ? Object.fromEntries(init.headers) : init.headers ?? {}) },
     });
     return { status: response.status, body: await response.json().catch(() => null) };
   };
