@@ -3,12 +3,7 @@ import { inboxNotifyPrefsFrom, isReportType, reportInputFrom, type InboxFilter, 
 import type { InboxStore } from "../services/inbox/inbox.ts";
 
 /** The AI report center: local post, filters, read/handled/archive/delete, preferences, notifications and incremental sync. */
-export interface InboxReportLinkSink {
-  /** Record a report that carries requirement_id on the linked card's timeline. */
-  recordReport(report: InboxReport): void;
-}
-
-export async function handleInboxRequest(request: Request, url: URL, pathname: string, store: InboxStore, readOnly: boolean, linkSink?: InboxReportLinkSink): Promise<Response> {
+export async function handleInboxRequest(request: Request, url: URL, pathname: string, store: InboxStore, readOnly: boolean): Promise<Response> {
   setRequestRoute(pathname);
   const mutation = request.method !== "GET" && request.method !== "HEAD";
   if (mutation && readOnly) return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
@@ -28,6 +23,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
     const offset = rawOffset === null ? undefined : Number(rawOffset);
     if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) return badRequest("invalid_filter", "offset must be a non-negative integer");
     const keyword = q.get("q");
+    const includeDetail = q.get("include_detail") === "1";
     const filter: InboxFilter = {
       ...(view === null ? {} : { view }),
       ...(q.get("machine") ? { machine: q.get("machine")! } : {}),
@@ -35,6 +31,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
       ...(q.get("ai") ? { ai: q.get("ai")! } : {}),
       ...(type === null ? {} : { type }),
       ...(q.get("requirement_id") ? { requirement_id: q.get("requirement_id")! } : {}),
+      ...(q.get("id") ? { id: q.get("id")! } : {}),
       ...(q.get("archived") === "1" ? { include_archived: true } : {}),
       ...(keyword !== null && keyword.trim() !== "" ? { q: keyword } : {}),
       ...(order === null ? {} : { order }),
@@ -42,7 +39,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
       ...(offset === undefined ? {} : { offset }),
     };
     const answer = store.list(filter);
-    return jsonResponse({ ...answer, reports: answer.reports.map(present) });
+    return jsonResponse({ ...answer, reports: answer.reports.map((item) => present(item, includeDetail)) });
   }
 
   if (pathname === "/api/inbox/summary" && request.method === "GET") return jsonResponse(store.summary());
@@ -51,14 +48,15 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
     const after = Number(url.searchParams.get("after") ?? "0");
     if (!Number.isSafeInteger(after) || after < 0) return badRequest("invalid_cursor", "after must be a non-negative integer");
     const answer = store.syncSince(after);
-    return jsonResponse({ reports: answer.reports.map(present), cursor: answer.cursor, host_id: answer.host_id });
+    return jsonResponse({ reports: answer.reports.map((item) => present(item, true)), cursor: answer.cursor, host_id: answer.host_id });
   }
 
   if (pathname === "/api/inbox/notifications" && request.method === "GET") {
     const after = Number(url.searchParams.get("after") ?? "0");
     if (!Number.isSafeInteger(after) || after < 0) return badRequest("invalid_cursor", "after must be a non-negative integer");
+    const includeDetail = url.searchParams.get("include_detail") === "1";
     const answer = store.notificationsSince(after);
-    return jsonResponse({ reports: answer.reports.map(present), cursor: answer.cursor });
+    return jsonResponse({ reports: answer.reports.map((item) => present(item, includeDetail)), cursor: answer.cursor });
   }
 
   if (pathname === "/api/inbox/preferences") {
@@ -73,13 +71,10 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
   if (pathname === "/api/inbox/reports" && request.method === "POST") {
     const body = await request.json().catch(() => null);
     const input = reportInputFrom(body);
-    if (input === null) return jsonResponse({ error: { code: "invalid_report", message: "Expected a report with machine, workspace, ai, type, body and optional action/jump fields" } }, 400);
+    if (input === null) return jsonResponse({ error: { code: "invalid_report", message: "Expected a report with machine, workspace, ai, type, body and optional action/jump/detail fields" } }, 400);
     const result = store.post(input);
     if (!result.ok) return jsonResponse({ error: result.error }, result.status);
-    if (result.outcome === "delivered" && result.report.requirement_id !== undefined && linkSink !== undefined) {
-      linkSink.recordReport(result.report);
-    }
-    return jsonResponse({ outcome: result.outcome, report: present(result.report) }, result.outcome === "delivered" ? 201 : 200);
+    return jsonResponse({ outcome: result.outcome, report: present(result.report, true) }, result.outcome === "delivered" ? 201 : 200);
   }
 
   if (pathname === "/api/inbox/mark" && request.method === "POST") {
@@ -94,7 +89,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
       ...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
     });
     if (report === null) return jsonResponse({ error: { code: "not_found", message: "report not found" } }, 404);
-    return jsonResponse({ report: present(report) });
+    return jsonResponse({ report: present(report, true) });
   }
 
   if (pathname === "/api/inbox/mark-all-read" && request.method === "POST") {
@@ -112,9 +107,9 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
 }
 
 /** State flags are derived on the wire so every client agrees what "needs handling" means: read and handled stay independent. */
-function present(report: InboxReport): InboxReport & { state: { read: boolean; handled: boolean; archived: boolean; needs_action: boolean } } {
+function present(report: InboxReport, includeDetail = false): InboxReport & { state: { read: boolean; handled: boolean; archived: boolean; needs_action: boolean } } {
   return {
-    ...report,
+    ...(includeDetail ? report : withoutDetail(report)),
     state: {
       read: report.read_at !== null,
       handled: report.handled_at !== null,
@@ -122,4 +117,12 @@ function present(report: InboxReport): InboxReport & { state: { read: boolean; h
       needs_action: report.action && report.handled_at === null,
     },
   };
+}
+
+/** List and notification responses stay light: long detail is read on demand with include_detail=1 or inbox.read. */
+function withoutDetail(report: InboxReport): InboxReport {
+  if (report.detail === undefined) return report;
+  const copy = { ...report };
+  delete copy.detail;
+  return copy;
 }

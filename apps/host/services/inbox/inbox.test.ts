@@ -334,17 +334,34 @@ describe("Inbox long detail, keyword search and pagination", () => {
     const page = await (await call("/api/inbox/reports?order=oldest&limit=1&offset=1")).json() as { reports: InboxReport[]; total: number };
     expect(page.reports.map((item) => item.body)).toEqual(["beta deploy"]);
     expect(page.total).toBe(3);
+    expect(widget.reports[0]?.detail).toBeUndefined();
+    const withDetail = await (await call("/api/inbox/reports?q=alpha+detail&include_detail=1")).json() as { reports: InboxReport[] };
+    expect(withDetail.reports[0]?.detail).toBe("alpha detail");
+    const one = await (await call("/api/inbox/reports?archived=1&id=search-0003&include_detail=1")).json() as { reports: InboxReport[]; total: number };
+    expect(one.reports).toHaveLength(1);
+    expect(one.reports[0]?.detail).toBe("alpha detail");
   });
   it("records a linked report on the card timeline once when delivered", async () => {
     const recorded: string[] = [];
-    const store = new InboxStore(dir());
-    const sink = { recordReport: (item: InboxReport) => { recorded.push(`${item.requirement_id}:${item.id}`); } };
+    const store = new InboxStore(dir(), { onDelivered: (item) => { recorded.push(`${item.requirement_id}:${item.id}`); } });
     const post = (id: string) => {
       const url = new URL("http://localhost/api/inbox/reports");
-      return handleInboxRequest(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(report({ id, body: "done", requirement_id: "REQ-abcd1234" })) }), url, url.pathname, store, false, sink);
+      return handleInboxRequest(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(report({ id, body: "done", requirement_id: "REQ-abcd1234" })) }), url, url.pathname, store, false);
     };
     expect((await post("linked-0001")).status).toBe(201);
     expect((await post("linked-0001")).status).toBe(200);
     expect(recorded).toEqual(["REQ-abcd1234:linked-0001"]);
+  });
+  it("links queued and synced reports once through the store callback", () => {
+    const stateDir = dir();
+    const recorded: string[] = [];
+    const store = new InboxStore(stateDir, { onDelivered: (item) => { recorded.push(`${item.requirement_id}:${item.id}`); } });
+    writeFileSync(join(stateDir, "inbox-queue.json"), JSON.stringify({ items: [report({ id: "queued-0001", body: "queued", requirement_id: "REQ-abcd1234" })] }), "utf8");
+    expect(store.drainQueue()).toBe(1);
+    const remote = new InboxStore(dir());
+    expect(remote.post(report({ id: "synced-0001", body: "synced", requirement_id: "REQ-abcd1234" })).ok).toBe(true);
+    expect(store.importReports(remote.syncSince(0).reports).added).toBe(1);
+    expect(store.importReports(remote.syncSince(0).reports).added).toBe(0);
+    expect(recorded).toEqual(["REQ-abcd1234:queued-0001", "REQ-abcd1234:synced-0001"]);
   });
 });

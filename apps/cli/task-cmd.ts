@@ -68,7 +68,7 @@ export async function runTaskCommand(
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         const task = await call(`/api/team/tasks/${encodeURIComponent(rest[0])}`);
         if (task.status !== 200) return done(task);
-        const linked = await call(`/api/inbox/reports?archived=1&requirement_id=${encodeURIComponent(rest[0])}`);
+        const linked = await call(`/api/inbox/reports?archived=1&requirement_id=${encodeURIComponent(rest[0])}&include_detail=1`);
         return done({ status: 200, body: { task: task.body, linked_reports: (linked.body as any)?.reports ?? [] } });
       }
       case "report": {
@@ -164,7 +164,7 @@ async function runTaskReport(rest: readonly string[], call: TaskCall): Promise<{
     const name = eq > 0 ? arg.slice(0, eq) : arg;
     if (!valueFlags.has(name)) return { parseError: `ovis task report: unknown flag ${name}` };
     const value = eq > 0 ? arg.slice(eq + 1) : rest[i + 1];
-    if (value === undefined || value === "" || (eq < 0 && value.startsWith("-") && name !== "--detail")) return { parseError: `ovis task report: ${name} needs a value` };
+    if (value === undefined || value === "" || (eq < 0 && value.startsWith("-"))) return { parseError: `ovis task report: ${name} needs a value` };
     if (eq < 0) i++;
     if (values[name] !== undefined) return { parseError: `ovis task report: ${name} was repeated` };
     values[name] = value;

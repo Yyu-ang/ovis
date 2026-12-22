@@ -22,7 +22,12 @@ it("forwards only registered operations and keeps the timeout of each hop", () =
   const forward = (path: string, method = "GET", account = false) =>
     forwardKind(machineRoute("/api/machines/" + path), method, account);
   expect(forward("desk/session")).toBe("api");
+  expect(forward("desk/inbox/notifications")).toBe("api");
+  expect(forward("desk/inbox/reports", "POST")).toBe("api");
+  expect(forward("desk/team/state")).toBe("api");
+  expect(forward("desk/team/tasks/REQ-1/plan", "POST")).toBe("api");
   expect(forward("desk/unknown")).toBeNull();
+  expect(target("/api/machines/local/team/state")).toMatchObject({ localAlias: true, localPath: "/api/team/state" });
   expect(forward("desk/account/records", "POST")).toBeNull();
   expect(forward("desk/account/records", "POST", true)).toBe("account-records");
   expect(forward("desk/pc-links")).toBeNull();

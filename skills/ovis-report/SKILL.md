@@ -53,6 +53,9 @@ ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx
 - Standalone reports carry no requirement id. When you are executing a Team
   Desk requirement, add `--requirement <REQ-id>` so the report links to that
   card for display; linking never updates the card's state automatically.
+  Queued reports and reports synced from another PC still link once delivered.
+- List/notification output shows only the short summary; to read a report's long
+  detail use `ovis inbox read <id>` (or `ovis task read <REQ-id>` for linked reports).
 - Repeating the same report is deduplicated; use `--dedupe-key` for a stable
   identity across retries.
 

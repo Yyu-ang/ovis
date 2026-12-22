@@ -21,6 +21,14 @@ describe("ovis inbox CLI", () => {
     expect(calls[1]?.path).toBe("/api/inbox/mark");
     expect(JSON.parse(calls[1]!.init?.body as string)).toEqual({ id: "report-1", read: false, handled: false, archived: false });
   });
+  it("reads one report with detail through include_detail", async () => {
+    const calls: string[] = [];
+    const transport = async (path: string) => { calls.push(path); return Response.json({ reports: [{ id: "report-1", detail: "long" }] }); };
+    const out = io();
+    expect(await runInboxCommand(["read", "report-1"], { transport, env: {}, stdout: out.stdout, stderr: out.stderr })).toBe(0);
+    expect(calls[0]).toBe("/api/inbox/reports?archived=1&id=report-1&include_detail=1");
+    expect(out.last()).toMatchObject({ id: "report-1", detail: "long" });
+  });
   it("reports failures and bad arguments with exit codes", async () => {
     const fail = io();
     expect(await runInboxCommand(["summary"], { transport: async () => Response.json({ error: { code: "down" } }, { status: 500 }), env: {}, stdout: fail.stdout, stderr: fail.stderr })).toBe(1);

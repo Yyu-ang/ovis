@@ -47,6 +47,8 @@ describe("parseReportArgs", () => {
     expect(parseReportArgs(["--workspace"]).kind).toBe("error");
     expect(parseReportArgs([]).kind).toBe("error");
     expect(parseReportArgs(["   ", "--type", "progress"]).kind).toBe("error");
+    expect(parseReportArgs(["hi", "--detail-file", "--type", "finding"]).kind).toBe("error");
+    expect(parseReportArgs(["hi", "--detail=--starts-with-dash"]).kind).toBe("run");
   });
 });
 

@@ -37,6 +37,7 @@ import { endLeftoverAcpKeepers } from "./services/acp-leftovers.ts";
 import { driverApprovals } from "./agents/agent-driver.ts";
 import { CodexServers, codexSession } from "./approvals/codex-servers.ts";
 import { SeenStore } from "./services/notify/seen.ts";
+import type { InboxReport } from "../../packages/protocol/inbox.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
 import { TeamStore } from "./services/team/team.ts";
 import type { SeenFinish } from "../../packages/protocol/seen.ts";
@@ -592,14 +593,15 @@ export function createServer(
   }, devices, preferences, usage, usageLogin, browserSnapshot, TYPED_SETTLE_MS, KEY_SETTLE_MS, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS });
   const { machines, collector, queueFirstMessage, push } = core;
   const seen = new SeenStore(stateDir, (pc, epoch) => machines?.finishEnded(pc, epoch) ?? false);
+  let linkReport: ((report: InboxReport) => void) | undefined;
   const inbox = new InboxStore(stateDir, {
     peers: () => (machines?.list() ?? []).flatMap((machine) => {
       if (machine.id === LOCAL_MACHINE || !machine.enabled) return [];
       const endpoint = machines!.endpoint(machine.id);
       return endpoint ? [{ id: machine.id, name: machine.name, url: endpoint.url, token: endpoint.token }] : [];
     }),
+    onDelivered: (report) => { linkReport?.(report); },
   });
-  inbox.startSync();
   const localSnapshot = () => machines?.list().find((machine) => machine.id === LOCAL_MACHINE)?.snapshot ?? null;
   const team = new TeamStore(stateDir, {
     localMachineNames: () => {
@@ -656,6 +658,8 @@ export function createServer(
       }
     },
   });
+  linkReport = (report) => { team.recordReport(report); };
+  inbox.startSync();
   machines?.subscribe((event) => {
     if (event.type !== "machine-message" || event.machine_id === LOCAL_MACHINE || event.message.type !== "pane-moved") return;
     void seen.moved(event.machine_id, event.message.from, event.message.to).catch((error) => console.warn("seen: could not carry remote reads:", error));

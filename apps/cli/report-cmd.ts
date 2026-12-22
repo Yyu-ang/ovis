@@ -128,8 +128,7 @@ export function parseReportArgs(args: readonly string[]): ParsedReportArgs {
       const target = VALUE_FLAGS[name];
       if (target === undefined) return { kind: "error", message: `ovis report: unknown flag ${name}` };
       const value = equals > 0 ? arg.slice(equals + 1) : args[index + 1];
-      const allowDash = name === "--detail" || name === "--detail-file" || name === "--body-file";
-      if (value === undefined || value === "" || (equals < 0 && value.startsWith("-") && !allowDash)) {
+      if (value === undefined || value === "" || (equals < 0 && value.startsWith("-"))) {
         return { kind: "error", message: `ovis report: ${name} needs a value` };
       }
       if (equals < 0) index++;

@@ -67,6 +67,8 @@ export interface InboxFilter {
   readonly ai?: string;
   readonly type?: ReportType;
   readonly requirement_id?: string;
+  /** Exact report id filter; used by inbox.read / CLI read. */
+  readonly id?: string;
   readonly include_archived?: boolean;
   /** Case-insensitive keyword over id, summary/detail body, machine, workspace, ai and requirement id. */
   readonly q?: string;

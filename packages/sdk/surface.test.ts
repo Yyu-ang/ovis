@@ -497,7 +497,9 @@ describe("inbox and team SDK dispatch", () => {
       async fetch(path, init) {
         const body = init?.body === undefined ? undefined : JSON.parse(init.body as string);
         calls.push({ method: init?.method ?? "GET", path, ...(body === undefined ? {} : { body }) });
-        if (path.startsWith("/api/machines/") || path.startsWith("/api/inbox/reports") || path.startsWith("/api/team/state")) return Response.json({ tasks: [{ id: "t1" }], queue: [], total: 1, reports: [] });
+        if (path.startsWith("/api/team/state")) return Response.json({ tasks: [{ id: "t1" }], queue: [], total: 1 });
+        if (path.startsWith("/api/inbox/reports")) return Response.json({ reports: [{ id: "report-1", detail: "long" }] });
+        if (path.startsWith("/api/machines/")) return Response.json({ reports: [] });
         return Response.json({ ok: true });
       },
       openSocket() { throw new Error("Unexpected socket"); },
@@ -517,6 +519,11 @@ describe("inbox and team SDK dispatch", () => {
     expect(calls[5]?.path).toBe("/api/team/state?team_id=main&state=refining&executor_id=exec1&machine=PC&workspace=ovis&q=jump&archived=1&limit=2&offset=1");
     await invokeSurface(client, "team.task_report", { id: "REQ-1", body: "short", detail: "long detail", type: "progress" });
     expect(calls[6]).toMatchObject({ method: "POST", path: "/api/inbox/reports", body: { requirement_id: "REQ-1", body: "short", detail: "long detail", type: "progress", action: false } });
+    await invokeSurface(client, "team.task_report", { id: "REQ-2", body: "need decision", type: "decision" });
+    expect(calls[7]).toMatchObject({ method: "POST", path: "/api/inbox/reports", body: { requirement_id: "REQ-2", type: "decision", action: true } });
+    const read = await invokeSurface(client, "inbox.read", { id: "report-1" });
+    expect(calls[8]).toMatchObject({ method: "GET", path: "/api/inbox/reports?archived=1&id=report-1&include_detail=1" });
+    expect(read).toMatchObject({ id: "report-1", detail: "long" });
   });
   it("keeps new read tools in readOnly mode and blocks archive/report writes", async () => {
     const paths: string[] = [];

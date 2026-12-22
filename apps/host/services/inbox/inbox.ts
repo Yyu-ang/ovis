@@ -47,13 +47,15 @@ export class InboxStore {
   private readonly peers: () => readonly InboxPeer[];
   private readonly pollMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly onDelivered: ((report: InboxReport) => void) | undefined;
 
-  constructor(stateDir: string, options: { peers?: () => readonly InboxPeer[]; pollMs?: number; fetch?: typeof fetch } = {}) {
+  constructor(stateDir: string, options: { peers?: () => readonly InboxPeer[]; pollMs?: number; fetch?: typeof fetch; onDelivered?: (report: InboxReport) => void } = {}) {
     this.path = join(stateDir, "inbox.json");
     this.queuePath = join(stateDir, QUEUE_FILE);
     this.prefsPath = join(stateDir, PREFS_FILE);
     this.peers = options.peers ?? (() => []);
     this.fetchImpl = options.fetch ?? fetch;
+    this.onDelivered = options.onDelivered;
     const envPoll = Number(process.env["OVIS_INBOX_POLL_MS"] ?? "");
     this.pollMs = Math.min(60_000, Math.max(1_000, options.pollMs ?? (Number.isFinite(envPoll) && envPoll > 0 ? envPoll : REPORT_DEFAULT_POLL_MS)));
     this.doc = this.read();
@@ -161,7 +163,13 @@ export class InboxStore {
       this.doc.reports = this.doc.reports.filter((item) => !kill.has(item.id));
     }
     this.save();
+    this.notifyDelivered(report);
     return { ok: true, outcome: "delivered", report };
+  }
+
+  private notifyDelivered(report: InboxReport): void {
+    if (report.requirement_id === undefined || this.onDelivered === undefined) return;
+    try { this.onDelivered(report); } catch { /* a timeline link must not turn a saved report into a failure */ }
   }
 
   private static needsAction(item: InboxReport): boolean { return item.action && item.handled_at === null; }
@@ -170,6 +178,7 @@ export class InboxStore {
     const visible = this.doc.reports.filter((item) => filter.include_archived === true || item.archived_at === null);
     const query = filter.q?.trim().toLowerCase();
     const matched = visible.filter((item) => {
+      if (filter.id !== undefined && item.id !== filter.id) return false;
       const read = item.read_at !== null;
       if (filter.view === "unread" && read) return false;
       if (filter.view === "pending" && !InboxStore.needsAction(item)) return false;
@@ -259,6 +268,7 @@ export class InboxStore {
 
   importReports(reports: readonly InboxReport[]): { added: number; duplicate: number } {
     const existing = new Set(this.doc.reports.map((item) => item.id));
+    const imported: InboxReport[] = [];
     let added = 0;
     let duplicate = 0;
     for (const report of reports) {
@@ -266,9 +276,11 @@ export class InboxStore {
       existing.add(report.id);
       const local: InboxReport = { ...report, seq: ++this.doc.seq };
       this.doc.reports.push(local);
+      imported.push(local);
       added++;
     }
     if (added > 0) this.save();
+    for (const report of imported) this.notifyDelivered(report);
     return { added, duplicate };
   }
 

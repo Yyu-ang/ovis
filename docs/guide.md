@@ -363,7 +363,7 @@ returns. Executors report back through the independent report center; linked rep
 a requirement id and appear on the card timeline, but never change card state.
 
 From the terminal: `ovis task list|read|report|create|prepare|submit-plan|confirm|dispatch|return|archive`
-and `ovis task team --file team.json`; `ovis inbox summary|list|read|mark|mark-all-read` and `ovis report "..." --detail-file report.md` expose the same inbox interfaces. Install the agent skills into detected
+and `ovis task team --file team.json`; `ovis inbox summary|list|read|mark|mark-all-read` and `ovis report "..." --detail-file report.md` expose the same inbox interfaces (`docs/sdk-inbox-team.md`); list/notification output is summary-only, while `ovis inbox read <id>` and `ovis task read <id>` include long `detail`. Install the agent skills into detected
 clients (Claude Code, Codex, Pi, Hermes, generic agents folders) with
 `ovis skill install ovis-report` / `ovis skill install ovis-coordinator`, check with
 `ovis skill status`, refresh with `ovis skill update`, remove with

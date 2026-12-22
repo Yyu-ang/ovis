@@ -12,7 +12,7 @@ const io = () => {
 
 const transportFor = (calls: { path: string; init?: RequestInit | undefined }[]) => async (path: string, init?: RequestInit) => {
   calls.push({ path, init });
-  if (path === "/api/inbox/reports?archived=1&requirement_id=REQ-1") return Response.json({ reports: [{ id: "rep-1" }], unread: 0, pending: 0, total: 1 });
+  if (path === "/api/inbox/reports?archived=1&requirement_id=REQ-1&include_detail=1") return Response.json({ reports: [{ id: "rep-1" }], unread: 0, pending: 0, total: 1 });
   if (path === "/api/inbox/reports" && init?.method === "POST") return Response.json({ outcome: "delivered", report: { id: "rep-1" } }, { status: 201 });
   if (path.startsWith("/api/team/tasks/")) return Response.json({ id: "REQ-1" });
   return Response.json({ teams: [], tasks: [], queue: [], total: 0 });
@@ -27,7 +27,7 @@ describe("ovis task CLI", () => {
     const readOut = io();
     expect(await runTaskCommand(["read", "REQ-1"], { transport: transportFor(calls), env: {}, stdout: readOut.stdout, stderr: readOut.stderr })).toBe(0);
     expect(calls[1]?.path).toBe("/api/team/tasks/REQ-1");
-    expect(calls[2]?.path).toBe("/api/inbox/reports?archived=1&requirement_id=REQ-1");
+    expect(calls[2]?.path).toBe("/api/inbox/reports?archived=1&requirement_id=REQ-1&include_detail=1");
     expect(readOut.last()).toMatchObject({ task: { id: "REQ-1" }, linked_reports: [{ id: "rep-1" }] });
   });
   it("posts a short summary with long detail and marks actionable types", async () => {
@@ -63,5 +63,8 @@ describe("ovis task CLI", () => {
     expect(bad.err[0]).toContain("use only one of --detail, --detail-file or --body-file");
     const type = io();
     expect(await runTaskCommand(["report", "REQ-1", "短报", "--type", "spam"], { transport: transportFor(calls), env: {}, stdout: type.stdout, stderr: type.stderr })).toBe(2);
+    const swallow = io();
+    expect(await runTaskCommand(["report", "REQ-1", "短报", "--detail", "--action"], { transport: transportFor(calls), env: {}, stdout: swallow.stdout, stderr: swallow.stderr })).toBe(2);
+    expect(calls.length).toBe(0);
   });
 });

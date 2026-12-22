@@ -35,7 +35,7 @@ export async function runInboxCommand(args: readonly string[], deps: { transport
     }
     if (command === "read") {
       if (!rest[0]) { stderr(INBOX_USAGE); return 2; }
-      const r = await call("/api/inbox/reports?archived=1");
+      const r = await call(`/api/inbox/reports?archived=1&id=${encodeURIComponent(rest[0])}&include_detail=1`);
       const found = r.body?.reports?.find((x: any) => x.id === rest[0]);
       return done(found ? { status: 200, body: found } : { status: 404, body: { error: { code: "not_found" } } });
     }

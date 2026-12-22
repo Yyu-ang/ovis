@@ -16,15 +16,16 @@ Discover with `ovis sdk list` (or MCP `tools/list`) and call with
 | tool | access | input / result |
 | --- | --- | --- |
 | `inbox.summary` | read | `{}` -> `{unread, pending, needs_action, last_seq}` |
-| `inbox.list` | read | filters below -> `{reports, unread, pending, total}` |
-| `inbox.read` | read | `{id}` -> one report |
+| `inbox.list` | read | filters below -> `{reports, unread, pending, total}` (summaries, no `detail`) |
+| `inbox.read` | read | `{id}` -> one report including its long `detail` |
 | `inbox.mark` | write | `{id, read?, handled?, archived?}` |
 | `inbox.mark_all_read` | write | `{}` |
 | `inbox.delete` | write | `{id}` |
 | `inbox.archive` | write | `{id, archived?}` (default true; false restores) |
-| `inbox.notifications` | read | `{after?}` -> `{reports, cursor}` |
+| `inbox.notifications` | read | `{after?}` -> `{reports, cursor}` (summaries, no `detail`) |
 | `inbox.preferences_get` | read | `{}` -> notification preferences |
 | `inbox.preferences_set` | write | `{enabled?, types?, machines?, workspaces?, ais?}` |
+
 `inbox.list` filters: `view` (`all|unread|pending`), `type`, `machine`,
 `workspace`, `ai`, `requirement_id`, `q` (case-insensitive keyword over report
 fields), `archived`, `order` (`newest` default, `oldest`), `limit` (1..500),
@@ -33,6 +34,8 @@ fields), `archived`, `order` (`newest` default, `oldest`), `limit` (1..500),
 `inbox.notifications` reuses `/api/inbox/notifications?after=<cursor>`: poll with
 the last returned cursor (or the inbox sync cursor `last_seq`) instead of a new
 push transport. The host keeps its existing notification filtering/preferences.
+List and notification responses omit `detail` by default; read one report with
+`inbox.read` to get its long detail.
 
 ### Team Desk (`category: team`)
 
@@ -40,10 +43,11 @@ push transport. The host keeps its existing notification filtering/preferences.
 | --- | --- | --- |
 | `team.teams_list` | read | `{}` -> `{teams}` |
 | `team.tasks_list` | read | filters below -> `{teams, tasks, queue, total}` |
-| `team.task_read` | read | `{id}` -> `{task, linked_reports}` |
+| `team.task_read` | read | `{id}` -> `{task, linked_reports}` (linked reports include long `detail`) |
 | `team.task_create` | write | `{team_id, requirement, references?}` |
 | `team.plan_submit` | write | `{id, plan}`; plan must echo `requirement_id` + `requirement_version` |
 | `team.task_report` | write | `{id, body, detail?, type?, workspace?, ai?, machine?, action?}` |
+
 `team.tasks_list` filters: `team_id`, `state`, `executor_id`, `machine`,
 `workspace`, `q`, `archived`, `limit` (1..500), `offset` (>=0). `total` is the
 matched count before slicing. `team.task_read` returns the stable card contract
@@ -51,9 +55,11 @@ matched count before slicing. `team.task_read` returns the stable card contract
 `dispatch_target`, `note`, `activity`) plus reports linked by `requirement_id`.
 
 Linked reports appear in `task.activity` as `{kind: "report", text, report_id,
-report_type, at}` and in `linked_reports`. Linking is display/audit only: it never
-changes card state, plan or version. State transitions still use the existing
-plan/confirm/dispatch endpoints and person confirmation rules.
+report_type, at}` and in `linked_reports`. Linking happens once when a report is
+delivered, drained from the offline queue, or imported by peer sync (when it carries
+`requirement_id`). Linking is display/audit only: it never changes card state, plan
+or version. State transitions still use the existing plan/confirm/dispatch endpoints
+and person confirmation rules.
 
 ## Short summary + long report
 
@@ -64,9 +70,19 @@ truncated. Optional `detail` carries the long body up to 20,000 characters
 with the report, but is not counted toward the visible summary. The CLI accepts
 `--detail <text>`, `--detail-file <path>` or its alias `--body-file <path>`
 (UTF-8); more than one is a usage error. The dedupe key includes `detail`.
+
+List, notification and timeline responses omit `detail` by default to keep them
+small. HTTP callers can pass `include_detail=1` to `GET /api/inbox/reports` or
+`GET /api/inbox/notifications`; single-report reads use `id=<report-id>` with
+`include_detail=1`. `inbox.read`, `ovis inbox read`, `team.task_read` and
+`ovis task read` already include the long detail where applicable. The Web UI
+shows the short summary and opens the existing Inbox; rendering long detail
+inline remains an open UI item.
+
 ## CLI
 
 - `ovis inbox summary|list|read|mark|mark-all-read`
+  - `ovis inbox read <id>` and `ovis task read <id>` include long `detail` (report or linked reports); list/notification output is summary-only.
   - `ovis inbox list [--view all|unread|pending] [--type <t>] [--machine <m>] [--workspace <w>] [--ai <a>] [--q <kw>] [--requirement <REQ-id>] [--archived] [--order newest|oldest] [--limit <n>] [--offset <n>]`
   - `ovis inbox mark <id> [--read|--unread] [--handled|--unhandled] [--archived|--unarchived]`
 - `ovis task list [--team <id>] [--state <s>] [--executor <member>] [--machine <m>] [--workspace <w>] [--q <kw>] [--archived] [--limit <n>] [--offset <n>]`
@@ -83,12 +99,22 @@ empty or over-long detail files fail before posting (`detail_file_unreadable`,
   `GET /api/inbox/sync?after=`, `GET /api/inbox/notifications?after=`,
   `GET|POST /api/inbox/preferences`, `POST /api/inbox/mark`,
   `POST /api/inbox/mark-all-read`, `POST /api/inbox/delete`.
+  `GET /api/inbox/reports` returns summaries without `detail` by default; pass
+  `include_detail=1` to include it, and combine `id=<report-id>` (with
+  `archived=1` to include archived reports) to read one report.
+  `GET /api/inbox/notifications` also omits `detail` unless `include_detail=1`.
+  `POST /api/inbox/reports` and mark responses return the complete report.
 - Team: `GET /api/team/state` (adds filter/pagination query parameters; without
   them returns the original full state), `GET /api/team/tasks/:id`,
   `POST /api/team/tasks`, `POST /api/team/tasks/:id/plan|confirm|dispatch|...`.
 - Report `detail` max 20000 is validated on the host (400 `invalid_report`);
   visible summary max 100 remains 422 `report_too_long`. Invalid list filters
   return 400 (`invalid_filter` / malformed inbox filter).
+
+All inbox and team paths are registered in the host machine route table, so calls
+forwarded to another PC through the existing machine proxy keep the same auth and
+watch/read-only policy.
+
 ## Concrete calls
 
 ```sh
@@ -100,10 +126,12 @@ ovis sdk call team.tasks_list '{"team_id":"main","state":"refining","executor_id
 ovis sdk call team.task_read '{"id":"REQ-abcd1234"}'
 ovis sdk call team.task_report '{"id":"REQ-abcd1234","body":"进度：已完成","detail":"完整说明..."}'
 ovis inbox list --q jump --order oldest --limit 20
+ovis inbox read report-0001
 ovis task read REQ-abcd1234
 ovis task report REQ-abcd1234 "进度：已完成" --detail-file plan.md
 ovis report "看板功能已完成，可以验收。" --requirement REQ-abcd1234
 ```
+
 ## Auth and read-only boundary
 
 No new auth or per-agent scope system is introduced. Calls reuse the existing host
@@ -115,6 +143,7 @@ MCP/SDK mode (`--read-only`) only `inbox.summary`, `inbox.list`, `inbox.read`,
 preferences writes and task mutations/reports are refused before dispatch.
 Trusted agents with the existing operate credential keep normal permissions.
 
-Per-agent scoped credentials and true push/webhook subscriptions remain open
-items; this change intentionally reuses the existing token/device auth and cursor
-polling endpoints rather than adding parallel scope or communication layers.
+Open items (intentionally outside this interface-layer change): inline long-detail
+rendering in the Web UI, per-agent scoped credentials, and true push/webhook
+subscriptions. The change reuses the existing token/device auth, machine proxy and
+cursor polling endpoints instead of adding parallel scope or communication layers.

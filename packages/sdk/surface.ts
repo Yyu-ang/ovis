@@ -8,6 +8,7 @@ import type { MachineClient, MachinesApi } from "./machine-client.ts";
 import type { NativeClient } from "./core.ts";
 import type { OvisTransport } from "./transport.ts";
 import { machinePath } from "../protocol/machines.ts";
+import { isReportType, REPORT_NEEDS_ACTION_TYPES } from "../protocol/inbox.ts";
 import { requestJson, sendJson } from "./transport.ts";
 import {
   OVIS_SDK_SURFACE,
@@ -727,7 +728,7 @@ export async function invokeSurface(
         return get(`${pathOf("inbox/reports")}${q.size ? `?${q}` : ""}`);
       }
       if (toolName === "inbox.read") {
-        const data = await get(`${pathOf("inbox/reports")}?archived=1`) as { reports: { id: string }[] };
+        const data = await get(`${pathOf("inbox/reports")}?archived=1&id=${encodeURIComponent(args.id)}&include_detail=1`) as { reports: { id: string }[] };
         const found = data.reports.find((r) => r.id === args.id);
         if (!found) throw new OvisError({ kind: "not_found", code: "report_not_found", message: "No such inbox report." });
         return found;
@@ -759,12 +760,14 @@ export async function invokeSurface(
       }
       if (toolName === "team.task_read") {
         const task = await get(pathOf(`team/tasks/${encodeURIComponent(args.id)}`));
-        const linked = await get(`${pathOf("inbox/reports")}?archived=1&requirement_id=${encodeURIComponent(args.id)}`).catch(() => ({ reports: [] }));
+        const linked = await get(`${pathOf("inbox/reports")}?archived=1&requirement_id=${encodeURIComponent(args.id)}&include_detail=1`).catch(() => ({ reports: [] }));
         return { task, linked_reports: (linked as { reports: unknown }).reports };
       }
       if (toolName === "team.task_create") return post(pathOf("team/tasks"), { team_id: args.team_id, requirement: args.requirement, references: args.references ?? [] });
       if (toolName === "team.plan_submit") return post(pathOf(`team/tasks/${encodeURIComponent(args.id)}/plan`), args.plan);
-      return post(pathOf("inbox/reports"), { machine: args.machine ?? "local", workspace: args.workspace ?? "team", ai: args.ai ?? "pi", type: args.type ?? "progress", body: args.body, ...(args.detail === undefined ? {} : { detail: args.detail }), action: args.action ?? false, requirement_id: args.id });
+      const rawType = args.type ?? "progress";
+      const type = isReportType(rawType) ? rawType : "progress";
+      return post(pathOf("inbox/reports"), { machine: args.machine ?? "local", workspace: args.workspace ?? "team", ai: args.ai ?? "pi", type, body: args.body, ...(args.detail === undefined ? {} : { detail: args.detail }), action: args.action === true || REPORT_NEEDS_ACTION_TYPES.has(type), requirement_id: args.id });
     }
 
     default: {

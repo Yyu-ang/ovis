@@ -1,6 +1,12 @@
 import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import type { TeamStore } from "../services/team/team.ts";
 
+const TASK_ACTION_PATHS: Readonly<Record<string, string>> = {
+  plan: "/api/team/tasks/:id/plan", confirm: "/api/team/tasks/:id/confirm", dispatch: "/api/team/tasks/:id/dispatch",
+  return: "/api/team/tasks/:id/return", archive: "/api/team/tasks/:id/archive", prepare: "/api/team/tasks/:id/prepare",
+  "queue-cancel": "/api/team/tasks/:id/queue-cancel", "queue-up": "/api/team/tasks/:id/queue-up", delete: "/api/team/tasks/:id/delete",
+};
+
 /** Team Desk （团队需求中心）: teams, requirement cards, coordinator plans, confirm, dispatch, archive. */
 export async function handleTeamRequest(request: Request, url: URL, pathname: string, store: TeamStore, readOnly: boolean): Promise<Response> {
   setRequestRoute(pathname);
@@ -35,7 +41,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     return jsonResponse(result, result.ok ? 200 : 409);
   }
   const teamMatch = /^\/api\/team\/teams\/([^/]+)$/.exec(pathname);
-  if (teamMatch !== null && request.method === "DELETE") return answer(store.deleteTeam(decodeURIComponent(teamMatch[1]!)));
+  if (teamMatch !== null && request.method === "DELETE") { setRequestRoute("/api/team/teams/:id"); return answer(store.deleteTeam(decodeURIComponent(teamMatch[1]!))); }
   if (pathname === "/api/team/teams" && request.method === "POST") {
     const value = await body();
     if (value === null) return badRequest("invalid_team", "Expected a team object");
@@ -53,6 +59,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
   if (match !== null) {
     const id = decodeURIComponent(match[1]!);
     const action = match[2];
+    setRequestRoute(action === undefined ? "/api/team/tasks/:id" : TASK_ACTION_PATHS[action] ?? "/api/team/tasks/:id");
     if (action === undefined && request.method === "GET") {
       const task = store.getTask(id);
       return task === null ? jsonResponse({ error: { code: "task_unknown", message: `Unknown task ${id}` } }, 404) : jsonResponse(task);
