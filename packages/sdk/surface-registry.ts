@@ -2,7 +2,7 @@ import { z } from "zod";
 import { JOB_WAIT_MS } from "../protocol/machine-jobs.ts";
 import { EXEC_MAX_SECONDS } from "../protocol/machine-exec.ts";
 import { TASK_AGENTS, TASK_ARTIFACT_MAX, TASK_REPORT_MAX, TASK_WAIT_MS } from "../protocol/native-task.ts";
-import { REPORT_DETAIL_MAX_CHARS } from "../protocol/inbox.ts";
+import { REPORT_DETAIL_MAX_CHARS, REPORT_TYPES } from "../protocol/inbox.ts";
 import { SESSION_HISTORY_AGENTS } from "../protocol/session-history.ts";
 import { DEFAULT_MAX_FILE_READ_BYTES } from "./files.ts";
 
@@ -929,7 +929,7 @@ const SURFACE_SPECS = [
     schema: z.strictObject({
       ...MACHINE_ID_PROP,
       view: z.enum(["all", "unread", "pending"]).optional(),
-      type: z.string().optional(),
+      type: z.enum(REPORT_TYPES).optional(),
       machine: z.string().optional(),
       workspace: z.string().optional(),
       ai: z.string().optional(),
@@ -1079,7 +1079,7 @@ const SURFACE_SPECS = [
       id: NON_EMPTY,
       body: NON_EMPTY,
       detail: z.string().max(REPORT_DETAIL_MAX_CHARS).optional().meta({ description: "Optional long report body (up to 20000 chars; not counted toward the 100-character visible summary limit)." }),
-      type: z.string().optional(),
+      type: z.enum(REPORT_TYPES).optional(),
       workspace: z.string().optional(),
       ai: z.string().optional(),
       machine: z.string().optional(),

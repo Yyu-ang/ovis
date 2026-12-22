@@ -8,7 +8,7 @@ import type { MachineClient, MachinesApi } from "./machine-client.ts";
 import type { NativeClient } from "./core.ts";
 import type { OvisTransport } from "./transport.ts";
 import { machinePath } from "../protocol/machines.ts";
-import { isReportType, REPORT_NEEDS_ACTION_TYPES } from "../protocol/inbox.ts";
+import { REPORT_NEEDS_ACTION_TYPES } from "../protocol/inbox.ts";
 import { requestJson, sendJson } from "./transport.ts";
 import {
   OVIS_SDK_SURFACE,
@@ -765,8 +765,7 @@ export async function invokeSurface(
       }
       if (toolName === "team.task_create") return post(pathOf("team/tasks"), { team_id: args.team_id, requirement: args.requirement, references: args.references ?? [] });
       if (toolName === "team.plan_submit") return post(pathOf(`team/tasks/${encodeURIComponent(args.id)}/plan`), args.plan);
-      const rawType = args.type ?? "progress";
-      const type = isReportType(rawType) ? rawType : "progress";
+      const type = args.type ?? "progress";
       return post(pathOf("inbox/reports"), { machine: args.machine ?? "local", workspace: args.workspace ?? "team", ai: args.ai ?? "pi", type, body: args.body, ...(args.detail === undefined ? {} : { detail: args.detail }), action: args.action === true || REPORT_NEEDS_ACTION_TYPES.has(type), requirement_id: args.id });
     }
 

@@ -535,6 +535,8 @@ describe("inbox and team SDK dispatch", () => {
     await expect(invokeSurface(client, "team.task_report", { id: "REQ-1", body: "short" }, { readOnly: true })).rejects.toMatchObject({ code: "read_only" });
     expect(paths).toHaveLength(2);
     expect(getSurfaceSchema("team.task_report")!.safeParse({ id: "REQ-1", body: "short", detail: "x".repeat(20001) }).success).toBe(false);
+    expect(getSurfaceSchema("team.task_report")!.safeParse({ id: "REQ-1", body: "short", type: "typo" }).success).toBe(false);
+    await expect(invokeSurface(client, "team.task_report", { id: "REQ-1", body: "short", type: "typo" } as never)).rejects.toMatchObject({ code: "invalid_arguments" });
     expect(getSurfaceSchema("inbox.list")!.safeParse({ offset: -1 }).success).toBe(false);
     expect(getSurfaceSchema("team.tasks_list")!.safeParse({ limit: 501 }).success).toBe(false);
   });

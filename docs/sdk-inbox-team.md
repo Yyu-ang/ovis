@@ -76,8 +76,8 @@ small. HTTP callers can pass `include_detail=1` to `GET /api/inbox/reports` or
 `GET /api/inbox/notifications`; single-report reads use `id=<report-id>` with
 `include_detail=1`. `inbox.read`, `ovis inbox read`, `team.task_read` and
 `ovis task read` already include the long detail where applicable. The Web UI
-shows the short summary and opens the existing Inbox; rendering long detail
-inline remains an open UI item.
+currently renders only the short summary; inline long-detail rendering remains
+an open UI item.
 
 ## CLI
 
