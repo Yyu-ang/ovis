@@ -1,6 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, statfsSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostPackagePlatform, PACKAGE_FEED_LIMIT, PACKAGE_FEED_FILE, PACKAGE_MARKER, PACKAGE_RELEASE_TAG, readPackageFeed, readPackageMarker, type PackageAsset, type PackageFeed, type PackageMarker, type PackagePlatform } from "../../../../packages/protocol/package-update.ts";
@@ -246,24 +246,74 @@ async function downloadArchive(url: string, dest: string, asset: PackageAsset, s
   } finally { closeSync(target); }
 }
 
-function tar(archive: string, ...args: string[]): string {
-  const result = Bun.spawnSync(["tar", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 120_000, windowsHide: true });
-  if (result.exitCode !== 0) throw integrity(`tar ${args[0]} failed: ${result.stderr.toString().trim() || `exit ${result.exitCode}`}`);
-  return result.stdout.toString();
+const WINDOWS_RESERVED_NAMES = new Set(["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"]);
+
+function unsafeArchiveName(name: string): boolean {
+  if (!name) return true;
+  if (/^([/\\]|[A-Za-z]:)/.test(name)) return true;
+  if (name.includes(":")) return true;
+  const parts = name.split(/[/\\]/);
+  if (parts.includes("..")) return true;
+  for (const part of parts) {
+    if (part === "" || part === ".") continue;
+    if (/[<>:"|?*]/.test(part) || Array.from(part).some((ch) => ch.charCodeAt(0) < 0x20)) return true;
+    if (/[ .]$/.test(part)) return true;
+    const base = part.split(".")[0]!.toUpperCase();
+    if (WINDOWS_RESERVED_NAMES.has(base)) return true;
+    if (/^COM[1-9]$/.test(base) || /^LPT[1-9]$/.test(base)) return true;
+    if (part.length > 255) return true;
+  }
+  return false;
 }
 
-function unpackPackage(archive: string, into: string): void {
-  for (const name of tar(archive, "-tzf", archive).split("\n").filter(Boolean)) {
-    if (/^([/\\]|[A-Za-z]:)/.test(name) || name.includes(":") || name.split(/[/\\]/).includes("..")) {
-      throw integrity(`the package archive holds ${name}, a path outside its folder`);
+async function tar(archive: string, args: string[], signal?: AbortSignal): Promise<string> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn("tar", args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", settled = false, aborted = false;
+    const timer = setTimeout(() => { if (!settled) { child.kill(); } }, 120_000);
+    const abort = () => { aborted = true; try { child.kill(); } catch { } };
+    if (signal) {
+      if (signal.aborted) abort();
+      signal.addEventListener("abort", abort, { once: true });
     }
+    child.stdout.on("data", (data: Buffer) => { stdout += data.toString(); if (stdout.length > 10_000_000) try { child.kill(); } catch { } });
+    child.stderr.on("data", (data: Buffer) => { stderr = (stderr + data.toString()).slice(-8000); });
+    child.on("error", (error: Error) => { settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort); rejectPromise(error); });
+    child.on("close", (code: number | null) => {
+      settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort);
+      if (aborted) { rejectPromise(new Error("Update cancelled")); return; }
+      if (code !== 0) rejectPromise(integrity(`tar ${args[0]} failed: ${stderr.trim() || `exit ${code}`}`));
+      else resolvePromise(stdout);
+    });
+  });
+}
+
+async function unpackPackage(archive: string, into: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const names = (await tar(archive, ["-tzf", archive], signal)).split("\n").map((line) => line.trim()).filter(Boolean);
+  if (names.length > MAX_EXTRACTED_FILES) throw integrity("the package archive holds too many entries");
+  for (const name of names) {
+    if (unsafeArchiveName(name)) throw integrity(`the package archive holds ${name}, a path outside its folder`);
   }
-  for (const line of tar(archive, "-tzvf", archive).split("\n").filter(Boolean)) {
+  const verboseLines = (await tar(archive, ["-tzvf", archive], signal)).split("\n").map((line) => line.trimEnd()).filter(Boolean);
+  let estimated = 0;
+  for (const line of verboseLines) {
     if (!/^[-d]/.test(line)) throw integrity(`the package archive holds something other than files and folders (${line.trim()})`);
+    const match = line.match(/^\S+\s+(?:\S+\/\S+|\S+)\s+(\d+)\s/);
+    if (match) estimated += Number(match[1]);
   }
-  tar(archive, "-xzf", archive, "-C", into, "--no-same-owner");
+  if (estimated > MAX_EXTRACTED_BYTES) throw integrity("the unpacked package is larger than the limit");
+  try {
+    const stat = (statfsSync as (path: string) => { bavail: number; bsize: number })(into);
+    const available = Number(stat.bavail) * Number(stat.bsize);
+    if (available > 0 && available < estimated + 64 * 1024 * 1024) throw integrity("not enough free disk space to install the package");
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("integrity")) throw error;
+  }
+  await tar(archive, ["-xzf", archive, "-C", into, "--no-same-owner"], signal);
   let count = 0, total = 0;
   for (const entry of readdirSync(into, { recursive: true, withFileTypes: true })) {
+    signal?.throwIfAborted();
     count += 1;
     if (count > MAX_EXTRACTED_FILES) throw integrity("the package archive holds too many entries");
     if (!entry.isFile() && !entry.isDirectory()) throw integrity("the package archive unpacked something other than files and folders");
@@ -339,7 +389,7 @@ export function packageUpdates(options: PackageUpdateOptions): BinaryUpdates {
       try {
         const url = new URL(asset.file, cached?.url ?? feedUrl).href;
         await downloadArchive(url, archive, asset, signal, fetchFile, onProgress);
-        unpackPackage(archive, directory);
+        await unpackPackage(archive, directory, signal);
         rmSync(archive, { force: true });
         verifyPackage(directory, feed, platform);
         return { directory, fresh: true };
