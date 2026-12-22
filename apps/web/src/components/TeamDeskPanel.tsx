@@ -1,5 +1,6 @@
-﻿import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Plus, Settings2, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowLeft, ArrowUpRight, ClipboardList, Folder, Monitor, Plus, Send, Settings2, Sparkles, Trash2, User, X } from "lucide-react";
+import "./TeamDeskPanel.css";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type { TeamConfig, TeamMember, TeamTask, TeamTaskState } from "../../../../packages/protocol/team-desk.ts";
 import { getJson, postJson } from "../lib/api.ts";
@@ -17,10 +18,10 @@ const STATE_LABEL: Record<TeamTaskState, string> = {
   refining: "完善中", awaiting_confirm: "待确认", awaiting_dispatch: "等待派发",
   dispatched: "已派发", needs_action: "需要处理",
 };
-const BTN = "inline-flex items-center justify-center gap-[var(--space-1)] h-[var(--chip-h)] px-[var(--space-2)] rounded-pill border [border-width:var(--hairline)] border-border bg-transparent text-xs text-text-dim hover-fine:hover:bg-hover hover-fine:hover:text-text cursor-pointer disabled:opacity-50 whitespace-nowrap";
-const BTN_PRIMARY = BTN + " bg-accent text-on-accent border-transparent hover-fine:hover:text-on-accent";
-const INPUT = "w-full rounded-sm border [border-width:var(--hairline)] border-border bg-panel px-[var(--space-2)] py-[var(--space-1)] text-sm text-text";
-const LABEL = "flex flex-col gap-[var(--space-1)] text-xs text-text-dim";
+const BTN = "team-btn";
+const BTN_PRIMARY = "team-primary";
+const INPUT = "team-input";
+const LABEL = "team-field";
 
 const blankMember = (id: string): TeamMember => ({
   id, name: "", agent_id: "", machine: "", capabilities: [], workspaces: [],
@@ -65,6 +66,12 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     } catch { setNotice(t("Could not load the team desk.")); }
   }, [t, showArchived]);
   useEffect(() => { void load(); const timer = setInterval(() => void load(), 6000); return () => clearInterval(timer); }, [load]);
+  useEffect(() => {
+    if (!creating) return;
+    const onKey = (event: KeyboardEvent): void => { if (event.key === "Escape") setCreating(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [creating]);
 
   const act = async (path: string, body: unknown = {}): Promise<TeamTask | null> => {
     setNotice(null); setBusy(true);
@@ -146,18 +153,18 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     onChange: (next: TeamMember) => void,
     onRemove: (() => void) | null,
   ) => (
-    <div className="rounded-md border [border-width:var(--hairline)] border-border p-[var(--space-2)] flex flex-col gap-[var(--space-2)]">
-      <div className="flex items-center gap-[var(--space-2)]">
-        {member.agent_id !== "" && <AgentMark agent={member.agent_id} size={16} />}
+    <div className="team-member">
+      <div className="team-member-head">
+        {member.agent_id !== "" && <AgentMark agent={member.agent_id} size={20} />}
         <input className={INPUT} value={member.name} placeholder={t("Member name")}
           onChange={(event) => onChange({ ...member, name: event.target.value })} />
-        <label className="text-xs flex items-center gap-[var(--space-1)] whitespace-nowrap">
+        <label className="team-check whitespace-nowrap">
           <input type="checkbox" checked={member.enabled}
             onChange={(event) => onChange({ ...member, enabled: event.target.checked })} />
           {t("Member enabled")}
         </label>
         {onRemove !== null && (
-          <button type="button" className={BTN} aria-label={t("Remove member")} onClick={onRemove}><Trash2 size={14} /></button>
+          <button type="button" className="team-ghost" aria-label={t("Remove member")} onClick={onRemove}><Trash2 size={15} /></button>
         )}
       </div>
       <label className={LABEL}>{t("Pick a discovered session")}
@@ -177,7 +184,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
           ))}
         </select>
       </label>
-      <div className="grid grid-cols-2 gap-[var(--space-2)]">
+      <div className="team-member-grid">
         <label className={LABEL}>{t("AI client")}
           <select className={INPUT} value={member.agent_id}
             onChange={(event) => onChange({ ...member, agent_id: event.target.value })}>
@@ -218,39 +225,42 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
         </label>
       </div>
       {(member.pane_id !== undefined || member.workspace !== undefined) && (
-        <span className="text-xs text-text-dim">{member.machine} / {member.workspace ?? "—"} / {member.pane_id ?? "—"}</span>
+        <span className="team-member-foot"><Monitor aria-hidden="true" size={14} />{member.machine} / {member.workspace ?? "—"} / {member.pane_id ?? "—"}</span>
       )}
     </div>
   );
 
   if (configuring && draft !== null) {
     return (
-      <div className="flex flex-col min-h-0 flex-1" data-testid="team-config">
-        <div className="flex flex-wrap items-center gap-[var(--space-2)] px-[var(--space-3)] py-[var(--space-2)] border-b [border-bottom-width:var(--hairline)] border-border">
-          <button type="button" className={BTN} onClick={() => { setConfiguring(false); setDraft(null); }}>
-            <ArrowLeft size={14} />{t("Back to cards")}
-          </button>
-          <strong className="text-sm">{t("Team configuration")}</strong>
-          <span className="flex-1" />
-          {state.teams.some((item) => item.id === draft.id) && (
-            <button type="button" className={BTN} disabled={busy} onClick={() => {
-              void (async () => {
-                await fetch(`/api/team/teams/${encodeURIComponent(draft.id)}`, { method: "DELETE" }).catch(() => null);
-                setConfiguring(false); setDraft(null); setTeamId(""); await load();
-              })();
-            }}>{t("Delete team")}</button>
-          )}
-          <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => void saveDraft()}>{t("Save configuration")}</button>
+      <div className="team-root" data-testid="team-config">
+        <div className="team-head">
+          <span className="team-head-badge"><Settings2 aria-hidden="true" /></span>
+          <span><span className="team-title">{t("Team configuration")}</span>
+          <span className="team-subtitle block">{t("Completes requirements and recommends an executor; never dispatches before you confirm.")}</span></span>
+          <span className="team-head-actions">
+            <button type="button" className={BTN} onClick={() => { setConfiguring(false); setDraft(null); }}>
+              <ArrowLeft size={15} />{t("Back to cards")}
+            </button>
+            {state.teams.some((item) => item.id === draft.id) && (
+              <button type="button" className={BTN} disabled={busy} onClick={() => {
+                void (async () => {
+                  await fetch(`/api/team/teams/${encodeURIComponent(draft.id)}`, { method: "DELETE" }).catch(() => null);
+                  setConfiguring(false); setDraft(null); setTeamId(""); await load();
+                })();
+              }}>{t("Delete team")}</button>
+            )}
+            <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => void saveDraft()}>{t("Save configuration")}</button>
+          </span>
         </div>
-        {notice !== null && <p className="m-0 px-[var(--space-3)] py-[var(--space-2)] text-xs text-status-blocked">{notice}</p>}
-        <div className="overflow-y-auto px-[var(--space-3)] py-[var(--space-2)] flex flex-col gap-[var(--space-3)]">
+        {notice !== null && <p className="team-notice">{notice}</p>}
+        <div className="team-config-scroll">
           <label className={LABEL}>{t("Team name")}
             <input className={INPUT} value={draft.name}
               onChange={(event) => setDraft({ ...draft, name: event.target.value })} />
           </label>
-          <section className="flex flex-col gap-[var(--space-2)]">
-            <strong className="text-sm">{t("Coordinator")}</strong>
-            <span className="text-xs text-text-dim">{t("Completes requirements and recommends an executor; never dispatches before you confirm.")}</span>
+          <section className="team-config-section">
+            <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Coordinator")}</span></div>
+            <span className="team-config-section-sub">{t("Completes requirements and recommends an executor; never dispatches before you confirm.")}</span>
             {draft.coordinator === null
               ? <button type="button" className={BTN + " self-start"}
                   onClick={() => setDraft({ ...draft, coordinator: blankMember("coordinator") })}>
@@ -260,9 +270,8 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                   (next) => setDraft({ ...draft, coordinator: next }),
                   () => setDraft({ ...draft, coordinator: null }))}
           </section>
-          <section className="flex flex-col gap-[var(--space-2)]">
-            <div className="flex items-center justify-between">
-              <strong className="text-sm">{t("Executors")}</strong>
+          <section className="team-config-section">
+            <div className="team-config-section-head"><User size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Executors")}</span><span className="flex-1" />
               <button type="button" className={BTN}
                 onClick={() => setDraft({ ...draft, executors: [...draft.executors, blankMember(`executor-${draft.executors.length + 1}-${Date.now().toString(36)}`)] })}>
                 <Plus size={14} />{t("Add member")}
@@ -276,14 +285,14 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
               </div>
             ))}
           </section>
-          <section className="flex flex-col gap-[var(--space-1)]">
-            <strong className="text-sm">{t("Dispatch preferences")}</strong>
+          <section className="team-config-section">
+            <div className="team-config-section-head"><Settings2 size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Dispatch preferences")}</span></div>
             {([
               ["reuse_idle_session", t("Prefer reusing an idle session")],
               ["allow_new_session", t("Allow creating a new session")],
               ["allow_new_workspace", t("Allow creating a new workspace")],
             ] as const).map(([key, label]) => (
-              <label key={key} className="text-xs flex items-center gap-[var(--space-2)]">
+              <label key={key} className="team-pref-row">
                 <input type="checkbox" checked={draft.preferences[key]}
                   onChange={(event) => setDraft({ ...draft, preferences: { ...draft.preferences, [key]: event.target.checked } })} />
                 {label}
@@ -296,77 +305,96 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   }
 
   return (
-    <div className="flex flex-col min-h-0 flex-1" data-testid="team-desk">
-      <div className="flex flex-wrap items-center gap-[var(--space-2)] px-[var(--space-3)] py-[var(--space-2)] border-b [border-bottom-width:var(--hairline)] border-border">
-        <strong className="text-sm">{t("Team desk")}</strong>
+    <div className="team-root" data-testid="team-desk">
+      <div className="team-head">
+        <span className="team-head-badge"><ClipboardList aria-hidden="true" /></span>
+        <span className="min-w-0">
+          <span className="team-title">{t("Team desk")}</span>
+          <span className="team-subtitle block">
+            {team === undefined ? t("No team yet — open Team configuration to add a coordinator and executors.")
+              : `${t("Coordinator")}: ${team.coordinator?.name ?? "—"} · ${t("Executors")}: ${team.executors.filter((m) => m.enabled).map((m) => m.name).join(", ") || "—"}`}
+          </span>
+        </span>
         {state.teams.length > 1 && (
           <select className={INPUT + " w-auto"} value={teamId} onChange={(event) => setTeamId(event.target.value)} aria-label={t("Team")}>
             {state.teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         )}
-        <span className="text-xs text-text-dim">
-          {team === undefined ? t("No team yet — open Team configuration to add a coordinator and executors.")
-            : `${t("Coordinator")}: ${team.coordinator?.name ?? "—"} · ${t("Executors")}: ${team.executors.filter((m) => m.enabled).map((m) => m.name).join(", ") || "—"}`}
+        <span className="team-head-actions">
+          <button type="button" className={BTN} onClick={() => { setDraft(team ?? blankTeam()); setConfiguring(true); }}>
+            <Settings2 size={15} />{t("Team configuration")}
+          </button>
+          {state.teams.length > 0 && (
+            <button type="button" className={BTN} onClick={() => { setDraft(blankTeam()); setConfiguring(true); }}>
+              <Plus size={15} />{t("New team")}
+            </button>
+          )}
+          <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
+            <Plus size={15} />{t("New requirement")}
+          </button>
         </span>
-        <span className="flex-1" />
-        <button type="button" className={BTN} onClick={() => { setDraft(team ?? blankTeam()); setConfiguring(true); }}>
-          <Settings2 size={14} />{t("Team configuration")}
-        </button>
-        {state.teams.length > 0 && (
-          <button type="button" className={BTN} onClick={() => { setDraft(blankTeam()); setConfiguring(true); }}>
-            <Plus size={14} />{t("New team")}
-          </button>
-        )}
-        <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
-          <Plus size={14} />{t("New requirement")}
-        </button>
       </div>
-      <div className="flex flex-wrap items-center gap-[var(--space-1)] px-[var(--space-3)] py-[var(--space-2)]">
-        {(["all", "refining", "awaiting_confirm", "awaiting_dispatch", "dispatched", "needs_action"] as const).map((option) => (
-          <button key={option} type="button" aria-pressed={tab === option}
-            className={BTN + (tab === option ? " bg-hover text-text-strong" : "")}
-            onClick={() => setTab(option)}>
-            {option === "all" ? t("All") : STATE_LABEL[option]}
-          </button>
-        ))}
-        <label className="text-xs flex items-center gap-[var(--space-1)] ml-[var(--space-2)]">
+      <div className="team-toolbar">
+        <div className="team-segmented">
+          {(["all", "refining", "awaiting_confirm", "awaiting_dispatch", "dispatched", "needs_action"] as const).map((option) => {
+            const count = state.tasks.filter((task) => (teamId === "" || task.team_id === teamId)
+              && (showArchived || task.archived_at === null) && (option === "all" || task.state === option)).length;
+            return (
+              <button key={option} type="button" aria-pressed={tab === option}
+                className={"team-seg" + (tab === option ? " is-active" : "")} onClick={() => setTab(option)}>
+                {option === "all" ? t("All") : STATE_LABEL[option]}
+                <span className="team-seg-count">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+        <label className="team-check">
           <input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />
           {t("Include archived")}
         </label>
       </div>
-      {notice !== null && <p className="m-0 px-[var(--space-3)] pb-[var(--space-2)] text-xs text-status-blocked">{notice}</p>}
-      <div className="flex min-h-0 flex-1">
-        <div className="grid flex-1 content-start gap-[var(--space-2)] px-[var(--space-3)] pb-[var(--space-3)] overflow-y-auto grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+      {notice !== null && <p className="team-notice">{notice}</p>}
+      <div className="team-main">
+        <div className="team-scroll"><div className="team-grid">
           {cards.length === 0 && (
-            <p className="m-0 text-xs text-text-dim">{t("No requirement cards here yet.")}</p>
+            <div className="team-empty">
+              <span className="team-empty-icon"><ClipboardList aria-hidden="true" /></span>
+              <span className="team-empty-title">{t("No requirement cards here yet.")}</span>
+              <span className="team-empty-sub">{t("What should the team do?")}</span>
+              <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
+                <Plus size={15} />{t("New requirement")}
+              </button>
+            </div>
           )}
           {cards.map((task) => {
             const executor = state.teams.find((item) => item.id === task.team_id)?.executors.find((m) => m.id === task.plan?.executor_id);
             return (
-              <article key={task.id} className="rounded-md border [border-width:var(--hairline)] border-border bg-panel p-[var(--space-2)] flex flex-col gap-[var(--space-1)]">
-                <div className="flex items-center justify-between gap-[var(--space-2)]">
-                  <span className="text-xs text-text-dim">● {STATE_LABEL[task.state]}{task.archived_at !== null ? ` · ${t("Archived card")}` : ""}</span>
-                  <button type="button" className={BTN} onClick={() => openDetail(task)}>{t("Details")} ↗</button>
+              <article key={task.id} className="team-card" onClick={() => openDetail(task)}>
+                <div className="team-card-top">
+                  <span className={"team-badge team-badge-" + task.state}>{STATE_LABEL[task.state]}{task.archived_at !== null ? ` · ${t("Archived card")}` : ""}</span>
+                  <button type="button" className="team-ghost" onClick={(event) => { event.stopPropagation(); openDetail(task); }}>
+                    {t("Details")}<ArrowUpRight size={14} aria-hidden="true" />
+                  </button>
                 </div>
-                <strong className="text-sm">{task.plan?.title ?? task.requirement}</strong>
-                <p className="m-0 text-xs text-text-dim line-clamp-2">{task.plan?.summary ?? task.requirement}</p>
-                <div className="text-xs text-text-dim flex flex-col gap-[2px] border-t [border-top-width:var(--hairline)] border-border pt-[var(--space-1)]">
-                  <span className="flex items-center gap-[var(--space-1)]">
-                    {executor !== undefined && <AgentMark agent={executor.agent_id} size={14} />}
-                    {t("Executor")}: {executor?.name ?? "—"}
+                <span className="team-card-title">{task.plan?.title ?? task.requirement}</span>
+                <p className="team-card-summary">{task.plan?.summary ?? task.requirement}</p>
+                {task.note !== null && <p className="team-card-note">{task.note.replace(/Coordinator .* not reached: session \S+ is working\..*/, "协调员正忙，空闲后会自动继续完善，不用手动重试。").replace(/Coordinator .* not reached:.*/, "暂时联系不上协调员，恢复后会自动继续完善。")}</p>}
+                <div className="team-meta">
+                  <span className="team-meta-row">
+                    {executor !== undefined ? <AgentMark agent={executor.agent_id} size={15} /> : <User aria-hidden="true" />}
+                    {t("Executor")} <b>{executor?.name ?? "—"}</b>
                   </span>
-                  <span>{t("Target machine")}: {task.plan?.machine ?? executor?.machine ?? "—"}</span>
-                  <span>{t("Workspace")}: {task.plan?.workspace ?? "—"}</span>
+                  <span className="team-meta-row"><Monitor aria-hidden="true" />{t("Target machine")} <b>{task.plan?.machine ?? executor?.machine ?? "—"}</b></span>
+                  <span className="team-meta-row"><Folder aria-hidden="true" />{t("Workspace")} <b>{task.plan?.workspace ?? "—"}</b></span>
                 </div>
-                {task.note !== null && <p className="m-0 text-xs text-status-blocked">{task.note.replace(/Coordinator .* not reached: session \S+ is working\..*/, "协调员正忙，空闲后会自动继续完善，不用手动重试。").replace(/Coordinator .* not reached:.*/, "暂时联系不上协调员，恢复后会自动继续完善。")}</p>}
-                <div className="flex flex-wrap gap-[var(--space-1)] mt-auto">
+                <div className="team-card-actions" onClick={(event) => event.stopPropagation()}>
                   {task.state === "awaiting_confirm" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
-                      onClick={() => { openDetail(task); void confirmAndDispatch(task); }}>{t("Confirm and dispatch")}</button>
+                      onClick={() => { openDetail(task); void confirmAndDispatch(task); }}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
                   )}
                   {task.state === "awaiting_dispatch" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
-                      onClick={() => void act(`/api/team/tasks/${task.id}/dispatch`)}>{t("Dispatch")}</button>
+                      onClick={() => void act(`/api/team/tasks/${task.id}/dispatch`)}><Send size={15} aria-hidden="true" />{t("Dispatch")}</button>
                   )}
                   {task.state === "refining" && (
                     <button type="button" className={BTN} disabled={busy}
@@ -380,35 +408,38 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
               </article>
             );
           })}
-          {team?.coordinator != null && (
-            <p className="m-0 text-xs text-text-dim">● {t("Coordinator")}: {team.coordinator.name} {t("refines new requirements automatically")}</p>
-          )}
+        </div>
+        {team?.coordinator != null && (
+          <div className="team-coordinator-bar">
+            <span className="team-live-dot" />
+            <span>{t("Coordinator")} <b>{team.coordinator.name}</b> {t("refines new requirements automatically")}</span>
+          </div>
+        )}
         </div>
         {detail !== null && (
-          <aside className="w-[min(46%,460px)] shrink-0 border-l [border-left-width:var(--hairline)] border-border px-[var(--space-3)] py-[var(--space-2)] overflow-y-auto flex flex-col gap-[var(--space-2)]" data-testid="team-detail">
-            <div className="flex items-center justify-between gap-[var(--space-2)]">
-              <strong className="text-sm">{detail.plan?.title ?? detail.id} · {STATE_LABEL[detail.state]}</strong>
-              <button type="button" className={BTN} onClick={() => setDetailId(null)} aria-label={t("Close")}><X size={14} /></button>
+          <aside className="team-detail" data-testid="team-detail">
+            <div className="team-detail-head">
+              <span className="team-detail-title">{detail.plan?.title ?? detail.id}</span>
+              <span className={"team-badge team-badge-" + detail.state}>{STATE_LABEL[detail.state]}</span>
+              <span className="flex-1" />
+              <button type="button" className="team-ghost" onClick={() => setDetailId(null)} aria-label={t("Close")}><X size={16} /></button>
             </div>
-            <p className="m-0 text-xs"><b>{t("Original requirement")}:</b> {detail.requirement}</p>
+            <div><div className="team-section-label">{t("Original requirement")}</div><p className="team-section-body">{detail.requirement}</p></div>
             {detail.references.length > 0 && (
-              <p className="m-0 text-xs"><b>{t("References")}:</b> {detail.references.join(" · ")}</p>
+              <div><div className="team-section-label">{t("References")}</div><p className="team-section-body">{detail.references.join(" · ")}</p></div>
             )}
-            {detail.note !== null && <p className="m-0 text-xs text-status-blocked">{detail.note}</p>}
+            {detail.note !== null && <p className="team-card-note">{detail.note}</p>}
             {detail.plan === null
               ? <>
-                  <p className="m-0 text-xs text-text-dim">{t("The coordinator is refining this requirement; the completed plan will appear here for your confirmation.")}</p>
+                  <p className="team-section-body" style={{color:"var(--text-dim)"}}>{t("The coordinator is refining this requirement; the completed plan will appear here for your confirmation.")}</p>
                   <button type="button" className={BTN + " self-start"} disabled={busy}
                     onClick={() => void act(`/api/team/tasks/${detail.id}/prepare`)}>{t("Ask coordinator again")}</button>
                 </>
               : <>
-                <p className="m-0 text-xs"><b>{t("Refined")}:</b> {detail.plan.refined_requirement}</p>
-                <div className="flex flex-col gap-[var(--space-1)]">
-                  <b className="text-xs">{t("Execution prompt")}</b>
-                  <pre className="m-0 text-xs whitespace-pre-wrap rounded-sm border [border-width:var(--hairline)] border-border p-[var(--space-2)]">{detail.plan.prompt}</pre>
-                </div>
-                {detail.plan.constraints.length > 0 && <p className="m-0 text-xs"><b>{t("Constraints")}:</b> {detail.plan.constraints.join("; ")}</p>}
-                {detail.plan.acceptance.length > 0 && <p className="m-0 text-xs"><b>{t("Acceptance")}:</b> {detail.plan.acceptance.join("; ")}</p>}
+                <div><div className="team-section-label">{t("Refined")}</div><p className="team-section-body">{detail.plan.refined_requirement}</p></div>
+                <div><div className="team-section-label">{t("Execution prompt")}</div><pre className="team-prompt">{detail.plan.prompt}</pre></div>
+                {detail.plan.constraints.length > 0 && <div><div className="team-section-label">{t("Constraints")}</div><p className="team-section-body">{detail.plan.constraints.join("; ")}</p></div>}
+                {detail.plan.acceptance.length > 0 && <div><div className="team-section-label">{t("Acceptance")}</div><p className="team-section-body">{detail.plan.acceptance.join("; ")}</p></div>}
                 <label className={LABEL}>{t("Executor")}
                   <select className={INPUT} value={executorId} onChange={(event) => setExecutorId(event.target.value)}>
                     {(detailTeam?.executors ?? []).filter((m) => m.enabled).map((m) => (
@@ -430,7 +461,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                     {t("Dispatched to")}: {detail.dispatch_target.machine} / {detail.dispatch_target.workspace} / {detail.dispatch_target.pane_id ?? "—"}
                   </span>
                 )}
-                <div className="flex flex-wrap gap-[var(--space-1)]">
+                <div className="team-detail-actions">
                   {(detail.state === "awaiting_confirm" || detail.state === "needs_action") && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void confirmAndDispatch(detail)}>{t("Confirm and dispatch")}</button>
@@ -462,10 +493,10 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
       </div>
       {creating && (
         <div className="fixed inset-0 z-[90] flex items-center justify-center" data-testid="team-new">
-          <div className="absolute inset-0 bg-[color-mix(in_srgb,var(--text)_22%,transparent)]" aria-hidden="true" onClick={() => setCreating(false)} />
+          <div className="team-modal-scrim" aria-hidden="true" onClick={() => setCreating(false)} />
           <div role="dialog" aria-modal="true" aria-label={t("New requirement")}
-            className="relative w-[min(92vw,480px)] rounded-md border [border-width:var(--hairline)] border-border bg-panel p-[var(--space-3)] flex flex-col gap-[var(--space-2)] text-text shadow-drawer">
-            <strong className="text-sm">{t("New requirement")}</strong>
+            className="team-modal">
+            <span className="team-modal-title">{t("New requirement")}</span>
             <label className={LABEL}>{t("What should the team do?")}
               <textarea className={INPUT} rows={4} autoFocus value={requirement}
                 placeholder={t("New requirement in plain words…")}
@@ -475,12 +506,12 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
               <input className={INPUT} value={references} placeholder={t("Links, file paths…")}
                 onChange={(event) => setReferences(event.target.value)} />
             </label>
-            <span className="text-xs text-text-dim">
+            <p className="team-modal-sub">
               {team?.coordinator != null
                 ? `${t("Coordinator")} ${team.coordinator.name} ${t("refines it automatically; you confirm before dispatch.")}`
                 : t("No coordinator configured yet — the card will wait in refining.")}
-            </span>
-            <div className="flex justify-end gap-[var(--space-1)]">
+            </p>
+            <div className="team-modal-actions">
               <button type="button" className={BTN} onClick={() => setCreating(false)}>{t("Cancel")}</button>
               <button type="button" className={BTN_PRIMARY} disabled={busy || requirement.trim() === ""}
                 onClick={() => void create()}>{t("Submit requirement")}</button>
@@ -503,7 +534,7 @@ export function TeamDeskPanel({ open, onClose, machines }: {
     <div className="fixed inset-0 z-[80] flex justify-end" data-testid="team-panel">
       <div className="absolute inset-0 bg-[color-mix(in_srgb,var(--text)_22%,transparent)]" aria-hidden="true" onClick={onClose} />
       <div role="dialog" aria-modal="true" aria-label={t("Team desk")}
-        className="relative flex flex-col w-[min(100vw,980px)] h-full bg-panel border-l [border-left-width:var(--hairline)] border-border shadow-drawer text-text">
+        className="team-drawer">
         <TeamBoard machines={machines} />
       </div>
     </div>
@@ -524,8 +555,8 @@ export function TeamDeskPage({ machines }: { readonly machines?: readonly Machin
     return () => { live = false; clearInterval(timer); };
   }, [machines]);
   return (
-    <div className="flex justify-center h-[var(--app-height,100dvh)] w-full bg-[var(--bg)] text-text" data-testid="team-page">
-      <div className="flex flex-col w-full max-w-[1120px] h-full bg-panel border-x [border-width:var(--hairline)] border-border shadow-drawer">
+    <div className="team-page" data-testid="team-page">
+      <div className="team-page-col">
         <TeamBoard machines={machines ?? fetched} />
       </div>
     </div>

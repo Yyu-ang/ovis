@@ -1,5 +1,6 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ExternalLink, Pin, RefreshCw, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Archive, ArchiveRestore, Bell, Check, CheckCheck, ExternalLink, Inbox, Pin, RefreshCw, SlidersHorizontal, Trash2, ArrowUpRight, X } from "lucide-react";
+import "./InboxPanel.css";
 import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
 import {
   REPORT_NEEDS_ACTION_TYPES,
@@ -47,20 +48,13 @@ export function inboxBridge(): OvisInboxBridge | null {
 const POLL_MS = 6_000;
 const NOTIFY_CURSOR_KEY = "ovis:inbox:notify-after";
 
-const TYPE_STYLE: Readonly<Record<ReportType, string>> = {
-  delivery: "border-border text-text-dim",
-  progress: "border-border text-text-dim",
-  finding: "border-border text-text-dim",
-  decision: "border-status-blocked text-status-blocked bg-danger-tint",
-  blocked: "border-status-blocked text-status-blocked bg-danger-tint",
-  error: "border-status-blocked text-status-blocked bg-danger-tint",
+const TYPE_CLASS: Readonly<Record<ReportType, string>> = {
+  delivery: "inbox-type-delivery", progress: "inbox-type-progress", finding: "inbox-type-finding",
+  decision: "inbox-type-decision", blocked: "inbox-type-blocked", error: "inbox-type-error",
 };
 
-const BTN_CLS =
-  "inline-flex items-center justify-center gap-[var(--space-1)] h-[var(--chip-h)] px-[var(--space-2)] rounded-pill border [border-width:var(--hairline)] border-border bg-transparent text-xs text-text-dim hover-fine:hover:bg-hover hover-fine:hover:text-text cursor-pointer [&_svg]:w-[var(--icon-size-sm)] [&_svg]:h-[var(--icon-size-sm)] disabled:opacity-50";
 
-const SELECT_CLS =
-  "w-full h-[var(--control-h)] rounded-sm border [border-width:var(--hairline)] border-border bg-panel px-[var(--space-2)] text-xs text-text";
+const SELECT_CLS = "inbox-select";
 
 interface InboxKnown {
   readonly machines: readonly string[];
@@ -454,11 +448,11 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
     const keys = [...new Set([...values, ...Object.keys(map).filter((key) => map[key] === false)])].sort((a, b) => a.localeCompare(b));
     if (keys.length === 0) return null;
     return (
-      <div className="flex flex-col gap-[var(--space-1)]">
-        <div className="text-meta font-semibold text-text-dim">{label}</div>
-        <div className="flex flex-wrap gap-x-[var(--space-3)] gap-y-[var(--space-1)]">
+      <div>
+        <div className="inbox-prefs-label">{label}</div>
+        <div className="inbox-prefs-row">
           {keys.map((key) => (
-            <label key={key} className="inline-flex items-center gap-[var(--space-1)] text-xs text-text cursor-pointer min-w-0">
+            <label key={key} className="inbox-check">
               <input type="checkbox" checked={map[key] !== false} onChange={(event) => onToggle(key, event.target.checked)} />
               <span className="truncate max-w-[16em]">{key}</span>
             </label>
@@ -469,106 +463,103 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
   };
 
   return (
-    <div className="flex flex-col flex-1 min-h-0">
-      <div className="flex items-center gap-[var(--space-2)] px-[var(--space-3)] py-[var(--space-2)] border-b [border-bottom-width:var(--hairline)] border-border">
-        <span className="text-sm font-semibold text-text-strong truncate">{t("AI reports")}</span>
-        <span className="text-meta text-text-dim whitespace-nowrap">{t("Unread")} {summary?.unread ?? 0} · {t("Pending")} {summary?.pending ?? 0}</span>
-        <span className="ml-auto inline-flex items-center gap-[var(--space-1)]">
-          <button type="button" className={BTN_CLS} title={t("Refresh")} aria-label={t("Refresh")} onClick={() => { void load(); onChanged?.(); }}>
+    <div className="inbox-root">
+      <div className="inbox-head">
+        <span className="inbox-head-badge"><Inbox aria-hidden="true" /></span>
+        <span className="min-w-0">
+          <span className="inbox-title">{t("AI reports")}</span>
+          <span className="inbox-subtitle block">{t("Unread")} {summary?.unread ?? 0} · {t("Pending")} {summary?.pending ?? 0}</span>
+        </span>
+        <span className="inbox-head-actions">
+          <button type="button" className="inbox-icon-btn" title={t("Refresh")} aria-label={t("Refresh")} onClick={() => { void load(); onChanged?.(); }}>
             <RefreshCw aria-hidden="true" />
           </button>
           {!standalone && bridge?.openInbox !== undefined && (
-            <button type="button" className={BTN_CLS} title={t("Open in separate window")} aria-label={t("Open in separate window")} onClick={openSeparate}>
+            <button type="button" className="inbox-icon-btn" title={t("Open in separate window")} aria-label={t("Open in separate window")} onClick={openSeparate}>
               <ExternalLink aria-hidden="true" />
             </button>
           )}
           {!standalone && bridge?.setPinned !== undefined && (
-            <button type="button" className={cn(BTN_CLS, pinned && "bg-hover text-text-strong")} aria-pressed={pinned} title={t("Pin on top")} aria-label={t("Pin on top")} onClick={togglePinned}>
+            <button type="button" className={cn("inbox-icon-btn", pinned && "is-on")} aria-pressed={pinned} title={t("Pin on top")} aria-label={t("Pin on top")} onClick={togglePinned}>
               <Pin aria-hidden="true" />
             </button>
           )}
           {!standalone && onClose !== undefined && (
-            <button type="button" className={BTN_CLS} title={t("Close")} aria-label={t("Close")} onClick={onClose}>
+            <button type="button" className="inbox-icon-btn" title={t("Close")} aria-label={t("Close")} onClick={onClose}>
               <X aria-hidden="true" />
             </button>
           )}
         </span>
       </div>
 
-      <div className="flex items-center gap-[var(--space-1)] px-[var(--space-3)] py-[var(--space-2)] flex-wrap">
-        <div className="inline-flex rounded-pill border [border-width:var(--hairline)] border-border p-[var(--space-px-3)]">
+      <div className="inbox-toolbar">
+        <div className="inbox-segmented">
           {(["all", "unread", "pending"] as const).map((option) => (
-            <button
-              key={option}
-              type="button"
-              className={cn(
-                "inline-flex items-center h-[var(--chip-h)] px-[var(--space-2)] rounded-pill border-0 bg-transparent text-xs cursor-pointer",
-                view === option ? "bg-hover text-text-strong font-semibold" : "text-text-dim hover-fine:hover:text-text",
-              )}
-              aria-pressed={view === option}
-              onClick={() => setView(option)}
-            >
+            <button key={option} type="button" aria-pressed={view === option}
+              className={cn("inbox-seg", view === option && "is-active")} onClick={() => setView(option)}>
               {option === "all" ? t("All") : option === "unread" ? t("Unread") : t("Pending")}
+              {option === "unread" && <span className={cn("inbox-seg-count", (summary?.unread ?? 0) === 0 && "is-quiet")}>{summary?.unread ?? 0}</span>}
+              {option === "pending" && <span className={cn("inbox-seg-count", (summary?.pending ?? 0) === 0 && "is-quiet")}>{summary?.pending ?? 0}</span>}
             </button>
           ))}
         </div>
-        <button type="button" className={BTN_CLS} onClick={() => void markAllRead()}>{t("Mark all read")}</button>
+        <button type="button" className="inbox-link-btn" onClick={() => void markAllRead()}>{t("Mark all read")}</button>
       </div>
 
-      <details className="px-[var(--space-3)] pb-[var(--space-2)]">
-        <summary className="text-xs text-text-dim cursor-pointer select-none">{t("Filters")}</summary>
-        <div className="grid grid-cols-2 gap-[var(--space-2)] pt-[var(--space-2)]">
-          <label className="flex flex-col gap-[var(--space-1)] text-meta text-text-dim">
+      <details className="inbox-disclosure">
+        <summary><SlidersHorizontal aria-hidden="true" />{t("Filters")}</summary>
+        <div className="inbox-disclosure-body inbox-filter-grid">
+          <label className="inbox-field">
             <span>{t("Machine")}</span>
             <select className={SELECT_CLS} value={filterMachine} onChange={(event) => setFilterMachine(event.target.value)}>
               <option value="">{t("All machines")}</option>
               {known.machines.map((name) => <option key={name} value={name}>{name}</option>)}
             </select>
           </label>
-          <label className="flex flex-col gap-[var(--space-1)] text-meta text-text-dim">
+          <label className="inbox-field">
             <span>{t("Workspace")}</span>
             <select className={SELECT_CLS} value={filterWorkspace} onChange={(event) => setFilterWorkspace(event.target.value)}>
               <option value="">{t("All workspaces")}</option>
               {known.workspaces.map((name) => <option key={name} value={name}>{name}</option>)}
             </select>
           </label>
-          <label className="flex flex-col gap-[var(--space-1)] text-meta text-text-dim">
+          <label className="inbox-field">
             <span>{t("AI")}</span>
             <select className={SELECT_CLS} value={filterAi} onChange={(event) => setFilterAi(event.target.value)}>
               <option value="">{t("All AIs")}</option>
               {known.ais.map((name) => <option key={name} value={name}>{name}</option>)}
             </select>
           </label>
-          <label className="flex flex-col gap-[var(--space-1)] text-meta text-text-dim">
+          <label className="inbox-field">
             <span>{t("Type")}</span>
             <select className={SELECT_CLS} value={filterType} onChange={(event) => setFilterType(event.target.value)}>
               <option value="">{t("All types")}</option>
               {REPORT_TYPES.map((type) => <option key={type} value={type}>{typeLabel(type)}</option>)}
             </select>
           </label>
-          <label className="col-span-2 inline-flex items-center gap-[var(--space-1)] text-xs text-text cursor-pointer">
+          <label className="inbox-check" style={{gridColumn:"1 / -1"}}>
             <input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />
             <span>{t("Show archived")}</span>
           </label>
         </div>
       </details>
 
-      <details className="px-[var(--space-3)] pb-[var(--space-2)] border-t [border-top-width:var(--hairline)] border-border pt-[var(--space-2)]">
-        <summary className="text-xs text-text-dim cursor-pointer select-none">{t("Notifications")}</summary>
+      <details className="inbox-disclosure">
+        <summary><Bell aria-hidden="true" />{t("Notifications")}</summary>
         {prefs !== null && (
-          <div className="flex flex-col gap-[var(--space-2)] pt-[var(--space-2)]">
-            <label className="inline-flex items-center gap-[var(--space-1)] text-xs text-text cursor-pointer">
+          <div className="inbox-disclosure-body inbox-prefs">
+            <label className="inbox-check">
               <input type="checkbox" checked={prefs.enabled} onChange={(event) => void savePrefs({ ...prefs, enabled: event.target.checked })} />
               <span>{t("Desktop notifications")}</span>
             </label>
-            <p className="m-0 text-meta text-text-dim">{t("Turning notifications off still keeps reports in this list.")}</p>
-            <div className="flex flex-col gap-[var(--space-1)]">
-              <div className="text-meta font-semibold text-text-dim">{t("Type")}</div>
-              <div className="flex flex-wrap gap-x-[var(--space-3)] gap-y-[var(--space-1)]">
+            <p className="m-0 text-xs text-text-dim">{t("Turning notifications off still keeps reports in this list.")}</p>
+            <div>
+              <div className="inbox-prefs-label">{t("Type")}</div>
+              <div className="inbox-prefs-row">
                 {REPORT_TYPES.map((type) => {
                   const on = prefs.types[type] ?? REPORT_NEEDS_ACTION_TYPES.has(type);
                   return (
-                    <label key={type} className="inline-flex items-center gap-[var(--space-1)] text-xs text-text cursor-pointer">
+                    <label key={type} className="inbox-check">
                       <input type="checkbox" checked={on} onChange={(event) => void savePrefs({ ...prefs, types: { ...prefs.types, [type]: event.target.checked } })} />
                       <span>{typeLabel(type)}</span>
                     </label>
@@ -580,56 +571,59 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
             {prefsList(t("Workspace"), prefs.workspaces, known.workspaces, (key, on) => void savePrefs({ ...prefs, workspaces: toggleName(prefs.workspaces, key, on) }))}
             {prefsList(t("AI"), prefs.ais, known.ais, (key, on) => void savePrefs({ ...prefs, ais: toggleName(prefs.ais, key, on) }))}
             {bridge === null && permission !== "unsupported" && permission !== "granted" && (
-              <button type="button" className={`${BTN_CLS} self-start`} onClick={askPermission}>{t("Enable notifications")}</button>
+              <button type="button" className="inbox-ghost self-start" onClick={askPermission}>{t("Enable notifications")}</button>
             )}
           </div>
         )}
       </details>
 
-      {notice !== null && <p className="m-0 px-[var(--space-3)] pb-[var(--space-2)] text-xs text-status-blocked">{notice}</p>}
-      {loadError && <div className="mx-[var(--space-3)] mb-[var(--space-2)] rounded-md border [border-width:var(--hairline)] border-status-blocked px-[var(--space-3)] py-[var(--space-2)] flex items-center gap-[var(--space-2)]"><span className="text-xs text-status-blocked">{t("Could not load reports.")} {t("Check you are signed in, then retry.")}</span><button type="button" className={BTN_CLS + " ml-auto"} onClick={() => void load()}>{t("Retry")}</button></div>}
+      {notice !== null && <p className="inbox-notice">{notice}</p>}
+      {loadError && <div className="inbox-error"><span>{t("Could not load reports.")} {t("Check you are signed in, then retry.")}</span><button type="button" className="inbox-ghost ml-auto" onClick={() => void load()}>{t("Retry")}</button></div>}
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-[var(--space-3)] pb-[var(--space-3)] flex flex-col gap-[var(--space-2)]">
-        {!loaded && <p className="m-0 text-xs text-text-dim">{t("Loading reports…")}</p>}
+      <div className="inbox-list">
+        {!loaded && <p className="inbox-loading">{t("Loading reports…")}</p>}
         {loaded && reports.length === 0 && (
-          <div className="flex flex-col items-center gap-[var(--space-2)] py-12 text-center"><span className="text-2xl" aria-hidden="true">\U0001f4e5</span><p className="m-0 text-sm text-text-dim">{view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived ? t("No reports yet.") : t("No reports match these filters.")}</p><p className="m-0 text-xs text-text-dim">{t("AI reports sent with ovis report will appear here.")}</p></div>
+          <div className="inbox-empty">
+            <span className="inbox-empty-icon"><Inbox aria-hidden="true" /></span>
+            <span className="inbox-empty-title">{view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived ? t("No reports yet.") : t("No reports match these filters.")}</span>
+            <span className="inbox-empty-sub">{t("AI reports sent with ovis report will appear here.")}</span>
+          </div>
         )}
         {reports.map((report) => (
-          <article
-            key={report.id}
-            className={cn(
-              "rounded-md border [border-width:var(--hairline)] px-[var(--space-3)] py-[var(--space-2)] flex flex-col gap-[var(--space-1)] bg-panel hover-fine:hover:border-accent transition-colors",
-              report.state.needs_action ? "border-status-blocked" : "border-border",
-              !report.state.read && "border-accent",
+          <article key={report.id}
+            className={cn("inbox-card", !report.state.read && "is-unread", report.state.needs_action && "is-action")}>
+            <div className="inbox-card-top">
+              <span className="inbox-card-title">{report.workspace}</span>
+              <span className={cn("inbox-type", TYPE_CLASS[report.type])}>{typeLabel(report.type)}</span>
+              <span className="inbox-time">{formatTime(report.created_at)}</span>
+            </div>
+            <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.ai}</span></div>
+            <div className="inbox-body">{report.body.replace(/^[\"\u201c](.*)[\"\u201d]$/s, "$1")}</div>
+            {(!report.state.read || report.state.needs_action || report.state.handled || report.state.archived) && (
+              <div className="inbox-state-row">
+                {!report.state.read && <span className="inbox-state is-unread">{t("Unread")}</span>}
+                {report.state.needs_action && <span className="inbox-state is-action">{t("Needs action")}</span>}
+                {report.state.handled && <span className="inbox-state">{t("Handled")}</span>}
+                {report.state.archived && <span className="inbox-state">{t("Archived")}</span>}
+              </div>
             )}
-          >
-            <div className="flex items-center gap-[var(--space-1)] min-w-0">
-              <span className="truncate text-sm font-semibold text-text-strong">{report.workspace}</span>
-              <span className={cn("inline-flex items-center h-[var(--chip-h)] px-[var(--space-1)] rounded-pill border [border-width:var(--hairline)] text-meta whitespace-nowrap", TYPE_STYLE[report.type])}>
-                {typeLabel(report.type)}
-              </span>
-              <span className="ml-auto text-meta text-text-dim whitespace-nowrap">{formatTime(report.created_at)}</span>
-            </div>
-            <div className="flex items-center gap-[var(--space-1)] text-xs text-text-dim truncate"><AgentMark agent={report.ai_id ?? report.ai} size={14} /><span className="truncate">{report.machine} · {report.ai}</span></div>
-            <div className="text-sm leading-relaxed text-text break-words whitespace-pre-wrap">{report.body.replace(/^[\"\u201c](.*)[\"\u201d]$/s, "$1")}</div>
-            <div className="flex flex-wrap items-center gap-[var(--space-1)] text-meta text-text-dim">
-              {!report.state.read && <span className="text-accent">● {t("Unread")}</span>}
-              {report.state.needs_action && <span className="text-status-blocked">{t("Needs action")}</span>}
-              {report.state.handled && <span>{t("Handled")}</span>}
-              {report.state.archived && <span>{t("Archived")}</span>}
-            </div>
-            <div className="flex flex-wrap gap-[var(--space-1)] pt-[var(--space-1)]">
-              <button type="button" className={BTN_CLS + " bg-accent text-on-accent border-transparent font-semibold"} onClick={() => void jump(report)}>{report.jump_label}</button>
-              <button type="button" className={BTN_CLS} onClick={() => void mark(report, { read: !report.state.read })}>
-                {report.state.read ? t("Mark unread") : t("Mark read")}
+            <div className="inbox-actions">
+              <button type="button" className="inbox-primary" onClick={() => void jump(report)}>
+                {report.jump_label}<ArrowUpRight aria-hidden="true" />
               </button>
-              <button type="button" className={BTN_CLS} onClick={() => void mark(report, { handled: !report.state.handled })}>
+              <span className="flex-1" />
+              <button type="button" className="inbox-ghost" onClick={() => void mark(report, { read: !report.state.read })}>
+                {report.state.read ? <><Check aria-hidden="true" />{t("Mark unread")}</> : <><CheckCheck aria-hidden="true" />{t("Mark read")}</>}
+              </button>
+              <button type="button" className="inbox-ghost" onClick={() => void mark(report, { handled: !report.state.handled })}>
                 {report.state.handled ? t("Mark not handled") : t("Mark handled")}
               </button>
-              <button type="button" className={BTN_CLS} onClick={() => void mark(report, { archived: !report.state.archived })}>
-                {report.state.archived ? t("Unarchive") : t("Archive")}
+              <button type="button" className="inbox-ghost" onClick={() => void mark(report, { archived: !report.state.archived })}>
+                {report.state.archived ? <><ArchiveRestore aria-hidden="true" />{t("Unarchive")}</> : <><Archive aria-hidden="true" />{t("Archive")}</>}
               </button>
-              <button type="button" className={BTN_CLS} onClick={() => void remove(report)}>{t("Delete")}</button>
+              <button type="button" className="inbox-ghost is-danger" aria-label={t("Delete")} title={t("Delete")} onClick={() => void remove(report)}>
+                <Trash2 aria-hidden="true" />
+              </button>
             </div>
           </article>
         ))}
@@ -660,7 +654,7 @@ export function InboxPanel({ open, onClose, machines, summary, onChanged, onJump
         role="dialog"
         aria-modal="true"
         aria-label={t("AI reports")}
-        className="relative flex flex-col w-[min(100vw,420px)] h-full bg-panel border-l [border-left-width:var(--hairline)] border-border shadow-drawer text-text"
+        className="inbox-drawer"
       >
         <InboxBoard standalone={false} machines={machines} summary={summary} onChanged={onChanged} onClose={onClose} onJump={onJump} />
       </div>
@@ -674,8 +668,8 @@ export function InboxPage() {
   const inbox = useInbox({ enabled: true });
   useEffect(() => { document.title = `${t("AI reports")} · Ovis`; }, [t]);
   return (
-    <div className="flex justify-center h-[var(--app-height,100dvh)] w-full bg-[var(--bg)] text-text" data-testid="inbox-page">
-      <div className="flex flex-col w-full max-w-[560px] h-full bg-panel border-x [border-width:var(--hairline)] border-border shadow-drawer">
+    <div className="inbox-page" data-testid="inbox-page">
+      <div className="inbox-page-col">
         <InboxBoard standalone summary={inbox.summary} onChanged={inbox.refresh} />
       </div>
     </div>
