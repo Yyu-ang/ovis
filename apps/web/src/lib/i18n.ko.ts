@@ -779,6 +779,10 @@ const BASE: Record<string, string> = {
   "Workspace": "작업 공간",
   "Enable notifications": "알림 켜기",
   "Error": "오류",
+  "Draft": "??",
+  "Open in a new tab": "? ??? ??",
+  "Open requirement": "???? ??",
+  "Pull requests": "? ????",
 };
 
 export const KO_PARTS: Record<string, Record<string, string>> = {
@@ -801,7 +805,7 @@ export const KO_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_KO,
   "runtime-move": RUNTIME_MOVE_KO,
   "move-suggestion": MOVE_SUGGESTION_KO,
-  stoppedSessions: STOPPED_SESSIONS_KO,
+  "stopped-sessions": STOPPED_SESSIONS_KO,
   browser: BROWSER_KO,
   inbox: INBOX_KO,
   team: TEAM_KO,

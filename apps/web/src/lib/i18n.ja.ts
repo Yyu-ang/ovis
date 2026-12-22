@@ -781,6 +781,10 @@ const BASE: Record<string, string> = {
   "Workspace": "ワークスペース",
   "Enable notifications": "通知を有効にする",
   "Error": "エラー",
+  "Draft": "�ø¤­",
+  "Open in a new tab": "�¤·¤¤¥¿¥֤��_¤¯",
+  "Open requirement": "Ҫ¼þ¤��_¤¯",
+  "Pull requests": "¥ץ�¥ꥯ¥¨¥¹¥�",
 };
 
 export const JA_PARTS: Record<string, Record<string, string>> = {
@@ -803,7 +807,7 @@ export const JA_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_JA,
   "runtime-move": RUNTIME_MOVE_JA,
   "move-suggestion": MOVE_SUGGESTION_JA,
-  stoppedSessions: STOPPED_SESSIONS_JA,
+  "stopped-sessions": STOPPED_SESSIONS_JA,
   browser: BROWSER_JA,
   inbox: INBOX_JA,
   team: TEAM_JA,

@@ -786,6 +786,10 @@ const BASE: Record<string, string> = {
   "Workspace": "工作区",
   "Enable notifications": "开启通知",
   "Error": "错误",
+  "Draft": "²ݸ�",
+  "Open in a new tab": "���±�ǩҳ´�¿ª",
+  "Open requirement": "´�¿ª����",
+  "Pull requests": "�­ȡ����",
 };
 
 export const ZH_PARTS: Record<string, Record<string, string>> = {
@@ -808,7 +812,7 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_ZH,
   "runtime-move": RUNTIME_MOVE_ZH,
   "move-suggestion": MOVE_SUGGESTION_ZH,
-  stoppedSessions: STOPPED_SESSIONS_ZH,
+  "stopped-sessions": STOPPED_SESSIONS_ZH,
   browser: BROWSER_ZH,
   inbox: INBOX_ZH,
   team: TEAM_ZH,
