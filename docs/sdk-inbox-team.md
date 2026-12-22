@@ -11,8 +11,15 @@ SDK/MCP tools (via `ovis sdk list`, `ovis sdk call <tool>`, `ovis mcp`):
 CLI: `ovis inbox summary|list|read|mark|mark-all-read`,
 `ovis task read <REQ-id>`, `ovis task report <REQ-id> "..."`,
 `ovis report "..." --requirement <REQ-id>` (standalone without it).
+Dispatch reliability: `ovis task preflight <REQ-id>`,
+`ovis task dispatch <REQ-id>`, `ovis task retry <REQ-id> [--target id] [--executor id] [--machine name] [--workspace name] [--model name] [--new-attempt]`.
 
 HTTP: `/api/inbox/*`, `/api/team/*` as in apps/host/routes/{inbox,team}-routes.ts.
+Team dispatch routes: `POST /api/team/tasks/:id/preflight` (live target check, no send),
+`POST /api/team/tasks/:id/retry` (retries failed targets with optional user-confirmed target changes).
+Each target records `dispatch_id`, `idempotency_key`, state (`pending|dispatching|succeeded|retryable_failed|needs_action`),
+attempt, failure code/message/hints/time, and preflight checks; the task exposes `dispatch_summary`.
+Dispatch in progress and uncertain delivery outcomes are recovered after a service restart as retryable failures.
 
 ## Auth scope (minimal viable)
 Reuses the existing host credential: owner socket locally, or `OVIS_TOKEN`

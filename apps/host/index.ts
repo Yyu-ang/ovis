@@ -646,6 +646,103 @@ export function createServer(
         return paneId;
       } catch { return null; }
     },
+    preflight: async (target, context) => {
+      const checked_at = new Date().toISOString();
+      const checks: { name: "machine" | "workspace" | "agent" | "model" | "session"; ok: boolean; code?: string; message: string }[] = [];
+      const push = (name: "machine" | "workspace" | "agent" | "model" | "session", ok: boolean, message: string, code?: string): void => {
+        if (code === undefined) checks.push({ name, ok, message });
+        else checks.push({ name, ok, code, message });
+      };
+      const result = (ok: boolean, code?: string, message?: string, retryable?: boolean, paneId?: string) => ({
+        ok, checked_at, checks,
+        ...(code === undefined ? {} : { code }),
+        ...(message === undefined ? {} : { message }),
+        ...(retryable === undefined ? {} : { retryable }),
+        ...(paneId === undefined ? {} : { pane_id: paneId }),
+      });
+      const rows = machines?.list() ?? [];
+      const machine = rows.find((item) => (target.machine_id !== undefined && item.id === target.machine_id)
+        || item.name === target.machine
+        || (target.machine_id === undefined && target.machine === "local" && item.id === LOCAL_MACHINE));
+      if (machine === undefined) {
+        push("machine", false, `目标机器 ${target.machine} 不在已连接的机器列表中`, "machine_not_found");
+        return result(false, "machine_not_found", `目标机器 ${target.machine} 不存在或未添加`, false);
+      }
+      if (!machine.enabled) {
+        push("machine", false, `目标机器 ${machine.name} 已停用`, "machine_disabled");
+        return result(false, "machine_disabled", `目标机器 ${machine.name} 已停用`, false);
+      }
+      if (machine.state !== "connected") {
+        const code = machine.state === "reconnecting" ? "machine_reconnecting" : "machine_offline";
+        const detail = machine.error === null || machine.error === undefined || machine.error === "" ? machine.state : `${machine.state}: ${machine.error}`;
+        push("machine", false, `目标机器 ${machine.name} 当前不可用（${detail}）`, code);
+        return result(false, code, `目标机器 ${machine.name} 当前离线或未连接（${detail}）`, true);
+      }
+      if (machine.view_only === true) {
+        push("machine", false, `目标机器 ${machine.name} 为只读，不能执行派发`, "workspace_forbidden");
+        return result(false, "workspace_forbidden", `目标机器 ${machine.name} 为只读，不能执行派发`, false);
+      }
+      push("machine", true, `目标机器 ${machine.name} 已连接`);
+      const snapshot = machine.snapshot;
+      if (snapshot === null) {
+        push("workspace", false, `目标机器 ${machine.name} 的工作区快照尚未就绪`, "machine_offline");
+        return result(false, "machine_offline", `目标机器 ${machine.name} 的工作区快照尚未就绪`, true);
+      }
+      const ws = snapshot.workspaces.find((item) => (target.workspace_id !== undefined && item.workspace_id === target.workspace_id)
+        || item.workspace_id === target.workspace || item.label.trim() === target.workspace);
+      if (ws === undefined) {
+        push("workspace", false, `工作区 ${target.workspace} 在 ${machine.name} 上不存在或已被删除`, "workspace_missing");
+        return result(false, "workspace_missing", `工作区 ${target.workspace} 在 ${machine.name} 上不存在或已被删除`, false);
+      }
+      push("workspace", true, `工作区 ${ws.label} 存在且可访问`);
+      const agentId = context.agent_id !== "" ? context.agent_id : (target.agent_id ?? "");
+      if (agentId === "") {
+        push("agent", false, "执行者未配置 Agent", "agent_unknown");
+        return result(false, "agent_unknown", "Executor has no configured agent_id", false);
+      }
+      const hasExistingAgentSession = snapshot.panes.some((pane) => pane.workspace_id === ws.workspace_id
+        && (pane.agent === agentId || pane.display_agent === agentId));
+      if (machine.id === LOCAL_MACHINE) {
+        const offered = await agentOffered(agentId, true);
+        if (!offered && !hasExistingAgentSession) {
+          push("agent", false, `Agent ${agentId} 未安装或不可用`, "agent_unavailable");
+          return result(false, "agent_unavailable", `Agent ${agentId} 在 ${machine.name} 上未安装或不可用`, false);
+        }
+      } else if (!hasExistingAgentSession && !(context.allow_new_session && context.start_command !== undefined && context.start_command.trim() !== "")) {
+        push("agent", false, `目标机器上没有 ${agentId} 会话，且未配置可用的启动命令`, "agent_unavailable");
+        return result(false, "agent_unavailable", `Agent ${agentId} 在 ${machine.name} 上没有可用会话或启动命令`, false);
+      }
+      push("agent", true, `Agent ${agentId} 可用`);
+      if (target.model !== undefined && target.model.trim() !== "") push("model", true, `指定模型 ${target.model}`);
+      let chosen = target.pane_id;
+      if (chosen !== undefined) {
+        const pane = snapshot.panes.find((item) => item.pane_id === chosen);
+        if (pane === undefined) chosen = undefined;
+        else if (pane.workspace_id !== ws.workspace_id) {
+          push("session", false, `会话 ${chosen} 不在工作区 ${ws.label}`, "workspace_forbidden");
+          return result(false, "workspace_forbidden", `会话 ${chosen} 不在工作区 ${ws.label}，拒绝越权派发`, false);
+        } else if (pane.agent_status === "working" || pane.agent_status === "blocked") {
+          push("session", false, `目标会话 ${chosen} 当前为 ${pane.agent_status}`, "session_busy");
+          return result(false, "session_busy", `Target session ${chosen} is ${pane.agent_status}`, false);
+        }
+      }
+      if (chosen === undefined && context.allow_reuse_idle) {
+        const idle = snapshot.panes.find((pane) => pane.workspace_id === ws.workspace_id
+          && (pane.agent === agentId || pane.display_agent === agentId)
+          && pane.agent_status !== "working" && pane.agent_status !== "blocked");
+        if (idle !== undefined) chosen = idle.pane_id;
+      }
+      if (chosen === undefined) {
+        if (!context.allow_new_session) {
+          push("session", false, `工作区 ${ws.label} 没有可复用的空闲 ${agentId} 会话，且未允许新建会话`, "session_missing");
+          return result(false, "session_missing", `No idle ${agentId} session in workspace ${ws.label} and session creation is not allowed`, false);
+        }
+        push("session", true, "将在提交时创建新会话");
+      } else {
+        push("session", true, `将使用会话 ${chosen}`);
+      }
+      return result(true, undefined, undefined, undefined, chosen);
+    },
     send: async (paneId, prompt) => {
       try {
         const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe" });

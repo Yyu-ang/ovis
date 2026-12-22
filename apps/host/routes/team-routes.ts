@@ -41,7 +41,7 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const references = Array.isArray(value.references) ? value.references.filter((item): item is string => typeof item === "string") : [];
     return answer(store.createTask(value.team_id, value.requirement, references));
   }
-  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
+  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|retry|preflight|return|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
   if (match !== null) {
     const id = decodeURIComponent(match[1]!);
     const action = match[2];
@@ -59,12 +59,24 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
       const value = (await body()) ?? {};
       const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
       return answer(store.confirm(id, {
-        executor_id: text("executor_id"), workspace: text("workspace"),
-        workspace_id: text("workspace_id"), pane_id: text("pane_id"),
+        executor_id: text("executor_id"), machine: text("machine"), machine_id: text("machine_id"),
+        workspace: text("workspace"), workspace_id: text("workspace_id"), pane_id: text("pane_id"), model: text("model"),
       }));
     }
     if (action === "prepare") return answer(await store.prepare(id));
     if (action === "dispatch") return answer(await store.dispatch(id));
+    if (action === "preflight") return answer(await store.preflightTask(id));
+    if (action === "retry") {
+      const value = (await body()) ?? {};
+      const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
+      return answer(await store.retryDispatch(id, {
+        target_id: text("target_id"), executor_id: text("executor_id"),
+        machine: text("machine"), machine_id: text("machine_id"),
+        workspace: text("workspace"), workspace_id: text("workspace_id"),
+        pane_id: text("pane_id"), model: text("model"),
+        ...(value.new_attempt === true ? { new_attempt: true } : {}),
+      }));
+    }
     if (action === "return") {
       const value = (await body()) ?? {};
       return answer(store.returnToCoordinator(id, typeof value.note === "string" ? value.note : undefined));

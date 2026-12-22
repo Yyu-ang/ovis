@@ -55,7 +55,10 @@
 .team-badge-refining::before { animation:team-pulse 1.6s ease-in-out infinite; }
 .team-badge-awaiting_confirm { background:var(--notice-tint); color:var(--notice); }
 .team-badge-awaiting_dispatch { background:color-mix(in srgb, var(--syntax-type,#6cb8d6) 16%, transparent); color:var(--syntax-type,#6cb8d6); }
+.team-badge-dispatching { background:var(--status-working-tint); color:var(--status-working); }
+.team-badge-dispatching::before { animation:team-pulse 1.6s ease-in-out infinite; }
 .team-badge-dispatched { background:var(--status-done-tint); color:var(--status-done); }
+.team-badge-dispatch_failed { background:var(--notice-tint); color:var(--notice); }
 .team-badge-needs_action { background:var(--danger-tint); color:var(--status-blocked); }
 @keyframes team-pulse { 0%,100% { opacity:1; } 50% { opacity:.3; } }
 .team-card-title { font-size:15px; font-weight:650; line-height:1.45; color:var(--text-strong);
@@ -150,3 +153,23 @@ textarea.team-input { line-height:1.6; resize:vertical; }
 .team-member-advanced summary{cursor:pointer;font-size:12px;color:var(--text-dim)}
 
 .team-coord-status{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-dim);margin:0}
+.team-dispatch-live{font-size:12.5px;color:var(--status-working);display:inline-flex;align-items:center;gap:6px}
+.team-preflight-box,.team-dispatch-records{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--bg-input)}
+.team-preflight-item{display:flex;flex-direction:column;gap:3px;font-size:12px;line-height:1.5}
+.team-preflight-item.is-ok b,.team-preflight-item span.is-ok{color:var(--status-done)}
+.team-preflight-item.is-fail b,.team-preflight-item span.is-fail{color:var(--status-blocked)}
+.team-dispatch-record{display:flex;flex-direction:column;gap:6px;padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--bg-elevated)}
+.team-dispatch-record.is-retryable_failed{border-color:color-mix(in srgb,var(--notice) 45%,transparent)}
+.team-dispatch-record.is-needs_action{border-color:color-mix(in srgb,var(--status-blocked) 45%,transparent)}
+.team-dispatch-record.is-succeeded{border-color:color-mix(in srgb,var(--status-done) 45%,transparent)}
+.team-dispatch-head{display:flex;align-items:center;gap:8px;justify-content:space-between;font-size:12.5px;color:var(--text)}
+.team-dispatch-badge{font-size:11px;font-weight:650;padding:2px 8px;border-radius:999px;background:var(--bg-hover);color:var(--text-dim);white-space:nowrap}
+.team-dispatch-badge.is-succeeded{background:var(--status-done-tint);color:var(--status-done)}
+.team-dispatch-badge.is-dispatching,.team-dispatch-badge.is-pending{background:var(--status-working-tint);color:var(--status-working)}
+.team-dispatch-badge.is-retryable_failed{background:var(--notice-tint);color:var(--notice)}
+.team-dispatch-badge.is-needs_action{background:var(--danger-tint);color:var(--status-blocked)}
+.team-dispatch-meta{font-size:11.5px;color:var(--text-dim);line-height:1.45;word-break:break-word}
+.team-dispatch-failure{font-size:12px;line-height:1.55;color:var(--notice);background:var(--notice-tint);padding:8px 10px;border-radius:8px}
+.team-dispatch-failure ul{margin:4px 0 0;padding-left:18px}
+.team-dispatch-failure li{line-height:1.5}
+.team-dispatch-actions{display:flex;flex-wrap:wrap;gap:6px}
