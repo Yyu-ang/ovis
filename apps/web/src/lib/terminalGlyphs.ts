@@ -7,10 +7,8 @@
  * as falling apart (kana and Han too, at 0.87em to 1em).
  *
  * So each span the renderer draws with extra spacing is adjusted after the fact:
- * - a glyph in two cells that fills less than FILL of them is drawn wider, up to
- *   MAX_SCALE, the way a CJK coding font sizes it against its Latin. It is widened before it
- *   is enlarged: the row is as tall as the Latin font's line, and a syllable enlarged to fill
- *   Menlo's 1.2em of two cells grew as tall as the row, so Korean lines nearly touched;
+ * - a glyph in two cells that fills less than FILL of them grows uniformly up to its scale limit
+ *   so the syllable keeps its shape and adjacent lines stay apart.
  * - the glyph is centered in its cells: padding moves the text right by half the spacing
  *   left over, a negative margin takes it back after the span so the next span keeps its
  *   column, and a clip trims the trailing half so an underline stays on its own cells.
@@ -35,15 +33,20 @@
 const MIN_SPACING_PX = 1;
 /**
  * A glyph filling this much of its cells is left as drawn (a 1em CJK glyph on Linux fills
- * 93%); a narrower one is centered, and a two-cell one enlarged to fill this much.
+ * 93%); a narrower one is centered, and a two-cell one uniformly enlarged
+ * to fill this much without horizontal distortion.
  */
-const FILL = 0.9;
-const MAX_SCALE = 1.2;
+const FILL = 0.86;
+const MAX_SCALE = 1.08;
+// Pretendard advances 0.864em inside two 0.6em JetBrains Mono cells. At 116% the
+// syllable fills about 84% of the pair. Match the bundled face's syllables and jamo.
+const HANGUL_ONLY = /^[\u3131-\u318e\uac00-\ud7a3]+$/u;
+const MAX_HANGUL_SCALE = 1.16;
 /**
- * The most a wide glyph is widened alone (horizontal scaling, 장평 in Korean typesetting, where
- * 90-110% is common); a glyph that needs more is enlarged for the rest.
+ * Uniform scaling only (1.0): horizontal scaleX stretching flattens round Hangul bowls (`ㅇ`)
+ * and places vertical stems on fractional pixels in DOM and WebGL2.
  */
-const MAX_STRETCH = 1.1;
+const MAX_STRETCH = 1.0;
 const VIEW_FIT_CACHE_MAX = 4096;
 
 export interface GlyphFit {
@@ -52,12 +55,11 @@ export interface GlyphFit {
   spacing: number;
 }
 
-export function glyphFit(spacing: number, glyphWidth: number, cellWidth: number): GlyphFit | null {
-  if (!(spacing > MIN_SPACING_PX) || !(glyphWidth > 0) || !(cellWidth > 0)) return null;
-  const slot = glyphWidth + spacing;
-  if (glyphWidth >= FILL * slot) return null;
-  const wide = Math.round(slot / cellWidth) >= 2;
-  const widen = wide ? Math.min(MAX_SCALE, (FILL * slot) / glyphWidth) : 1;
+export function glyphFit(text: string, glyphWidth: number, cellWidth: number, cells: 1 | 2): GlyphFit | null {
+  const slot = cells * cellWidth;
+  if (!(slot - glyphWidth > MIN_SPACING_PX) || !(glyphWidth > 0) || glyphWidth >= FILL * slot) return null;
+  const maxScale = HANGUL_ONLY.test(text) ? MAX_HANGUL_SCALE : MAX_SCALE;
+  const widen = cells === 2 ? Math.min(maxScale, (FILL * slot) / glyphWidth) : 1;
   const stretch = Math.min(widen, MAX_STRETCH);
   return { scale: widen / stretch, stretch, spacing: slot - glyphWidth * widen };
 }
@@ -70,7 +72,7 @@ const familyKey = (name: string): string => name.replace(QUOTES, "").trim().toLo
 // a unicode-range as code point pairs, by the text FontFace.unicodeRange gives back
 const parsedRanges = new Map<string, [number, number][]>();
 
-export function coversAny(unicodeRange: string, text: string): boolean {
+function rangesOf(unicodeRange: string): [number, number][] {
   let ranges = parsedRanges.get(unicodeRange);
   if (!ranges) {
     ranges = unicodeRange.split(",").map((range): [number, number] => {
@@ -79,6 +81,11 @@ export function coversAny(unicodeRange: string, text: string): boolean {
     });
     parsedRanges.set(unicodeRange, ranges);
   }
+  return ranges;
+}
+
+export function coversAny(unicodeRange: string, text: string): boolean {
+  const ranges = rangesOf(unicodeRange);
   for (const char of text) {
     const point = char.codePointAt(0) ?? 0;
     if (ranges.some(([low, high]) => point >= low && point <= high)) return true;
@@ -91,6 +98,45 @@ export interface LateFace {
   readonly unicodeRange: string;
   readonly status: string;
   readonly loaded: Promise<unknown>;
+}
+
+type FaceCollection<Face> = Iterable<Face> & { readonly size?: number; readonly length?: number };
+
+function sameFaces(a: readonly LateFace[], b: readonly LateFace[]): boolean {
+  return a.length === b.length && a.every((face, i) => face === b[i]);
+}
+
+/** Read the browser's serialized unicode ranges once per font collection. Index small ranges by their
+ * 256-code-point pages. A full Unicode face stays in one shared list instead of 4,352 pages. */
+function indexFaces<Face extends LateFace>(fonts: Iterable<Face>, families: string) {
+  const names = new Set(families.split(",").map(familyKey));
+  const pages = new Map<number, Map<Face, string>>();
+  const broad = new Map<Face, string>();
+  for (const face of fonts) {
+    if (!names.has(familyKey(face.family))) continue;
+    const range = face.unicodeRange;
+    const ranges = rangesOf(range);
+    if (ranges.some(([low, high]) => (high >>> 8) - (low >>> 8) > 1)) {
+      broad.set(face, range);
+      continue;
+    }
+    for (const [low, high] of ranges) {
+      for (let page = low >>> 8; page <= (high >>> 8); page++) {
+        let entries = pages.get(page);
+        if (!entries) pages.set(page, entries = new Map());
+        entries.set(face, range);
+      }
+    }
+  }
+  return (text: string): Set<Face> => {
+    const matches = new Set<Face>();
+    for (const [face, range] of broad) if (coversAny(range, text)) matches.add(face);
+    for (const char of text) {
+      const entries = pages.get(char.codePointAt(0)! >>> 8);
+      if (entries) for (const [face, range] of entries) if (coversAny(range, char)) matches.add(face);
+    }
+    return matches;
+  };
 }
 
 export interface LateFaces {
@@ -119,9 +165,11 @@ function whenLoaded(face: LateFace, relay: Relay, entry: { quiet: boolean }): vo
  * xterm measured those characters with the stand-in too: the first time one is drawn from the font
  * (under the cursor), the terminal measures again then.
  */
-export function followLateFaces<Face extends LateFace>(fonts: Iterable<Face> | undefined, frame: (callback: () => void) => void, arrived: () => void): LateFaces {
+export function followLateFaces<Face extends LateFace>(fonts: FaceCollection<Face> | undefined, frame: (callback: () => void) => void, arrived: () => void): LateFaces {
   const followed = new WeakMap<Face, { quiet: boolean }>();
   const arrivedQuietly = new Set<LateFace>();
+  let index: { families: string; faces: Face[]; lookup: (text: string) => Set<Face> } | undefined;
+  let checked = false;
   let waiting = false;
   let stopped = false;
   const relay: Relay = {
@@ -141,9 +189,20 @@ export function followLateFaces<Face extends LateFace>(fonts: Iterable<Face> | u
     ask(families, text, painted = false) {
       if (!fonts || stopped) return false;
       let stale = false;
-      const names = new Set(families.split(",").map(familyKey));
-      for (const face of fonts) {
-        if (!names.has(familyKey(face.family)) || !coversAny(face.unicodeRange, text)) continue;
+      const count = fonts.size ?? fonts.length;
+      if (!checked || !index || index.families !== families || (count !== undefined && count !== index.faces.length)) {
+        // Stylesheets can replace faces without changing the count. Check identities once per
+        // synchronous draw, keeping the index across individual keystrokes and streaming writes.
+        if (!checked) {
+          checked = true;
+          queueMicrotask(() => { checked = false; });
+        }
+        const faces = Array.from(fonts);
+        if (!index || index.families !== families || !sameFaces(index.faces, faces)) {
+          index = { families, faces, lookup: indexFaces(faces, families) };
+        }
+      }
+      for (const face of index.lookup(text)) {
         const following = followed.get(face);
         if (following) {
           if (painted) continue;
@@ -163,6 +222,7 @@ export function followLateFaces<Face extends LateFace>(fonts: Iterable<Face> | u
     },
     stop() {
       stopped = true;
+      index = undefined;
       relay.fire = null;
       relay.arrivedQuietly = null;
       arrivedQuietly.clear();
@@ -214,7 +274,10 @@ export function fitCompositionView(view: HTMLElement, cellWidth: () => number, f
   const measure = document.createElement("canvas").getContext("2d");
   if (!measure) return () => {};
   const fits = new Map<string, GlyphFit | null>();
-  const faces = followLateFaces(document.fonts as FontFaceSet | undefined, (callback) => { requestAnimationFrame(callback); }, () => { fits.clear(); });
+  const faces = followLateFaces(document.fonts as FontFaceSet | undefined, (callback) => { requestAnimationFrame(callback); }, () => {
+    fits.clear();
+    if (view.classList.contains("active")) fit();
+  });
   const probe = document.createElement("span").style;
   // the input layer's own transform of the box (a long text at the right edge is moved left to show its end), which
   // the stretch is added to, and the transform written here last
@@ -227,16 +290,19 @@ export function fitCompositionView(view: HTMLElement, cellWidth: () => number, f
     let spacing = "";
     let padding = "";
     let stretch = "";
-    const first = String.fromCodePoint((view.textContent ?? "").codePointAt(0) ?? 0x20);
     if (view.classList.contains("active") && cell > 0) {
-      const key = `${first}\u0000${weight}\u0000${fontSize}\u0000${family}\u0000${cell}\u0000${globalThis.devicePixelRatio ?? 1}`;
+      const text = view.textContent ?? "";
+      const first = String.fromCodePoint(text.codePointAt(0) ?? 0x20);
+      // One font size covers the entire preedit. A Latin suffix changes the scale
+      // limit even when the first syllable and its measured width stay the same.
+      const key = `${first}\u0000${HANGUL_ONLY.test(text)}\u0000${weight}\u0000${fontSize}\u0000${family}\u0000${cell}\u0000${globalThis.devicePixelRatio ?? 1}`;
       let found = fits.get(key);
       if (found === undefined) {
         faces.ask(family, first);
         measure.font = `${weight} ${fontSize}px ${family}`;
         const glyphWidth = measure.measureText(first).width;
         const cells = glyphWidth > cell + MIN_SPACING_PX ? 2 : 1;
-        found = glyphFit(cells * cell - glyphWidth, glyphWidth, cell);
+        found = glyphFit(text, glyphWidth, cell, cells);
         if (fits.size >= VIEW_FIT_CACHE_MAX) fits.clear();
         fits.set(key, found);
       }

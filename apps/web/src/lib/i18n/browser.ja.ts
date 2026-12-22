@@ -27,6 +27,7 @@ export const BROWSER_JA: Record<string, string> = {
   "{pc} is disconnected.": "{pc} との接続が切れています。",
   "Only the owner's own signed-in or paired devices can open a page of an SSH PC.": "SSH PC のページを開けるのは、所有者自身がサインインまたはペアリングしたデバイスだけです。",
   "Update Ovis to open pages of other PCs.": "ほかの PC のページを開くには Ovis をアップデートしてください。",
+  "A page on {pc}'s own localhost shows here while an agent there drives it. Open Ovis at {pc}'s own address to see it at other times.": "{pc} の localhost のページは、その PC のエージェントが操作している間ここに表示されます。それ以外のときは {pc} 自身のアドレスで Ovis を開いてください。",
   "The page could not be opened.": "ページを開けませんでした。",
   "Opened {address}": "{address} を開きました",
   "Read the page": "ページを読みました",
@@ -43,7 +44,7 @@ export const BROWSER_JA: Record<string, string> = {
   "An agent is using this page": "エージェントがこのページを使っています",
   "Let the agent continue": "エージェントに戻す",
   "The agent's page. Click, scroll or type here to take it over.": "エージェントのページです。ここでクリック、スクロール、入力すると引き継ぎます。",
-  "Starting the agent's browser…": "エージェントのブラウザを起動中…",
   "The agent's browser on {pc}, with a profile of its own: not this browser's cookies or sign-ins": "{pc} のエージェント用ブラウザ。専用のプロファイルを使い、このブラウザの Cookie やログイン情報は使いません",
   "The agent's browser on {pc} shows this site while an agent drives it.": "このサイトは、エージェントが操作している間 {pc} のエージェント用ブラウザが表示します。",
+  "Starting the agent's browser…": "エージェントのブラウザを起動中…",
 };

@@ -16,7 +16,7 @@ import { connectUpdater } from "../updates/update-api.ts";
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
 const upgrade = { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" };
-function fakeHerdr(socket: string, refuse?: { method: string; message: string } | { method: string; close: true }) {
+function fakeHerdr(socket: string, refuse?: { method: string; message: string } | { method: string; close: true }, version = "0.9.3") {
   let connections = 0;
   const listener = Bun.listen<{ line: string }>({ unix: socket, socket: {
     open(client) { connections++; client.data = { line: "" }; },
@@ -25,7 +25,7 @@ function fakeHerdr(socket: string, refuse?: { method: string; message: string } 
       if (!client.data.line.includes("\n")) return;
       const { id, method } = JSON.parse(client.data.line) as { id: string; method: string };
       if (method === refuse?.method && "close" in refuse) { client.end(); return; }
-      const answer = method === refuse?.method && "message" in refuse ? { error: { code: "server_error", message: refuse.message } } : { result: { version: "fixture", protocol: 22 } };
+      const answer = method === refuse?.method && "message" in refuse ? { error: { code: "server_error", message: refuse.message } } : { result: { version, protocol: 22 } };
       client.write(`${JSON.stringify({ id, ...answer })}\n`);
       client.end();
     },
@@ -58,6 +58,22 @@ it.each([["does not exist yet", false], ["exists", true]] as const)("keeps authe
   const herdr = fakeHerdr(socket);
   expect(await (await owner(dir, "/api/health", { headers })).json()).toMatchObject({ machine_profile: { runtime_down: false, reason: null }, herdr: { protocol: 22 } });
   expect(herdr.connections()).toBeGreaterThan(0);
+});
+
+it("keeps the profile available and reports a running herdr below the minimum as down", async () => {
+  const dir = state();
+  const config = herdrConfig();
+  const socket = join(config, "herdr", "herdr.sock");
+  mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
+  fakeHerdr(socket, undefined, "0.9.2");
+  const server = launch(dir, { XDG_CONFIG_HOME: config, HERDR_REMOTE_SOCKET: socket });
+  await bounded(server.ready, 20_000);
+  const response = await owner(dir, "/api/health", { headers });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    machine_profile: { runtime_down: true, reason: expect.stringContaining("herdr must be 0.9.3 or newer") },
+    herdr: { version: "0.9.2", protocol: 22 },
+  });
 });
 
 it("refuses an absent HERDR_REMOTE_SOCKET in a folder another account may write, and never uses a socket made there later", async () => {
@@ -523,7 +539,7 @@ function refusingHerdr(socket: string, refusal: { code: string; message: string 
       const { id, method, params } = JSON.parse(client.data.line) as { id: string; method: string; params: Record<string, unknown> };
       const before = asked.get(method) ?? 0;
       asked.set(method, before + 1);
-      const result = method === "ping" ? { version: "fixture", protocol: 22 } : answers[method]?.(params, before);
+      const result = method === "ping" ? { version: "0.9.3", protocol: 22 } : answers[method]?.(params, before);
       if (result === undefined && method !== "events.subscribe" && method !== "pane.process_info") calls++;
       client.write(`${JSON.stringify(result === undefined ? { id, error: refusal } : { id, result })}\n`);
       client.end();
@@ -561,7 +577,7 @@ const OWN: Record<string, Record<string, string>> = {
   "/api/worktree/create-checked": { expected_core: "c1", expected_repo: "/repo/.git" },
   "/api/worktree/remove-checked": { expected_core: "c1", expected_repo: "/repo/.git", expected_checkout: "/checkout", expected_git_id: "1:2:3" },
 };
-const NOT_WALKED = /^(?:(?:GET|POST|PUT) \/api\/(?:usage\/login|agent-catalog\/(?:install|sign-in)|fs\/favicon|workspace\/directories|agent\/commands)|PUT \/api\/fs\/text|POST \/api\/(?:layout\/ratio|pane\/image|pane\/prompt\/answer|pane\/scroll|pane\/swap|tab\/move|workspace\/move|workspace\/pr\/merge|workspace\/clone|workspace\/git-resolve|worktree\/create|worktree\/open|tab\/create|workspace\/create|sessions\/resume)|(?:GET|POST|PUT) \/api\/pane\/(?:selection|conversation\/image)|GET \/api\/plugin\/action)(?:$|\?|\/)/;
+const NOT_WALKED = /^(?:(?:GET|POST|PUT) \/api\/(?:usage\/login|workspace\/github\/(?:status|sign-in)|agent-catalog\/(?:install|sign-in)|fs\/favicon|workspace\/directories|agent\/commands)|PUT \/api\/fs\/text|POST \/api\/(?:layout\/ratio|pane\/image|pane\/prompt\/answer|pane\/scroll|pane\/swap|tab\/move|workspace\/move|workspace\/pr\/merge|workspace\/clone|workspace\/git-resolve|worktree\/create|worktree\/open|tab\/create|workspace\/create|sessions\/resume)|(?:GET|POST|PUT) \/api\/pane\/(?:selection|conversation\/image)|GET \/api\/plugin\/action)(?:$|\?|\/)/;
 
 async function walk(ask: (path: string, init: RequestInit) => Promise<Response>, calls: () => number) {
   const answers: { route: string; status: number; code: string | null; text: string; headers: string; reached: boolean }[] = [];
@@ -569,8 +585,9 @@ async function walk(ask: (path: string, init: RequestInit) => Promise<Response>,
     for (const method of ["GET", "POST", "PUT"]) {
       const before = calls();
       const own = OWN[path] ?? {};
+      const body = path === "/api/commands/jobs" ? { action: "list" } : path === "/api/commands/exec" ? { argv: ["pwd"], cwd: root } : { ...walkBody, ...own };
       const response = await ask(`${path}${walkQuery}&${new URLSearchParams(own).toString()}`, { method, headers: { ...headers, origin: "http://localhost", "content-type": "application/json" },
-        ...(method === "GET" ? {} : { body: JSON.stringify({ ...walkBody, ...own }) }), signal: AbortSignal.timeout(10_000) });
+        ...(method === "GET" ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000) });
       const text = await response.text();
       let code: string | null = null;
       try { code = (JSON.parse(text) as { error?: { code?: string } }).error?.code ?? null; } catch {}
@@ -579,7 +596,9 @@ async function walk(ask: (path: string, init: RequestInit) => Promise<Response>,
   }
   return answers;
 }
-const answeredFirst = (answer: { status: number; code: string | null }) => answer.code === "machine_profile" || answer.code === "not_found" && answer.status === 404 || answer.code === "method_not_allowed" || answer.status === 405;
+const answeredFirst = (answer: { route: string; status: number; code: string | null }) =>
+  (answer.route === "POST /api/commands/exec" || answer.route === "POST /api/commands/jobs") && answer.status === 409 && answer.code === "exec_unsupported"
+  || answer.code === "machine_profile" || answer.code === "not_found" && answer.status === 404 || answer.code === "method_not_allowed" || answer.status === 405;
 
 it.each(["refusing every call", "answering only its snapshot and panes", "not listening"])("answers every failed herdr call with its own words while herdr is %s", async (mode) => {
   const dir = state();
@@ -594,6 +613,9 @@ it.each(["refusing every call", "answering only its snapshot and panes", "not li
   const server = launch(dir, { XDG_CONFIG_HOME: config, HERDR_REMOTE_SOCKET: "", HERDR_REMOTE_SESSION: "a" });
   await bounded(server.ready, 20_000);
   const answers = await walk((path, init) => owner(dir, path, init), calls);
+  // Only herdr-core has machine.exec. A legacy herdr profile must refuse a valid command locally.
+  expect(answers.find(answer => answer.route === "POST /api/commands/exec")).toMatchObject({ status: 409, code: "exec_unsupported" });
+  expect(answers.find(answer => answer.route === "POST /api/commands/jobs")).toMatchObject({ status: 409, code: "exec_unsupported" });
   const shown = answers.filter((answer) => [marker, socket, dirname(socket), realpathSync(dir)].some((text) => answer.text.includes(text) || answer.headers.includes(text)));
   expect(shown.map((answer) => `${answer.route} ${answer.status} ${answer.text.slice(0, 160)}`)).toEqual([]);
   if (mode !== "not listening") {

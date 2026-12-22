@@ -1,5 +1,7 @@
+import { countRuntime } from "../runtime/quality.ts";
 import { AGENT_LABELS } from "../../../packages/hc/agent-identity.ts";
 import type { AgentKind } from "../../../packages/protocol/agents.ts";
+import type { SavedLaunchModes } from "../../../packages/protocol/launch-rules.ts";
 import type { CreateWorkspaceRequest, PendingMessage, SessionResumeRequest, WorkspaceCreated } from "../../../packages/protocol/protocol.ts";
 import { claudeRewindOpen } from "../agents/claude/claude-input.ts";
 import { agentDriver } from "../agents/agent-driver.ts";
@@ -7,6 +9,7 @@ import { mergeCatalogSources } from "../agents/common/catalog-sources.ts";
 import { paneContext, resolveAgent } from "../agents/common/pane-context.ts";
 import { openCodeFlagVersion, openCodeInstalledVersion } from "../agents/opencode/opencode-service.ts";
 import { SHELL_AGENTS, type ShellAgentLocator } from "../agents/shell-agents.ts";
+import { withCheck } from "../herdr/channel.ts";
 import { agentManifests, agentRename, HerdrError, paneProcessInfo, paneRead } from "../herdr/client.ts";
 import { hcMachine } from "../herdr-core/runtime.ts";
 import { requestFault } from "../herdr/worded-errors.ts";
@@ -20,6 +23,7 @@ import { versionSourceOf } from "../panes/pane-agent.ts";
 import type { FirstMessageAsk } from "../panes/pending-input.ts";
 import { confirmClaudeModelSwitch, handlePromptRequest } from "../panes/prompt.ts";
 import type { PromptRequestOptions } from "../panes/prompt-read.ts";
+import { withSavedLaunchMode } from "../panes/saved-launch-mode.ts";
 import type { ResumeLock } from "../panes/session-resume.ts";
 import { paneProcessRoots, paneTranscript } from "../panes/transcript-paths.ts";
 import { plainPosixShell } from "../platform/shell-quote.ts";
@@ -77,7 +81,8 @@ export class FirstMessageInterrupted extends HerdrError {
 
 /** Resolve the occupant for each operation. Native writes go through the ledger's InputController. */
 export class AgentController {
-  constructor(private readonly stores: AgentStores & Composer["options"] & Pending["options"], readonly sessions: SessionManager, private readonly shellAgents?: ShellAgentLocator) {}
+  constructor(private readonly stores: AgentStores & Composer["options"] & Pending["options"], readonly sessions: SessionManager, private readonly shellAgents?: ShellAgentLocator,
+    private readonly savedModes: () => SavedLaunchModes = () => ({})) {}
 
   /** Both paths use one pane lane and runtime. The queue must read delivery status, without the display's cards. */
   delivery({ deliverySnapshot, ...input }: Delivery): ReturnType<typeof createPendingDelivery> {
@@ -116,7 +121,9 @@ export class AgentController {
     const pathEnv = process.env["PATH"] ?? "";
     const agents = await Promise.all([...kinds].map(async (kind) => ({
       kind, label: AGENT_LABELS[kind] ?? kind,
-      ...(!remote && { installed: shellStarted.has(kind) || Bun.which(kind, { PATH: pathEnv }) !== null || await check(kind) }),
+      ...(!remote && { installed: shellStarted.has(kind) || Bun.which(kind, { PATH: pathEnv }) !== null || await check(kind)
+        // only herdr-core starts an agent by its file; herdr types the name
+        || (capabilities().launcher && (agentDriver(kind).launch.file?.installed() ?? null) !== null) }),
     })));
     return agents.sort((left, right) => left.label.localeCompare(right.label) || left.kind.localeCompare(right.kind));
   }
@@ -125,11 +132,19 @@ export class AgentController {
     return agentRename(paneId, name);
   }
 
+  /** What an SDK or CLI call starts: an Ovis page sends its own mode, "Agent default" included, and is never changed here. */
+  asSaved(agent: AgentLaunch): AgentLaunch {
+    return withSavedLaunchMode(agent, this.savedModes());
+  }
+
   launch(paneId: string, agent: AgentLaunch, launched?: (pid: number) => void, resumeLock?: ResumeLock, current = this.sessions.captureLifetime(), env?: NewPane["env"]) {
     const customHome = env && (Object.hasOwn(env, "HOME") || Object.hasOwn(env, "CODEX_HOME"));
     return agentLaunch(paneId, agent, launched, this.shellAgents, {
       guard: current, ...(resumeLock && { resumeLock }), codexStatuslineHome: customHome ? undefined : this.stores.codexStatuslineHome,
-    });
+    }).then(result => {
+      countRuntime(result.agent_started ? "launch_started" : "launch_failed");
+      return result;
+    }, (error: unknown) => { countRuntime("launch_failed"); throw error; });
   }
 
   /** Track the requesting page before making the pane. The launch may take a minute and the page can leave meanwhile. */
@@ -138,7 +153,8 @@ export class AgentController {
     try {
       const current = this.sessions.captureLifetime();
       const checkRuntime = () => { if (!current()) throw new HerdrError("connect_failed", "herdr changed while opening the pane"); };
-      const created = await this.sessions.create(target, current);
+      const { workspace_id, pane_id } = await this.sessions.create(target, current);
+      const created = { workspace_id, pane_id };
       checkRuntime();
       if (!agent) return { ...created, agent_started: false };
       const paneId = created.pane_id;
@@ -185,9 +201,9 @@ export class AgentController {
     return paneTranscript(paneId, codexHome, undefined, devinDbPath, opencodeDb, hermesHome, grokHome, museData);
   }
 
-  conversation(paneId: string, page: ConversationPage) {
+  conversation(paneId: string, page: ConversationPage, signal?: AbortSignal) {
     const { codexHome, devinDbPath, opencodeDb, hermesHome, grokHome, museData } = this.stores;
-    return paneConversation(paneId, codexHome, page, devinDbPath, opencodeDb, hermesHome, grokHome, museData);
+    return paneConversation(paneId, codexHome, page, devinDbPath, opencodeDb, hermesHome, grokHome, museData, signal);
   }
 
   commands(agent: string, cwd: string | null, signal: AbortSignal) {
@@ -271,7 +287,7 @@ export class AgentController {
       if (!allowed()) throw new HerdrError("cancelled", "The side question is no longer current");
       const now = await this.transcript(paneId).catch(() => null);
       if (now?.source !== "agy-transcript" || !("agy" in now) || now.agy?.session !== session) {
-        throw new HerdrError("pending_target_changed", "The pane no longer runs that Antigravity conversation");
+        throw withCheck(new HerdrError("pending_target_changed", "The pane no longer runs that Antigravity conversation"), "agy-conversation-changed");
       }
       return undefined;
     }, () => inputController.promptAgent(writer, paneId, text, allowed)));

@@ -22,7 +22,7 @@ import { bundleFile, type InstallStage } from "./remote-bundle.ts";
 import type { SshConnection } from "./ssh.ts";
 import { psQuote } from "../../platform/powershell.ts";
 import { WAITING_FOR_WINDOWS_LOGIN } from "../../herdr-host/windows-herdr-start.ts";
-import { HomeUnsafe, RegistryUnsafe } from "./machine-setup.ts";
+import { HomeUnsafe, RegistryUnsafe, ToolMissing } from "./machine-setup.ts";
 
 export const REMOTE_PATH = 'export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ';
 export const BUNDLE_DIR = `.local/share/herdr-web-ui/remote-v${REMOTE_BUNDLE_VERSION}`;
@@ -198,11 +198,28 @@ if ovis_home_ok; then ovis_p=$ovis_home; for ovis_c in .ovis bridges; do ovis_q=
 fi`;
 
 /**
+ * `NOTOOL <command>` for each of `commands` this shell cannot find: only commands the check's verdict rests on, without
+ * which it prints a false HOMEUNSAFE or UNSAFE (it cannot read a folder's owner, mode, mount, ACL or listing, or make a
+ * missing one). When id, stat or awk is among them, its refusal is told as those missing (refuseUnsafe), not as a folder
+ * others could change (#7044). Any other command a script runs is never named, so a refusal it cannot explain still names
+ * the path to fix. It decides nothing itself.
+ */
+const posixTools = (commands: string): string => `for ovis_x in ${commands}; do command -v "$ovis_x" >/dev/null 2>&1 || printf 'NOTOOL %s\\n' "$ovis_x"; done`;
+
+/**
+ * The registrations read as this app sends it, naming a command its check rests on that the PC lacks (uname picks a Mac's
+ * stat and ACL reads; ls lists a folder before it is taken for missing or empty). The phones carry POSIX_REGISTRATIONS
+ * alone.
+ */
+const POSIX_READ = `${POSIX_REGISTRATIONS}\n${posixTools("id stat awk ls uname")}`;
+
+/**
  * Before the bridge's start opens its log or the bridge writes anything: the home folder, ~/.ovis and the bridges folder
  * held to the same rule as the read (POSIX_CHECKS), only a missing folder made (0700, the umask of 077), never a link or a
  * folder another account could change. Prints the refusal as the read does, and nothing more, when one fails.
  */
 const POSIX_BRIDGES_READY = (platform: string): string => `${POSIX_CHECKS}
+${posixTools(platform.startsWith("darwin") ? "id stat awk ls mkdir" : "id stat awk mkdir")}
 ovis_os=${platform.startsWith("darwin") ? "Darwin" : "Linux"}
 if ovis_home_ok; then ovis_p=$ovis_home; for ovis_c in .ovis bridges; do ovis_q="$ovis_p/$ovis_c"; if test -L "$ovis_q"; then ovis_unsafe "$ovis_q"; break; fi; test -e "$ovis_q" || mkdir "$ovis_q" 2>/dev/null; ovis_s=$(ovis_pathstat "$ovis_q"); if test -L "$ovis_q" || ! test -d "$ovis_q" || ! ovis_ok "$ovis_s" "$ovis_q"; then ovis_unsafe "$ovis_q"; break; fi; ovis_ids="$ovis_ids \${ovis_s%% *}"; ovis_p=$ovis_q; done; fi
 test -z "$ovis_stop"`;
@@ -228,10 +245,10 @@ foreach($c in @('','.ovis','bridges')){if($c){$ovisP=Join-Path $ovisP $c;if(-not
 Write-Output 'READY'`;
 
 /** The file a socket's registration has in the folder older releases used, as bridge.ts legacyDescriptorPath names it. */
-const legacyName = (socket: string): string => `${createHash("sha256").update(socket).digest("hex")}.json`;
+export const legacyName = (socket: string): string => `${createHash("sha256").update(socket).digest("hex")}.json`;
 
 /** the old folder's registrations of these sockets alone, with today's checks (a file, not a link), for the fallback alone */
-const posixLegacy = (sockets: readonly string[]): string =>
+export const posixLegacy = (sockets: readonly string[]): string =>
   `for n in ${sockets.map(legacyName).join(" ")}; do f="$HOME/.config/herdr-web-ui/bridges/$n"; test -f "$f" && test ! -L "$f" || continue; printf 'BODY %s %s\\n' "$f" "$(head -c 16385 "$f" | base64 | tr -d '\\n')"; done`;
 
 const DISCOVERY_OUTPUT_BYTES = 256 * 1024;
@@ -242,11 +259,20 @@ function identityLines(lines: string[]): Pick<HostInspection, "hostKeys" | "logi
   return { hostKeys: lines.filter((line) => line.startsWith("hostkey ")).map((line) => line.slice(8).trim()), ...(login ? { login } : {}) };
 }
 
-/** Throws the refusal a check printed (POSIX_CHECKS, or the Windows ones): a home folder others may change, or another path. */
+/** the commands every verdict of POSIX_CHECKS is read through: a folder's owner and mode, the account, the mount or ACL */
+const VERDICT_COMMANDS = ["id", "stat", "awk"];
+
+/**
+ * Throws the refusal a check printed (POSIX_CHECKS, or the Windows ones): a home folder others may change, or another path;
+ * told as every command it could not find instead (posixTools) when id, stat or awk is among them, as it could not judge
+ * the path then. Any other command missing leaves the path's own refusal.
+ */
 export function refuseUnsafe(lines: string[]): void {
   const home = lines.find((line) => line.startsWith("HOMEUNSAFE "))?.slice(11).trim();
-  if (home) throw new HomeUnsafe(home);
   const unsafe = lines.find((line) => line.startsWith("UNSAFE "))?.slice(7).trim();
+  const missing = lines.filter((line) => line.startsWith("NOTOOL ")).map((line) => line.slice(7).trim());
+  if ((home || unsafe) && missing.some((command) => VERDICT_COMMANDS.includes(command))) throw new ToolMissing(missing);
+  if (home) throw new HomeUnsafe(home);
   if (unsafe) throw new RegistryUnsafe(unsafe);
 }
 
@@ -273,6 +299,8 @@ function parseDescriptors(lines: string[]): BridgeDescriptor[] {
 function parseLegacy(lines: string[]): BridgeDescriptor[] {
   return bodies(lines).flatMap(({ descriptor }) => descriptor ? [{ ...descriptor, legacy: true as const }] : []);
 }
+/** The one registration a read of the old folder for one socket sent: undefined for none there, null for one that does not parse. */
+export const legacyEntry = (lines: string[]): BridgeDescriptor | null | undefined => bodies(lines)[0]?.descriptor;
 /** Each `BODY <path> <base64>` line: the registration it carries, or null for one too big or not a JSON object. */
 function bodies(lines: string[]): { path: string; descriptor: BridgeDescriptor | null }[] {
   return lines.flatMap((line) => {
@@ -302,7 +330,7 @@ export const posixHost: RemoteHost = {
   bundleDescription: "Private web bridge bundle (the Ovis server and its PTY host; no build tools needed)",
   logHint: "~/.ovis/bridges/bridge.log",
   async inspect(ssh, session, socket) {
-    const inspection = await ssh.run(REMOTE_PATH + `printf '%s\\n' "$(uname -s)" "$(uname -m)" "$(cd -P "$HOME" && pwd -P)" "\${XDG_CONFIG_HOME:-$HOME/.config}" "$(command -v herdr || true)"; test -x "$HOME/${BUNDLE_DIR}/ovis-server" && printf 'bundle-ready\\n' || true; for d in "$HOME/.local/share/herdr-web-ui/remote-v"*; do if test -x "$d/ovis-server" || test -x "$d/bin/bun"; then printf 'bundle-older\\n'; break; fi; done; for k in /etc/ssh/ssh_host_*_key.pub; do test -r "$k" && printf 'hostkey %s\\n' "$(cut -d ' ' -f 1-2 "$k")"; done; printf 'login %s\\n' "$(id -un)"; ${POSIX_REGISTRATIONS}`);
+    const inspection = await ssh.run(REMOTE_PATH + `printf '%s\\n' "$(uname -s)" "$(uname -m)" "$(cd -P "$HOME" && pwd -P)" "\${XDG_CONFIG_HOME:-$HOME/.config}" "$(command -v herdr || true)"; test -x "$HOME/${BUNDLE_DIR}/ovis-server" && printf 'bundle-ready\\n' || true; for d in "$HOME/.local/share/herdr-web-ui/remote-v"*; do if test -x "$d/ovis-server" || test -x "$d/bin/bun"; then printf 'bundle-older\\n'; break; fi; done; for k in /etc/ssh/ssh_host_*_key.pub; do test -r "$k" && printf 'hostkey %s\\n' "$(cut -d ' ' -f 1-2 "$k")"; done; printf 'login %s\\n' "$(id -un)"; ${POSIX_READ}`);
     const [os, arch, home, xdgConfig, herdrPath, ...lines] = inspection.split("\n");
     if (!["Linux", "Darwin"].includes(os ?? "") || !["x86_64", "aarch64", "arm64"].includes(arch ?? "")) throw new Error(UNSUPPORTED_HOST);
     if (!home?.startsWith("/")) throw new Error("The SSH account's home directory ($HOME) could not be read on this PC");
@@ -336,7 +364,8 @@ export const posixHost: RemoteHost = {
     const remoteHerdr = shellQuote(herdrPath || `${inspection.home}/${BUNDLE_DIR}/bin/herdr`);
     if (herdr_socket !== undefined && !validHerdrSocket(herdr_socket)) throw new Error("Invalid herdr socket path");
     inspection.startupResult = `${inspection.registryDir}/startup-${randomUUID()}.result`;
-    refuseUnsafe((await ssh.run(REMOTE_PATH + `umask 077; ${POSIX_BRIDGES_READY(inspection.platform)} || exit 0; HERDR_REMOTE_SESSION=${shellQuote(session ?? "")} HERDR_REMOTE_SOCKET=${shellQuote(herdr_socket ?? "")} HERDR_REMOTE_START_NEW=${shellQuote(start_new_herdr ? "1" : "")} HERDR_REMOTE_RESULT=${shellQuote(inspection.startupResult)} OVIS_HERDR_BIN=${remoteHerdr} nohup "$HOME/${BUNDLE_DIR}/ovis-server" remote </dev/null >>"$ovis_p/bridge.log" 2>&1 &`)).split("\n"));
+    // the bridge and what it writes keep 077; the herdr it starts, and so every terminal, gets the account's own (remote-entry.ts)
+    refuseUnsafe((await ssh.run(REMOTE_PATH + `ovis_umask=$(umask); umask 077; ${POSIX_BRIDGES_READY(inspection.platform)} || exit 0; HERDR_REMOTE_UMASK=$ovis_umask HERDR_REMOTE_SESSION=${shellQuote(session ?? "")} HERDR_REMOTE_SOCKET=${shellQuote(herdr_socket ?? "")} HERDR_REMOTE_START_NEW=${shellQuote(start_new_herdr ? "1" : "")} HERDR_REMOTE_RESULT=${shellQuote(inspection.startupResult)} OVIS_HERDR_BIN=${remoteHerdr} nohup "$HOME/${BUNDLE_DIR}/ovis-server" remote </dev/null >>"$ovis_p/bridge.log" 2>&1 &`)).split("\n"));
   },
   async foundSessions(ssh, inspection) {
     if (!inspection.startupResult) return null;
@@ -362,7 +391,7 @@ export const posixHost: RemoteHost = {
     return status === "usable" || status === "gone" || status === "refused" ? status : null;
   },
   async descriptors(ssh) {
-    return parseDescriptors((await ssh.run(POSIX_REGISTRATIONS)).split("\n"));
+    return parseDescriptors((await ssh.run(POSIX_READ)).split("\n"));
   },
   async legacyDescriptors(ssh, sockets) {
     return sockets.length ? parseLegacy((await ssh.run(posixLegacy(sockets))).split("\n")) : [];
@@ -429,7 +458,7 @@ if($ovisDir){try{$fl=@(Get-ChildItem -LiteralPath $ovisDir -Filter *.json -Force
  * files only (no reparse point), each read through one handle, 16 KiB and a byte at most, so the app tells one too big
  * without the PC reading all of it.
  */
-const windowsLegacy = (sockets: readonly string[]): string => `if (Test-Path -LiteralPath "${WINDOWS_REGISTRY}") { $ovisR = "${WINDOWS_REGISTRY}"; @(${sockets.map((socket) => `'${legacyName(socket)}'`).join(", ")}) | ForEach-Object { Get-Item -LiteralPath (Join-Path $ovisR $_) -Force -ErrorAction SilentlyContinue } | Where-Object { -not $_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { $fs = $null; try { $fs = [IO.File]::OpenRead($_.FullName); $n = [Math]::Min($fs.Length, 16385); $b = New-Object byte[] $n; [void]$fs.Read($b, 0, $n); Write-Output ('BODY ' + $_.FullName + ' ' + [Convert]::ToBase64String($b)) } catch {} finally { if ($fs) { $fs.Dispose() } } } }; Write-Output ''`;
+export const windowsLegacy = (sockets: readonly string[]): string => `if (Test-Path -LiteralPath "${WINDOWS_REGISTRY}") { $ovisR = "${WINDOWS_REGISTRY}"; @(${sockets.map((socket) => `'${legacyName(socket)}'`).join(", ")}) | ForEach-Object { Get-Item -LiteralPath (Join-Path $ovisR $_) -Force -ErrorAction SilentlyContinue } | Where-Object { -not $_.PSIsContainer -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { $fs = $null; try { $fs = [IO.File]::OpenRead($_.FullName); $n = [Math]::Min($fs.Length, 16385); $b = New-Object byte[] $n; [void]$fs.Read($b, 0, $n); Write-Output ('BODY ' + $_.FullName + ' ' + [Convert]::ToBase64String($b)) } catch {} finally { if ($fs) { $fs.Dispose() } } } }; Write-Output ''`;
 
 /**
  * The registrations read from the folder older releases used, for the herdr sockets this connect is for (`targets`): the
@@ -446,11 +475,16 @@ export async function legacyRegistrations(ssh: SshConnection, host: Pick<RemoteH
   return (await host.legacyDescriptors(ssh, [...open])).filter((descriptor) => open.has(descriptor.socket_path));
 }
 
+/** Only a failure before the Windows profile answers can be the wrong shell. */
+class WindowsProbeFailed extends Error {}
+
 export const windowsHost: RemoteHost & Required<Pick<RemoteHost, "startupNotice">> = {
   kind: "windows",
   bundleDescription: "Private web bridge bundle (the Ovis server only: herdr owns every terminal on Windows)",
   logHint: "%USERPROFILE%\\.ovis\\bridges\\bridge.log (bridge-<session>.log for a named session)",
   async inspect(ssh, session) {
+    // Keep the profile and registry reads separate: together their encoded command fills a Mac's
+    // 8 KiB SSH control socket buffer before the mux client can pass its file descriptors.
     const inspection = await ssh.runPowerShell([
       "$ErrorActionPreference = 'Continue'",
       // herdr's installer keeps a stable alias here (PATH's herdr.exe is one versioned release,
@@ -462,8 +496,9 @@ export const windowsHost: RemoteHost & Required<Pick<RemoteHost, "startupNotice"
       `if (Get-ChildItem "${WINDOWS_BUNDLE_BASE}" -Directory -Filter 'remote-v*' -ErrorAction SilentlyContinue | Where-Object { (Test-Path "$($_.FullName)\\ovis-server.exe") -or (Test-Path "$($_.FullName)\\bin\\bun.exe") }) { Write-Output 'bundle-older' }`,
       "Get-ChildItem -LiteralPath \"$env:ProgramData\\ssh\" -Filter 'ssh_host_*_key.pub' -ErrorAction SilentlyContinue | ForEach-Object { $key = ((Get-Content -LiteralPath $_.FullName -Raw).Trim() -split '\\s+'); Write-Output ('hostkey ' + $key[0] + ' ' + $key[1]) }",
       "Write-Output ('login ' + $env:USERDOMAIN + '\\' + $env:USERNAME)",
-      WINDOWS_DESCRIPTORS,
-    ].join("\n"));
+    ].join("\n")).catch((cause: unknown) => {
+      throw new WindowsProbeFailed(cause instanceof Error ? cause.message : String(cause), { cause });
+    });
     const [os, arch, home, appData, xdgConfigHome, localAppData, herdrPath, ...lines] = inspection.split("\n");
     if (os !== "Windows" || arch !== "AMD64") throw new Error(UNSUPPORTED_HOST);
     const drive = /^[A-Za-z]:[\\/]/;
@@ -477,7 +512,7 @@ export const windowsHost: RemoteHost & Required<Pick<RemoteHost, "startupNotice"
       // the marker file's own path: the bridge's realpath of it is the same string (live-verified)
       expectedSocket: session ? win32.join(herdrDir, "sessions", session, "herdr.sock") : win32.join(herdrDir, "herdr.sock"),
       bundleReady: lines.includes("bundle-ready"), bundleOlder: lines.includes("bundle-older"),
-      descriptors: parseDescriptors(lines), ...identityLines(lines),
+      descriptors: await windowsHost.descriptors(ssh), ...identityLines(lines),
       runtimeDir: `${localAppData}\\herdr-web-ui\\remote-v${REMOTE_BUNDLE_VERSION}`, registryDir: `${home}\\.ovis\\bridges`,
     };
   },
@@ -622,23 +657,23 @@ export const windowsHost: RemoteHost & Required<Pick<RemoteHost, "startupNotice"
 };
 
 /**
- * sh first (every Linux and macOS host); a host that
- * cannot run it is asked in PowerShell, and one that answers neither gets sh's own error,
- * which names the real problem (a refused connection, a wrong key).
+ * Try sh first. If neither shell answers, keep the original connection error (a refused
+ * connection, a wrong key). PowerShell's missing-sh diagnostic already identifies the login
+ * shell by its error ID, even when its localized message wasn't UTF-8.
  */
 export async function detectHost(ssh: SshConnection, session?: string, socket?: string): Promise<{ host: RemoteHost; inspection: HostInspection }> {
   let posixError: unknown;
   // a permission refusal on either kind of PC (its home folder, or a registry path) is that PC's answer, its path the one
-  // to fix: final, never hidden behind the other shell's answer or error
+  // to fix: final, never hidden behind the other shell's answer or error; so is a command a POSIX PC's check lacks
   try { return { host: posixHost, inspection: await posixHost.inspect(ssh, session, socket) }; }
   catch (error) {
-    if (error instanceof RegistryUnsafe || error instanceof HomeUnsafe) throw error;
+    if (error instanceof RegistryUnsafe || error instanceof HomeUnsafe || error instanceof ToolMissing) throw error;
     posixError = error;
   }
   try { return { host: windowsHost, inspection: await windowsHost.inspect(ssh, session) }; }
   catch (error) {
-    if (error instanceof RegistryUnsafe || error instanceof HomeUnsafe) throw error;
-    if (error instanceof Error && error.message === UNSUPPORTED_HOST) throw error;
+    if (!(error instanceof WindowsProbeFailed)) throw error;
+    if (posixError instanceof Error && /FullyQualifiedErrorId\s*:\s*CommandNotFoundException\b/.test(posixError.message)) throw error;
     throw posixError instanceof Error ? posixError : new Error(String(posixError));
   }
 }

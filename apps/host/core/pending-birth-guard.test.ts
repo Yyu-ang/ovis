@@ -4,7 +4,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { HerdrPane, ServerMessage, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
+import type { HerdrPane, ServerMessage } from "../../../packages/protocol/protocol.ts";
 import * as claude from "../agents/claude/claude-sessions.ts";
 import * as client from "../herdr/client.ts";
 import * as opencode from "../panes/opencode-native.ts";
@@ -13,9 +13,9 @@ import { heldToPiLookup, linearPiFound, piRecord } from "../agents/pi/pi-lookup.
 import * as prompt from "../panes/command-sends.ts";
 import * as processStart from "../platform/process-start.ts";
 import * as composer from "./composer.ts";
-import { connectionData, type Client } from "./connections.ts";
-import { createPendingDelivery } from "./pending.ts";
+import { attachedQueue } from "./pending.fake.ts";
 import { withTempDir } from "../../../packages/protocol/fs-test-helpers.ts";
+import { CODEX_STARTUP_TRUST } from "../fixtures/codex-startup-trust.ts";
 
 const sessionDirs: string[] = [];
 afterEach(() => {
@@ -85,31 +85,26 @@ async function drain({ after = () => {}, afterPaste = () => {}, mode = "gjc", ta
     }
   });
 
-  const agent = mode === "skill" || mode === "missing" ? "gjc" : mode === "codex-queued" ? "codex" : mode === "devin-queued" ? "devin" : mode === "kiro-queued" ? "kiro" : mode;
+  const agent = mode === "skill" || mode === "missing" ? "gjc" : mode === "codex-queued" || mode === "codex-first" ? "codex" : mode === "devin-queued" ? "devin" : mode === "kiro-queued" ? "kiro" : mode;
   const pane = {
     pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent, agent_status: "working", cwd: "/tmp", focused: false, revision: 0,
     ...(mode === "pi" ? { agent_session: { agent: "pi", source: "herdr:pi", kind: "path", value: path } } : {}),
   } as HerdrPane;
   const frames: ServerMessage[] = [];
   told = frames;
-  const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value) as ServerMessage); return 1; } } as unknown as Client;
-  owner.data.attached.set("p", { keepSize: false });
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T>(_pane: string, task: () => T | Promise<T>): Promise<T> => { const run = tail.catch(() => {}).then(task); tail = run; return run; };
-  const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 120 };
-  const delivery = createPendingDelivery({
-    options: { submitDelayMs: 0 }, clients: new Set([owner]), attachments: new Map(),
-    sight: (() => ({ facts: () => facts, write: () => {} })) as unknown as Parameters<typeof createPendingDelivery>[0]["sight"],
-    serialize, lastTyped: new Map(), submitText: async () => {}, authorizeSocket: () => {},
-    clientSnapshot: async () => ({ panes: [{ ...pane }] }) as unknown as SessionSnapshot,
-    omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 1_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
-  });
+  const { owner, delivery, settled } = attachedQueue(() => ({ ...pane }), (frame) => frames.push(frame));
   if (mode === "claude") {
     shown.foreground = [{ pid: 41001, name: "claude", argv: ["claude"] }];
     await foregroundChoice("p");
   }
   const text = mode === "skill" ? "@effect" : "FOLLOWUP";
-  await delivery.pendingFrames.submit(owner, { type: "submit", id: 1, pane_id: "p", text, payload: text, delivery: mode === "codex" ? "hold" : "queue" });
+  if (mode === "codex-first") {
+    shown.foreground = [];
+    pane.agent_status = "unknown";
+    await delivery.queueFirstMessage("p", text, "codex", owner.data.connectionId);
+  } else {
+    await delivery.pendingFrames.submit(owner, { type: "submit", id: 1, pane_id: "p", text, payload: text, delivery: mode === "codex" ? "hold" : "queue" });
+  }
   if (mode === "codex") {
     const held = frames.flatMap((frame) => frame.type === "submit-result" && frame.pending ? [frame.pending] : [])[0]!;
     beforeDrain(shown);
@@ -122,19 +117,19 @@ async function drain({ after = () => {}, afterPaste = () => {}, mode = "gjc", ta
   pane.agent_status = herdrStatus;
   delivery.pending.status("p", "idle");
   delivery.drainPending("p");
-  for (let lane = 0; lane < 3; lane++) await serialize("p", () => {});
+  await settled();
   await afterDrain?.(shown, async () => {
     delivery.pending.status("p", "working");
     delivery.pending.status("p", "idle");
     delivery.drainPending("p");
-    for (let lane = 0; lane < 3; lane++) await serialize("p", () => {});
+    await settled();
   });
   return writes;
 }
 let told: ServerMessage[] = [];
 const listed = (): Array<[string, string | undefined, string | undefined]> => told.flatMap((frame) => frame.type === "pending-messages" ? [frame.messages] : []).at(-1)
   ?.map((message) => [message.state, message.error?.code, message.error?.message]) ?? [];
-type Mode = "gjc" | "claude" | "pi" | "codex" | "codex-queued" | "devin-queued" | "kiro-queued" | "skill" | "missing";
+type Mode = "gjc" | "claude" | "pi" | "codex" | "codex-queued" | "codex-first" | "devin-queued" | "kiro-queued" | "letta" | "skill" | "missing";
 interface Pane { birth: number | null; screen: string; foreground: Array<{ pid: number; name: string; argv: string[] }>; onProcessRead?: () => void; onScreenRead?: () => void }
 
 it("holds a queued message rather than pasting it over text typed in GJC's box (composer.ts freeAgentInput)", async () => {
@@ -249,11 +244,17 @@ it("queues a message again when such a prompt comes up during the last checks be
     afterDrain: async (pane, turn) => { expect(listed()).toEqual([["queued", undefined, undefined]]); pane.screen = CODEX_COMPOSER; await turn(); } })).toEqual(["paste", "Enter"]);
 });
 
-it("holds a message when the turn ends on the folder question while herdr reports Codex at rest, as it does on a narrow pane", async () => {
-  // the folder question as Codex 0.167 draws it at 40 columns, where herdr 0.9.5 says idle: answering it brings no status event
-  const asked = readFileSync(join(import.meta.dir, "../../web/src/lib/fixtures-input-rows/codex-0.167.0/trust-40.txt"), "utf8");
+it.each(["0.167.0 at 40 columns", "0.177.4 at startup"])("holds a message when the folder question opens while herdr reports Codex at rest (%s)", async (version) => {
+  // At rest there is no status event when the person answers this screen.
+  const asked = version === "0.177.4 at startup" ? CODEX_STARTUP_TRUST
+    : readFileSync(join(import.meta.dir, "../../web/src/lib/fixtures-input-rows/codex-0.167.0/trust-40.txt"), "utf8");
   expect(await drain({ mode: "codex-queued", screen: CODEX_COMPOSER, beforeDrain: (pane) => { pane.screen = asked; },
     afterDrain: async (pane, turn) => { pane.screen = CODEX_COMPOSER; await turn(); } })).toEqual([]);
+  expect(listed()).toEqual(HELD_FOR_SCREEN);
+});
+
+it("holds the first message without typing when Codex is on the roster at trust but has no verified input target", async () => {
+  expect(await drain({ mode: "codex-first", screen: CODEX_STARTUP_TRUST, herdrStatus: "unknown" })).toEqual([]);
   expect(listed()).toEqual(HELD_FOR_SCREEN);
 });
 
@@ -360,6 +361,24 @@ it.each([["V2", KIRO_APPROVAL], ["V3 (2.32)", KIRO_V3_APPROVAL], ["V3 (3.6.2)", 
   expect(listed()).toEqual(HELD_FOR_PICKER);
 });
 
+// Letta leaves an answered approval in the transcript of a short pane, and nothing Ovis sends can scroll it away: the
+// screen alone must not hold a message for a Letta at rest for good. An approval still open is reported blocked or, for a
+// moment before, working
+const LETTA_BOX = `${"─".repeat(47)}\n› \n${"─".repeat(47)}\n                 Letta Code · deepseek-v4.1-flash\n`;
+const LETTA_APPROVAL = (JSON.parse(readFileSync(join(import.meta.dir, "../fixtures/record-cards/letta.json"), "utf8")) as { turns: { turn: string; screen: string }[] }).turns
+  .find((recorded) => recorded.turn === "phone-a1")!.screen;
+const LETTA_ANSWERED = `${LETTA_APPROVAL.slice(0, LETTA_APPROVAL.indexOf("❯ 1. Yes"))}\n• Done.\n\n${LETTA_BOX}`;
+
+it("sends a queued message to a Letta at rest under an old approval whose command it cut", async () => {
+  expect(LETTA_ANSWERED).toContain("… output clipped");
+  expect(await drain({ mode: "letta", screen: LETTA_BOX, beforeDrain: (pane) => { pane.screen = LETTA_ANSWERED; } })).toEqual(["paste", "Enter"]);
+});
+
+it.each(["blocked", "working"])("types no queued message into Letta's open approval of a command it cut while Letta reads %s", async (herdrStatus) => {
+  expect(await drain({ mode: "letta", screen: LETTA_BOX, herdrStatus, beforeDrain: (pane) => { pane.screen = LETTA_APPROVAL; } })).toEqual([]);
+  expect(listed()).toEqual([["queued", undefined, undefined]]);
+});
+
 it("still checks the process a queued Codex message was for after that screen read: another one at its PID gets nothing", async () => {
   expect(await drain({ mode: "codex-queued", screen: CODEX_COMPOSER, after: (pane) => { pane.birth = 5_000; } })).toEqual([]);
 });
@@ -379,20 +398,12 @@ it("keeps a Pi receipt waiting while the agent's start reads as unknown for a mo
   spyOn(client, "paneSendText").mockResolvedValue(undefined);
   spyOn(client, "paneSendKeys").mockResolvedValue(undefined);
   const frames: ServerMessage[] = [];
-  const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value) as ServerMessage); return 1; } } as unknown as Client;
-  owner.data.attached.set("p", { keepSize: false });
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T>(_pane: string, task: () => T | Promise<T>): Promise<T> => { const run = tail.catch(() => {}).then(task); tail = run; return run; };
-  const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 120 };
-  const delivery = createPendingDelivery({
-    options: { submitDelayMs: 0 }, clients: new Set([owner]), attachments: new Map(),
-    sight: (() => ({ facts: () => facts, write: () => {} })) as unknown as Parameters<typeof createPendingDelivery>[0]["sight"],
-    serialize, lastTyped: new Map(), submitText: async () => {}, authorizeSocket: () => {},
-    clientSnapshot: async () => ({ panes: [{ pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "pi", agent_status: "idle", focused: false, revision: 0 }] }) as unknown as SessionSnapshot,
-    omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 1_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
-  });
+  const { owner, delivery, settled } = attachedQueue(
+    () => ({ pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "pi", agent_status: "idle", focused: false, revision: 0 }),
+    (frame) => frames.push(frame),
+  );
   await delivery.pendingFrames.submit(owner, { type: "submit", id: 1, pane_id: "p", text: "hello", payload: "hello", delivery: "queue" });
-  for (let lane = 0; lane < 3; lane++) await serialize("p", () => {});
+  await settled();
   const messages = () => frames.flatMap((frame) => frame.type === "pending-messages" ? frame.messages : []);
   expect(messages().some((message) => message.error?.code === "pi_transcript_pending")).toBe(true);
   birth = null;
@@ -421,28 +432,20 @@ it("keeps a first message waiting, not held, while its launched agent's start re
   spyOn(processStart, "processStartedAtAsync").mockImplementation(async () => birth);
   spyOn(client, "paneProcessInfo").mockResolvedValue({ pane_id: "p", shell_pid: 41000, foreground_processes: [{ pid: 41001, name: "codex", argv: ["codex"] }] } as Awaited<ReturnType<typeof client.paneProcessInfo>>);
   const frames: ServerMessage[] = [];
-  const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value) as ServerMessage); return 1; } } as unknown as Client;
-  owner.data.attached.set("p", { keepSize: false });
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T>(_pane: string, task: () => T | Promise<T>): Promise<T> => { const run = tail.catch(() => {}).then(task); tail = run; return run; };
-  const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 120 };
-  const delivery = createPendingDelivery({
-    options: {}, clients: new Set([owner]), attachments: new Map(),
-    sight: (() => ({ facts: () => facts, write: () => {} })) as unknown as Parameters<typeof createPendingDelivery>[0]["sight"],
-    serialize, lastTyped: new Map(), submitText: async () => {}, authorizeSocket: () => {},
-    clientSnapshot: async () => ({ panes: [{ pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "codex", agent_status: "working", focused: false, revision: 0 }] }) as unknown as SessionSnapshot,
-    omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 1_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
-  });
+  const { owner, delivery, settled } = attachedQueue(
+    () => ({ pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "codex", agent_status: "working", focused: false, revision: 0 }),
+    (frame) => frames.push(frame), { options: {} },
+  );
   const message = await delivery.queueFirstMessage("p", "FIRST", "codex", owner.data.connectionId, 41001);
-  for (let lane = 0; lane < 3; lane++) await serialize("p", () => {});
+  await settled();
   const codes = () => frames.flatMap((frame) => frame.type === "pending-messages" ? frame.messages.filter((entry) => entry.id === message.id).map((entry) => entry.error?.code) : []);
   birth = null;
   delivery.drainPending("p");
-  for (let lane = 0; lane < 3; lane++) await serialize("p", () => {});
+  await settled();
   expect(codes()).not.toContain("pending_target_changed");
   birth = 5_000;
   delivery.drainPending("p");
-  for (let lane = 0; lane < 3; lane++) await serialize("p", () => {});
+  await settled();
   expect(codes().at(-1)).toBe("pending_target_changed");
 });
 

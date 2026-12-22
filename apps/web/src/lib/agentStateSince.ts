@@ -22,6 +22,7 @@
  * background work puts on a row at rest (`background_wait`, apps/host/panes/background-wait.ts). A hold
  * that began and ended wholly out of sight leaves a kept stamp of that rest standing.
  */
+import { continuedStatusSession, differentStatusOwner, statusTime } from "../../../../packages/protocol/agent-status.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type { AgentStatus, HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { agentGroup, type AgentGroup } from "./agentRoster.ts";
@@ -30,16 +31,19 @@ import { sidebarAgents, type SidebarAgent } from "./sidebarAgents.ts";
 import { copilotBadge, stateSeqs } from "./sidebarOrder.ts";
 import { knownStatus } from "./status.ts";
 
-export type StampState = Exclude<AgentGroup, "done">;
+export type StampState = Exclude<AgentGroup, "done" | "unknown">;
 
-export function stampState(group: AgentGroup): StampState {
+export function stampState(group: AgentGroup): StampState | null {
+  if (group === "unknown") return null;
   return group === "done" ? "idle" : group;
 }
 
 /** A core report dates only the state it describes, not a wait or another status inferred by Ovis. */
 export function reportedSince(pane: HerdrPane, group: AgentGroup): number | null {
-  const time = pane.core_status_time;
-  if (!time || pane.background_wait || (pane.agent && OWN_STATE_AGENTS.has(pane.agent))) return null;
+  const raw = pane.core_status_time;
+  if (!raw || pane.background_wait || knownStatus(pane.agent_status) === "unknown" || (pane.agent && OWN_STATE_AGENTS.has(pane.agent))) return null;
+  const time = statusTime(raw.state, raw.status_ms);
+  if (!time) return null;
   const state = stampState(group);
   return stampState(agentGroup(time.state)) === state && stampState(agentGroup(pane.agent_status)) === state ? time.status_ms : null;
 }
@@ -70,9 +74,12 @@ export type StateStamps = Readonly<Record<string, PcStamps>>;
 
 export interface SeenRow {
   pane: string;
+  /** For comparing live observations only. Never copied to a persisted StateStamp. */
+  owner: Pick<HerdrPane, "terminal_id" | "agent" | "agent_session">;
   /** the pane's terminal (`terminal_id`): herdr gives a pane it moves to another workspace a new ID, and leaves it this */
   terminal: string;
-  state: StampState;
+  /** An unverified report interrupts the previous state and has no start time. */
+  state: StampState | null;
   seq: number | undefined;
   finish: number | undefined;
   /**
@@ -116,6 +123,7 @@ export function stateLooks(machines: readonly Machine[], status: (machineId: str
         return {
           pane: pane.pane_id,
           terminal: pane.terminal_id,
+          owner: { terminal_id: pane.terminal_id, agent: pane.agent ?? null, agent_session: pane.agent_session ?? null },
           state: stampState(agentGroup(shown)),
           seq: seqs.get(pane.pane_id),
           finish: pane.finish_id,
@@ -214,6 +222,12 @@ export function advanceStateStamps({ stamps, last }: SeenStamps, looks: readonly
       const stamp = !elsewhere || (here !== undefined && (ahead(here, row, counted) || (here.gone === undefined && proven(here, row, counted)))) ? here : there;
       const remembered = watched?.rows.get(row.pane);
       const known = from ?? (remembered !== undefined && remembered.terminal === row.terminal ? remembered : undefined);
+      // A different visit can start in the very same state with unchanged
+      // counters. Its beginning is unknown, even when the terminal survived.
+      if (known && differentStatusOwner(known.owner, row.owner)) {
+        memory.set(row.pane, { ...row, since: now, owed: false });
+        continue;
+      }
       const saw = known !== undefined && known.left !== undefined && now - known.left > BLIND_MS ? undefined : known;
       const began = watched !== undefined && saw?.state !== row.state;
       const counter = saw !== undefined && saw.seq !== undefined && row.seq !== undefined && row.seq !== saw.seq;
@@ -222,7 +236,15 @@ export function advanceStateStamps({ stamps, last }: SeenStamps, looks: readonly
       // background work started), and into the rest of a turn whose background work holds the row at working
       const undone = !began && saw !== undefined && saw.done && !row.done;
       const held = !began && saw !== undefined && row.wait && !saw.wait;
-      memory.set(row.pane, { ...row, since: saw !== undefined && !began ? saw.since : now, owed: began ? lags : !counter && (undone || held || saw?.owed === true) });
+      const session = continuedStatusSession(known?.owner.agent_session, row.owner.agent_session);
+      memory.set(row.pane, {
+        ...row, owner: { ...row.owner, agent_session: session ?? null },
+        since: saw !== undefined && !began ? saw.since : now,
+        owed: began ? lags : !counter && (undone || held || saw?.owed === true),
+      });
+      // An unknown interval interrupts a previous stamp. A later idle report
+      // starts its own interval even if the runtime left its counter unchanged.
+      if (row.state === null) continue;
       const finish = row.finish === undefined ? {} : { finish: row.finish };
       const seq = row.seq === undefined || lags ? {} : { seq: row.seq };
       if (stamp !== undefined && !lags && ahead(stamp, row, counted)) {
@@ -296,7 +318,7 @@ function sameRows(left: Readonly<Record<string, StateStamp>>, right: Readonly<Re
   });
 }
 
-export function stateSince(stamps: StateStamps, machineId: string, pane: string, terminal: string, state: StampState): number | null {
+export function stateSince(stamps: StateStamps, machineId: string, pane: string, terminal: string, state: StampState | null): number | null {
   const stamp = stamps[machineId]?.rows[pane];
   return stamp !== undefined && stamp.terminal === terminal && stamp.state === state ? stamp.at : null;
 }

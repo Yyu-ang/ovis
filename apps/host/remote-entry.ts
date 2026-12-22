@@ -4,8 +4,10 @@ import { refuseStateFolderEntry, StateFolderRefusal } from "./platform/state-fol
 import { ROOT } from "./platform/entries.ts";
 import { bridgeIdentity, descriptorLive, descriptorPath, ensureBridgeRegistry, registerBridge } from "./services/machines/bridge.ts";
 import { newBridgeKey } from "./services/machines/bridge-channel.ts";
+import { ToolMissing } from "./services/machines/machine-setup.ts";
 import { acquireOwnerDirectory } from "./platform/owner-guard.ts";
 import { parseProcessLine, staleMarker } from "./herdr-host/herdr-marker.ts";
+import { runtimeIncompatibility } from "./runtime/capabilities.ts";
 import { refusedSocket } from "./herdr/runtime-select.ts";
 import { startHeadlessWindowsHerdr, startInteractiveWindowsHerdr, windowsStartupStatus } from "./herdr-host/windows-herdr-start.ts";
 import { ShellAgentLocator } from "./agents/shell-agents.ts";
@@ -80,7 +82,8 @@ try {
   refuseStateFolderEntry(dirname(descriptor));
 } catch (error) {
   const why = error instanceof StateFolderRefusal ? error.message.replace(/\. Set OVIS_STATE_DIR .*$/, "") : error instanceof Error ? error.message : String(error);
-  console.error(`The SSH bridge cannot start: ${why}. Make ${dirname(descriptor)} a folder of this account's own, then connect again.`);
+  // a command the check could not find is no folder to fix (#7044)
+  console.error(error instanceof ToolMissing ? `The SSH bridge cannot start: ${why}` : `The SSH bridge cannot start: ${why}. Make ${dirname(descriptor)} a folder of this account's own, then connect again.`);
   process.exit(1);
 }
 async function startBridge(): Promise<void> {
@@ -139,6 +142,9 @@ try {
     const args = session ? ["--session", session, "server"] : ["server"];
     // one log per session on Windows: cmd holds the file a running daemon's output goes to
     const log = join(dirname(descriptor), windows && session ? `herdr-${session}.log` : "herdr.log");
+    // the umask the account had before the start command's 077 (remote-host.ts), octal digits alone: herdr, and so every
+    // terminal, gets it from a shell of its own, so this bridge and the log it opens keep 077; none valid, herdr keeps 077 too
+    const umask = process.env["HERDR_REMOTE_UMASK"] ?? "";
     if (windows) {
       const registry = dirname(descriptor);
       const status = windowsStartupStatus(registry, session);
@@ -155,14 +161,15 @@ try {
         }
       } else await startHeadlessWindowsHerdr(herdr, args, log);
     }
-    else Bun.spawn([herdr, ...args], { stdin: "ignore", stdout: Bun.file(log), stderr: Bun.file(log) }).unref();
+    else Bun.spawn([...(/^[0-7]{1,4}$/.test(umask) ? ["/bin/sh", "-c", 'umask "$1"; shift; exec "$@"', "herdr", umask] : []), herdr, ...args], { stdin: "ignore", stdout: Bun.file(log), stderr: Bun.file(log) }).unref();
     let ready = false;
     // a cold first start (fresh HOME, slow disk or CI runner) can take well over ten seconds
     for (let i = 0; i < 300; i++) { try { await bridgeIdentity(); ready = true; break; } catch { await Bun.sleep(100); } }
     if (!ready) throw new Error("herdr did not start; inspect ~/.config/herdr-web-ui/bridges/herdr.log");
   }
   const info = await bridgeIdentity();
-  if (info.herdr.protocol < 22) throw new Error("herdr 0.9+ is required; update it explicitly before connecting");
+  const problem = runtimeIncompatibility(info.herdr);
+  if (problem) throw new Error(problem);
   const token = randomBytes(32).toString("hex");
   // a folder a machine profile marked is its own: createServer refuses it (apps/host/platform/profile-marker.ts)
   // started over SSH with a bare PATH: omo and gjc are often only on the login shell's

@@ -16,7 +16,7 @@ import { backoffDelay, type CarrierNotice, type ConnectionState } from "./connec
 import { defaultUrl, deviceLocal } from "./socketUrl.ts";
 import { dispatchFrame, type Link, type TerminalFrame } from "./wsDispatch.ts";
 import * as wsInput from "./wsInput.ts";
-import { IDLE_CHECK_MS, IDLE_PROBE_MS, PROBE_OVERDUE_MS, PROBE_TIMEOUT_MAX_MS, PROBE_TIMEOUT_MS, SocketState, type Handler, type SocketPorts } from "./wsState.ts";
+import { IDLE_CHECK_MS, IDLE_PROBE_MS, PROBE_OVERDUE_MS, SocketState, type AttachState, type Handler, type SocketPorts } from "./wsState.ts";
 import * as wsSubmit from "./wsSubmit.ts";
 
 export { backoffDelay, type CarrierNotice, type ConnectionState } from "./connectionState.ts";
@@ -52,6 +52,15 @@ const TASK_RECEIPT_WAIT_MS = 15_000;
  * the page works through the output it held back.
  */
 const SHOWN_GRACE_MS = 5_000;
+/** Accumulated unacked bytes before a coalesced `pty-ack` flushes immediately (well below OUTPUT_HIGH_BYTES = 256 KiB). */
+export const PTY_ACK_BATCH_BYTES = 32 * 1024;
+/** Quiet timer before a coalesced `pty-ack` flushes (well below OUTPUT_STALL_MS = 2000 ms). */
+export const PTY_ACK_QUIET_MS = 150;
+/**
+ * The most pane frames a stream keeps while its relay carrier is down (HerdrSocket.send): sizes and views of a pane
+ * replace their own, so only what the user does fills it, and a resume sends it far inside the relay socket's limits.
+ */
+const UNSENT_LIMIT = 256;
 const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 const SOCKET_CLOSING = 2;
@@ -78,6 +87,15 @@ export function markTyped(): number {
 /** the frames that put bytes into a pane's pty, which typing drawn ahead of its echo counts (inputCount) */
 const INPUT_FRAMES: ReadonlySet<ClientMessage["type"]> = new Set(["input", "keys", "submit", "insert", "secret", "pending-action"]);
 
+/** Where among `frames` the pane's view was last started or ended, or -1. */
+function lastView(frames: readonly ClientMessage[], paneId: string): number {
+  for (let index = frames.length - 1; index >= 0; index--) {
+    const frame = frames[index]!;
+    if ((frame.type === "watch" || frame.type === "unwatch") && frame.pane_id === paneId) return index;
+  }
+  return -1;
+}
+
 /**
  * Two policies live here:
  * - The connection's role survives reconnects: an observe connection re-sends its
@@ -92,6 +110,14 @@ export class HerdrSocket {
   private readonly ports: SocketPorts;
   private readonly url: string;
   private readonly tasks = new TaskReceipts();
+  private readonly pendingAcks = new Map<string, {
+    readonly connection: OvisChannel;
+    readonly subscription: AttachState;
+    readonly streamId: string;
+    lastSentOffset: number;
+    pendingOffset: number;
+    timer: number | null;
+  }>();
   /** keys queued before the network went (an attach's resume, a new tab's catch) are held even when none is typed during it */
   private readonly onOffline = (): void => { this.conn.answeredOffline = false; this.noteNetwork(); };
   private readonly onWake = (event?: Event): void => {
@@ -101,16 +127,16 @@ export class HerdrSocket {
     // a page on its way into the back/forward cache connects again only when it is shown
     if (this.conn.left) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-      this.conn.pageHidden = true;
+      this.conn.noteHidden();
+      // Flush any coalesced pty-ack before the page can freeze so the host does not wait on a hidden timer.
+      this.flushOutputAck();
       // a deadline must not run out while the page is frozen, and a probe cut short is not an
       // answer: it pauses, and the page coming back asks again
       this.pauseProbe();
       return;
     }
-    if (this.conn.pageHidden) {
-      this.conn.pageHidden = false;
-      this.conn.shownAt = Date.now();
-    }
+    // a relay's carrier is asked by its own transport as the page comes back
+    this.conn.noteShown(this.connected && this.carrier.kind === "native");
     this.wake();
   };
   /**
@@ -131,6 +157,7 @@ export class HerdrSocket {
     this.conn.reconnectTimer = null;
     const socket = this.conn.socket;
     if (!socket) return;
+    this.clearPendingAcks(true);
     this.endConnection();
     // its close event must not schedule a reconnect behind the page; a late 4008 still stops output
     this.conn.endedEarly.add(socket);
@@ -168,6 +195,7 @@ export class HerdrSocket {
       connected: () => this.connected,
       probing: () => this.probing,
       rawSend: (message) => this.rawSend(message),
+      send: (message) => this.send(message),
       emit: (message) => this.emit(message),
       changeLease: (paneId) => this.changeLease(paneId),
       inputLease: (paneId) => this.inputLease(paneId),
@@ -293,7 +321,9 @@ export class HerdrSocket {
       // always send the role, never only when non-default: a user can flip the role
       // while disconnected (setMode stores it without sending), so without this frame
       // the reconnect would leave the server on the stale role and no ack would ever
-      // arrive - the UI would stay stuck in the old role while the header pill lies
+      // arrive - the UI would stay stuck in the old role while the header pill lies.
+      // A new stream holds the PC's own role until then: one its carrier took before it left goes at the resume.
+      this.conn.hostMode = null;
       this.sendRole();
       this.conn.superseded.clear();
       if (this.conn.presence !== null) this.rawSend({ type: "presence", active: this.conn.presence });
@@ -304,7 +334,8 @@ export class HerdrSocket {
         delete state.fitOffered;
         // Only the old connection could have ignored that resize. This attach already carries the current size intent.
         delete state.pendingKeptFit;
-        this.rawSend({ type: "attach", pane_id: paneId, cols: state.cols, rows: state.rows, flow_control: "ack", compress: TERMINAL_ZSTD, ...(state.windowsFit ? { windows_fit: true } : {}), receipt_resume_id: receiptResumeId(), ...(state.keepSize ? { keep_size: true } : {}) });
+        // kept for the resume when the relay carrier went before this open was handled (send)
+        this.send({ type: "attach", pane_id: paneId, cols: state.cols, rows: state.rows, flow_control: "ack", compress: TERMINAL_ZSTD, ...(state.windowsFit ? { windows_fit: true } : {}), receipt_resume_id: receiptResumeId(), ...(state.keepSize ? { keep_size: true } : {}) });
       }
     };
 
@@ -366,8 +397,11 @@ export class HerdrSocket {
     if (this.conn.openedAt !== null && Date.now() - this.conn.openedAt >= STABLE_CONNECTION_MS) this.conn.retries = 0;
     if (this.conn.openedAt !== null) this.conn.lostAt = Date.now();
     this.conn.openedAt = null;
+    this.conn.pingSentAt.clear();
+    this.clearPendingAcks(false);
     this.conn.socket?.retire();
     this.conn.socket = null;
+    this.conn.unsent.length = 0;
     this.clearConnectTimer();
     this.clearLiveness();
     if (this.conn.linkUpAt !== null) this.conn.linkChanges += 1;
@@ -405,6 +439,7 @@ export class HerdrSocket {
     if (this.conn.probePaused) this.conn.probePaused = false;
     else this.conn.probeDone = new Promise((resolve) => { this.conn.markProbeDone = resolve; });
     this.ping(socket, 1);
+    this.notifyReadiness();
   }
 
   private pauseProbe(): void {
@@ -420,7 +455,7 @@ export class HerdrSocket {
   }
 
   private ping(socket: OvisChannel, attempt: 1 | 2): void {
-    const deadline = Math.min(PROBE_TIMEOUT_MAX_MS, PROBE_TIMEOUT_MS * 2 ** this.conn.probeDrops);
+    const deadline = this.conn.probeDeadline();
     const armedAt = Date.now();
     this.conn.probeTimer = window.setTimeout(() => {
       this.conn.probeTimer = null;
@@ -442,18 +477,33 @@ export class HerdrSocket {
     this.trace.record(attempt === 1 ? "probe" : "probe_retry", { attempt }, attempt === 2);
     const id = this.conn.nextPing++;
     this.conn.probeIds.add(id);
+    this.notePingSent(id);
     try { this.rawSend({ type: "ping", id }); } catch { /* see above */ }
+  }
+
+  private notePingSent(id: number): void {
+    if (this.conn.pingSentAt.size >= 64) {
+      const oldest = this.conn.pingSentAt.keys().next().value;
+      if (oldest !== undefined) this.conn.pingSentAt.delete(oldest);
+    }
+    this.conn.pingSentAt.set(id, performance.now());
+  }
+
+  /** Smoothed round-trip time in milliseconds measured from ping/pong probes, if known. */
+  srttMs(): number | undefined {
+    return this.conn.srttMs;
   }
 
   /** `answered`: a pong to a ping of this probe ended it, which confirmLink takes as proof over the browser's flag */
   private endProbe(answered = false): void {
     if (this.conn.probeTimer !== null) window.clearTimeout(this.conn.probeTimer);
     this.conn.probeTimer = null;
-    this.conn.probePaused = false;
+    this.conn.probePaused = this.conn.thawed = false;
     this.conn.probeIds.clear();
     this.conn.markProbeDone();
     if (this.conn.connectionState === "probing") this.conn.connectionState = "open";
     this.confirmLink(answered);
+    this.notifyReadiness();
   }
 
   /**
@@ -518,7 +568,7 @@ export class HerdrSocket {
 
   private dropNow(socket: OvisChannel): void {
     this.trace.record("probe_drop", { pending: this.conn.submits.size }, true);
-    this.conn.probeDrops += 1;
+    this.conn.noteProbeDrop();
     this.conn.pathLost = true;
     this.endConnection();
     this.conn.endedEarly.add(socket);
@@ -535,7 +585,9 @@ export class HerdrSocket {
 
   private watchIdle(socket: OvisChannel): void {
     if (this.conn.idleTimer !== null) window.clearInterval(this.conn.idleTimer);
+    this.conn.watchFreeze();
     this.conn.idleTimer = window.setInterval(() => {
+      this.conn.noteRunning();
       if (this.conn.socket !== socket) return;
       if (socket.readyState === SOCKET_CLOSING) this.trace.record("closing_wait", { elapsed_ms: Date.now() - this.conn.lastFrameAt, pending: this.conn.submits.size }, true);
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
@@ -564,7 +616,7 @@ export class HerdrSocket {
     window.addEventListener("pagehide", this.onLeave);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onWake);
-      if (document.visibilityState === "hidden") this.conn.pageHidden = true;
+      if (document.visibilityState === "hidden") this.conn.noteHidden();
     }
   }
 
@@ -618,8 +670,13 @@ export class HerdrSocket {
     const stops = [transport.onRouteChange?.(() => {
       if (transport.route !== undefined && !this.conn.left && this.conn.socket?.readyState !== SOCKET_OPEN) this.wake();
       // a resumed carrier: the stream never closed and reads OPEN again, which no socket event says (DESIGN 2.5)
-      // a role set while the carrier was down (setMode sent nothing) goes first, before the proof's notice offers what waited
-      else if (transport.route !== undefined && this.connected) { if (this.conn.hostMode !== this.conn.mode) this.sendRole(); this.tellCarrier({ state: "up" }); }
+      // a role set while the carrier was down (setMode sent nothing) goes first, then the pane frames send() kept, in order,
+      // all before the proof's notice offers what waited
+      else if (transport.route !== undefined && this.connected) {
+        if (this.conn.hostMode !== this.conn.mode) this.sendRole();
+        for (const message of this.conn.unsent.splice(0)) this.rawSend(message);
+        this.tellCarrier({ state: "up" });
+      }
       // the carrier went: the stream may read open until a resume is tried, but nothing it carries gets through now
       else if (transport.route === undefined) for (const handler of [...this.conn.carrierLostHandlers]) handler();
     }), transport.onResumeNotice?.((notice) => this.tellCarrier(notice)),
@@ -637,6 +694,16 @@ export class HerdrSocket {
   onCarrierLost(handler: () => void): () => void {
     this.conn.carrierLostHandlers.add(handler);
     return () => { this.conn.carrierLostHandlers.delete(handler); };
+  }
+
+  private notifyReadiness(): void {
+    for (const handler of [...this.conn.readinessHandlers]) handler();
+  }
+
+  /** Fires when connection input-readiness changes outside of an incoming frame (e.g. an idle liveness probe starts or ends). */
+  onReadiness(handler: () => void): () => void {
+    this.conn.readinessHandlers.add(handler);
+    return () => { this.conn.readinessHandlers.delete(handler); };
   }
 
   /** The relay carrier under this connection: back up after a resume (`up`), or a resume's notice (Q23). */
@@ -682,10 +749,31 @@ export class HerdrSocket {
     if (this.conn.socket?.setRole(this.conn.mode)) this.conn.hostMode = this.conn.mode;
   }
 
-  private send(message: ClientMessage): void {
-    if (this.connected) this.rawSend(message);
-    // Role/attach/geometry already live in state. Replaying both that state and
-    // a queue used to attach twice and duplicate the initial terminal replay.
+  /**
+   * Sends a frame that sets what the PC holds for a pane: its attach, size, view or Chat interest, or a view's fence.
+   * A stream over a session that resumes reads CLOSING while its relay carrier is down, and may resume as it was, the
+   * PC holding what it had: the frame is kept and goes once the stream resumes (watchRoute). A newer size or release of
+   * a pane takes the place of the one kept for it: only the last counts. Past UNSENT_LIMIT the connection ends instead,
+   * and the next one replays the page's state, as after any close. A new connection replays that state and drops what
+   * was kept (endConnection): replaying both used to attach twice and duplicate the initial terminal replay. Any other
+   * socket that is not open is closing for good. Input never comes here (wsInput, wsSubmit). Whether it went or was kept.
+   */
+  private send(message: ClientMessage): boolean {
+    if (this.connected) { this.rawSend(message); return true; }
+    const socket = this.conn.socket;
+    if (!socket || socket.readyState !== SOCKET_CLOSING || this.carrier.resumable !== true) return false;
+    const kept = this.conn.unsent;
+    if (message.type === "resize" || message.type === "release-size") {
+      const earlier = kept.findIndex((frame) => frame.type === message.type && "pane_id" in frame && frame.pane_id === message.pane_id);
+      if (earlier >= 0) kept.splice(earlier, 1);
+    }
+    if (kept.length >= UNSENT_LIMIT) {
+      // once the caller is done with this connection: one that sent what it kept meanwhile is ended all the same
+      queueMicrotask(() => { if (this.conn.socket === socket) { socket.close(); this.connect(); } });
+      return false;
+    }
+    kept.push(message);
+    return true;
   }
 
   private emit(message: ServerMessage): void {
@@ -735,6 +823,7 @@ export class HerdrSocket {
   }
 
   attach(paneId: string, cols: number, rows: number, keepSize = false, windowsFit = false): void {
+    this.dropPendingAck(paneId, true);
     this.conn.outputSeen.delete(paneId);
     this.conn.paneWrites.delete(paneId);
     this.conn.inputReady.delete(paneId);
@@ -765,16 +854,80 @@ export class HerdrSocket {
     return this.connected && this.conn.features.has("conversation-watch");
   }
 
-  /** Capture connection AND subscription before xterm's asynchronous write. Never queue ACKs. */
+  private flushAckEntry(paneId: string, entry: {
+    readonly connection: OvisChannel;
+    readonly subscription: AttachState;
+    readonly streamId: string;
+    lastSentOffset: number;
+    pendingOffset: number;
+    timer: number | null;
+  }): void {
+    if (entry.timer !== null) {
+      window.clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (entry.pendingOffset <= entry.lastSentOffset) return;
+    if (this.conn.socket !== entry.connection || !this.connected || this.conn.attached.get(paneId) !== entry.subscription) return;
+    entry.lastSentOffset = entry.pendingOffset;
+    this.rawSend({ type: "pty-ack", pane_id: paneId, stream_id: entry.streamId, offset: entry.pendingOffset });
+  }
+
+  private dropPendingAck(paneId: string, flush: boolean): void {
+    const entry = this.pendingAcks.get(paneId);
+    if (!entry) return;
+    if (flush) this.flushAckEntry(paneId, entry);
+    else if (entry.timer !== null) window.clearTimeout(entry.timer);
+    this.pendingAcks.delete(paneId);
+  }
+
+  private clearPendingAcks(flush: boolean): void {
+    for (const [paneId, entry] of this.pendingAcks) {
+      if (flush) this.flushAckEntry(paneId, entry);
+      else if (entry.timer !== null) window.clearTimeout(entry.timer);
+    }
+    this.pendingAcks.clear();
+  }
+
+  /** Flushes any coalesced `pty-ack` immediately (for one pane, or all panes when omitted). */
+  flushOutputAck(paneId?: string): void {
+    if (paneId !== undefined) {
+      const entry = this.pendingAcks.get(paneId);
+      if (entry) this.flushAckEntry(paneId, entry);
+      return;
+    }
+    for (const [id, entry] of this.pendingAcks) this.flushAckEntry(id, entry);
+  }
+
+  /** Capture connection AND subscription before xterm's asynchronous write. Never queue ACKs across disconnects. */
   outputAcknowledgement(message: TerminalFrame): (() => void) | undefined {
     const flow = message.flow;
     if (!flow) return undefined;
     const connection = this.conn.socket;
     const subscription = this.conn.attached.get(message.pane_id);
+    const paneId = message.pane_id;
     return () => {
       if (!connection || this.conn.socket !== connection || !this.connected || !subscription
-        || this.conn.attached.get(message.pane_id) !== subscription) return;
-      this.rawSend({ type: "pty-ack", pane_id: message.pane_id, stream_id: flow.stream_id, offset: flow.offset });
+        || this.conn.attached.get(paneId) !== subscription) return;
+      let entry = this.pendingAcks.get(paneId);
+      if (entry && (entry.connection !== connection || entry.subscription !== subscription || entry.streamId !== flow.stream_id)) {
+        this.flushAckEntry(paneId, entry);
+        entry = undefined;
+      }
+      if (!entry) {
+        entry = { connection, subscription, streamId: flow.stream_id, lastSentOffset: 0, pendingOffset: 0, timer: null };
+        this.pendingAcks.set(paneId, entry);
+      }
+      if (flow.offset > entry.pendingOffset) entry.pendingOffset = flow.offset;
+      if (entry.pendingOffset <= entry.lastSentOffset) return;
+      if (entry.pendingOffset - entry.lastSentOffset >= PTY_ACK_BATCH_BYTES) {
+        this.flushAckEntry(paneId, entry);
+      } else if (entry.timer === null) {
+        const current = entry;
+        current.timer = window.setTimeout(() => {
+          current.timer = null;
+          if (this.pendingAcks.get(paneId) === current) this.flushAckEntry(paneId, current);
+        }, PTY_ACK_QUIET_MS);
+      }
     };
   }
 
@@ -783,6 +936,7 @@ export class HerdrSocket {
   }
 
   detach(paneId: string): void {
+    this.dropPendingAck(paneId, true);
     this.conn.outputSeen.delete(paneId);
     this.conn.paneWrites.delete(paneId);
     this.conn.inputReady.delete(paneId);
@@ -801,10 +955,12 @@ export class HerdrSocket {
     if (!this.canWatch()) return false;
     const running = this.conn.watched.has(paneId);
     this.conn.watched.set(paneId, { cols, rows });
-    if (this.connected && this.conn.featuresKnown) {
-      this.rawSend({ type: "watch", pane_id: paneId, cols, rows });
-      if (running) this.supersede(paneId);
-    }
+    if (!this.conn.featuresKnown) return true;
+    // a watch kept for the resume that is still the pane's last word on its view takes the newer grid in its place: the
+    // PC starts that view once, at the grid it ends at, so it supersedes nothing more and owes no fence
+    const kept = this.conn.unsent, last = lastView(kept, paneId);
+    if (kept[last]?.type === "watch") kept[last] = { type: "watch", pane_id: paneId, cols, rows };
+    else if (this.send({ type: "watch", pane_id: paneId, cols, rows }) && running) this.supersede(paneId);
     return true;
   }
 
@@ -848,6 +1004,12 @@ export class HerdrSocket {
    */
   inputLedger(): boolean { return this.reaches("input-ledger"); }
 
+  /** Whether this PC takes Send it and Take it back on a withheld Claude Enter (`withheld-enter`) */
+  withheldEnter(): boolean { return this.conn.features.has("submit") && this.conn.features.has("withheld-enter"); }
+
+  /** The current host can send ordinary paths and inline command examples as Codex text. */
+  codexTextPaths(): boolean { return this.connected && this.conn.features.has("codex-text-paths"); }
+
   /**
    * Whether this PC grants a pane's typing lease (packages/protocol/typing-lease.ts) to this page end to end: it and the
    * input ledger both reach it, each forwarding PC on the route vouching for both. Otherwise prediction keeps its own
@@ -873,18 +1035,20 @@ export class HerdrSocket {
   }
 
   unwatch(paneId: string): void {
-    if (this.conn.watched.delete(paneId) && this.connected && this.conn.features.has("watch")) {
-      this.rawSend({ type: "unwatch", pane_id: paneId });
+    if (this.conn.watched.delete(paneId) && this.conn.features.has("watch") && this.send({ type: "unwatch", pane_id: paneId })) {
       this.supersede(paneId);
     }
   }
 
+  /** The fence goes, or is kept, right behind the frame that ended or replaced the view: its pong still proves that frame read. */
   private supersede(paneId: string): void {
     if (!this.conn.features.has("ping")) return;
     const stale = this.conn.superseded.get(paneId) ?? { ends: 0, fence: null };
     stale.ends += 1;
     stale.fence = this.conn.nextPing++;
-    this.rawSend({ type: "ping", id: stale.fence });
+    // a fence kept for a resume leaves later: its round trip would count the outage, so only one that goes now is timed
+    if (this.connected) this.notePingSent(stale.fence);
+    this.send({ type: "ping", id: stale.fence });
     this.conn.superseded.set(paneId, stale);
   }
 
@@ -1029,12 +1193,13 @@ export class HerdrSocket {
   /** `typed`: from the terminal's input line, typed into the pane like the keyboard (see ClientMessage).
    * `clearDraft`: an immediate send over the draft an input_draft refusal named (ClientMessage `clear_draft`)
    * `sendAnyway`: an immediate send after a refusal that showed the box (ClientMessage `send_anyway`)
-   * `holdOnly`: a hold that must never go on its own (the composer's Alt+Enter): refused, not queued, where the bridge cannot hold */
-  submit(paneId: string, text: string, payload: string, typed = false, delivery: SubmitDelivery = "immediate", clearDraft?: string, sendAnyway = false, resendId?: string, generation?: number, agentOnly = false, holdOnly = false, commandKey?: string, onSent?: () => void, selection?: SubmitSelection): Promise<SubmitResult> | null {
+   * `holdOnly`: a hold that must never go on its own (the composer's Alt+Enter): refused, not queued, where the bridge cannot hold
+   * `withheld`: Send it or Take it back on this same message, whose Enter into Claude Code was withheld (ClientMessage `withheld`) */
+  submit(paneId: string, text: string, payload: string, typed = false, delivery: SubmitDelivery = "immediate", clearDraft?: string, sendAnyway = false, resendId?: string, generation?: number, agentOnly = false, holdOnly = false, commandKey?: string, onSent?: () => void, selection?: SubmitSelection, withheld?: "send" | "take_back"): Promise<SubmitResult> | null {
     // where the PC keeps receipts, a chat send with no draft key of its own gets one, so it can be asked about too
     const receipts = this.answersLookups();
     const key = commandKey ?? (receipts && !typed && resendId === undefined ? newReceiptId() : undefined);
-    const sent = wsSubmit.submit(this.conn, this.ports, paneId, text, payload, typed, delivery, clearDraft, sendAnyway, resendId, generation, agentOnly, holdOnly, key, onSent, selection);
+    const sent = wsSubmit.submit(this.conn, this.ports, paneId, text, payload, typed, delivery, clearDraft, sendAnyway, resendId, generation, agentOnly, holdOnly, key, onSent, selection, withheld);
     return sent === null || key === undefined || !receipts ? sent : sent.then((answer) => this.recovered(key, paneId, answer));
   }
 
@@ -1128,6 +1293,7 @@ export class HerdrSocket {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onWake);
       this.conn.wakeListening = false;
     }
+    this.clearPendingAcks(true);
     this.conn.socket?.dispose();
     this.conn.socket = null;
     wsSubmit.settleSubmits(this.conn, wsSubmit.DISCONNECTED);

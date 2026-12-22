@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,13 +28,20 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "Usage: ovis-launcher PLAN-COMMAND [ARGS...]   (the server's launch-plan entry: `bun <root>/apps/host/launch-plan.ts` or `<root>/ovis-server launch-plan`)";
 /// What OVIS_LAUNCHER_PROTOCOL tells the server: a server of a later release keeps speaking this one to an older launcher.
 /// 2: runs an installed binary's release (the plan's `binary`) and points its link at it (apps/host/services/updates/binary-updates.ts).
-const PROTOCOL: &str = "2";
+/// 3: OVIS_UPDATE_NOTICE names no path, since the server shows it to every device (apps/host/platform/shown-failure.ts).
+const PROTOCOL: &str = "3";
+/// What the app says of a server that gave no reason; its console has it (apps/host/platform/shown-failure.ts says the same).
+const FAILED_START: &str =
+    "The new bridge failed its startup health check. Ovis's console or log on the PC says why.";
 const READY_WITHIN: Duration = Duration::from_secs(20);
 /// The server drains for up to 2 s before it exits (apps/host/index.ts); past this it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(6);
 const PLAN_WITHIN: Duration = Duration::from_secs(120);
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
+/// How long the last words of a server that ended may still be on their way, and how much of them is kept.
+const LAST_WORDS_WITHIN: Duration = Duration::from_secs(1);
+const REFUSAL_LIMIT: usize = 600;
 /// More crashes than this within CRASH_WINDOW and the launcher gives up, as the supervisor always did on the first.
 const CRASH_LIMIT: usize = 5;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
@@ -271,6 +278,22 @@ enum Event {
     Message(u64, Value),
 }
 
+/// The reason in a server's `start-refused`: one line, since it is handed on in an environment variable (OVIS_UPDATE_NOTICE).
+fn start_refusal(message: &Value) -> Option<String> {
+    if message.get("type").and_then(Value::as_str) != Some("start-refused") {
+        return None;
+    }
+    let reason: String = message
+        .get("reason")
+        .and_then(Value::as_str)?
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(REFUSAL_LIMIT)
+        .collect();
+    let reason = reason.trim();
+    (!reason.is_empty()).then(|| reason.to_owned())
+}
+
 /// Accepts the one connection of the server started as `generation`: the first line must carry its token.
 fn accept_channel(
     generation: u64,
@@ -327,7 +350,13 @@ fn accept_channel(
         loop {
             let mut line = String::new();
             match (&mut reader).take(LINE_LIMIT).read_line(&mut line) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    // read to the end: a server that refused to start waits for this before it ends, since on Windows
+                    // its end throws away what was not read by then (apps/host/platform/start-refusal.ts)
+                    let _ = reader.get_ref().shutdown(Shutdown::Write);
+                    break;
+                }
+                Err(_) => break,
                 Ok(_) => {
                     if let Ok(value) = serde_json::from_str::<Value>(&line) {
                         if events.send(Event::Message(generation, value)).is_err() {
@@ -433,6 +462,12 @@ struct Launcher {
     trial: Option<Trial>,
     /// when the server stopped within the last CRASH_WINDOW, for the backoff and CRASH_LIMIT
     crashes: Vec<Instant>,
+    /// whether the last start that failed still ran unanswered at READY_WITHIN: slow (a busy host), not seen to fail
+    unanswered: bool,
+    /// the saved release that was still starting at READY_WITHIN on the first start: current.json keeps it for the next
+    /// start, and every server started on the checkout meanwhile is told it (OVIS_KEPT_RELEASE), so that its updater
+    /// neither takes it for the release that runs nor removes it (#6980)
+    kept: Option<PathBuf>,
 }
 
 impl Launcher {
@@ -485,6 +520,14 @@ impl Launcher {
             Some(trial) => command.env("OVIS_ROLLBACK_RELEASE", &trial.previous.directory),
             None => command.env_remove("OVIS_ROLLBACK_RELEASE"),
         };
+        match self
+            .kept
+            .as_ref()
+            .filter(|_| release.directory == self.plan.source.directory)
+        {
+            Some(kept) => command.env("OVIS_KEPT_RELEASE", kept),
+            None => command.env_remove("OVIS_KEPT_RELEASE"),
+        };
         platform::no_window(&mut command);
         let child = command
             .spawn()
@@ -510,12 +553,32 @@ impl Launcher {
                 return Ok(bridge);
             }
         }
+        // read before the stop ends it
+        self.unanswered = bridge.exited().is_none();
+        let refusal = self.refusal(&mut bridge);
         self.stop(&mut bridge);
         Err(if stopping() {
             "Ovis is stopping".into()
         } else {
-            "The new bridge failed its startup health check.".into()
+            refusal.unwrap_or_else(|| FAILED_START.into())
         })
+    }
+
+    /// Why the server of a start that failed says it did not start (`start-refused`, apps/host/platform/start-refusal.ts).
+    /// One that ended said so just before, and is given LAST_WORDS_WITHIN to be heard.
+    fn refusal(&mut self, bridge: &mut Bridge) -> Option<String> {
+        let deadline = Instant::now() + LAST_WORDS_WITHIN;
+        loop {
+            let said = self
+                .pending
+                .iter()
+                .filter(|(from, _)| *from == bridge.generation)
+                .find_map(|(_, value)| start_refusal(value));
+            if said.is_some() || self.unanswered || stopping() || Instant::now() >= deadline {
+                return said;
+            }
+            self.collect(Some(bridge), TICK);
+        }
     }
 
     /// Waits up to `wait` for what the servers say: the connection of `starting`, and messages, kept for later.
@@ -594,8 +657,15 @@ impl Launcher {
             Err(_) if stopping() => exit(0),
             Err(error) if first.directory == self.plan.source.directory => fail(&error),
             Err(error) => {
-                eprintln!("Saved release failed ({error}); starting the source checkout.");
-                let _ = fs::remove_file(self.plan.state_dir.join("current.json"));
+                // only a server that ended during its start forgets the release; one still running was slow (herdr
+                // restoring its panes on a busy host), so the checkout runs this time and the next start tries it again
+                if self.unanswered {
+                    eprintln!("Saved release did not answer in time ({error}); starting the source checkout for this run only.");
+                    self.kept = Some(first.directory.clone());
+                } else {
+                    eprintln!("Saved release failed ({error}); starting the source checkout.");
+                    let _ = fs::remove_file(self.plan.state_dir.join("current.json"));
+                }
                 self.active = self.plan.source.clone();
                 let source = self.active.clone();
                 Some(self.start(&source).unwrap_or_else(|error| {
@@ -677,7 +747,9 @@ impl Launcher {
         let mut notice = format!("The update stopped {ROLLBACK_AFTER} times within {} minutes of starting. Previous version restored.", TRIAL_WINDOW.as_secs() / 60);
         // the restored release runs either way; what would make the next start or check take the update again is said
         if let Err(error) = self.put_back(&trial.before) {
-            notice.push_str(&format!(" What records it could not be put back ({error}), so the next start may run the update again."));
+            // the error can name the link's path, which stays on the console
+            eprintln!("What records the restored version could not be put back: {error}");
+            notice.push_str(" What records it could not be put back, so the next start may run the update again.");
         }
         if let Err(error) = write_private(
             &self.plan.state_dir.join("failed.json"),
@@ -710,23 +782,24 @@ impl Launcher {
 
     /// Records `next` as the release that runs: current.json for a checkout's update, the link for an installed binary's.
     /// The link moves only from where it pointed when the update started, to a release still there: an installer that
-    /// ran meanwhile owns it, and may have removed the update's folder.
+    /// ran meanwhile owns it, and may have removed the update's folder. The error becomes the update's notice: no path in it.
     fn record(&self, next: &Release, record: &Value, before: &Record) -> Result<(), String> {
         match &self.plan.binary {
             Some(binary) => {
                 let unmoved = matches!(before, Record::Link(Some(target)) if fs::read_link(&binary.link).ok().as_ref() == Some(target));
                 if !unmoved || !binary.holds(&next.directory) {
-                    return Err(format!(
-                        "{} was changed by another install while the update started.",
-                        binary.link.display()
-                    ));
+                    eprintln!("{} does not name the release from before the update, or the update's folder is gone.", binary.link.display());
+                    return Err(
+                        "Another install changed this Ovis while the update started.".into(),
+                    );
                 }
                 platform::point_link(&binary.link, &binary.target(&next.directory)).map_err(
                     |error| {
-                        format!(
-                            "{} could not be pointed at the update ({error}).",
+                        eprintln!(
+                            "{} could not be pointed at the update: {error}",
                             binary.link.display()
-                        )
+                        );
+                        "The install could not be pointed at the update. Ovis's console or log on the PC says why.".into()
                     },
                 )
             }
@@ -1199,6 +1272,8 @@ fn main() {
         notice: None,
         trial: None,
         crashes: Vec::new(),
+        unanswered: false,
+        kept: None,
     };
     // the lock lives as long as this process: the OS lets go of it when the process ends, however it ends
     let _lock = lock;
@@ -1208,6 +1283,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_read_to_its_end_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut server = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sender, events) = mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let reading =
+            thread::spawn(move || accept_channel(7, listener, "t".into(), closed, sender));
+        server
+            .write_all(b"{\"type\":\"hello\",\"token\":\"t\"}\n{\"type\":\"start-refused\",\"reason\":\"No.\"}\n")
+            .unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // the end, and no timeout
+        assert_eq!(server.read(&mut [0; 1]).unwrap(), 0);
+        reading.join().unwrap();
+        // the launcher still holds the connection it writes to
+        let Ok(Event::Connected(7, _writing)) = events.recv() else {
+            panic!("not connected");
+        };
+        let Ok(Event::Message(7, told)) = events.recv() else {
+            panic!("no message");
+        };
+        assert_eq!(start_refusal(&told).as_deref(), Some("No."));
+    }
 
     #[test]
     fn plan_is_the_last_line() {

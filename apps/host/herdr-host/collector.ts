@@ -1,6 +1,7 @@
+import { isAgentBusy, statusTime } from "../../../packages/protocol/agent-status.ts";
 import { HerdrLifetime } from "./herdr-lifetime.ts";
 import type { AgentStatus, CoreStatusTime, HerdrPane, TabInfo } from "../../../packages/protocol/protocol.ts";
-import { focusFromMove, HerdrError, sessionSnapshot, subscribeEvents, type EventFrame, type Subscription } from "../herdr/client.ts";
+import type { collectorHerdr, EventFrame, HerdrError, Subscription } from "../herdr/client.ts";
 
 /**
  * herdr's subscription surface (verified against protocol 22):
@@ -12,7 +13,7 @@ import { focusFromMove, HerdrError, sessionSnapshot, subscribeEvents, type Event
  * - Workspace, tab, pane and layout lifecycle events subscribe globally (no pane_id)
  *   and coalesce structure broadcasts and authoritative pane-set reconciliation.
  *   `pane.moved` changes pane IDs without emitting close/create events.
- * - `pane.focused` subscribes globally too, and fires for a tab or workspace brought to the
+ * - `pane.focused` shares the global lifecycle subscription and fires for a tab or workspace brought to the
  *   front as well (`{event:"pane_focused", data:{type, pane_id, workspace_id}}`).
  *
  * - herdr (0.9.2+) closes a subscription that fell behind, after an `events_lost` error
@@ -36,6 +37,10 @@ import { focusFromMove, HerdrError, sessionSnapshot, subscribeEvents, type Event
  *   The snapshot that shows the pane set changed is such evidence too: the connection is
  *   closed on its account, and an event herdr had sent but this side had not read yet goes
  *   with it (traced: the snapshot already showed `unknown`, the event for it never came).
+ *
+ * - Whatever starts or ends in such a gap is told, also when a person came to its pane in the same gap: nothing read here
+ *   says which was first, and they may have gone on to a phone, which moves no focus. A missed finish costs more than a
+ *   spare alert. The same holds for a finish told before the gap and seen in it, whose `idle` goes with the closed stream.
  *
  * - A pane created while this listens has no status subscription until a snapshot shows it: a question it asked or a
  *   finish in that time is the snapshot's first reading, which takes it silently. Its creation frame carries the status
@@ -80,6 +85,9 @@ export interface StatusCollectorHandlers {
    */
   onPaneClosed?: (paneId: string) => void;
   onPaneMoved?: (previousPaneId: string, paneId: string, status: AgentStatus) => void;
+  /** Activity queued under the old name before a move can date the next finish.
+   * It cannot identify a live agent, answer a question or release input there. */
+  onMovedWork?: (previousPaneId: string, status: "working" | "blocked") => void;
   /**
    * herdr-core's holder died and took every terminal's program with it (an OOM killer, hc 0.1.23): each
    * terminal also closes or comes back as a shell, without a "terminal ended" alert of its own. Told once
@@ -94,26 +102,42 @@ export interface StatusCollectorHandlers {
   onFocus?: (paneId: string, passing: boolean) => void;
 }
 
-export interface StatusCollectorDeps {
-  subscribe: typeof subscribeEvents;
+/** How the collector reaches herdr: client.ts's `collectorHerdr`, given by the caller so that this file loads no runtime code and formal/status-collector.tla.ts can run it. */
+export interface CollectorHerdr {
+  subscribe: (typeof collectorHerdr)["subscribe"];
   snapshot: () => Promise<{ panes: HerdrPane[]; tabs?: readonly TabInfo[] }>;
+}
+
+export interface StatusCollectorDeps extends CollectorHerdr {
+  /** Whether a focus is one herdr gives only for a moment, while a pane moves. None: every focus is a person's. */
+  focusFromMove: (paneId: string) => boolean;
   reconnectMinMs: number;
   reconnectMaxMs: number;
   backstopMs: number;
   debounceMs: number;
   snapshotRetryMs: number;
   replaySettleMs: number;
+  clock: CollectorClock;
 }
 
-const DEFAULT_DEPS: StatusCollectorDeps = {
-  subscribe: subscribeEvents,
-  snapshot: () => sessionSnapshot(),
+/** The collector's time; `after` and `every` return what cancels them. formal/status-collector.tla.ts gives its own. */
+export interface CollectorClock { now(): number; after(ms: number, run: () => void): () => void; every(ms: number, run: () => void): () => void }
+
+const realClock: CollectorClock = {
+  now: () => Date.now(),
+  after: (ms, run) => { const timer = setTimeout(run, ms); return () => clearTimeout(timer); },
+  every: (ms, run) => { const timer = setInterval(run, ms); return () => clearInterval(timer); },
+};
+
+const DEFAULT_DEPS: Omit<StatusCollectorDeps, keyof CollectorHerdr> = {
+  focusFromMove: () => false,
   reconnectMinMs: RECONNECT_MIN_MS,
   reconnectMaxMs: RECONNECT_MAX_MS,
   backstopMs: BACKSTOP_INTERVAL_MS,
   debounceMs: RECONCILE_DEBOUNCE_MS,
   snapshotRetryMs: SNAPSHOT_RETRY_MS,
   replaySettleMs: REPLAY_SETTLE_MS,
+  clock: realClock,
 };
 
 export interface StatusCollector {
@@ -147,17 +171,29 @@ export function firstCollectorRead() {
   };
 }
 
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+type StatusFields = { pane_id?: unknown; agent_status?: unknown; agent?: unknown };
+
+/** Both live events and structure frames carry the same open status vocabulary. */
+function statusData(data: StatusFields | undefined) {
+  if (!nonempty(data?.pane_id) || !nonempty(data.agent_status)) return null;
+  if (data.agent != null && !nonempty(data.agent)) return null;
+  return { paneId: data.pane_id, status: data.agent_status, agent: data.agent ?? null };
+}
+
 /**
  * `displayAgent` is the line a plugin reports for the agent (`report-metadata --display-agent`), absent from the frame when none is.
  */
 export function parseStatusFrame(frame: EventFrame): { paneId: string; status: AgentStatus; agent: string | null; displayAgent: string | null; time?: CoreStatusTime } | null {
   if (frame.event !== "pane.agent_status_changed") return null;
-  const data = frame.data as { pane_id?: unknown; agent_status?: unknown; agent?: unknown; display_agent?: unknown; core_status_time?: { state?: unknown; status_ms?: unknown } | null } | undefined;
-  if (typeof data?.pane_id !== "string" || typeof data.agent_status !== "string") return null;
-  const { state, status_ms } = data.core_status_time ?? {};
-  const time = (state === "working" || state === "blocked" || state === "idle" || state === "done")
-    && typeof status_ms === "number" && Number.isSafeInteger(status_ms) && status_ms >= 0 ? { state, status_ms } : undefined;
-  return { paneId: data.pane_id, status: data.agent_status as AgentStatus, agent: typeof data.agent === "string" ? data.agent : null, displayAgent: typeof data.display_agent === "string" ? data.display_agent : null, ...(time ? { time } : {}) };
+  const data = frame.data as StatusFields & { display_agent?: unknown; core_status_time?: { state?: unknown; status_ms?: unknown } | null } | undefined;
+  const status = statusData(data);
+  if (!status || !data) return null;
+  const time = statusTime(data.core_status_time?.state, data.core_status_time?.status_ms);
+  return { ...status, displayAgent: typeof data.display_agent === "string" ? data.display_agent : null, ...(time ? { time } : {}) };
 }
 
 export type StructureEvent =
@@ -167,27 +203,29 @@ export type StructureEvent =
 
 export function parseFocusFrame(frame: EventFrame): string | null {
   const data = frame.data as { type?: unknown; pane_id?: unknown } | undefined;
-  return data?.type === "pane_focused" && typeof data.pane_id === "string" ? data.pane_id : null;
+  return data?.type === "pane_focused" && nonempty(data.pane_id) ? data.pane_id : null;
 }
 
 export function parseStructureFrame(frame: EventFrame): StructureEvent | null {
-  const data = frame.data as { type?: unknown; pane_id?: unknown; previous_pane_id?: unknown; pane?: { pane_id?: unknown; agent_status?: unknown; agent?: unknown } } | undefined;
+  const data = frame.data as { type?: unknown; pane_id?: unknown; previous_pane_id?: unknown; pane?: StatusFields } | undefined;
   switch (data?.type) {
     case "pane_exited":
-      return typeof data.pane_id === "string" ? { kind: "pane-ended", paneId: data.pane_id } : null;
+      return nonempty(data.pane_id) ? { kind: "pane-ended", paneId: data.pane_id } : null;
     case "holder_lost":
       return { kind: "holder-lost" };
     case "pane_closed":
-      return typeof data.pane_id === "string" ? { kind: "structure-changed", closed: data.pane_id } : { kind: "structure-changed" };
-    case "pane_moved":
-      return typeof data.previous_pane_id === "string" && typeof data.pane?.pane_id === "string" && typeof data.pane.agent_status === "string"
-        ? { kind: "structure-changed", moved: { previousPaneId: data.previous_pane_id, paneId: data.pane.pane_id, status: data.pane.agent_status as AgentStatus, agent: typeof data.pane.agent === "string" ? data.pane.agent : null } }
+      return nonempty(data.pane_id) ? { kind: "structure-changed", closed: data.pane_id } : { kind: "structure-changed" };
+    case "pane_moved": {
+      const status = statusData(data.pane);
+      return nonempty(data.previous_pane_id) && status
+        ? { kind: "structure-changed", moved: { previousPaneId: data.previous_pane_id, ...status } }
         : { kind: "structure-changed" };
-    case "pane_created":
-      // herdr's frame carries the pane; herdr-core's names only its ID, nothing of its status
-      return typeof data.pane?.pane_id === "string" && typeof data.pane.agent_status === "string"
-        ? { kind: "structure-changed", created: { paneId: data.pane.pane_id, status: data.pane.agent_status as AgentStatus } }
-        : { kind: "structure-changed" };
+    }
+    case "pane_created": {
+      // herdr-core names only the ID here, so only legacy herdr can supply a baseline.
+      const status = statusData(data.pane);
+      return status ? { kind: "structure-changed", created: { paneId: status.paneId, status: status.status } } : { kind: "structure-changed" };
+    }
     case "pane_updated":
     case "workspace_created":
     case "workspace_updated":
@@ -213,7 +251,7 @@ export function parseStructureFrame(frame: EventFrame): StructureEvent | null {
 
 /** An acknowledgement names no herdr. If the socket changed between the attempt and
  * its answer, close even a healthy connection and reopen rather than guess its peer. */
-function collectorLifetime(connect: typeof subscribeEvents, boundary: HerdrLifetime) {
+function collectorLifetime(connect: CollectorHerdr["subscribe"], boundary: HerdrLifetime) {
   const streams = new Map<() => void, string | null>();
   function current() {
     const now = boundary.observe();
@@ -244,8 +282,8 @@ function collectorLifetime(connect: typeof subscribeEvents, boundary: HerdrLifet
 }
 
 function resilientSubscription(
-  deps: Pick<StatusCollectorDeps, "reconnectMinMs" | "reconnectMaxMs"> & Pick<ReturnType<typeof collectorLifetime>, "subscribe">,
-  subscriptions: Parameters<typeof subscribeEvents>[0],
+  deps: Pick<StatusCollectorDeps, "reconnectMinMs" | "reconnectMaxMs" | "clock"> & Pick<ReturnType<typeof collectorLifetime>, "subscribe">,
+  subscriptions: Parameters<CollectorHerdr["subscribe"]>[0],
   onEvent: (frame: EventFrame) => void,
   onRestart: () => void,
   isStopped: () => boolean,
@@ -254,12 +292,12 @@ function resilientSubscription(
   onLost?: () => void,
 ): { close: () => void } {
   let subscription: Subscription | null = null;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelRetry: (() => void) | null = null;
   let delay = deps.reconnectMinMs;
   let attempted = false;
 
   const open = (): void => {
-    retryTimer = null;
+    cancelRetry = null;
     if (isStopped()) return;
     const retry = attempted;
     attempted = true;
@@ -276,7 +314,7 @@ function resilientSubscription(
         onLive?.(null);
         onLost?.();
         if (isStopped()) return;
-        retryTimer = setTimeout(open, delay);
+        cancelRetry = deps.clock.after(delay, open);
         delay = Math.min(delay * 2, deps.reconnectMaxMs);
       },
     }, onLive);
@@ -285,8 +323,8 @@ function resilientSubscription(
 
   return {
     close() {
-      if (retryTimer !== null) clearTimeout(retryTimer);
-      retryTimer = null;
+      cancelRetry?.();
+      cancelRetry = null;
       const current = subscription;
       subscription = null;
       current?.close();
@@ -295,27 +333,30 @@ function resilientSubscription(
   };
 }
 
+function codeOf(error: Error): string {
+  return error.name === "HerdrError" ? (error as HerdrError).code : "error";
+}
+
 function logSubscriptionError(error: Error): void {
-  const code = error instanceof HerdrError ? error.code : "error";
+  const code = codeOf(error);
   if (code === "connect_failed" || code === "socket_error") return;
   console.error(`herdr events: ${code}: ${error.message}`);
 }
 
-export function startStatusCollector(handlers: StatusCollectorHandlers, overrides: Partial<StatusCollectorDeps> = {}): StatusCollector {
-  const deps: StatusCollectorDeps = { ...DEFAULT_DEPS, ...overrides };
+export function startStatusCollector(handlers: StatusCollectorHandlers, given: CollectorHerdr & Partial<StatusCollectorDeps>): StatusCollector {
+  const deps: StatusCollectorDeps = { ...DEFAULT_DEPS, ...given };
   const ready = Promise.withResolvers<void>();
   const structureStarted = Promise.withResolvers<void>();
-  const focusStarted = Promise.withResolvers<void>();
   let stopped = false;
   let statusSubscription: Subscription | null = null;
   let subscribedPaneIds = new Set<string>();
+  // Lifecycle and status streams can overtake one another. Only a new
+  // subscription can vouch for a reused ID. A move can still carry activity.
+  const retired = new Map<string, "closed" | "moved">();
   let reconciling = false;
   let reconcilePending = false;
-  let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
-  let structureTimer: ReturnType<typeof setTimeout> | null = null;
-  let backstopTimer: ReturnType<typeof setInterval> | null = null;
-  let lifecycleSubscription: { close: () => void } | null = null;
-  let focusSubscription: { close: () => void } | null = null;
+  let cancelReconcile: (() => void) | null = null;
+  let cancelStructure: (() => void) | null = null;
   let recovering = false;
   let replacementBaseline = false;
   let statusGeneration = 0;
@@ -353,7 +394,8 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
    */
   const displayAgents = new Map<string, string | null>();
 
-  const STRUCTURE_SUBSCRIPTIONS = [
+  const onFocus = handlers.onFocus;
+  const subscriptions = [
     { type: "workspace.created" },
     { type: "workspace.updated" },
     { type: "workspace.metadata_updated" },
@@ -374,11 +416,13 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
     { type: "pane.updated" },
     { type: "pane.moved" },
     { type: "layout.updated" },
-  ] as const;
+    ...(onFocus ? [{ type: "pane.focused" }] : []),
+  ];
 
   function closeStatusSubscription(): void {
     statusStarted = false;
     subscribedPaneIds = new Set();
+    retired.clear();
     statusSubscription?.close();
     statusSubscription = null;
   }
@@ -412,7 +456,9 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
         onEvent: (frame) => {
           if (statusSubscription !== subscription) return;
           const parsed = parseStatusFrame(frame);
-          if (!parsed) return;
+          if (!parsed || !subscribedPaneIds.has(parsed.paneId)) return;
+          if (retired.get(parsed.paneId) === "moved" && isAgentBusy(parsed.status)) handlers.onMovedWork?.(parsed.paneId, parsed.status);
+          if (retired.has(parsed.paneId)) return;
           lastEventOf.set(parsed.paneId, ++statusEvents);
           heard.set(parsed.paneId, { status: parsed.status, agent: parsed.agent });
           born.delete(parsed.paneId);
@@ -432,7 +478,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
           void reconcile();
         },
         onError: (error) => {
-          const code = error instanceof HerdrError ? error.code : "error";
+          const code = codeOf(error);
           refused = code !== "connect_failed" && code !== "socket_error" && code !== "timeout" && code !== "error";
           logSubscriptionError(error);
         },
@@ -471,7 +517,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
     const replay = replayFor;
     replayFor = null;
     const askedAt = statusEvents;
-    const askedTime = Date.now();
+    const askedTime = deps.clock.now();
     try {
       if (identity === null && boundary.known !== null) throw new Error("previously identified herdr is unavailable");
       const snapshot = await deps.snapshot();
@@ -526,7 +572,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
         }
       }
       const sameSet =
-        paneIds.length === subscribedPaneIds.size && paneIds.every((id) => subscribedPaneIds.has(id));
+        retired.size === 0 && paneIds.length === subscribedPaneIds.size && paneIds.every((id) => subscribedPaneIds.has(id));
       const leaving = !sameSet && statusStarted && !recovering && !resynced;
       const afterGap = !resynced && !recovering && replay !== null && replay === statusGeneration && statusSubscription !== null;
       const replaying = afterGap || leaving;
@@ -542,7 +588,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
       }
       if (replays.length > 0 || leaving) {
         const generation = statusGeneration;
-        await new Promise((resolve) => setTimeout(resolve, deps.replaySettleMs));
+        await new Promise<void>((resolve) => { deps.clock.after(deps.replaySettleMs, resolve); });
         if (stopped) return;
         if (stale()) { reconcilePending = true; return; }
         const still = !recovering && generation === statusGeneration && statusSubscription !== null;
@@ -553,6 +599,13 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
           heard.set(pane.pane_id, { status: pane.agent_status, agent });
           handlers.onStatus(pane.pane_id, pane.agent_status, agent, { before: before.status, agent: before.agent, askedAt: askedTime }, pane.core_status_time);
         }
+      }
+      // A focus since the ask outranks this snapshot, not the change it shows: one asked for after the focus tells it.
+      if (afterGap && snapshot.panes.some(({ pane_id, agent_status }) => (focusedAt.get(pane_id) ?? 0) > askedAt
+        && Math.max(lastEventOf.get(pane_id) ?? 0, actedOn.get(pane_id) ?? 0) <= askedAt
+        && (heard.get(pane_id)?.status ?? agent_status) !== agent_status)) {
+        replayFor = statusGeneration;
+        reconcilePending = true;
       }
       const discovered = handlers.onReconciled?.(snapshot.panes.filter((pane) => !newerThan(pane.pane_id, askedAt)), refreshed || askedBeforeStructure);
       if (refreshed || (discovered && !askedBeforeStructure)) {
@@ -587,11 +640,11 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
         replayFor = null;
         if (statusStarted) resyncFor = statusGeneration;
       }
-      if (!stopped && reconcileTimer === null) {
-        reconcileTimer = setTimeout(() => {
-          reconcileTimer = null;
+      if (!stopped && cancelReconcile === null) {
+        cancelReconcile = deps.clock.after(deps.snapshotRetryMs, () => {
+          cancelReconcile = null;
           void reconcile();
-        }, deps.snapshotRetryMs);
+        });
       }
     } finally {
       reconciling = false;
@@ -605,21 +658,29 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
   function scheduleStructureChange(): void {
     // Separate from snapshot retry timers: an unreachable herdr must not delay
     // the browser's invalidation, and a continuous burst must not starve it.
-    if (stopped || structureTimer !== null) return;
-    structureTimer = setTimeout(() => {
-      structureTimer = null;
+    if (stopped || cancelStructure !== null) return;
+    cancelStructure = deps.clock.after(deps.debounceMs, () => {
+      cancelStructure = null;
       handlers.onStructureChange();
       void reconcile();
-    }, deps.debounceMs);
+    });
   }
 
-  lifecycleSubscription = resilientSubscription(
+  const lifecycleSubscription = resilientSubscription(
     streams,
-    [...STRUCTURE_SUBSCRIPTIONS],
+    subscriptions,
     (frame) => {
+      const paneId = parseFocusFrame(frame);
+      if (paneId !== null && onFocus) {
+        const passing = deps.focusFromMove(paneId);
+        if (!passing) focusedAt.set(paneId, ++statusEvents);
+        onFocus(paneId, passing);
+        return;
+      }
       const parsed = parseStructureFrame(frame);
       if (!parsed) return;
       if (parsed.kind === "pane-ended") {
+        if (subscribedPaneIds.has(parsed.paneId)) retired.set(parsed.paneId, "closed");
         trackedPanes.delete(parsed.paneId);
         actedOn.set(parsed.paneId, ++statusEvents);
         exitedAt.set(parsed.paneId, statusEvents);
@@ -632,12 +693,16 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
         // a move inside one workspace keeps the pane ID: its subscription and status history stay as they are
         if (parsed.moved !== undefined && parsed.moved.previousPaneId !== parsed.moved.paneId) {
           const { previousPaneId, paneId, status, agent } = parsed.moved;
+          if (subscribedPaneIds.has(previousPaneId) && !retired.has(previousPaneId)) retired.set(previousPaneId, "moved");
+          // Verification was for the old address. Its absence after a move
+          // cannot be used as evidence that the program exited.
+          trackedPanes.delete(previousPaneId);
           // The lifecycle connection can overtake a queued working/blocked event
           // on the old status connection. The move's active payload advances a
           // resting baseline; a resting payload must not erase unfinished work.
           const before = heard.get(previousPaneId);
           heard.delete(previousPaneId);
-          heard.set(paneId, before === undefined || status === "working" || status === "blocked" ? { status, agent } : before);
+          heard.set(paneId, before === undefined || isAgentBusy(status) ? { status, agent } : before);
           // a new pane moved before a snapshot read it is handled from here as any pane is
           born.delete(previousPaneId);
           actedOn.set(previousPaneId, ++statusEvents);
@@ -645,6 +710,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
           handlers.onPaneMoved?.(previousPaneId, paneId, status);
         }
         if (parsed.closed !== undefined) {
+          if (subscribedPaneIds.has(parsed.closed)) retired.set(parsed.closed, "closed");
           const exited = exitedAt.get(parsed.closed);
           exitedAt.delete(parsed.closed);
           const cleaned = exited !== undefined && Math.max(lastEventOf.get(parsed.closed) ?? 0, trackedPanes.get(parsed.closed) ?? 0) < exited;
@@ -688,36 +754,13 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
     },
   );
 
-  // Its own connection: a focus type an older herdr refuses must not cost pane exits.
-  const onFocus = handlers.onFocus;
-  if (onFocus !== undefined) {
-    focusSubscription = resilientSubscription(
-      streams,
-      [{ type: "pane.focused" }],
-      (frame) => {
-        const paneId = parseFocusFrame(frame);
-        if (paneId === null) return;
-        const passing = focusFromMove(paneId);
-        if (!passing) {
-          focusedAt.set(paneId, ++statusEvents);
-          const told = heard.get(paneId);
-          if (told !== undefined && told.status !== "working" && told.status !== "blocked") heard.delete(paneId);
-        }
-        onFocus(paneId, passing);
-      },
-      () => focusStarted.resolve(),
-      () => stopped,
-      () => focusStarted.resolve(),
-    );
-  } else focusStarted.resolve();
-
   void reconcile();
-  backstopTimer = setInterval(() => void reconcile(), deps.backstopMs);
+  const cancelBackstop = deps.clock.every(deps.backstopMs, () => void reconcile());
 
   return {
     ready: ready.promise,
     structureReady: structureStarted.promise,
-    focusReady: focusStarted.promise,
+    focusReady: onFocus ? structureStarted.promise : Promise.resolve(),
     trackPane(paneId) {
       lifetime.current();
       trackedPanes.set(paneId, ++statusEvents);
@@ -727,11 +770,10 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
     stop() {
       stopped = true;
       unbind();
-      if (reconcileTimer !== null) clearTimeout(reconcileTimer);
-      if (structureTimer !== null) clearTimeout(structureTimer);
-      if (backstopTimer !== null) clearInterval(backstopTimer);
-      lifecycleSubscription?.close();
-      focusSubscription?.close();
+      cancelReconcile?.();
+      cancelStructure?.();
+      cancelBackstop();
+      lifecycleSubscription.close();
       closeStatusSubscription();
     },
   };

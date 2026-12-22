@@ -35,6 +35,10 @@ it("lists the hosts a config names with the first HostName and User that apply t
 
 it("leaves out an alias a negated pattern on its own Host line matches, as ssh does", async () => {
   expect(await sshConfigHosts("Host web01 !web*\n  User skipped\nHost db01 !web*\n  User kept\n")).toEqual([{ alias: "db01", hostname: null, user: "kept" }]);
+  for (const wildcard of ["*", "?*"]) {
+    const hosts = await sshConfigHosts(`Host Lab-a-b work-a-b !lab-a-${wildcard}\n`, async () => [], "fixture");
+    expect(hosts.map((host) => host.alias)).toEqual(["work-a-b"]);
+  }
 });
 
 it("matches a negated pattern in linear time, so a crafted one cannot hold the server", async () => {
@@ -69,12 +73,10 @@ it("matches a long pattern against a long alias in linear time", async () => {
 
 it("leaves a `?` pattern too costly to match unknown, at a cost bounded by its length, so its host claims nothing", async () => {
   const alias = "a".repeat(50_000);
-  const reads = spyOn(String.prototype, "charCodeAt");
-  try {
-    const hosts = await sshConfigHosts(`Host ${alias} !*${"a".repeat(25_000)}?b*\n`);
-    expect(hosts).toEqual([{ alias, hostname: null, user: null, undetermined: true }]);
-    expect(reads.mock.calls.length).toBeLessThan(3_000_000);
-  } finally { reads.mockRestore(); }
+  using reads = spyOn(String.prototype, "charCodeAt");
+  const hosts = await sshConfigHosts(`Host ${alias} !*${"a".repeat(25_000)}?b*\n`);
+  expect(hosts).toEqual([{ alias, hostname: null, user: null, undetermined: true }]);
+  expect(reads.mock.calls.length).toBeLessThan(3_000_000);
 });
 
 it("takes the options the final pass a `Match final` line asks for adds, and none past a canonical name", async () => {
@@ -168,21 +170,17 @@ it("weighs each listed host against the HostName lines once, not every alias of 
     ...Array.from({ length: 400 }, (_, index) => `Host *.none${index}\n  HostName x`),
     ...Array.from({ length: 3000 }, (_, index) => `Host h${index}`),
   ].join("\n");
-  const lowered = spyOn(String.prototype, "toLowerCase");
-  try {
-    const hosts = await sshConfigHosts(config);
-    expect(hosts).toHaveLength(200);
-    expect(lowered.mock.calls.length).toBeLessThan(200_000);
-  } finally { lowered.mockRestore(); }
+  using lowered = spyOn(String.prototype, "toLowerCase");
+  const hosts = await sshConfigHosts(config);
+  expect(hosts).toHaveLength(200);
+  expect(lowered.mock.calls.length).toBeLessThan(200_000);
 });
 
 it("groups the blocks of a repeated alias in work linear in the config, not one copy of the group per repeat", async () => {
-  const steps = spyOn(Object.getPrototypeOf([][Symbol.iterator]()), "next");
-  try {
-    const hosts = await sshConfigHosts("Host x\n".repeat(4000));
-    expect(hosts).toEqual([{ alias: "x", hostname: null, user: null }]);
-    expect(steps.mock.calls.length).toBeLessThan(100_000);
-  } finally { steps.mockRestore(); }
+  using steps = spyOn(Object.getPrototypeOf([][Symbol.iterator]()), "next");
+  const hosts = await sshConfigHosts("Host x\n".repeat(4000));
+  expect(hosts).toEqual([{ alias: "x", hostname: null, user: null }]);
+  expect(steps.mock.calls.length).toBeLessThan(100_000);
 });
 
 it("reads the Port that applies to each host, and leaves one ssh alone could settle unknown, as a route it cannot tell", async () => {

@@ -10,11 +10,12 @@ import { type AccountProvider } from "../../../../packages/account/store.ts";
 import { type PcAccountStatus } from "../lib/account/join.ts";
 import type { AddConnectionTab } from "../lib/addConnectionRequest.ts";
 import { ACCOUNT_QR_WATCH_EVENT, accountQrNoticeWaiting } from "../lib/accountQrWatch.ts";
-import { addAddressPc, fetchRemoteAccess, findSshCandidates, findTailnetPcs, openTailscaleApp, serveOnTailscale } from "../lib/api.ts";
+import { addAddressPc, fetchRemoteAccess, findSshCandidates, openTailscaleApp, serveOnTailscale } from "../lib/api.ts";
 import { ApiError, type SshCandidate } from "@ovis/sdk/host";
 import { useT } from "../lib/i18n.ts";
 import { tailscalePlan, type PhonePlan } from "../lib/phone.ts";
-import { reachablePcs, reachableState, savedAt, type ReachableFacts, type ReachablePc, type ReachableState } from "../lib/reachablePcs.ts";
+import { reachablePcs, reachableState, savedAt, type ReachablePc, type ReachableState } from "../lib/reachablePcs.ts";
+import { useIntervalRead } from "../lib/useIntervalRead.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { inRelayShell, type RelayState } from "../lib/useRelay.ts";
@@ -122,7 +123,7 @@ export interface ConnectPhoneDialogProps {
    */
   addsOverSsh?: boolean;
   /** the relay IDs of the account's PCs, so the relay tab's list says which are in it already */
-  accountPcs?: readonly string[];
+  accountPcs?: readonly string[] | null;
   /**
    * The relay tab's QR code may put this PC in an account, and the dialog then says which and by which device, and asks
    * about a device nobody vouched for: while that can still come, or is on screen, a device that pairs does not close
@@ -150,7 +151,7 @@ export function ConnectPhoneDialog({ asked = null, plan: givenPlan, tailscale: g
   // until a tab is picked, the opening one follows the tabs as they arrive (the relay's state comes a moment later)
   const [chosen, setChosen] = useState<ConnectTab | null>(() => asked ?? (accountQrNoticeWaiting() && hasAccount ? "relay" : null));
   const found = useFoundPcs(machines, tabs.includes("tailscale"));
-  const inAccount = useMemo(() => new Set(accountPcs), [accountPcs]);
+  const inAccount = useMemo(() => accountPcs === null ? null : new Set(accountPcs), [accountPcs]);
   useEffect(() => {
     if (!hasAccount) return;
     const onWatch = (event: Event) => { if ((event as CustomEvent<{ notice: boolean }>).detail.notice) setChosen("relay"); };
@@ -186,7 +187,7 @@ export function ConnectPhoneDialog({ asked = null, plan: givenPlan, tailscale: g
         manageBack={false}
         zIndex="z-[calc(var(--z-modal)+3)]"
         aria-labelledby={`${id}-title`}
-        className="connect-phone-dialog w-[min(100%,520px)] max-[640px]:w-full min-[641px]:max-h-[min(calc(100dvh-2*var(--space-4)),var(--dialog-max-h))] focus:outline-none"
+        className="connect-phone-dialog w-[min(100%,var(--relay-sheet-w))] max-[640px]:w-full min-[641px]:max-h-[min(calc(100dvh-2*var(--space-4)),var(--dialog-max-h))] focus:outline-none"
       >
         <UiDialogHeader>
           <h1 className="modal-title m-0 flex-1 text-lg font-semibold text-text-strong" id={`${id}-title`} tabIndex={-1}>{t("Add a connection")}</h1>
@@ -195,7 +196,7 @@ export function ConnectPhoneDialog({ asked = null, plan: givenPlan, tailscale: g
         {/* the tabs stay put above the body, which scrolls: a long tab (many PCs) never takes them out of reach */}
         {tabs.length > 0 && (
           <div className="connect-tabs-bar flex flex-col flex-none pt-4 px-5 pb-0">
-            <div className={segmentedClasses("connect-tabs self-stretch min-w-0 [&>button]:flex-1")} role="group" aria-label={t("How to connect")}>
+            <div className={segmentedClasses("connect-tabs self-stretch min-w-0 [&>button]:flex-1", { display: "flex", surface: "input", shadow: "thumb" })} role="group" aria-label={t("How to connect")}>
               {tabs.map((way) => <button key={way} type="button" aria-pressed={tab === way} data-tab={way} onClick={() => setChosen(way)}>{label[way]}</button>)}
             </div>
           </div>
@@ -248,18 +249,6 @@ export function useFoundPcs(machines: readonly Machine[], enabled = true) {
   // the server keeps its list from this window (owner_only): one line under the list's place says where it can be seen
   const [withheld, setWithheld] = useState(false);
   const [reads, setReads] = useState(0);
-  // what each PC of the Tailscale login says of itself, by its MagicDNS name: its Ovis's age and its relay ID
-  const [tailnet, setTailnet] = useState<ReachableFacts["tailnet"]["pcs"]>(new Map());
-  const [tailnetRead, setTailnetRead] = useState(false);
-  useEffect(() => {
-    if (!enabled) return;
-    let live = true;
-    setTailnetRead(false);
-    findTailnetPcs().then(({ pcs }) => {
-      if (live) setTailnet(new Map(pcs.map((pc) => [new URL(pc.url).hostname.toLowerCase(), { outdated: pc.outdated, server_id: pc.server_id ?? null }])));
-    }, () => undefined).finally(() => { if (live) setTailnetRead(true); });
-    return () => { live = false; };
-  }, [reads, enabled]);
   useEffect(() => {
     if (!enabled) return;
     let live = true;
@@ -279,9 +268,7 @@ export function useFoundPcs(machines: readonly Machine[], enabled = true) {
     return () => { live = false; };
   }, [reads, enabled]);
   const rows = useMemo(() => found === null ? null : reachablePcs(found), [found]);
-  // until the Tailscale PCs' Ovis is known (it asks each PC, a few seconds), one of them waits, so an older one is not added
-  const facts = { machines, tailnet: { read: tailnetRead, pcs: tailnet } };
-  const rowState = (row: ReachablePc, accountPcs?: ReadonlySet<string>): ReachableState => reachableState(row, accountPcs === undefined ? facts : { ...facts, accountPcs });
+  const rowState = (row: ReachablePc, accountPcs?: ReadonlySet<string> | null): ReachableState => reachableState(row, accountPcs === undefined ? { machines } : { machines, accountPcs });
   const stateOf = (pc: SshCandidate): ReachableState => rowState(reachablePcs([pc])[0]!);
   const retry = () => { setFound(null); setReads((count) => count + 1); };
   const saved = (row: ReachablePc): Machine | undefined => savedAt(row, machines);
@@ -326,8 +313,7 @@ export function TailscaleTab({ found: { rows, unread, failed, withheld, rowState
                     <span className="connect-found-name col-start-1 row-start-1 min-w-0 text-text-strong font-medium [overflow-wrap:anywhere]">{pc.name}</span>
                     <span className="connect-found-detail col-span-2 row-start-2 min-w-0 text-text-dim text-sm overflow-visible [text-overflow:clip] whitespace-normal break-words">{atDots(pc.address)}</span>
                     {state === "added" ? <span className="connect-found-added col-start-2 row-start-1 justify-self-end ms-0 inline-flex flex-none items-center gap-1 text-status-done text-sm [&_svg]:w-[14px] [&_svg]:h-[14px]"><Check aria-hidden="true" />{t("Added")}</span>
-                      : state === "outdated" ? <span className="settings-hint col-start-2 row-start-1 justify-self-end ms-0 max-w-[16em] text-end">{t("Update Ovis on that PC to 0.5 first.")}</span>
-                      : <button type="button" className="btn col-start-2 row-start-1 justify-self-end ms-0" disabled={state === "waiting"} aria-label={`${t("Connect")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{t("Connect")}</button>}
+                      : <button type="button" className="btn col-start-2 row-start-1 justify-self-end ms-0" aria-label={`${t("Connect")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{t("Connect")}</button>}
                   </li>
                 );
               })}
@@ -347,7 +333,7 @@ export function TailscaleTab({ found: { rows, unread, failed, withheld, rowState
  * (docs/account.md "Adding a PC over SSH"). A PC in the account, here already or with an older Ovis says so instead.
  */
 export function ReachablePcList({ found: { rows, failed, withheld, rowState, saved, retry }, accountPcs, onAddPc }: {
-  found: FoundPcs; accountPcs: ReadonlySet<string>; onAddPc: (preset?: AddPcPreset) => void;
+  found: FoundPcs; accountPcs: ReadonlySet<string> | null; onAddPc: (preset?: AddPcPreset) => void;
 }) {
   const t = useT();
   const id = useId();
@@ -378,8 +364,7 @@ export function ReachablePcList({ found: { rows, failed, withheld, rowState, sav
                   <span className="connect-found-detail col-span-2 row-start-2 min-w-0 text-text-dim text-sm overflow-visible [text-overflow:clip] whitespace-normal break-words">{way[pc.way]} · {atDots(pc.address)}</span>
                   {state === "in-account" ? <span className="connect-found-added col-start-2 row-start-1 justify-self-end ms-0 inline-flex flex-none items-center gap-1 text-status-done text-sm [&_svg]:w-[14px] [&_svg]:h-[14px]"><Check aria-hidden="true" />{t("In your account")}</span>
                     : state === "added" ? <span className="connect-found-added col-start-2 row-start-1 justify-self-end ms-0 inline-flex flex-none items-center gap-1 text-status-done text-sm [&_svg]:w-[14px] [&_svg]:h-[14px]"><Check aria-hidden="true" />{t("Added")}</span>
-                    : state === "outdated" ? <span className="settings-hint col-start-2 row-start-1 justify-self-end ms-0 max-w-[16em] text-end">{t("Update Ovis on that PC to 0.5 first.")}</span>
-                    : <button type="button" className="btn col-start-2 row-start-1 justify-self-end ms-0" disabled={state === "waiting"} aria-label={`${t("Add")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name, ...(here === undefined ? {} : { machine_id: here.id }) })}>{t("Add")}</button>}
+                    : <button type="button" className="btn col-start-2 row-start-1 justify-self-end ms-0" disabled={state === "unknown"} aria-label={`${t("Add")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name, ...(here === undefined ? {} : { machine_id: here.id }) })}>{t("Add")}</button>}
                 </li>
               );
             })}
@@ -459,7 +444,6 @@ export function SshTab({ found: { found, stateOf }, machines, onAddPc, onConnect
   const t = useT();
   const saved = machines.filter((machine) => machine.herdr_profile_id !== undefined && machine.action_required === "connect");
   const hosts = (found?.filter((pc) => pc.source === "ssh_config") ?? []).map((pc) => ({ pc, state: stateOf(pc) }));
-  const outdated = hosts.filter(({ state }) => state === "outdated").map(({ pc }) => pc.name);
   return (
     <>
       <TypedPcForm onAddPc={onAddPc} onConnectMachine={onConnectMachine} />
@@ -473,7 +457,6 @@ export function SshTab({ found: { found, stateOf }, machines, onAddPc, onConnect
               : <button key={pc.destination} type="button" className="btn" disabled={state !== "open"} data-pick-state={state} title={pc.detail ?? undefined}
                   onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{pc.name}</button>)}
           </div>
-          {outdated.length > 0 && <p className="settings-hint">{outdated.join(", ")}: {t("Update Ovis on that PC to 0.5 first.")}</p>}
         </section>
       )}
       {found === null && <p className="settings-hint" role="status">{t("Looking for PCs…")}</p>}
@@ -661,17 +644,17 @@ const tailscaleStepKind = (plan: PhonePlan): boolean => plan.kind === "missing" 
 /**
  * While `active` (a Tailscale step is on screen), reads this PC's Tailscale again every TAILSCALE_POLL_MS and whenever
  * the window comes back to the front, so turning Tailscale on or signing in moves the step on with nothing else to do.
- * It stops when the step is gone or the dialog closes.
+ * It stops when the step is gone or the dialog closes, and rests while the page is hidden.
  */
 function useTailscaleWatch(active: boolean, onAccess: (access: RemoteAccess) => void) {
+  const [fronted, setFronted] = useState(0);
   useEffect(() => {
     if (!active) return;
-    let live = true;
-    const read = () => { fetchRemoteAccess().then((access) => { if (live) onAccess(access); }, () => undefined); };
-    const timer = window.setInterval(read, TAILSCALE_POLL_MS);
-    window.addEventListener("focus", read);
-    return () => { live = false; window.clearInterval(timer); window.removeEventListener("focus", read); };
-  }, [active, onAccess]);
+    const front = () => setFronted((times) => times + 1);
+    window.addEventListener("focus", front);
+    return () => window.removeEventListener("focus", front);
+  }, [active]);
+  useIntervalRead(active ? fetchRemoteAccess : null, TAILSCALE_POLL_MS, onAccess, fronted);
 }
 
 /**

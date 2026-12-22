@@ -133,7 +133,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: '1.4.4'
+          bun-version: '1.5.0'
           no-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -312,7 +312,7 @@ jobs:
     steps:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: '1.4.4'
+          bun-version: '1.5.0'
           no-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -604,6 +604,41 @@ jobs:
           cd "$RUNNER_TEMP/shell"
           echo "$EXPECTED_SHA256  dist-shell.tar.gz" | sha256sum --check --strict
           gh release upload "$RELEASE_TAG" dist-shell.tar.gz dist-shell.tar.gz.sha256 --clobber
+  # The store apps, built from the tag with the attested shell shell-attach put on the release: App Review (submitted,
+  # released once approved) and Google Play's production track. Called like desktop, so no token here can start a run;
+  # each one's secrets stay in its own environment (ios-release, android-release), and each runs only while its
+  # repository variable is on (docs/development.md#releasing).
+  ios-store:
+    needs: shell-attach
+    if: vars.STORE_RELEASE_IOS == 'on'
+    uses: ./.github/workflows/ios-testflight.yml
+    with:
+      tag: v${{ inputs.version }}
+      submit_for_review: true
+    secrets:
+      IOS_ASC_KEY_P8: ${{ secrets.IOS_ASC_KEY_P8 }}
+      IOS_ASC_KEY_ID: ${{ secrets.IOS_ASC_KEY_ID }}
+      IOS_ASC_ISSUER_ID: ${{ secrets.IOS_ASC_ISSUER_ID }}
+      IOS_DIST_CERT_P12: ${{ secrets.IOS_DIST_CERT_P12 }}
+      IOS_DIST_CERT_P12_PASSWORD: ${{ secrets.IOS_DIST_CERT_P12_PASSWORD }}
+    permissions:
+      contents: read
+  android-store:
+    needs: shell-attach
+    if: vars.STORE_RELEASE_ANDROID == 'on'
+    uses: ./.github/workflows/android-play.yml
+    with:
+      tag: v${{ inputs.version }}
+      track: production
+    secrets:
+      ANDROID_UPLOAD_KEYSTORE: ${{ secrets.ANDROID_UPLOAD_KEYSTORE }}
+      ANDROID_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
+      ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+      ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+      ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+      PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+    permissions:
+      contents: read
   desktop:
     needs: publish
     uses: ./.github/workflows/desktop.yml

@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { shellQuote } from "../access/machine-security.ts";
 import type { BridgeDescriptor } from "./bridge.ts";
-import { homeUnsafe, registryUnsafe } from "./machine-setup.ts";
-import { detectHost, LINUX_MOUNT_TYPE, MACOS_ACL, posixHost, windowsHost } from "./remote-host.ts";
+import { homeUnsafe, registryUnsafe, toolMissing } from "./machine-setup.ts";
+import { BUNDLE_DIR, detectHost, LINUX_MOUNT_TYPE, MACOS_ACL, posixHost, windowsHost } from "./remote-host.ts";
 import { SshConnection } from "./ssh.ts";
 
 const homes: string[] = [];
@@ -180,6 +181,41 @@ describe.skipIf(process.platform === "win32")("reading a PC's bridge registratio
     expect(await read(home, shims(home, { awk: "echo nfs4" }))).toBe(homeUnsafe(home));
   });
 
+  /** posixHost's read with the account's PATH a folder of links to this PC's own commands the read runs, but `missing` */
+  async function readWithout(home: string, missing: readonly string[]) {
+    const bin = join(home, "bin");
+    mkdirSync(bin);
+    for (const command of ["id", "stat", "awk", "ls", "grep", "uname", "cut", "head", "base64", "tr"]) if (!missing.includes(command)) symlinkSync(Bun.which(command)!, join(bin, command));
+    const at = { run: async (script: string) => Bun.spawnSync(["/bin/sh", "-c", script], { env: { HOME: home, PATH: bin } }).stdout.toString() } as unknown as SshConnection;
+    return posixHost.descriptors(at).then(() => "read", (error: Error) => error.message);
+  }
+
+  it("says which command the account's PATH lacks, never that its home folder is unsafe (#7044)", async () => {
+    const { home } = pc();
+    expect(await readWithout(home, ["stat"])).toBe(toolMissing("stat"));
+  });
+
+  it("keeps a home folder others could change as the refusal when only a command its check does not run is missing", async () => {
+    const { home } = pc();
+    chmodSync(home, 0o770);
+    expect(await readWithout(home, ["base64"])).toBe(homeUnsafe(home));
+  });
+
+  it("names, of the commands missing, only those its check runs", async () => {
+    const { home } = pc();
+    chmodSync(home, 0o770);
+    expect(await readWithout(home, ["base64", "stat"])).toBe(toolMissing("stat"));
+  });
+
+  // a Mac's check reads the home folder's ACL through ls first
+  it.skipIf(process.platform !== "linux")("keeps a ~/.ovis that is a link as the refusal when ls is missing, refused before any ls runs", async () => {
+    const { home, ovis } = pc();
+    rmSync(ovis, { recursive: true });
+    mkdirSync(join(home, "ovis-moved", "bridges"), { recursive: true, mode: 0o700 });
+    symlinkSync(join(home, "ovis-moved"), ovis);
+    expect(await readWithout(home, ["ls"])).toBe(registryUnsafe(ovis));
+  });
+
   it.skipIf(process.platform !== "darwin")("refuses a path whose ls -led fails, whatever it printed", async () => {
     const { home } = pc();
     // ls prints a clean listing, then fails
@@ -242,6 +278,26 @@ describe.skipIf(process.platform === "win32")("starting a bridge only into a bri
     // the bridge's start runs in the background: its log is opened by the shell before that returns
     expect([statSync(ovis).mode & 0o777, statSync(join(ovis, "bridges")).mode & 0o777, existsSync(log)]).toEqual([0o700, 0o700, true]);
   });
+
+  it("starts herdr, and so its terminals, under the account's own umask, while the bridge's own files stay 0600 (#6891)", async () => {
+    const { home, bridges } = pc();
+    // the installed bridge, run from this checkout; a herdr that writes down its umask and its bridge, then stops that
+    // bridge, which would otherwise wait for a socket that never comes
+    const server = join(home, BUNDLE_DIR, "ovis-server"), herdr = join(home, "herdr"), told = join(home, "herdr.umask");
+    mkdirSync(dirname(server), { recursive: true });
+    writeFileSync(server, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(join(import.meta.dir, "../../remote-entry.ts"))}\n`, { mode: 0o755 });
+    writeFileSync(herdr, `#!/bin/sh\nprintf '%s %s\\n' "$(umask)" "$PPID" > ${shellQuote(`${told}.tmp`)} && mv ${shellQuote(`${told}.tmp`)} ${shellQuote(told)}\nkill -KILL "$PPID"\n`, { mode: 0o755 });
+    // the PC's sh over SSH under the account's umask, herdr's config in this home alone
+    const account = { run: async (script: string) => Bun.$`sh -c ${`umask 027; ${script}`}`.env({ ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, "config") }).nothrow().text() } as unknown as SshConnection;
+    await posixHost.start(account, { session: undefined, herdrPath: herdr, inspection: { home, registryDir: bridges, platform: process.platform === "darwin" ? "darwin-arm64" : "linux-x64" }, herdr_socket: undefined, start_new_herdr: false } as never);
+    for (let i = 0; i < 300 && !existsSync(told); i++) await Bun.sleep(100);
+    const [umask, bridge] = readFileSync(told, "utf8").trim().split(" ");
+    const alive = () => { try { process.kill(Number(bridge), 0); return true; } catch { return false; } };
+    for (let i = 0; i < 100 && alive(); i++) await Bun.sleep(50);
+    // regression (fails on main): herdr ran under the start command's own umask 077
+    expect(umask).toBe("0027");
+    expect([statSync(join(bridges, "bridge.log")).mode & 0o777, statSync(join(bridges, "herdr.log")).mode & 0o777]).toEqual([0o600, 0o600]);
+  }, 60_000);
 });
 
 describe.skipIf(process.platform === "win32")("the file system a Linux path is on, read from /proc/self/mountinfo", () => {
@@ -291,13 +347,21 @@ describe.skipIf(process.platform === "win32")("a macOS ACL, read from ls -led as
 });
 
 describe("a Windows PC's inspect, as SshConnection sends it", () => {
-  it("fits on cmd.exe's command line (8191 characters), the account's shell on many Windows PCs", async () => {
-    const ssh = new SshConnection({ destination: "windows-pc" }, mkdtempSync(join(tmpdir(), "ovis-inspect-")));
-    let command = "";
-    spyOn(ssh as unknown as { exec(args: string[]): Promise<string> }, "exec").mockImplementation(async (args: string[]) => { command = args.at(-1)!; return ""; });
-    await windowsHost.inspect(ssh, undefined).catch(() => undefined);
-    expect(command.startsWith("powershell ")).toBe(true);
-    expect(command.length).toBeLessThan(8191);
+  it("leaves room for the SSH mux request on macOS as well as cmd.exe's 8191 character limit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-inspect-"));
+    homes.push(dir);
+    const ssh = new SshConnection({ destination: "windows-pc" }, dir);
+    const commands: string[] = [];
+    spyOn(ssh as unknown as { exec(args: string[]): Promise<string> }, "exec").mockImplementation(async (args) => {
+      const command = args.at(-1)!;
+      if (!command.startsWith("powershell ")) return "";
+      commands.push(command);
+      return commands.length === 1 ? "Windows\nAMD64\nC:\\Users\\u\nC:\\Roaming\n\nC:\\Local\n\n" : "";
+    });
+    try { await windowsHost.inspect(ssh); } finally { ssh.close(); }
+    expect(commands).toHaveLength(2);
+    // Reserve 2 KiB of the 8 KiB control socket buffer for the rest of the mux request.
+    for (const command of commands) expect(command.length).toBeLessThan(6 * 1024);
   });
 });
 
@@ -319,7 +383,9 @@ describe("a PC's registry refusal past host detection", () => {
     const path = "C:\\Users\\u\\.config\\herdr-web-ui\\bridges\\a1.json";
     const ssh = {
       run: async () => { throw new Error("'uname' is not recognized as an internal or external command, operable program or batch file."); },
-      runPowerShell: async () => ["Windows", "AMD64", "C:\\Users\\u", "C:\\Users\\u\\AppData\\Roaming", "", "C:\\Users\\u\\AppData\\Local", "", `UNSAFE ${path}`, ""].join("\n"),
+      runPowerShell: async (script: string) => script.includes("PROCESSOR_ARCHITECTURE")
+        ? ["Windows", "AMD64", "C:\\Users\\u", "C:\\Users\\u\\AppData\\Roaming", "", "C:\\Users\\u\\AppData\\Local", ""].join("\n")
+        : `UNSAFE ${path}\n`,
     } as unknown as SshConnection;
     expect(await detectHost(ssh).then(() => "detected", (error: Error) => error.message)).toBe(registryUnsafe(path));
   });

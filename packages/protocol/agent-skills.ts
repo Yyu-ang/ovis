@@ -3,8 +3,8 @@
  * coding agents read a person's skills. POST /api/agent-skills with an AgentSkillsChange installs or removes them.
  */
 
-/** `agents`: ~/.agents/skills (Codex, OpenCode, pi, Gemini CLI and others); `claude`: Claude Code's own skills folder */
-export type AgentSkillPlace = "agents" | "claude";
+/** `agents`: ~/.agents/skills (Codex, OpenCode, pi, Gemini CLI and others), plus Claude Code's and Antigravity's own skills folders. */
+export type AgentSkillPlace = "agents" | "claude" | "agy";
 
 export type AgentSkillCopy =
   /** Ovis's own copy, stamped with the version that wrote it (null: the unstamped text this version ships) */
@@ -23,7 +23,7 @@ export interface AgentSkillsResponse {
   app_version: string;
   /** the person removed the skills, in any Ovis of this PC: a start or an update installs none until they install them again */
   removed: boolean;
-  /** an Ovis copy is older than this version, so an install updates it (a copy a later Ovis wrote is not) */
+  /** A managed copy needs new contents, an updated version, or recovery from an interrupted write. */
   outdated: boolean;
   skills: AgentSkill[];
 }

@@ -34,9 +34,6 @@ export interface AccountSession {
   readonly signed_in_at?: number;
 }
 
-/** An account PC's relay ID and the name it was listed with. */
-export interface ListedPcName { readonly server_id: string; readonly name: string | null }
-
 /** The sign-in a redirect link belongs to, without any credentials. */
 export interface LinkSignIn {
   readonly account: string;
@@ -77,24 +74,12 @@ export interface PendingPairing {
   readonly at: number;
 }
 
-/** Non-secret navigation context only; no labels, offers, keys or input values cross the load here. */
-export interface SheetJoin {
-  readonly mode: "new" | "join";
-  readonly server_id: string;
-  /** the join a PC's own page started for itself: drawn alone, with no list behind it */
-  readonly alone?: true;
-  /** The PC refused account open and offered ordinary pairing instead. */
-  readonly pairingFallback?: true;
-}
 /** One transition, scoped to the exact offer. Never persist the code, the offer itself or sign-in tokens. */
 export interface PairingHandoff {
   readonly digest: string;
   readonly sent: number;
-  readonly sheet?: SheetJoin;
   readonly confirmed?: true;
   readonly owner?: { readonly account: string; readonly sign_in_id: string } | null;
-  readonly typed?: true;
-  readonly codeTyped?: true;
   readonly back?: { readonly at: number; readonly refused: string | null; readonly provider: AccountProvider | null };
 }
 
@@ -139,15 +124,10 @@ interface Records {
   /** the key this sign-in registered with the account service (account/signInKey.ts) and its place in the account's order */
   signin_key: SignInKey;
   /**
-   * The names of the account's PCs the desktop app's sign-in last listed (desktopPcs.ts), kept while that sign-in lasts:
-   * what its rows say Removed with if the account service later says it was removed, after a restart too.
+   * The sign-in the account service said was removed (its own credentials refused with reason device_removed).
+   * No token or key; a new sign-in drops it.
    */
-  listed_pcs: LinkSignIn & { readonly pcs: readonly ListedPcName[] };
-  /**
-   * The sign-in the account service said was removed (its own credentials refused with reason device_removed), with
-   * the names `listed_pcs` held for it, for its rows to say Removed. No token or key; a new sign-in drops it.
-   */
-  removed_signin: LinkSignIn & { readonly pcs?: readonly ListedPcName[] };
+  removed_signin: LinkSignIn;
   /** what this phone put as the doorbell of its sign-in (account/doorbell.ts), which its sign-out takes away (service.ts) */
   doorbell: Doorbell;
 }
@@ -173,9 +153,8 @@ export interface SignInKey {
 export interface PlannedEnroll {
   readonly account: string;
   readonly done: readonly string[];
-  /** keys an earlier, unfinished attempt let in, to be introduced once the enrollment ends */
+  /** keys an earlier, unfinished attempt let in */
   readonly admitted?: readonly string[];
-  readonly introduce?: { readonly keys: readonly string[]; readonly pc: { readonly server_id: string; readonly server_public_key: string; readonly relay: string; readonly name: string }; readonly to: readonly string[] };
 }
 
 export interface QueuedAdd {
@@ -287,14 +266,34 @@ async function transact<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore
   } finally { db.close(); }
 }
 
-/**
- * Fired on this page's window once a write that may change the stored sign-in is done (a sign-in, a refresh, a sign-out,
- * one ended by the service): what reads the sign-in reads it again. Another tab's write is read again on focus.
- */
+/** A committed write is a hint to reread IndexedDB. No account or device data crosses the channel. */
 export const ACCOUNT_SESSION_EVENT = "ovis:account-session";
+const CHANGES = "ovis:account-store";
+let channel: BroadcastChannel | undefined;
+let listeners = 0;
 
-function sessionWritten<T>(written: Promise<T>): Promise<T> {
-  return written.finally(() => { globalThis.window?.dispatchEvent?.(new Event(ACCOUNT_SESSION_EVENT)); });
+/** Visible PC pages can stay open side by side without either getting a focus event. */
+export function watchAccountWrites(): () => void {
+  if (!channel) {
+    try { channel = new BroadcastChannel(CHANGES); } catch { return () => {}; }
+    channel.onmessage = ({ data }: MessageEvent<unknown>) => {
+      if (data === ACCOUNT_SESSION_EVENT) window.dispatchEvent(new Event(data));
+    };
+  }
+  listeners++;
+  return () => {
+    if (--listeners === 0) { channel?.close(); channel = undefined; }
+  };
+}
+
+function notifyWrite(name: Name): void {
+  if (!globalThis.window || name !== "session") return;
+  window.dispatchEvent(new Event(ACCOUNT_SESSION_EVENT));
+  try {
+    const sender = channel ?? new BroadcastChannel(CHANGES);
+    sender.postMessage(ACCOUNT_SESSION_EVENT);
+    if (sender !== channel) sender.close();
+  } catch { /* Other windows also reread on focus. */ }
 }
 
 export const indexedAccountStore: AccountStore = {
@@ -319,7 +318,7 @@ export const indexedAccountStore: AccountStore = {
       else store.put(value, name);
       return () => undefined;
     });
-    return name === "session" ? sessionWritten(written) : written;
+    return written.then(() => notifyWrite(name));
   },
   update(name, change) {
     let changed = false;
@@ -335,10 +334,10 @@ export const indexedAccountStore: AccountStore = {
       };
       return () => undefined;
     });
-    return name === "session" ? written.finally(() => { if (changed) globalThis.window?.dispatchEvent?.(new Event(ACCOUNT_SESSION_EVENT)); }) : written;
+    return written.then(() => { if (changed) notifyWrite(name); });
   },
   updateMany(names, change) {
-    let sessionChanged = false;
+    const changed: Name[] = [];
     const written = transact("readwrite", (store) => {
       const current: Record<string, unknown> = {};
       let left = names.length;
@@ -350,7 +349,7 @@ export const indexedAccountStore: AccountStore = {
           const next = change(current as never) as Record<string, unknown>;
           for (const each of names) {
             if (next[each] === current[each]) continue;
-            if (each === "session") sessionChanged = true;
+            changed.push(each);
             if (next[each] === undefined) store.delete(each);
             else store.put(next[each], each);
           }
@@ -358,12 +357,10 @@ export const indexedAccountStore: AccountStore = {
       }
       return () => undefined;
     });
-    return written.then(() => {
-      if (sessionChanged) globalThis.window?.dispatchEvent?.(new Event(ACCOUNT_SESSION_EVENT));
-    });
+    return written.then(() => changed.forEach(notifyWrite));
   },
   clear(keep, options) {
-    return sessionWritten(transact("readwrite", (store) => {
+    return transact("readwrite", (store) => {
       const kept = ([...KEEP_ON_CLEAR, ...options?.spare ?? []] as const).map((name) => [name, store.get(name)] as const);
       const key: IDBRequest<AccountKey | undefined> = store.get("key");
       const generation: IDBRequest<string | undefined> = store.get("generation");
@@ -379,6 +376,6 @@ export const indexedAccountStore: AccountStore = {
         }
       };
       return () => undefined;
-    }));
+    }).then(() => { notifyWrite("session"); });
   },
 };

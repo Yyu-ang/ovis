@@ -2,14 +2,15 @@ import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HerdrPane, ServerMessage, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
-import { foregroundChoice, forgetAbsentClaudePanes } from "../agents/claude/claude-selection.ts";
+import type { HerdrPane, ServerMessage } from "../../../packages/protocol/protocol.ts";
+import { sessionBinding } from "../../../packages/protocol/live-session.ts";
+import { foregroundChoice, forgetAbsentClaudePanes, selectedPane } from "../agents/claude/claude-selection.ts";
 import { HerdrError } from "../herdr/client.ts";
 import * as served from "../runtime/capabilities.ts";
-import { ovisWriter } from "../terminal/input-ledger.ts";
-import { createSubmitText, freeClaudeBox, InputDraftError } from "./composer.ts";
-import { connectionData, type Client } from "./connections.ts";
-import { createPendingDelivery } from "./pending.ts";
+import { inputController, inputLedger, ovisWriter, typingOf } from "../terminal/input-ledger.ts";
+import { createSubmitText, freeClaudeBox, InputDraftError, WithheldEnterError } from "./composer.ts";
+import { attachedFacts, attachedQueue } from "./pending.fake.ts";
+import recordedPastes from "../fixtures/claude-paste-rows.json";
 
 /**
  * A Chat send to a Claude Code pane whose terminal shows a dialog no reader makes out, in its input box's place: herdr
@@ -122,7 +123,8 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const submit = () => createSubmitText({
+const submit = (currentLifetime?: () => string) => createSubmitText({
+  ...(currentLifetime && { currentLifetime }),
   options: { submitDelayMs: 0 }, lastTyped: new Map(), attachments: new Map(), terminalAttach: async () => false,
   SUBMIT_DEADLINE_MS: 20_000, TYPED_SETTLE_MS: 0, DRAFT_CLEAR_WAIT_MS: 0, DRAFT_CLEAR_POLL_MS: 0, SUBMIT_DELAY_MS: 0,
 });
@@ -130,6 +132,50 @@ const typed = () => calls.filter((call) => ["agent.prompt", "pane.send_text", "p
 /** `/add-dir`'s confirmation in the box's place: no rule, no `❯` input, and no hint a reader takes for a menu */
 const DIALOG = ["● Reading the project", "", " Add /work/other to this session's folders?", "", "   1. Yes, for this session", "   2. No"].join("\n");
 const RULE = "─".repeat(40);
+
+// On a fresh 200-column hc pane, Claude Code 2.1.354's launch line is still visible.
+// terminal.read joins the shell's soft wrap. The watch-only ANSI paint shows both rows.
+it.skipIf(!linux).each(["fresh", "after /model", "space", "spaces", "wide", "short before wide", "edit", "short row", "extra row", "new runtime", "changing color", "changed color"])(
+  "checks the first targeted Claude paste across a wrapped launch line (%s)", async mode => {
+    using _capabilities = spyOn(served, "capabilities").mockReturnValue(served.HERDR_CORE);
+    record("idle");
+    const target = sessionBinding(await selectedPane("w:p1"), "runtime")!;
+    const rule = "─".repeat(200);
+    const first = "Read " + "x".repeat(180) + " and tell";
+    const last = "me in one short message.";
+    const text = first + " " + last;
+    const edge = mode === "space" ? " " : mode === "spaces" ? "   " : "";
+    const wide = mode === "wide" || mode === "short before wide";
+    const split = wide ? (mode === "wide" ? 199 : 198) : mode === "short row" ? 199 : 200;
+    const launch = "claude --settings ".padEnd(split - edge.length, "a") + edge + (wide ? "한글" : "") + "hooks/config.json";
+    const header = [launch, " ▐▛███▛█   Claude Code v2.1.354", "▝▜██████▀  Opus 5.6 · API Usage Billing", "",
+      ...(mode === "after /model" ? ["❯ /model opus", "  ⎿  Set model to Opus 5.6", ""] : [])];
+    const box = (prompt: string) => [...header, rule, "❯\u00a0" + prompt, rule, "  Context ░░░░░░░░░░ 0%", "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n");
+    let live = box(""), runtime = "runtime", paints = 0;
+    screen = live;
+    onCall = call => {
+      if (call.method === "pane.send_text") {
+        live = box(first + "\n  " + (mode === "edit" ? "me other words" : last));
+        if (mode === "new runtime") runtime = "another";
+      }
+      if (call.method !== "pane.read") return;
+      screen = live;
+      if (call.params["format"] !== "ansi") return;
+      screen = live.slice(0, split).trimEnd() + "\n" + live.slice(split);
+      if (mode === "extra row") screen = "older\n" + screen;
+      // two reads that differ in colours alone prove nothing; once they agree again, the redraw is over
+      if (mode === "changing color") screen = screen.replace(first, `\x1b[3${++paints % 8}m` + first + "\x1b[0m");
+      if (mode === "changed color" && ++paints > 1) screen = screen.replace(first, "\x1b[2m" + first + "\x1b[0m");
+    };
+    const sending = submit(() => runtime)("w:p1", text, text, Date.now(), false, undefined,
+      { agentOnly: true, delegated: true, expectedTarget: target });
+    const accepted = ["fresh", "after /model", "space", "spaces", "wide", "changed color"].includes(mode);
+    if (accepted) await sending;
+    else await expect(sending).rejects.toMatchObject({ code: "submit_partial" });
+    expect(typed().map(call => call.method)).toEqual(accepted ? ["pane.send_text", "pane.send_keys"] : ["pane.send_text"]);
+    if (accepted) expect(typed()[1]?.params["keys"]).toEqual(["Enter"]);
+  },
+);
 
 it.skipIf(!linux)("refuses a Chat send while Claude's PID record says it waits on a dialog drawn in its box's place, typing nothing", async () => {
   screen = DIALOG;
@@ -156,7 +202,13 @@ const refusedTyping = async (): Promise<void> => {
 const sends = async (text = "hello from chat"): Promise<void> => {
   await foregroundChoice("w:p1");
   calls = [];
+  const told = onCall;
+  onCall = call => {
+    told(call);
+    if (call.method === "pane.send_text") screen = [RULE, `❯ ${text}`, RULE].join("\n");
+  };
   await submit()("w:p1", text, text, Date.now());
+  onCall = told;
   expect(typed().map(call => call.method)).toEqual(["pane.send_text", "pane.send_keys"]);
   expect(typed()[0]?.params["text"]).toBe(`\u001b[200~${text}\u001b[201~`);
   expect(typed()[1]?.params["keys"]).toEqual(["Enter"]);
@@ -214,6 +266,7 @@ it.skipIf(!linux)("reads the record of the background worker a `claude attach` c
   await refusedTyping();
   record("idle", undefined, worker.pid, { kind: "bg", jobId: "7c5dcf5d" });
   await sends();
+  screen = DIALOG;
   // another job's worker says nothing of this one
   record("waiting", "dialog open", worker.pid, { kind: "bg", jobId: "0a1b2c3d" });
   await sends();
@@ -231,20 +284,9 @@ it.skipIf(!linux)("reads the record in a relative CLAUDE_CONFIG_DIR, which Claud
 it.skipIf(!linux)("types a queued message refused for a dialog once the dialog has closed, with herdr reporting Claude at rest throughout (#4846)", async () => {
   const pane = { pane_id: "w:p1", terminal_id: "w:p1", workspace_id: "w", tab_id: "w:t1", agent: "claude", agent_status: "working", cwd: root, focused: false, revision: 0 } as HerdrPane;
   const frames: ServerMessage[] = [];
-  const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value) as ServerMessage); return 1; } } as Client;
-  owner.data.attached.set("w:p1", { keepSize: false });
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T>(_pane: string, task: () => T | Promise<T>): Promise<T> => { const run = tail.catch(() => {}).then(task); tail = run; return run; };
-  const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 120 };
-  const delivery = createPendingDelivery({
-    options: { submitDelayMs: 0, claudeDialogPollMs: 300 }, clients: new Set([owner]), attachments: new Map(),
-    sight: (() => ({ facts: () => facts, write: () => {} })) as unknown as Parameters<typeof createPendingDelivery>[0]["sight"],
-    serialize, lastTyped: new Map(), submitText: submit(), authorizeSocket: () => {},
-    clientSnapshot: async () => ({ panes: [pane] }) as unknown as SessionSnapshot,
-    omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 20_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
+  const { owner, delivery, settled: settle } = attachedQueue(() => pane, (frame) => frames.push(frame), {
+    paneId: "w:p1", options: { submitDelayMs: 0, claudeDialogPollMs: 300 }, submitText: submit(), deadline: 20_000,
   });
-  /** the pane's queued work (each drain runs through serialize) */
-  const settle = () => tail.catch(() => {});
   record("working");
   await foregroundChoice("w:p1");
   // queued behind Claude's turn
@@ -296,7 +338,7 @@ it.skipIf(!linux)("keeps Chat in the terminal when the foreground cannot be read
   record("waiting", "dialog open");
   await foregroundChoice("w:p1");
   processInfoFails = true;
-  await expect(submit()("w:p1", "hello from chat", "hello from chat", Date.now())).rejects.toMatchObject({ code: "pending_target_changed" });
+  await expect(submit()("w:p1", "hello from chat", "hello from chat", Date.now())).rejects.toMatchObject({ code: "pending_target_changed", check: "claude-selection-changed" });
   expect(typed()).toEqual([]);
 });
 
@@ -422,6 +464,128 @@ it.skipIf(!linux).each(["trimmed", "space", "extra", "double-space"] as const)(
   },
 );
 
+it.skipIf(!linux).each([
+  ["hello ", "hello", true],
+  ["hello ", "hello ", true],
+  ["hello  ", "hello", true],
+  ["hello\t", "hello", true],
+  ["hello ", "hello there", false],
+] as const)("commits a message that ends in whitespace hc's read drops at the row's end (%j shown as %j)", async (text, shown, ok) => {
+  record("idle");
+  await foregroundChoice("w:p1");
+  screen = [RULE, "❯ ", RULE].join("\n");
+  onCall = call => {
+    if (call.method === "pane.send_text") screen = [RULE, "❯ " + shown, RULE].join("\n");
+  };
+  if (ok) await submit()("w:p1", text, text, Date.now());
+  else await expect(submit()("w:p1", text, text, Date.now())).rejects.toMatchObject({ code: "submit_partial" });
+  expect(typed().map(call => call.method)).toEqual(ok ? ["pane.send_text", "pane.send_keys"] : ["pane.send_text"]);
+});
+
+it.skipIf(!linux).each(["send", "take_back"] as const)("%s on a withheld paste acts only while Claude's box holds exactly that paste", async action => {
+  record("idle");
+  await foregroundChoice("w:p1");
+  screen = [RULE, "❯ ", RULE].join("\n");
+  onCall = call => { if (call.method === "pane.send_text") screen = [RULE, "❯ hello extra", RULE].join("\n"); };
+  const withheld = await submit()("w:p1", "hello", "hello", Date.now()).catch((error: unknown) => error);
+  expect(withheld).toBeInstanceOf(WithheldEnterError);
+  const again = { withheld: { action, identity: (withheld as WithheldEnterError).identity, pasted: (withheld as WithheldEnterError).pasted } };
+  calls.length = 0;
+  onCall = () => {};
+  await expect(submit()("w:p1", "hello", "hello", Date.now(), false, undefined, again)).rejects.toMatchObject({ code: "input_changed" });
+  expect(typed()).toEqual([]);
+  screen = [RULE, "❯ hello", RULE].join("\n");
+  // Claude empties its box on the second Esc
+  let keys = 0;
+  onCall = call => { if (call.method === "pane.send_keys" && (action === "send" || ++keys === 2)) screen = [RULE, "❯ ", RULE].join("\n"); };
+  await submit()("w:p1", "hello", "hello", Date.now(), false, undefined, again);
+  expect(typed().map(call => call.params["keys"])).toEqual(action === "send" ? [["Enter"]] : [["esc"], ["esc"]]);
+});
+
+async function withheldPaste(text: string, shownAfterPaste: string) {
+  record("idle");
+  await foregroundChoice("w:p1");
+  screen = [RULE, "❯ ", RULE].join("\n");
+  onCall = call => { if (call.method === "pane.send_text") screen = [RULE, shownAfterPaste, RULE].join("\n"); };
+  const withheld = await submit()("w:p1", text, text.replace(/\n/g, "\r"), Date.now()).catch((error: unknown) => error);
+  if (!(withheld instanceof WithheldEnterError)) throw new Error("Expected WithheldEnterError");
+  calls.length = 0;
+  onCall = () => {};
+  return (action: "send" | "take_back") => ({ withheld: { action, identity: withheld.identity, pasted: withheld.pasted } });
+}
+
+const LINE_END_SPACES = [
+  ["first part \n\nsecond part", ["❯ first part", "", "  second part"]],
+  ["first part \t\nsecond part", ["❯ first part", "  second part"]],
+  ["first part\n  \nsecond part  \nthird", ["❯ first part", "", "  second part", "  third"]],
+] as const;
+/** The box after someone changed the paste: no Enter goes into it, and no Esc clears it. */
+const CHANGED_BOXES = [
+  ["❯ first part x", "", "  second part"], ["❯ first part", "  x", "  second part"], ["❯ first part", "", "", "  second part"],
+  ["❯ first part second part"], ["❯ first part", "", "   second part"], ["❯ first part", "", "  second part", "  x"],
+];
+
+for (const runtime of ["herdr", "herdr-core"] as const) for (const action of ["send", "take_back"] as const) {
+  it.skipIf(!linux)(`${action} from the chat's own row takes a message with spaces before a line break, which the read drops, and no other text, on ${runtime}`, async () => {
+    using _capabilities = spyOn(served, "capabilities").mockReturnValue(runtime === "herdr" ? served.HERDR : served.HERDR_CORE);
+    if (runtime === "herdr") scroll = { offset_from_bottom: 0, max_offset_from_bottom: 0, viewport_rows: 24 };
+    const pressed: Record<string, unknown> = {}, expected: Record<string, unknown> = {};
+    for (const [sent, rows] of LINE_END_SPACES) {
+      record("idle");
+      await foregroundChoice("w:p1");
+      const box = (...shown: readonly string[]) => [RULE, ...shown, RULE].join("\n");
+      screen = box("❯ ");
+      const pane = { pane_id: "w:p1", terminal_id: "w:p1", workspace_id: "w", tab_id: "w:t1", agent: "claude", agent_status: "idle", cwd: root, focused: false, revision: 0 } as HerdrPane;
+      const results: ServerMessage[] = [];
+      const { owner, delivery } = attachedQueue(() => pane, frame => { if (frame.type === "submit-result") results.push(frame); }, { paneId: "w:p1", submitText: submit(), deadline: 20_000, facts: attachedFacts(40) });
+      const row = async (id: number, withheld?: "send" | "take_back") => {
+        calls.length = 0;
+        await delivery.pendingFrames.submit(owner, { type: "submit", id, pane_id: "w:p1", text: sent, payload: sent.replace(/\n/g, "\r"), ...(withheld && { withheld }) });
+        const answer = results.at(-1) as { ok: boolean; code?: string };
+        return { ok: answer.ok, ...(answer.code !== undefined && { code: answer.code }), keys: typed().filter(call => call.method === "pane.send_keys").flatMap(call => call.params["keys"] as string[]) };
+      };
+      onCall = call => { if (call.method === "pane.send_text") screen = box(...rows.slice(0, -1), `${rows.at(-1)} x`); };
+      expect(await row(1)).toEqual({ ok: false, code: "submit_partial", keys: [] });
+      onCall = () => {};
+      if (sent === LINE_END_SPACES[0][0]) for (const changed of CHANGED_BOXES) {
+        screen = box(...changed);
+        expect(await row(2, action)).toEqual({ ok: false, code: "input_changed", keys: [] });
+      }
+      screen = box(...rows);
+      let keys = 0;
+      onCall = call => { if (call.method === "pane.send_keys" && (action === "send" || ++keys === 2)) screen = box("❯ "); };
+      pressed[sent] = await row(3, action);
+      onCall = () => {};
+      expected[sent] = { ok: true, keys: action === "send" ? ["Enter"] : ["esc", "esc"] };
+    }
+    expect(pressed).toEqual(expected);
+  });
+}
+
+it.skipIf(!linux).each(["send", "take_back"] as const)("%s refuses an emptied box, where the withheld paste no longer is", async action => {
+  const again = await withheldPaste("hello", "❯ hello extra");
+  screen = [RULE, "❯ ", RULE].join("\n");
+  await expect(submit()("w:p1", "hello", "hello", Date.now(), false, undefined, again(action))).rejects.toMatchObject({ code: "input_changed" });
+  expect(typed()).toEqual([]);
+});
+
+it.skipIf(!linux)("refuses Take it back while Claude works, since Esc would stop its turn, pressing nothing", async () => {
+  const again = await withheldPaste("hello", "❯ hello extra");
+  screen = [RULE, "❯ hello", RULE].join("\n");
+  status = "working";
+  await expect(submit()("w:p1", "hello", "hello", Date.now(), false, undefined, again("take_back"))).rejects.toMatchObject({ code: "agent_not_ready" });
+  expect(typed()).toEqual([]);
+});
+
+it.skipIf(!linux).each(["send", "take_back"] as const)("%s leaves a folded paste to Terminal even when its line count matches", async action => {
+  const text = "first\nsecond\nthird";
+  const again = await withheldPaste(text, "❯ [Pasted text #1 +5 lines]");
+  screen = [RULE, "❯ [Pasted text #2 +2 lines]", RULE].join("\n");
+  await expect(submit()("w:p1", text, text.replace(/\n/g, "\r"), Date.now(), false, undefined, again(action)))
+    .rejects.toMatchObject({ code: "input_changed" });
+  expect(typed()).toEqual([]);
+});
+
 it.skipIf(!linux).each(["matching", "wrong-lines", "extra-words"] as const)(
   "handles fresh multiline pastes Claude folds into a placeholder (%s)", async mode => {
     const text = "first\nsecond\nthird";
@@ -442,6 +606,146 @@ it.skipIf(!linux).each(["matching", "wrong-lines", "extra-words"] as const)(
     expect(typed().map(call => call.method)).toEqual(mode === "matching" ? ["pane.send_text", "pane.send_keys"] : ["pane.send_text"]);
   },
 );
+
+const longPaste = (scrolled: boolean) => recordedPastes.find(paste => paste.scrolled === scrolled)!;
+const pasteBox = (width: number, rows: readonly string[]) => ["─".repeat(width), ...rows, "─".repeat(width)].join("\n");
+
+it.skipIf(!linux).each([
+  ["whole", false, false], ["whole, then edited", false, true], ["scrolled", true, false], ["scrolled, then edited", true, true],
+] as const)("presses Enter on a long paste Claude shows %s only when it is that paste (#6966)", async (_, scrolled, edited) => {
+  const { width, sent, rows } = longPaste(scrolled);
+  record("idle");
+  await foregroundChoice("w:p1");
+  screen = pasteBox(width, ["❯ "]);
+  onCall = call => {
+    if (call.method === "pane.send_text") screen = pasteBox(width, edited ? [...rows.slice(0, -1), `${rows.at(-1)}x`] : rows);
+  };
+  const send = submit()("w:p1", sent, sent, Date.now());
+  if (edited) await expect(send).rejects.toMatchObject({ code: "submit_partial" });
+  else await send;
+  expect(typed().map(call => call.method)).toEqual(edited ? ["pane.send_text"] : ["pane.send_text", "pane.send_keys"]);
+});
+
+/**
+ * Sends a long paste from Chat or from the queue, on a clock that stands still but for `late` ms once the paste went.
+ * `meanwhile` runs at each screen read, told whether the paste went and which read it is since then (or since the start).
+ */
+async function sendLong(way: "at once" | "from the queue", scrolled: boolean, meanwhile: (pasted: boolean, read: number) => void = () => {}, late = 0) {
+  const { width, sent, rows } = longPaste(scrolled);
+  const start = Date.now();
+  record("idle");
+  await foregroundChoice("w:p1");
+  screen = pasteBox(width, ["❯ "]);
+  calls.length = 0;
+  const reads = { before: 0, after: 0 };
+  let pasted = false;
+  using _clock = spyOn(Date, "now").mockImplementation(() => start + (pasted ? late : 0));
+  onCall = call => {
+    if (call.method === "pane.send_text") { pasted = true; screen = pasteBox(width, rows); }
+    if (call.method === "pane.read") meanwhile(pasted, pasted ? ++reads.after : ++reads.before);
+  };
+  if (way === "at once") await submit()("w:p1", sent, sent, Date.now()).catch((error: unknown) => { expect(error).toMatchObject({ code: "submit_partial" }); });
+  else {
+    const pane = { pane_id: "w:p1", terminal_id: "w:p1", workspace_id: "w", tab_id: "w:t1", agent: "claude", agent_status: "idle", cwd: root, focused: false, revision: 0 } as HerdrPane;
+    const { owner, delivery, settled } = attachedQueue(() => pane, () => {}, { paneId: "w:p1", submitText: async () => { throw new Error("not from the queue"); }, deadline: 20_000, facts: attachedFacts(width) });
+    await delivery.pendingFrames.submit(owner, { type: "submit", id: 1, pane_id: "w:p1", text: sent, payload: sent, delivery: "queue" });
+    await settled();
+  }
+  onCall = () => {};
+  return { reads, typed: typed().map(call => call.method) };
+}
+const PASTE_ONLY = ["pane.send_text"];
+const PASTE_AND_ENTER = ["pane.send_text", "pane.send_keys"];
+const typedElsewhere = (reply?: string) => inputLedger.record("w:p1", typingOf("someone", reply));
+
+for (const way of ["at once", "from the queue"] as const) {
+  // Ctrl+A, a letter and Ctrl+E change a row that is not on screen and leave the end as it was
+  it.skipIf(!linux).each(["during the last look at the empty box", "right after the paste", "during the last look before the Enter"] as const)(
+    `holds a scrolled paste sent ${way} when something else was typed %s, as its first rows are not on screen (#6966)`, async moment => {
+      const clean = await sendLong(way, true);
+      expect(clean.typed).toEqual(PASTE_AND_ENTER);
+      const [after, at] = moment === "during the last look at the empty box" ? [false, clean.reads.before] : [true, moment === "right after the paste" ? 1 : clean.reads.after];
+      expect((await sendLong(way, true, (pasted, read) => { if (pasted === after && read === at) typedElsewhere(); })).typed).toEqual(PASTE_ONLY);
+    });
+
+  it.skipIf(!linux)(`holds a scrolled paste sent ${way} when something else was typed right before its Enter's own write (#6966)`, async () => {
+    const sendKeys = inputController.sendKeys.bind(inputController);
+    using _keys = spyOn(inputController, "sendKeys").mockImplementation((writer, pane, keys, options) =>
+      sendKeys(writer, pane, keys, { ...options, guard: () => { typedElsewhere(); return options!.guard!(); } }));
+    expect((await sendLong(way, true)).typed).toEqual(PASTE_ONLY);
+    expect((await sendLong(way, false)).typed).toEqual(PASTE_AND_ENTER);
+  });
+
+  it.skipIf(!linux)(`vouches for the hidden rows of a paste sent ${way} for two seconds, and a whole box needs no one to (#6966)`, async () => {
+    expect((await sendLong(way, true, undefined, 2_000)).typed).toEqual(PASTE_AND_ENTER);
+    expect((await sendLong(way, true, undefined, 2_001)).typed).toEqual(PASTE_ONLY);
+    expect((await sendLong(way, false, undefined, 2_001)).typed).toEqual(PASTE_AND_ENTER);
+  });
+
+  it.skipIf(!linux)(`still sends a scrolled paste ${way} after the terminal's own reply, and a whole one whatever was typed (#6966)`, async () => {
+    expect((await sendLong(way, true, (pasted, read) => { if (pasted && read === 1) typedElsewhere("\x1b[10;12R"); })).typed).toEqual(PASTE_AND_ENTER);
+    expect((await sendLong(way, false, (pasted, read) => { if (pasted && read === 1) typedElsewhere(); })).typed).toEqual(PASTE_AND_ENTER);
+  });
+}
+
+/**
+ * Send now of a long paste into Claude's turn, on a clock that stands still but for `late` ms after the paste and for what
+ * the runtime holds. Like hc 0.1.23, "herdr-core" keeps a key sent by name until nobody has typed into the terminal for 3 s,
+ * our paste included, unless it is asked for `direct` (herdr-core/core-wire.test.ts has the bytes). `other`: another client adds an `x` to the box this many ms after the paste.
+ */
+async function steerLong(runtime: "herdr" | "herdr-core", scrolled: boolean, { late = 0, other = Infinity } = {}) {
+  const { width, sent, rows } = longPaste(scrolled);
+  using _capabilities = spyOn(served, "capabilities").mockReturnValue(runtime === "herdr" ? served.HERDR : served.HERDR_CORE);
+  record("busy");
+  status = "working";
+  await foregroundChoice("w:p1");
+  screen = pasteBox(width, ["❯ "]);
+  calls.length = 0;
+  const start = Date.now(), input: string[] = [];
+  let now = 0;
+  using _clock = spyOn(Date, "now").mockImplementation(() => start + now);
+  const pass = (ms: number) => { now += ms; if (now >= other) screen = pasteBox(width, [...rows.slice(0, -1), `${rows.at(-1)}x`]); };
+  onCall = call => {
+    if (call.method !== "pane.send_text" && call.method !== "pane.send_keys") return;
+    const typing = String(call.params["text"] ?? call.params["keys"]);
+    if (typing.startsWith("\x1b[200~")) { screen = pasteBox(width, rows); input.push("paste"); pass(late); return; }
+    const direct = call.params["direct"] === true ? " direct" : "";
+    if (runtime === "herdr-core" && call.method === "pane.send_keys" && !direct) pass(3_000);
+    input.push(`${typing}${direct} on ${screen === pasteBox(width, rows) ? "the paste" : "a changed box"}`);
+  };
+  const pane = { pane_id: "w:p1", terminal_id: "w:p1", workspace_id: "w", tab_id: "w:t1", agent: "claude", agent_status: "working", cwd: root, focused: false, revision: 0 } as HerdrPane;
+  const results: ServerMessage[] = [];
+  const { owner, delivery, settled } = attachedQueue(() => pane, frame => { if (frame.type === "pending-result") results.push(frame); }, { paneId: "w:p1", submitText: async () => { throw new Error("not from the queue"); }, deadline: 20_000, facts: attachedFacts(width) });
+  await delivery.pendingFrames.submit(owner, { type: "submit", id: 1, pane_id: "w:p1", text: sent, payload: sent, delivery: "hold" });
+  const [held] = delivery.pending.list(owner, "w:p1");
+  await delivery.pendingFrames["pending-action"](owner, { type: "pending-action", id: 2, pane_id: "w:p1", pending_id: held!.id, action: "steer", resend_generation: 0 });
+  await settled();
+  onCall = () => {};
+  return { result: results.at(-1), input };
+}
+const STEERED = { result: { ok: true }, input: ["paste", "ctrl+enter direct on the paste"] };
+const HELD_BACK = { result: { ok: false, code: "submit_changed" }, input: ["paste"] };
+
+it.skipIf(!linux).each([["whole", false], ["scrolled", true]] as const)("sends a long message now into Claude's turn, its box %s: herdr presses Ctrl+Enter by name, herdr-core is asked for it at once", async (_, scrolled) => {
+  expect(await steerLong("herdr", scrolled)).toMatchObject({ result: { ok: true }, input: ["paste", "ctrl+enter on the paste"] });
+  // another client types a second after the paste: the key is long gone by then
+  expect(await steerLong("herdr-core", scrolled, { other: 1_000 })).toMatchObject(STEERED);
+});
+
+it.skipIf(!linux)("steers Claude on herdr-core under the rules of a plain Enter: a changed box is held, hidden rows are vouched for two seconds", async () => {
+  for (const scrolled of [false, true]) expect(await steerLong("herdr-core", scrolled, { late: 100, other: 100 })).toMatchObject(HELD_BACK);
+  expect(await steerLong("herdr-core", true, { late: 2_000 })).toMatchObject(STEERED);
+  expect(await steerLong("herdr-core", true, { late: 2_001 })).toMatchObject(HELD_BACK);
+  expect(await steerLong("herdr-core", false, { late: 2_001 })).toMatchObject(STEERED);
+});
+
+it.skipIf(!linux).each(["send", "take_back"] as const)("%s leaves a scrolled paste to Terminal, as its first rows are not on screen (#6966)", async action => {
+  const { width, sent, rows } = longPaste(true);
+  const again = await withheldPaste(sent, "❯ hello extra");
+  screen = pasteBox(width, rows);
+  await expect(submit()("w:p1", sent, sent, Date.now(), false, undefined, again(action))).rejects.toMatchObject({ code: "input_changed" });
+  expect(typed()).toEqual([]);
+});
 
 it.skipIf(!linux).each(["wrapped", "edited"] as const)(
   "allows display wrapping on Send anyway while refusing edits (%s)", async mode => {
@@ -465,5 +769,36 @@ it.skipIf(!linux).each(["wrapped", "edited"] as const)(
     if (mode === "wrapped") await send;
     else await expect(send).rejects.toMatchObject({ code: "submit_partial" });
     expect(typed().map(call => call.method)).toEqual(mode === "wrapped" ? ["pane.send_text", "pane.send_keys"] : ["pane.send_text"]);
+  },
+);
+
+it.skipIf(!linux).each(["spinner-tick", "box-edited"] as const)(
+  "keeps Enter allowed when only Claude's working spinner ticks above the box, while refusing edits inside it (%s) (#7009)", async mode => {
+    const text = "follow up during work";
+    record("idle");
+    await foregroundChoice("w:p1");
+    const spinners = [
+      "✢ Discombobulating… (22s · ↓ 321 tokens)",
+      "✳ Discombobulating… (23s · ↓ 330 tokens)",
+      "✶ Discombobulating… (24s · ↓ 340 tokens)",
+      "✻ Discombobulating… (25s · ↓ 352 tokens)",
+      "✽ Discombobulating… (26s · ↓ 360 tokens)",
+    ];
+    let tick = 0;
+    let pasted = false;
+    const render = (body: string) => [spinners[tick % spinners.length]!, RULE, body, RULE, "  model · auto mode on"].join("\n");
+    screen = render("❯ ");
+    onCall = call => {
+      if (call.method === "pane.send_text") {
+        pasted = true;
+        screen = render("❯ " + text);
+      } else if (call.method === "pane.read" && pasted) {
+        tick++;
+        screen = render(mode === "box-edited" && tick >= 2 ? "❯ " + text + "!" : "❯ " + text);
+      }
+    };
+    if (mode === "spinner-tick") await submit()("w:p1", text, text, Date.now());
+    else await expect(submit()("w:p1", text, text, Date.now())).rejects.toMatchObject({ code: "submit_partial" });
+    expect(typed().map(call => call.method)).toEqual(mode === "spinner-tick" ? ["pane.send_text", "pane.send_keys"] : ["pane.send_text"]);
   },
 );

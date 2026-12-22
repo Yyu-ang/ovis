@@ -16,9 +16,9 @@ import { sourceBucket, sourceTag } from "./address.ts";
 import { IDLE_MS, KEEPALIVE_PING, KEEPALIVE_PONG, passRefusal } from "./room-wire.ts";
 import { CLOSE, Room, admit, parseSocketRequest, type Frame, type RateLimiter, type RoomAuthorization, type RoomHost, type SocketInfo, type UsageReport } from "./core.ts";
 import { PASS_OFF, passPolicy, type PassPolicy, type PassResult, type PassSettings } from "./pass.ts";
-import { PairRoom, isPairInfo, parsePairRequest, type PairInfo } from "./pair-room.ts";
 
 export interface HibernatableSocket {
+  readonly readyState: number;
   send(frame: Frame): void;
   close(code?: number, reason?: string): void;
   serializeAttachment(value: unknown): void;
@@ -26,6 +26,7 @@ export interface HibernatableSocket {
 }
 
 export interface RelayState {
+  abort(reason: string, options: { retryAlarm: boolean }): never;
   acceptWebSocket(socket: HibernatableSocket, tags?: string[]): void;
   getWebSockets(tag?: string): HibernatableSocket[];
   setWebSocketAutoResponse(pair?: unknown): void;
@@ -41,6 +42,8 @@ export interface RelayState {
 
 interface DurableObjectStub { fetch(request: Request): Promise<Response> }
 export interface Env extends PassSettings {
+  /** Only the exact value "reset" opts into interrupting a standby connection. */
+  RELAY_STUCK_CLOSE_MODE?: string;
   RELAY: { idFromName(name: string): unknown; get(id: unknown): DurableObjectStub };
   RELAY_LIMITER: RateLimiter;
   RELAY_GLOBAL_LIMITER: RateLimiter;
@@ -60,6 +63,8 @@ const PASS_CHECKED = "x-ovis-relay-pass-checked";
 const SOURCE_BUCKET = "x-ovis-relay-source";
 const SOURCE_TAG_PATTERN = /^[0-9a-f]{16}$/;
 const PASS_UNTIL = "pass_until";
+/** Several idle sweeps of the same instance, far longer than a normal closing handshake. */
+const STUCK_CLOSE_MS = 10 * 60_000;
 
 let policyCache: { key: string; policy: Promise<PassPolicy> } | undefined;
 export function policyOf(env: PassSettings): Promise<PassPolicy> {
@@ -123,22 +128,22 @@ function isInfo(value: unknown): value is SocketInfo {
     && (info["pass_kid"] === undefined || typeof info["pass_kid"] === "string")
     && (info["pass_no_new"] === undefined || info["pass_no_new"] === true)
     && (info["pass_state"] === undefined || ["ok", "missing", "invalid", "expired"].includes(info["pass_state"] as string))
-    && (info["channel"] === undefined || info["channel"] === "control")
     && (info["source"] === undefined || (typeof info["source"] === "string" && SOURCE_TAG_PATTERN.test(info["source"])))
     && (info["ended"] === undefined || info["ended"] === true);
 }
 
 export class RelayRoom {
   private readonly room: Room<HibernatableSocket>;
-  /** a pairing rendezvous (pair-room.ts): its Durable Object is named for its nameplate and holds no PC's sockets */
-  private readonly pairRoom: PairRoom<HibernatableSocket>;
+  private readonly infoOf: RoomHost<HibernatableSocket>["info"];
+  /** Deliberately lost on hibernation. A normally sleeping room never needs a reset. */
+  private stuck: { socket: HibernatableSocket; since: number; reported: boolean } | undefined;
   /** ephemeral per-DO key for opaque source tags; created lazily inside fetch() (Workers forbids global-scope randomness) */
   private sourceKey: Uint8Array | undefined;
   /** alarm reads and writes, one after another, so a later one never undoes an earlier one */
   private alarmWrites: Promise<void> = Promise.resolve();
   private policy: PassPolicy | undefined;
   private passUntil: RoomAuthorization | null = null;
-  /** the saved authorization, read once and only for a PC's room while passes are on: off, and pairing rooms, never touch storage */
+  /** the saved authorization, read once while passes are on: off never touches storage */
   private passLoad: Promise<void> | undefined;
   private passLoaded = false;
 
@@ -152,7 +157,7 @@ export class RelayRoom {
     return this.passLoad;
   }
 
-  constructor(private readonly state: RelayState, env?: Pick<Env, "USAGE"> & PassSettings) {
+  constructor(private readonly state: RelayState, private readonly env?: Pick<Env, "USAGE" | "RELAY_STUCK_CLOSE_MODE"> & PassSettings) {
     void state.blockConcurrencyWhile(async () => { this.policy = env ? await policyOf(env) : undefined; });
     const room = this;
     state.setWebSocketAutoResponse(new (runtime().WebSocketRequestResponsePair)(KEEPALIVE_PING, KEEPALIVE_PONG));
@@ -202,38 +207,13 @@ export class RelayRoom {
         };
       },
     };
+    this.infoOf = host.info;
     this.room = new Room(host);
-    const pairInfos = new WeakMap<HibernatableSocket, PairInfo>();
-    this.pairRoom = new PairRoom<HibernatableSocket>({
-      sockets: host.sockets,
-      info: (socket) => {
-        let info = pairInfos.get(socket);
-        if (!info) {
-          const saved = socket.deserializeAttachment();
-          if (!isPairInfo(saved)) return null;
-          info = saved;
-          pairInfos.set(socket, info);
-        }
-        return info;
-      },
-      setInfo: (socket, info) => {
-        pairInfos.set(socket, info);
-        try { socket.serializeAttachment(info); } catch {}
-      },
-      send: (socket, frame) => {
-        try { socket.send(frame); } catch { queueMicrotask(() => this.pairRoom.end(socket, CLOSE.GOING_AWAY, "relay send failed")); }
-      },
-      close: host.close,
-      wake: host.wake,
-      keepaliveAt: host.keepaliveAt,
-      now: host.now,
-      get pass() { return room.policy; },
-    });
   }
 
   async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const socket = url.pathname === "/v1/pair" ? parsePairRequest(url) : parseSocketRequest(url);
+    this.stuck = undefined;
+    const socket = parseSocketRequest(new URL(request.url));
     if ("error" in socket) return new Response(socket.error, { status: 400 });
     const pair = new (runtime().WebSocketPair)();
     this.state.acceptWebSocket(pair[1]);
@@ -241,14 +221,11 @@ export class RelayRoom {
     try { pass = JSON.parse(request.headers.get(PASS_CHECKED) ?? "null"); } catch { pass = null; }
     const checked = isPassResult(pass) ? { pass } : {};
     const sourceHeader = request.headers.get(SOURCE_BUCKET);
-    const source = !("kind" in socket) && socket.role === "client" && sourceHeader !== null && sourceHeader !== ""
+    const source = socket.role === "client" && sourceHeader !== null && sourceHeader !== ""
       ? { source: sourceTag(sourceHeader, (this.sourceKey ??= crypto.getRandomValues(new Uint8Array(32)))) }
       : {};
-    if ("kind" in socket) this.pairRoom.open(pair[1], { ...socket, ...checked });
-    else {
-      await this.loadPass();
-      this.room.open(pair[1], { ...socket, ...checked, ...source });
-    }
+    await this.loadPass();
+    this.room.open(pair[1], { ...socket, ...checked, ...source });
     await this.armBy(Date.now() + IDLE_MS);
     return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit);
   }
@@ -267,14 +244,14 @@ export class RelayRoom {
   }
 
   webSocketMessage(socket: HibernatableSocket, message: string | ArrayBuffer): void | Promise<void> {
-    if (this.pairRoom.owns(socket)) return this.pairRoom.message(socket, message);
+    this.stuck = undefined;
     const loading = this.loadPass();
     return loading ? loading.then(() => this.room.message(socket, message)) : this.room.message(socket, message);
   }
 
   webSocketClose(socket: HibernatableSocket, code?: number, reason?: string, _wasClean?: boolean): void {
-    if (this.pairRoom.owns(socket)) this.pairRoom.closed(socket);
-    else this.room.closed(socket);
+    this.stuck = undefined;
+    this.room.closed(socket);
     // A hibernatable socket's close is not answered by the runtime: without this the peer waits in
     // CLOSING until its own timeout (a phone showed itself connected for 17 s) and counts the drop
     // as 1006. The code is echoed when it is 1000 or 3000-4999; any other is answered 1000.
@@ -283,15 +260,59 @@ export class RelayRoom {
   }
 
   webSocketError(socket: HibernatableSocket): void {
-    if (this.pairRoom.owns(socket)) this.pairRoom.closed(socket);
-    else this.room.closed(socket);
+    this.stuck = undefined;
+    this.room.closed(socket);
+  }
+
+  /**
+   * The runtime can keep listing a socket after close(). There is no per-socket
+   * terminate. Only consider a close we initiated on a proven PC, never a phone
+   * or an unanswered challenge. A device, a pending upgrade or any intervening
+   * activity vetoes the reset. Check synchronously after the sweep so we see
+   * the last standby socket entering CLOSING.
+   */
+  private checkStuckClose(): void {
+    const mode = this.env?.RELAY_STUCK_CLOSE_MODE;
+    if (mode !== "observe" && mode !== "reset") return;
+    const previous = this.stuck;
+    this.stuck = undefined;
+    let candidate: HibernatableSocket | undefined;
+    for (const socket of this.state.getWebSockets()) {
+      const info = this.infoOf(socket);
+      if (!info) return;
+      if (info.ended) {
+        if (!info.proof && (info.role === "control" || info.role === "warm") && socket.readyState === WebSocket.CLOSING) {
+          if (!candidate || socket === previous?.socket) candidate = socket;
+        }
+        continue;
+      }
+      if (info.proof || (info.role !== "control" && info.role !== "warm") || socket.readyState !== WebSocket.OPEN) return;
+    }
+    if (!candidate) return;
+    const now = Date.now();
+    this.stuck = previous?.socket === candidate ? previous : { socket: candidate, since: now, reported: false };
+    if (now - this.stuck.since < STUCK_CLOSE_MS || this.stuck.reported) return;
+    if (mode === "reset") {
+      // Only standby PC sockets can still be live. The PC reconnects as on a deploy.
+      this.state.abort("Relay standby socket stuck closing", { retryAlarm: false });
+    }
+    // One anonymous event per uninterrupted observation. Metrics must never stop the idle sweep.
+    this.stuck.reported = true;
+    try {
+      this.env?.USAGE?.writeDataPoint({ indexes: ["standby"], blobs: ["stuck-close"], doubles: [0, 0, 0, 0] });
+    } catch { /* best effort */ }
   }
 
   async alarm(): Promise<void> {
-    if (!this.room.empty) await this.loadPass();
-    const roomNext = this.room.sweep();
-    const pairNext = this.pairRoom.sweep();
-    const next = roomNext === null ? pairNext : pairNext === null ? roomNext : Math.min(roomNext, pairNext);
+    const hadPeers = !this.room.empty;
+    if (hadPeers && this.policy && this.policy.mode !== "off") await this.loadPass();
+    let next = this.room.sweep();
+    // A final close can outlive the last idle check. After hibernation an empty
+    // room has no in-memory observation and must not restart a ten-minute loop.
+    if (hadPeers || this.stuck) this.checkStuckClose();
+    if (this.stuck && !this.stuck.reported) {
+      next = Math.min(next ?? Infinity, this.stuck.since + STUCK_CLOSE_MS);
+    }
     // the alarm that fired is spent: set the next one outright
     if (next !== null) await (this.alarmWrites = this.alarmWrites.catch(() => undefined).then(() => this.state.storage.setAlarm(Math.max(next, Date.now() + 1000))));
   }
@@ -316,10 +337,10 @@ export async function handle(request: Request, env: Env): Promise<Response> {
   headers.delete(PASS_CHECKED);
   headers.delete(SOURCE_BUCKET);
   if (admitted.pass) headers.set(PASS_CHECKED, JSON.stringify(admitted.pass));
-  if (!("kind" in admitted) && admitted.role === "client" && clientAddress !== "") {
+  if (admitted.role === "client" && clientAddress !== "") {
     headers.set(SOURCE_BUCKET, clientAddress);
   }
-  return env.RELAY.get(env.RELAY.idFromName("kind" in admitted ? `pair:${admitted.nameplate}` : admitted.server_id)).fetch(new Request(request, { headers }));
+  return env.RELAY.get(env.RELAY.idFromName(admitted.server_id)).fetch(new Request(request, { headers }));
 }
 
 export default {

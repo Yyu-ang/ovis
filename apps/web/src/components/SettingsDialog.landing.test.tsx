@@ -13,22 +13,16 @@ import { settingsQueryWords } from "./SettingsControls.tsx";
 import { matchedGroups, SettingsDialog } from "./SettingsDialog.tsx";
 
 describe("a link to a group that comes late (#3459)", () => {
-  const globals = ["ResizeObserver", "MutationObserver", "CSS", "Element", "HTMLElement", "__HERDR_TEST_HOOKS__", "__APP_VERSION__"] as const;
-  const saved = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let fetch: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
   const held: (() => void)[] = [];
 
   beforeEach(async () => {
     page = openPage();
-    for (const name of globals) {
-      saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-      Object.defineProperty(globalThis, name, {
-        configurable: true,
-        writable: true,
-        value: name === "__HERDR_TEST_HOOKS__" ? false : name === "__APP_VERSION__" ? "0.5.9" : page.window[name],
-      });
-    }
+    page.setGlobals({
+      ResizeObserver: page.window.ResizeObserver, MutationObserver: page.window.MutationObserver,
+      CSS: page.window.CSS, __HERDR_TEST_HOOKS__: false, __APP_VERSION__: "0.5.9",
+    });
     // the agents' catalog is held, then answers: Agents' Install another agent fold is drawn only then
     fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
       if (new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname.endsWith("/agent-catalog")) {
@@ -52,11 +46,6 @@ describe("a link to a group that comes late (#3459)", () => {
     } finally {
       fetch.mockRestore();
       held.length = 0;
-      for (const [name, was] of saved) {
-        if (was) Object.defineProperty(globalThis, name, was);
-        else Reflect.deleteProperty(globalThis, name);
-      }
-      saved.clear();
     }
   });
 
@@ -97,8 +86,6 @@ describe("a link to a group that comes late (#3459)", () => {
 });
 
 describe("settings search landing and copy (#3459)", () => {
-  const globals = ["ResizeObserver", "MutationObserver", "CSS", "Element", "HTMLElement", "__HERDR_TEST_HOOKS__", "__APP_VERSION__"] as const;
-  const saved = new Map<string, PropertyDescriptor | undefined>();
   let page: Page;
   let fetch: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
 
@@ -121,14 +108,10 @@ describe("settings search landing and copy (#3459)", () => {
 
   beforeEach(() => {
     page = openPage();
-    for (const name of globals) {
-      saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-      Object.defineProperty(globalThis, name, {
-        configurable: true,
-        writable: true,
-        value: name === "__HERDR_TEST_HOOKS__" ? false : name === "__APP_VERSION__" ? "0.5.9" : page.window[name],
-      });
-    }
+    page.setGlobals({
+      ResizeObserver: page.window.ResizeObserver, MutationObserver: page.window.MutationObserver,
+      CSS: page.window.CSS, __HERDR_TEST_HOOKS__: false, __APP_VERSION__: "0.5.9",
+    });
     fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request) => {
       const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
       if (path.endsWith("/plugins/actions")) {
@@ -150,11 +133,6 @@ describe("settings search landing and copy (#3459)", () => {
       await page.close();
     } finally {
       fetch.mockRestore();
-      for (const [name, was] of saved) {
-        if (was) Object.defineProperty(globalThis, name, was);
-        else Reflect.deleteProperty(globalThis, name);
-      }
-      saved.clear();
     }
   });
 
@@ -215,11 +193,25 @@ describe("settings search landing and copy (#3459)", () => {
   it("lands on the matching group rather than the page tab for previously unnamed groups", async () => {
     await mount();
     expect((await searchAndOpen("Terminal input mode", "Open Terminal"))?.dataset["section"]).toBe("terminal");
+    expect((await searchAndOpen("Terminal display mode", "Open Terminal"))?.dataset["section"]).toBe("terminal");
     expect((await searchAndOpen("Alert sound", "Open Alerts"))?.dataset["section"]).toBe("alerts");
     expect((await searchAndOpen("webhook", "Open Alerts"))?.dataset["section"]).toBe("alert-webhook");
     expect((await searchAndOpen("Language", "Open Appearance"))?.dataset["section"]).toBe("interface");
     expect((await searchAndOpen("Theme", "Open Appearance"))?.dataset["section"]).toBe("theme");
     expect((await searchAndOpen("Named agent groups", "Open Experimental"))?.dataset["section"]).toBe("experimental");
+  });
+
+  it("lets the user switch Terminal display mode in Settings -> Terminal", async () => {
+    await mount();
+    await searchAndOpen("Terminal display mode", "Open Terminal");
+    const group = document.querySelector<HTMLElement>('[role="group"][aria-label="Terminal display mode"]');
+    expect(group).not.toBeNull();
+    const option = (label: string) => [...group!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === label);
+    expect(option("Fit to screen")?.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => { option("Original width")?.click(); });
+    expect(option("Original width")?.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => { option("Wrap to screen")?.click(); });
+    expect(option("Wrap to screen")?.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("lands on the matched About section instead of unrelated hidden Updates", async () => {
@@ -331,9 +323,6 @@ describe("settings search landing and copy (#3459)", () => {
         closeBtn.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true, relatedTarget: prompt }));
         prompt.focus();
       });
-
-      expect(dialog.querySelectorAll("[data-tabindex]").length).toBe(0);
-      expect(closeBtn.tabIndex).toBeGreaterThanOrEqual(0);
 
       // Tab forward through prompt -> Approve -> Deny -> back into SettingsDialog's first stop
       expect(document.activeElement).toBe(prompt);

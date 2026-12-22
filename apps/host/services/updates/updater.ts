@@ -1,9 +1,13 @@
 import { spawn } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { CHECKOUT_CHANGED_REASON, latestTag, noInstalledNotes, readUpdateChannel, tagVersion, type UpdateChannel, noUpdateNotes, unmanagedUpdateStatus, type InstalledNotes, type UpdateCommand, type UpdateNotes, type UpdateStatus } from "../../../../packages/protocol/update.ts";
+import { BUN_GONE, bunRefusalText, readBunRefusal } from "../../../../packages/protocol/bun-requirement.ts";
+import { hcUpdateFirst, readHcRefusal } from "../../../../packages/protocol/hc-version.ts";
+import { bunRefusal } from "../../platform/bun-update.ts";
+import { ShownFailure, stoppedAt } from "../../platform/shown-failure.ts";
 import { compareVersions, releaseNotes, releaseSummaries, SUMMARIES_FILE } from "./release-notes.ts";
-import { releaseIn, sameDir } from "../../platform/update-state.ts";
+import { isReleaseFolder, releaseIn, sameDir } from "../../platform/update-state.ts";
 import { builtVersion, packageVersion, releaseVersion } from "../../platform/build-version.ts";
 
 export interface Release {
@@ -69,17 +73,6 @@ export interface BinaryUpdates {
 
 export const RELEASE_FOLDER_REASON = "This server runs from an installed update's folder, not from its source checkout. Restart Ovis from its source checkout (the herdr plugin's Stop, then Start, or bun run start there) to update.";
 
-/**
- * Whether a directory is a release this updater installed: `<state>/updates/<16 hex>/release-*`
- * (update-state.ts, and `release-` from the install below). Such a release is a detached checkout of
- * a tag, never a source checkout, so the branch guard's "switch to main" would send the user the
- * wrong way.
- */
-export function isReleaseFolder(directory: string): boolean {
-  const resolved = resolve(directory);
-  const parent = dirname(resolved);
-  return basename(resolved).startsWith("release-") && /^[0-9a-f]{16}$/.test(basename(parent)) && basename(dirname(parent)) === "updates";
-}
 /** A beta's notes are its release's: the changelog names no beta builds. Notes start after a package.json version,
  * the last release a build has, never after a beta's: the release that beta comes before is not out yet. */
 const releaseBase = (version: string) => version.replace(/-beta\.\d+$/, "");
@@ -209,6 +202,8 @@ export class Updater {
   release: Release | null = null;
   notes: UpdateNotes = noUpdateNotes();
   installed: InstalledNotes = noInstalledNotes();
+  /** What the last failure said in full, for the console alone (whoever publishes the status logs it): status.error is read by every device. */
+  failureDetail: string | null = null;
   private busy = false;
   private installing: AbortController | null = null;
   private fetching: AbortController | null = null;
@@ -232,6 +227,8 @@ export class Updater {
     /** an installed compiled server whose updates the installer alone brings (Windows, or no launcher that swaps it in) */
     installedBinary?: boolean;
     binary?: BinaryUpdates | undefined;
+    /** the Bun a source install is built and started with: the one that runs this */
+    bun?: string;
     afterInstall?: (release: Release) => void | Promise<void>;
     /** The release a launcher from before the rename runs this supervisor from (#6546): resumed whatever the checkout's
      * state, since it is the one running, so it is the release on record and the one kept for that launcher to fall back to. */
@@ -248,13 +245,16 @@ export class Updater {
 
   private channel(): UpdateChannel { return this.options.channel?.() ?? "stable"; }
 
-  protected git(...args: string[]) { return runCommand(this.options.root, ["git", ...args], this.controller.signal); }
+  private command(...argv: string[]) { return runCommand(this.options.root, argv, this.controller.signal); }
+  protected git(...args: string[]) { return this.command("git", ...args); }
   private patch(patch: Partial<UpdateStatus>) {
     this.status = { ...this.status, ...patch };
     this.options.publish(this.status);
   }
 
-  async initialize(): Promise<Release | null> {
+  /** `resume` false: the checkout runs, and current.json stays as it is for the next start (the supervisor's start after
+   * the saved release was slow to answer, #6980). */
+  async initialize(resume = true): Promise<Release | null> {
     mkdirSync(this.options.stateDir, { recursive: true, mode: 0o700 });
     try {
       const failed = JSON.parse(readFileSync(join(this.options.stateDir, "failed.json"), "utf8")) as { revision?: string };
@@ -281,7 +281,7 @@ export class Updater {
       this.release = { directory: this.options.root, revision: this.sourceRevision, source_revision: this.sourceRevision };
       const reason = await this.sourceBlock();
       const running = this.options.runningRelease;
-      if (running !== undefined || !reason || (reason === NOT_MAIN_REASON && await this.detachedAndClean())) {
+      if (resume && (running !== undefined || !reason || (reason === NOT_MAIN_REASON && await this.detachedAndClean()))) {
         try {
           const saved = JSON.parse(readFileSync(join(this.options.stateDir, "current.json"), "utf8")) as Release;
           // Only directories created by this updater may be resumed, under this state dir's name for them. The release a
@@ -442,7 +442,7 @@ export class Updater {
     if (await test()) return true;
     if (await this.git("rev-parse", "--is-shallow-repository") !== "true") return false;
     if (!byUser && Date.now() < this.unshallowRetryAt) {
-      throw new Error(`The checkout's history is not fully fetched; the unshallow fetch failed and the next attempt is at ${new Date(this.unshallowRetryAt).toISOString()}.`);
+      throw new ShownFailure(`The checkout's history is not fully fetched; the unshallow fetch failed and the next attempt is at ${new Date(this.unshallowRetryAt).toISOString()}.`);
     }
     try { await this.fetchInto(() => this.unshallowFetch(UNSHALLOW_TIMEOUT_MS)); }
     catch (error) {
@@ -502,11 +502,36 @@ export class Updater {
     return false;
   }
 
+  private get bun(): string { return this.options.bun ?? process.execPath; }
+
+  /**
+   * Why the PC's Bun cannot run `revision`, by that revision's own package.json (engines.bun). The Bun is asked now, not
+   * taken from this process: `bun upgrade` replaces the file under a running Ovis, and the next try goes on with it.
+   */
+  private async bunBlock(revision: string): Promise<string | null> {
+    if (!existsSync(this.bun)) return BUN_GONE;
+    const manifest = await this.git("show", `${revision}:package.json`).catch(() => "");
+    const refusal = bunRefusal(manifest, this.status.latest_version ?? "", await this.command(this.bun, "--version"), this.bun);
+    return refusal === null ? null : bunRefusalText(refusal);
+  }
+
+  /** What the app says of a failure: its own words, what the release's type check step (scripts/typecheck.ts) says this PC is missing, or the step it ended. */
+  private shown(error: unknown, full: string): string {
+    if (error instanceof ShownFailure) return error.shown;
+    const { step } = this.status;
+    // said anew from what is read out of it: the command and its other output stay behind
+    const bun = step === "typecheck" ? readBunRefusal(full) : null;
+    if (bun !== null) return bunRefusalText(bun);
+    const core = step === "typecheck" ? readHcRefusal(full) : null;
+    return core === null ? stoppedAt(step) : hcUpdateFirst(core);
+  }
+
   /** `expectedRevision`: the release a manual install was offered; the install goes ahead only
    * while the check it starts with still offers exactly that one. */
   async request(command: UpdateCommand, byUser = false, expectedRevision?: string, installId?: string): Promise<void> {
     if (this.busy || !this.status.managed || this.controller.signal.aborted) return;
     this.busy = true;
+    this.failureDetail = null;
     // the id of the install this run is (its request's): what a cancel must name
     this.runId = command === "install" ? installId ?? null : null;
     let stage: string | null = null;
@@ -526,6 +551,9 @@ export class Updater {
         const revision = this.status.latest_revision!;
         if (command === "check" && revision === this.cancelledRevision) { this.patch({ phase: "idle", step: null }); return; }
         if (command === "install") this.cancelledRevision = null;
+        // before anything is downloaded, and never recorded as a failure of this revision: it installs once the Bun is newer
+        const bunReason = this.options.binary ? null : await this.bunBlock(revision);
+        if (bunReason !== null) { this.patch({ phase: "error", step: null, error: bunReason }); return; }
         if (command === "check" && revision === this.failedRevision) {
           this.patch({ phase: "error", error: "Automatic installation of this revision previously failed. Use Update and restart to retry, or wait for a newer revision." });
           return;
@@ -555,13 +583,13 @@ export class Updater {
           await run(["git", "checkout", "--quiet", "--detach", revision]);
           await run(["git", "remote", "set-url", "origin", await this.git("remote", "get-url", "origin")]);
           this.patch({ step: "dependencies" });
-          await run([process.execPath, "install", "--frozen-lockfile"]);
+          await run([this.bun, "install", "--frozen-lockfile"]);
           this.patch({ step: "typecheck" });
           // --bun: tsc's `#!/usr/bin/env node` would otherwise run on whatever node herdr's PATH has first, which
           // may be older than tsc supports now that install.sh no longer puts its own Node there (#596)
-          await run([process.execPath, "--bun", "run", "typecheck"]);
+          await run([this.bun, "--bun", "run", "typecheck"]);
           this.patch({ step: "build" });
-          await run([process.execPath, "run", "build"]);
+          await run([this.bun, "run", "build"]);
           // the release's Rust PTY host, checked against its manifest; without it the release mirrors herdr's terminals
           if (existsSync(join(directory, "scripts", "pty-sidecar.ts"))) {
             try { console.log((await run([process.execPath, "scripts/pty-sidecar.ts", "install"], 120_000))); }
@@ -571,7 +599,7 @@ export class Updater {
         const reason = await this.sourceBlock();
         if (reason) {
           this.patch({ blocked_reason: reason, available: false });
-          throw new Error(reason);
+          throw new ShownFailure(reason);
         }
         signal.throwIfAborted();
         this.installing = null;
@@ -614,7 +642,8 @@ export class Updater {
           writeFileSync(join(this.options.stateDir, "failed.json"), JSON.stringify({ revision: attempted }), { mode: 0o600 });
         } catch { }
       }
-      this.patch({ phase: "error", step: null, error: error instanceof Error ? error.message : String(error), ...(checked ? {} : { available: false }) });
+      this.failureDetail = error instanceof Error ? error.message : String(error);
+      this.patch({ phase: "error", step: null, error: this.shown(error, this.failureDetail), ...(checked ? {} : { available: false }) });
     } finally {
       if (stage) rmSync(stage, { recursive: true, force: true });
       this.installing = null;

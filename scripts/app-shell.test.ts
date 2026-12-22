@@ -1,13 +1,20 @@
 import { describe, expect, it } from "bun:test";
+import { withTempDir } from "../packages/protocol/fs-test-helpers.ts";
+import { publicHttp as webPublicHttp, signInCode as webSignInCode } from "../packages/protocol/pc-address.ts";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { packShell, SHELL_ASSETS } from "../apps/mobile/scripts/bundled-shell.ts";
 import { appHome, appOrigin, writeNativeOrigin } from "../apps/mobile/scripts/hosted-origin.ts";
+import { writePages } from "../apps/mobile/scripts/pages.ts";
 import { pretendardCss } from "../apps/mobile/scripts/pretendard.ts";
 // @ts-expect-error apps/mobile/web is plain JavaScript the app carries as is, without types
-import { APP_HOME, APP_ORIGIN, homeHost, knownLogins, listedProviders, loopbackHost, openFailure, parseAddress, relayLink, sshDetails, sshOrAddress, savedPcLabel, tabPcs, tailnetHost } from "../apps/mobile/web/shell.js";
+import { APP_HOME, APP_ORIGIN, homeHost, knownLogins, listedProviders, loopbackHost, openFailure, parseAddress, publicHttp, relayLink, signInCode, sshDetails, sshOrAddress, savedPcLabel, tabPcs, tailnetHost } from "../apps/mobile/web/shell.js";
+import { phoneSavedPcs } from "../apps/web/src/components/ConnectStart.tsx";
+import { addressOf, openFailureText, sshTarget } from "../apps/web/src/components/RelayAddPc.tsx";
+import type { Translate } from "../apps/web/src/lib/i18n.ts";
+import { isLoopbackHost, tailnetHost as webTailnetHost } from "../apps/web/src/lib/phone.ts";
 import { exportPublicKey, generateKeyPair } from "../packages/mux/relay-e2ee.ts";
 import { SHELL_META, shellHeaders, shellPolicies } from "./shell-build.ts";
 import { encodeOffer } from "../packages/mux/relay-offer.ts";
@@ -109,23 +116,36 @@ describe("the one column (a hosted-home build, where the hosted screen did not l
   });
 });
 
+describe("the app's pages as the app carries them", () => {
+  it("hold the address rules with nothing to fetch but the files beside them, and the lines the native builds read", () => withTempDir("app-pages-", async (www) => {
+    await writePages(www);
+    const built = (file: string) => readFileSync(join(www, file), "utf8");
+    const imports = (code: string) => new Bun.Transpiler({ loader: "js" }).scanImports(code).map(({ path }) => path);
+    expect(imports(built("shell.js"))).toEqual(["./pc-address.js"]);
+    expect(imports(built("pc-address.js"))).toEqual([]);
+    // the lines check-hosted-origin.sh and Gradle match, and the one build-web.ts swaps
+    for (const line of ['export const APP_ORIGIN = "https://app.ovis.sh";', 'export const APP_HOME = "hosted";', "export const ACCOUNT_SIGN_IN = true;"]) expect(built("shell.js").split("\n")).toContain(line);
+    const check = spawnSync("sh", [join(import.meta.dir, "../apps/mobile/ios/check-hosted-origin.sh"), join(www, "shell.js"), APP_ORIGIN, APP_HOME, "hosted", join(www, "no-shell"), "build", "sh.ovis.app"], { encoding: "utf8" });
+    expect([check.status, check.stdout]).toEqual([0, ""]);
+    // error.html is served alone: its styles, its picture and its rules are in it
+    expect([...built("error.html").matchAll(/(?:src|href)="(?!data:)([^"]*)"/g)].map(([, to]) => to)).toEqual([]);
+    const scripts = [...built("error.html").matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(([, script]) => script!);
+    expect(scripts.map(imports)).toEqual([[]]);
+  }));
+});
+
 describe("the hosted page's typeface on the app's own pages", () => {
-  it("points each chunk of upstream's stylesheet at the file the demo carries, and fails for one it does not", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pretendard-"));
-    try {
-      mkdirSync(join(dir, "demo/assets"), { recursive: true });
-      for (const file of ["PretendardVariable.subset.1-Ab12_x.woff2", "PretendardVariable.subset.10-Zz9.woff2", "index-Q1.js"]) writeFileSync(join(dir, "demo/assets", file), "");
-      const face = (n: number) => `@font-face { src: url(./woff2-dynamic-subset/PretendardVariable.subset.${n}.woff2) format('woff2-variations'); }\n`;
-      writeFileSync(join(dir, "source.css"), face(1) + face(10));
-      expect(pretendardCss(join(dir, "source.css"), join(dir, "demo"))).toBe(
-        "@font-face { src: url(./demo/assets/PretendardVariable.subset.1-Ab12_x.woff2) format('woff2-variations'); }\n" +
-        "@font-face { src: url(./demo/assets/PretendardVariable.subset.10-Zz9.woff2) format('woff2-variations'); }\n");
-      writeFileSync(join(dir, "source.css"), face(2));
-      expect(() => pretendardCss(join(dir, "source.css"), join(dir, "demo"))).toThrow("the demo carries no PretendardVariable.subset.2.woff2");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it("points each chunk of upstream's stylesheet at the file the demo carries, and fails for one it does not", () => withTempDir("pretendard-", (dir) => {
+    mkdirSync(join(dir, "demo/assets"), { recursive: true });
+    for (const file of ["PretendardVariable.subset.1-Ab12_x.woff2", "PretendardVariable.subset.10-Zz9.woff2", "index-Q1.js"]) writeFileSync(join(dir, "demo/assets", file), "");
+    const face = (n: number) => `@font-face { src: url(./woff2-dynamic-subset/PretendardVariable.subset.${n}.woff2) format('woff2-variations'); }\n`;
+    writeFileSync(join(dir, "source.css"), face(1) + face(10));
+    expect(pretendardCss(join(dir, "source.css"), join(dir, "demo"))).toBe(
+      "@font-face { src: url(./demo/assets/PretendardVariable.subset.1-Ab12_x.woff2) format('woff2-variations'); }\n" +
+      "@font-face { src: url(./demo/assets/PretendardVariable.subset.10-Zz9.woff2) format('woff2-variations'); }\n");
+    writeFileSync(join(dir, "source.css"), face(2));
+    expect(() => pretendardCss(join(dir, "source.css"), join(dir, "demo"))).toThrow("the demo carries no PretendardVariable.subset.2.woff2");
+  }));
 
   it("is linked by the connect page, which carries the stack's first family", () => {
     expect(readFileSync(join(import.meta.dir, "../apps/mobile/web/index.html"), "utf8")).toContain('<link rel="stylesheet" href="pretendard.css">');
@@ -320,17 +340,6 @@ describe("why an address did not open", () => {
     }
   });
 
-  it("has error.html's own copy of homeHost agree with shell.js", () => {
-    const page = readFileSync(join(import.meta.dir, "../apps/mobile/web/error.html"), "utf8");
-    const source = page.match(/function homeHost\(hostname\) \{[\s\S]*?\n {4}\}\n/)?.[0];
-    expect(source).toBeDefined();
-    const pageHomeHost = new Function(`${source}; return homeHost;`)() as (hostname: string) => boolean;
-    const hosts = ["192.168.0.10", "10.0.2.2", "172.16.0.1", "172.32.0.1", "169.254.1.2", "127.0.0.1", "100.64.0.1", "100.127.255.1", "100.128.0.1", "8.8.8.8",
-      "localhost", "app.localhost", "[::1]", "[fd00::1]", "[fe80::1]", "[fd7a:115c:a1e0::1]", "[2001:db8::1]", "studio", "pc.local", "pc.lan", "pc.home.arpa", "pc.internal",
-      "pc.tail1234.ts.net", "herdr.theworld.codes", "local.example.com"];
-    for (const host of hosts) expect([host, pageHomeHost(host)]).toEqual([host, homeHost(host)]);
-  });
-
   it("explains a timeout differently for a home network address and a public server", () => {
     const home = openFailure(parseAddress("192.168.77.20:7317"), "timeout", "x").replace("192.168.77.20:7317", "HOST");
     const server = openFailure(parseAddress("https://herdr.example.com"), "timeout", "x").replace("herdr.example.com", "HOST");
@@ -374,6 +383,209 @@ describe("why an address did not open", () => {
     expect(said("192.168.77.20:7317", undefined, "socket hang up")).toContain("socket hang up");
     expect(said("192.168.77.20:7317", "not-ovis", "HTTP 404")).toContain("HTTP 404");
     expect(said("192.168.77.20:7317", "not-ovis", "socket hang up")).not.toContain("socket hang up");
+  });
+});
+
+// The phone page (apps/mobile/web/shell.js) and the web client on the same addresses: the same answers, and today's
+// differences between them, each written out as it is.
+
+/** The web client's own reading of the same addresses. */
+const web = { addressOf, openFailureText, publicHttp: webPublicHttp, signInCode: webSignInCode, sshTarget, phoneSavedPcs, loopbackHost: isLoopbackHost, tailnetHost: webTailnetHost };
+/** The web client's words in English, as its `t` gives them. */
+const english = ((text: string, values: Record<string, string | number> = {}) => text.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name]))) as Translate;
+
+type Kind = "phone" | "tailnet" | "home" | "public";
+/** Hosts as a URL names them, and what each one is. */
+const HOSTS: readonly (readonly [string, Kind])[] = [
+  ["localhost", "phone"], ["app.localhost", "phone"], ["127.0.0.1", "phone"], ["127.1.2.3", "phone"], ["[::1]", "phone"],
+  ["100.64.0.1", "tailnet"], ["100.127.255.1", "tailnet"], ["pc.tail1234.ts.net", "tailnet"], ["[fd7a:115c:a1e0::1]", "tailnet"],
+  ["10.0.2.2", "home"], ["172.16.0.1", "home"], ["172.31.255.1", "home"], ["192.168.0.10", "home"], ["169.254.1.2", "home"],
+  ["[fd00::1]", "home"], ["[fc00::1]", "home"], ["[fe80::1]", "home"], ["[febf::1]", "home"],
+  ["studio", "home"], ["pc.local", "home"], ["pc.lan", "home"], ["pc.home.arpa", "home"], ["pc.internal", "home"],
+  ["8.8.8.8", "public"], ["100.63.0.1", "public"], ["100.128.0.1", "public"], ["172.15.0.1", "public"], ["172.32.0.1", "public"], ["192.169.0.1", "public"], ["128.0.0.1", "public"],
+  ["[2001:db8::1]", "public"], ["[fec0::1]", "public"], ["[::ffff:7f00:1]", "public"],
+  ["ovis.example.com", "public"], ["local.example.com", "public"], ["ts.net.example.com", "public"], ["localhost.example.com", "public"], ["10.0.0.1.example.com", "public"],
+];
+
+describe("what an address's host is, to both", () => {
+  it("is the same to the phone page and the web client", () => {
+    for (const [host, kind] of HOSTS) {
+      const url = new URL(`http://${host}:7317`);
+      expect([host, url.hostname]).toEqual([host, host]);
+      const home = kind !== "public";
+      expect([host, homeHost(host), publicHttp(url), web.publicHttp(url)]).toEqual([host, home, !home, !home]);
+      expect([host, tailnetHost(host), web.tailnetHost(host)]).toEqual([host, kind === "tailnet", kind === "tailnet"]);
+      expect([host, loopbackHost(host), web.loopbackHost(host)]).toEqual([host, kind === "phone", kind === "phone"]);
+      expect([host, publicHttp(new URL(`https://${host}`)), web.publicHttp(new URL(`https://${host}`))]).toEqual([host, false, false]);
+    }
+  });
+
+  it("reads capitals in a typed address as the URL writes them", () => {
+    for (const text of ["http://LOCALHOST:7317", "http://PC.Tail1234.TS.NET", "http://Studio.LOCAL", "http://[FD7A:115C:A1E0::1]"]) {
+      expect([text, publicHttp(parseAddress(text)), web.publicHttp(web.addressOf(text)!)]).toEqual([text, false, false]);
+    }
+  });
+
+  it("differs for a public name that starts with 127.: this phone itself to the web client only", () => {
+    for (const host of ["127.0.0.1.example.com", "127.example.com"]) {
+      expect([host, loopbackHost(host), web.loopbackHost(host)]).toEqual([host, false, true]);
+      // and neither takes it for a home address
+      const url = new URL(`http://${host}`);
+      expect([host, homeHost(host), publicHttp(url), web.publicHttp(url)]).toEqual([host, false, true, true]);
+    }
+  });
+});
+
+describe("a typed address, to both", () => {
+  it("opens the same URL from both", () => {
+    for (const [text, href] of [
+      [" my-pc.tailnet.ts.net ", "https://my-pc.tailnet.ts.net/"],
+      ["192.168.0.12:7421", "http://192.168.0.12:7421/"],
+      ["100.64.0.1:7421/?pair=123456", "http://100.64.0.1:7421/?pair=123456"],
+      ["192.168.0.12?pair=1", "http://192.168.0.12/?pair=1"],
+      ["1.2.3.4.example.com", "https://1.2.3.4.example.com/"],
+      ["localhost:7317", "https://localhost:7317/"],
+      ["studio", "https://studio/"],
+      ["demo", "https://demo/"],
+      ["HTTP://Studio:7317", "http://studio:7317/"],
+      ["http://me@my-pc:7317", "http://me@my-pc:7317/"],
+      ["me@my-pc", "https://me@my-pc/"],
+      ["[::1]:7317", "https://[::1]:7317/"],
+      ["", null], ["   ", null], ["ftp://pc.local", null], ["ssh://me@pc", null], ["http://", null], ["my pc", null], ["pc.local:99999", null], ["999.1.1.1", null],
+    ] as const) {
+      expect([text, parseAddress(text)?.href ?? null, web.addressOf(text)?.href ?? null]).toEqual([text, href, href]);
+    }
+  });
+
+  it("differs for a scheme without its slashes: a host named after the scheme to the phone page, no address to the web client", () => {
+    for (const [text, href] of [
+      ["http:/pc.local", "https://http/pc.local"],
+      ["https:pc.local", null],
+      ["pc.local:/x", "https://pc.local/x"],
+      ["mailto:me@pc.local", "https://mailto:me@pc.local/"],
+    ] as const) {
+      expect([text, parseAddress(text)?.href ?? null, web.addressOf(text)?.href ?? null]).toEqual([text, href, null]);
+    }
+  });
+});
+
+describe("a typed SSH login, to both", () => {
+  it("is the same login to both", () => {
+    for (const [text, user, host, port, target] of [
+      [" me@studio.lan ", "me", "studio.lan", 22, "me@studio.lan"],
+      ["pi@192.168.0.20:2222", "pi", "192.168.0.20", 2222, "pi@192.168.0.20:2222"],
+      ["ssh://dev@nas.tail1.ts.net/", "dev", "nas.tail1.ts.net", 22, "dev@nas.tail1.ts.net"],
+      ["SSH://dev@NAS:22", "dev", "NAS", 22, "dev@NAS"],
+      ["me@[fd7a:115c:a1e0::1]:2200", "me", "fd7a:115c:a1e0::1", 2200, "me@[fd7a:115c:a1e0::1]:2200"],
+      ["me@[1.2]", "me", "1.2", 22, "me@[1.2]"],
+      ["me@host:65535", "me", "host", 65535, "me@host:65535"],
+    ] as const) {
+      expect([text, sshOrAddress(text), web.sshTarget(text)]).toEqual([text, { ssh: { user, host, port } }, target]);
+    }
+  });
+
+  it("is no login to either", () => {
+    for (const text of ["", "studio.lan", "https://me@studio.lan", "me@host:0", "me@host:65536", "me@host/path", "me@@host", "me@fd7a::1", "me @host"]) {
+      expect([text, sshOrAddress(` ${text} `), web.sshTarget(` ${text} `)]).toEqual([text, { address: text }, null]);
+    }
+  });
+});
+
+describe("an account service's sign-in link, to both", () => {
+  it("is one to both, or to neither", () => {
+    for (const [text, is] of [
+      ["https://account.ovis.sh/link?code=ABCD-EFGH", true], ["http://127.0.0.1:8787/link?code=ABCD", true], ["https://account.ovis.sh/link?code=ABCD#x", true],
+      ["https://account.ovis.sh/", false], ["https://account.ovis.sh/link", false], ["https://account.ovis.sh/link/?code=ABCD", false], ["https://account.ovis.sh/link?code=", false],
+      ["https://account.ovis.sh/link?code=abcd-efgh", false], ["https://account.ovis.sh/link?code=ABC", false], ["https://account.ovis.sh/link?code=ABCDEFGHIJKLMNOPQ", false],
+      ["https://account.ovis.sh/link?code=ABCD&next=1", false], ["https://account.ovis.sh/link?code=ABCD&code=EFGH", false],
+    ] as const) {
+      expect([text, signInCode(new URL(text)), web.signInCode(new URL(text))]).toEqual([text, is, is]);
+    }
+  });
+});
+
+describe("a saved PC, to both", () => {
+  const APP = "https://app.ovis.sh";
+  const RELAY = `${APP}/s/0123456789abcdef0123456789abcdef/`;
+  const SSH = "http://127.0.0.1:47320";
+  /** the phone page's three lists as one, in the order saved */
+  const phoneList = (saved: readonly string[], names: Record<string, string>, ssh: Record<string, { label: string }>) => {
+    const pcs = ["relay", "tailscale", "ssh"].flatMap((list) => tabPcs(saved, list, names, ssh) as { origin: string; label: string; way: string }[]);
+    return saved.flatMap((origin) => pcs.filter((pc) => pc.origin === origin).map((pc) => [pc.origin, pc.label, pc.way]));
+  };
+  const webList = (saved: readonly string[], names: Record<string, string>) => web.phoneSavedPcs(saved, names, APP).map((pc) => [pc.origin, pc.name, pc.way]);
+
+  it("has the same name and way in both", () => {
+    const saved = ["http://100.101.12.7:7317", "https://nas.tail1234.ts.net", "https://nas.tail1234.ts.net:8443", "http://192.168.0.10:7317", "https://ovis.example.com", "http://[fd00::1]:7317", "http://studio:7317", SSH];
+    const names = { "http://192.168.0.10:7317": "desk", "http://studio:7317": "", [SSH]: "me@studio" };
+    const shown = [
+      ["http://100.101.12.7:7317", "100.101.12.7:7317", "tailscale"], ["https://nas.tail1234.ts.net", "nas", "tailscale"], ["https://nas.tail1234.ts.net:8443", "nas", "tailscale"],
+      ["http://192.168.0.10:7317", "desk", "address"], ["https://ovis.example.com", "ovis.example.com", "address"], ["http://[fd00::1]:7317", "[fd00::1]:7317", "address"],
+      ["http://studio:7317", "studio:7317", "address"], [SSH, "me@studio", "ssh"],
+    ];
+    expect(phoneList(saved, names, { [SSH]: { label: "me@studio" } })).toEqual(shown);
+    expect(webList(saved, names)).toEqual(shown);
+  });
+
+  it("differs for a loopback address with no SSH PC behind it, a relay PC and an entry saved unreadable", () => {
+    const saved = [SSH, RELAY, APP, "not an address"];
+    expect(phoneList(saved, {}, {})).toEqual([[SSH, "127.0.0.1:47320", "address"], [RELAY, "0123456789ab", "relay"], ["not an address", "not an address", "broken"]]);
+    expect(webList(saved, {})).toEqual([[SSH, "127.0.0.1:47320", "ssh"]]);
+  });
+});
+
+describe("why an address did not open, to both", () => {
+  const TAILSCALE = " This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.";
+  const PHONE_ITSELF = " On a phone, localhost and 127.0.0.1 are the phone itself, not your PC.";
+  /** where each says the PC shows its address */
+  const PHONE_PLACE = "Settings → Devices and PCs → Add a connection";
+  const WEB_PLACE = "Settings → PCs & devices";
+  const phoneSays = (text: string, code: string | undefined, message: string | undefined = "x"): string => openFailure(new URL(text), code, message);
+  const webSays = (text: string, code: string | undefined, message = "x"): string => web.openFailureText(english, new URL(text), code, message);
+  /** what both say, `PLACE` standing for the one name they do not share */
+  const both = (text: string, code: string, said: string, message?: string) => {
+    expect([text, code, phoneSays(text, code, message)]).toEqual([text, code, said.replace("PLACE", PHONE_PLACE)]);
+    expect([text, code, webSays(text, code, message)]).toEqual([text, code, said.replace("PLACE", WEB_PLACE)]);
+  };
+  const LAN = "http://192.168.0.10:7317", TAILNET = "https://desk.tail1234.ts.net", LOCAL = "http://localhost:7317", PUBLIC = "https://ovis.example.com";
+
+  it("is the same words from both, but for where the PC shows its address", () => {
+    both(LAN, "cancelled", "");
+    const notOvis = (status: string) => `192.168.0.10:7317 answered${status}, but it is not Ovis: another web server, or herdr itself, which the app cannot open. Open the address Ovis shows under PLACE on the PC.`;
+    both(LAN, "not-ovis", notOvis(" (HTTP 404)"), "HTTP 404");
+    both(LAN, "not-ovis", notOvis(""), "socket hang up");
+    both(LAN, "not-ovis", notOvis(""), "HTTP 404 Not Found");
+    const refused = (host: string) => `${host} refused the connection: nothing listens there. Ovis has to run on the PC (herdr alone is not enough), and by default it listens only on the PC itself (127.0.0.1). Open the address Ovis shows under PLACE on the PC.`;
+    both(LAN, "refused", refused("192.168.0.10:7317"));
+    both(TAILNET, "refused", refused("desk.tail1234.ts.net"));
+    both(LOCAL, "refused", refused("localhost:7317") + PHONE_ITSELF);
+    const slow = (host: string) => `${host} did not answer within 20 seconds. The PC may be off, or out of this phone's reach: a home network address does not open over mobile data or another Wi-Fi, and a firewall on the PC can block the port.`;
+    both(LAN, "timeout", slow("192.168.0.10:7317"));
+    both(TAILNET, "timeout", slow("desk.tail1234.ts.net") + TAILSCALE);
+    both("http://[fd7a:115c:a1e0::1]:7317", "timeout", slow("[fd7a:115c:a1e0::1]:7317") + TAILSCALE);
+    both(PUBLIC, "timeout", "Nothing came back from ovis.example.com within 20 seconds. The server may be down, or this phone's connection (or a VPN on it) may not reach it.");
+    const unknown = (name: string) => `${name} was not found. Check the name, or open the address Ovis shows under PLACE on the PC.`;
+    both("http://studio:7317", "unknown-host", unknown("studio"));
+    both(TAILNET, "unknown-host", unknown("desk.tail1234.ts.net") + TAILSCALE);
+  });
+
+  it("differs for no way to the host (no-answer), which the phone page does not know, and for any other reason", () => {
+    for (const code of ["no-answer", "other", undefined]) {
+      expect([code, phoneSays(LAN, code, "No route to host")]).toEqual([code, "192.168.0.10:7317 could not be reached: No route to host"]);
+      expect([code, phoneSays(TAILNET, code, "No route to host")]).toEqual([code, `desk.tail1234.ts.net could not be reached: No route to host${TAILSCALE}`]);
+    }
+    const noWay = (host: string) => `This phone has no way to ${host} right now: the PC may be off, or this phone's network (mobile data, another Wi-Fi, or a VPN) does not reach it.`;
+    expect(webSays(LAN, "no-answer")).toBe(noWay("192.168.0.10:7317"));
+    expect(webSays(TAILNET, "no-answer")).toBe(noWay("desk.tail1234.ts.net") + TAILSCALE);
+    for (const code of ["other", undefined]) {
+      expect([code, webSays(LAN, code)]).toEqual([code, "192.168.0.10:7317 could not be opened. Check the address, and that Ovis runs on that PC."]);
+      expect([code, webSays(TAILNET, code)]).toEqual([code, `desk.tail1234.ts.net could not be opened. Check the address, and that Ovis runs on that PC.${TAILSCALE}`]);
+    }
+  });
+
+  it("differs for a refusal at a public name that starts with 127.", () => {
+    expect(phoneSays("http://127.example.com", "refused")).not.toContain(PHONE_ITSELF);
+    expect(webSays("http://127.example.com", "refused")).toContain(PHONE_ITSELF);
   });
 });
 
@@ -455,36 +667,31 @@ describe("the hosted origin a build gives the native apps", () => {
     expect(appOrigin("https://100.64.0.1:8443")).toBe("https://100.64.0.1:8443");
   });
 
-  it("fails an iOS build whose bundled pages name another hosted origin than the native code trusts", () => {
-    const dir = mkdtempSync(join(tmpdir(), "hosted-origin-check-"));
+  it("fails an iOS build whose bundled pages name another hosted origin than the native code trusts", () => withTempDir("hosted-origin-check-", (dir) => {
     const check = (shellJs: string, origin: string, home = "hosted") => spawnSync("sh", [join(app, "ios/check-hosted-origin.sh"), shellJs, origin, home, "hosted", join(dir, "no-shell"), "build", "sh.ovis.app"], { encoding: "utf8" });
-    try {
-      const shellJs = join(dir, "shell.js");
-      writeFileSync(shellJs, `export const ACCOUNT_SIGN_IN = true;\nexport const APP_ORIGIN = ${JSON.stringify(preview)};\nexport const APP_HOME = "hosted";\n`);
-      expect(check(shellJs, preview).status).toBe(0);
-      const mismatch = check(shellJs, "https://app.ovis.sh");
-      expect(mismatch.status).toBe(1);
-      expect(mismatch.stdout).toContain(`error: ${shellJs} names ${preview} and OVIS_APP_ORIGIN is https://app.ovis.sh`);
-      const missing = check(join(dir, "none.js"), "https://app.ovis.sh");
-      expect(missing.status).toBe(1);
-      expect(missing.stdout).toContain("names no hosted origin");
-      // and the first screen the pages were built for is the one the native code opens (OVIS_APP_HOME)
-      const otherHome = check(shellJs, preview, "bundled");
-      expect(otherHome.status).toBe(1);
-      expect(otherHome.stdout).toContain(`error: ${shellJs} was built for the hosted first screen and OVIS_APP_HOME is bundled`);
-      const bundled = join(dir, "bundled.js");
-      writeFileSync(bundled, `export const APP_ORIGIN = ${JSON.stringify(preview)};\nexport const APP_HOME = "bundled";\n`);
-      expect(check(bundled, preview, "bundled").status).toBe(0);
-      expect(check(bundled, preview, "hosted").status).toBe(1);
-      const older = join(dir, "older.js");
-      writeFileSync(older, `export const APP_ORIGIN = ${JSON.stringify(preview)};\n`);
-      const noHome = check(older, preview);
-      expect(noHome.status).toBe(1);
-      expect(noHome.stdout).toContain("was built for no first screen");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    const shellJs = join(dir, "shell.js");
+    writeFileSync(shellJs, `export const ACCOUNT_SIGN_IN = true;\nexport const APP_ORIGIN = ${JSON.stringify(preview)};\nexport const APP_HOME = "hosted";\n`);
+    expect(check(shellJs, preview).status).toBe(0);
+    const mismatch = check(shellJs, "https://app.ovis.sh");
+    expect(mismatch.status).toBe(1);
+    expect(mismatch.stdout).toContain(`error: ${shellJs} names ${preview} and OVIS_APP_ORIGIN is https://app.ovis.sh`);
+    const missing = check(join(dir, "none.js"), "https://app.ovis.sh");
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).toContain("names no hosted origin");
+    // and the first screen the pages were built for is the one the native code opens (OVIS_APP_HOME)
+    const otherHome = check(shellJs, preview, "bundled");
+    expect(otherHome.status).toBe(1);
+    expect(otherHome.stdout).toContain(`error: ${shellJs} was built for the hosted first screen and OVIS_APP_HOME is bundled`);
+    const bundled = join(dir, "bundled.js");
+    writeFileSync(bundled, `export const APP_ORIGIN = ${JSON.stringify(preview)};\nexport const APP_HOME = "bundled";\n`);
+    expect(check(bundled, preview, "bundled").status).toBe(0);
+    expect(check(bundled, preview, "hosted").status).toBe(1);
+    const older = join(dir, "older.js");
+    writeFileSync(older, `export const APP_ORIGIN = ${JSON.stringify(preview)};\n`);
+    const noHome = check(older, preview);
+    expect(noHome.status).toBe(1);
+    expect(noHome.stdout).toContain("was built for no first screen");
+  }));
 
   /** A carried shell as packShell leaves it in apps/mobile/bundled-shell, whole. */
   const carryShell = (carried: string, provenance: Record<string, unknown> = { source: "checkout" }) => {
@@ -498,57 +705,51 @@ describe("the hosted origin a build gives the native apps", () => {
   };
   const released = { source: "release", tag: "v0.5.10", sha256: "0".repeat(64), revision: "abc", dirty: false };
 
-  it("fails an iOS build whose shell is not where the build says, and a store archive that would load it from the network", () => {
-    const dir = mkdtempSync(join(tmpdir(), "app-shell-check-"));
+  it("fails an iOS build whose shell is not where the build says, and a store archive that would load it from the network", () => withTempDir("app-shell-check-", (dir) => {
     const shellJs = join(dir, "shell.js");
     const carried = join(dir, "bundled-shell");
     const check = (shell: string, action = "build", bundle = "sh.ovis.app", origin = "https://app.ovis.sh") => spawnSync("sh", [join(app, "ios/check-hosted-origin.sh"), shellJs, origin, "hosted", shell, carried, action, bundle], { encoding: "utf8" });
-    try {
-      writeFileSync(shellJs, 'export const APP_ORIGIN = "https://app.ovis.sh";\nexport const APP_HOME = "hosted";\n');
-      // a bundled build needs the shell `bun run build:web` packed: the page, the render host's file and both policies
-      const none = check("bundled");
-      expect(none.status).toBe(1);
-      expect(none.stdout).toContain(`error: OVIS_APP_SHELL is bundled and ${carried} holds no shell/index.html`);
-      carryShell(carried);
-      expect(check("bundled").stdout).toBe("");
-      expect(check("bundled").status).toBe(0);
-      rmSync(join(carried, "shell/render.html"));
-      expect(check("bundled").stdout).toContain("holds no shell/render.html");
-      carryShell(carried);
-      rmSync(join(carried, "shell-policy.json"));
-      expect(check("bundled").stdout).toContain("holds no shell-policy.json");
-      // a hosted build that still holds another run's shell would ship it unused
-      carryShell(carried);
-      const stale = check("hosted", "build", "sh.ovis.app.previewqa");
-      expect(stale.status).toBe(1);
-      expect(stale.stdout).toContain(`error: OVIS_APP_SHELL is hosted and ${carried} still holds a shell from another run`);
-      rmSync(carried, { recursive: true });
-      // a hosted build runs on a simulator or a phone under any bundle ID, and leaves the folder as it found it
-      expect(check("hosted").status).toBe(0);
-      expect(existsSync(carried)).toBe(false);
-      expect(check("hosted", "build", "sh.ovis.app.previewqa").status).toBe(0);
-      expect(check("hosted", "install", "sh.ovis.app.previewqa").status).toBe(0);
-      // but is never archived as the store app
-      const store = check("hosted", "install");
-      expect(store.status).toBe(1);
-      expect(store.stdout).toContain("error: this archive of sh.ovis.app would load the shell from the network");
-      // the shell is served at the hosted origin's host on the app's own scheme, where localhost is the app's own pages
-      writeFileSync(shellJs, 'export const APP_ORIGIN = "https://localhost:8443";\nexport const APP_HOME = "hosted";\n');
-      carryShell(carried);
-      const own = check("bundled", "build", "sh.ovis.app", "https://localhost:8443");
-      expect(own.status).toBe(1);
-      expect(own.stdout).toContain("the app's own pages are at that host");
-      // and anything else is no build this script knows
-      const unset = check("", "build", "sh.ovis.app", "https://localhost:8443");
-      expect(unset.status).toBe(1);
-      expect(unset.stdout).toContain("error: OVIS_APP_SHELL is empty: it is bundled or hosted");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    writeFileSync(shellJs, 'export const APP_ORIGIN = "https://app.ovis.sh";\nexport const APP_HOME = "hosted";\n');
+    // a bundled build needs the shell `bun run build:web` packed: the page, the render host's file and both policies
+    const none = check("bundled");
+    expect(none.status).toBe(1);
+    expect(none.stdout).toContain(`error: OVIS_APP_SHELL is bundled and ${carried} holds no shell/index.html`);
+    carryShell(carried);
+    expect(check("bundled").stdout).toBe("");
+    expect(check("bundled").status).toBe(0);
+    rmSync(join(carried, "shell/render.html"));
+    expect(check("bundled").stdout).toContain("holds no shell/render.html");
+    carryShell(carried);
+    rmSync(join(carried, "shell-policy.json"));
+    expect(check("bundled").stdout).toContain("holds no shell-policy.json");
+    // a hosted build that still holds another run's shell would ship it unused
+    carryShell(carried);
+    const stale = check("hosted", "build", "sh.ovis.app.previewqa");
+    expect(stale.status).toBe(1);
+    expect(stale.stdout).toContain(`error: OVIS_APP_SHELL is hosted and ${carried} still holds a shell from another run`);
+    rmSync(carried, { recursive: true });
+    // a hosted build runs on a simulator or a phone under any bundle ID, and leaves the folder as it found it
+    expect(check("hosted").status).toBe(0);
+    expect(existsSync(carried)).toBe(false);
+    expect(check("hosted", "build", "sh.ovis.app.previewqa").status).toBe(0);
+    expect(check("hosted", "install", "sh.ovis.app.previewqa").status).toBe(0);
+    // but is never archived as the store app
+    const store = check("hosted", "install");
+    expect(store.status).toBe(1);
+    expect(store.stdout).toContain("error: this archive of sh.ovis.app would load the shell from the network");
+    // the shell is served at the hosted origin's host on the app's own scheme, where localhost is the app's own pages
+    writeFileSync(shellJs, 'export const APP_ORIGIN = "https://localhost:8443";\nexport const APP_HOME = "hosted";\n');
+    carryShell(carried);
+    const own = check("bundled", "build", "sh.ovis.app", "https://localhost:8443");
+    expect(own.status).toBe(1);
+    expect(own.stdout).toContain("the app's own pages are at that host");
+    // and anything else is no build this script knows
+    const unset = check("", "build", "sh.ovis.app", "https://localhost:8443");
+    expect(unset.status).toBe(1);
+    expect(unset.stdout).toContain("error: OVIS_APP_SHELL is empty: it is bundled or hosted");
+  }));
 
-  it("fails an iOS build whose carried shell is not whole: its page, the files it starts with, and policies the app can send", () => {
-    const dir = mkdtempSync(join(tmpdir(), "app-shell-whole-"));
+  it("fails an iOS build whose carried shell is not whole: its page, the files it starts with, and policies the app can send", () => withTempDir("app-shell-whole-", (dir) => {
     const shellJs = join(dir, "shell.js");
     const carried = join(dir, "bundled-shell");
     const check = () => spawnSync("sh", [join(app, "ios/check-hosted-origin.sh"), shellJs, "https://app.ovis.sh", "hosted", "bundled", carried, "build", "sh.ovis.app.previewqa"], { encoding: "utf8" });
@@ -560,78 +761,69 @@ describe("the hosted origin a build gives the native apps", () => {
       expect(result.stdout).toContain(says);
       expect(result.status).toBe(1);
     };
-    try {
-      writeFileSync(shellJs, 'export const APP_ORIGIN = "https://app.ovis.sh";\nexport const APP_HOME = "hosted";\n');
-      carryShell(carried);
-      expect(check().status).toBe(0);
-      // the app's own page packed in the shell's place, or a page from elsewhere
-      broken(() => writeFileSync(join(carried, "shell/index.html"), "<!doctype html><title>Connect a PC</title>"), "index.html is not the shell's");
-      // a copy that lost a file its page starts with would open blank
-      broken(() => rmSync(join(carried, "shell/assets/index-0123456789.js")), "the carried shell lacks assets/index-0123456789.js");
-      broken(() => rmSync(join(carried, "shell/assets/index-abcdefghij.css")), "the carried shell lacks assets/index-abcdefghij.css");
-      // policies the app cannot read, or a render policy that takes no origin away
-      const policies = shellPolicies();
-      for (const text of ["", "{}", "not json", JSON.stringify({ page: policies.page }), JSON.stringify({ render: policies.render, page: policies.page }),
-        JSON.stringify({ page: policies.page, render: "default-src 'none'" }), JSON.stringify({ page: policies.page, render: "default-src 'none'; report-uri /sandbox" }),
-        JSON.stringify({ page: "", render: policies.render }), JSON.stringify(policies, null, 2)]) {
-        broken(() => writeFileSync(join(carried, "shell-policy.json"), text), "does not hold the shell's two policies, or its render policy has no sandbox");
-      }
-      // a sandbox that hands the origin back takes nothing away: a rendered page would be the shell's origin
-      for (const render of ["sandbox allow-scripts allow-same-origin; default-src 'none'", "default-src 'none'; Sandbox Allow-Same-Origin", "sandbox allow-same-origin"]) {
-        broken(() => writeFileSync(join(carried, "shell-policy.json"), JSON.stringify({ page: policies.page, render })), "has allow-same-origin in its sandbox");
-      }
-      // the word outside the sandbox directive is not its token
-      rmSync(carried, { recursive: true, force: true });
-      carryShell(carried);
-      writeFileSync(join(carried, "shell-policy.json"), JSON.stringify({ page: policies.page, render: "sandbox allow-scripts; report-uri /allow-same-origin" }));
-      expect(check().status).toBe(0);
-      // the policies as they are written today pass, the render host's first word being its sandbox
-      expect(policies.render.startsWith("sandbox allow-scripts;")).toBe(true);
-      expect(policies.render).not.toContain("allow-same-origin");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    writeFileSync(shellJs, 'export const APP_ORIGIN = "https://app.ovis.sh";\nexport const APP_HOME = "hosted";\n');
+    carryShell(carried);
+    expect(check().status).toBe(0);
+    // the app's own page packed in the shell's place, or a page from elsewhere
+    broken(() => writeFileSync(join(carried, "shell/index.html"), "<!doctype html><title>Connect a PC</title>"), "index.html is not the shell's");
+    // a copy that lost a file its page starts with would open blank
+    broken(() => rmSync(join(carried, "shell/assets/index-0123456789.js")), "the carried shell lacks assets/index-0123456789.js");
+    broken(() => rmSync(join(carried, "shell/assets/index-abcdefghij.css")), "the carried shell lacks assets/index-abcdefghij.css");
+    // policies the app cannot read, or a render policy that takes no origin away
+    const policies = shellPolicies();
+    for (const text of ["", "{}", "not json", JSON.stringify({ page: policies.page }), JSON.stringify({ render: policies.render, page: policies.page }),
+      JSON.stringify({ page: policies.page, render: "default-src 'none'" }), JSON.stringify({ page: policies.page, render: "default-src 'none'; report-uri /sandbox" }),
+      JSON.stringify({ page: "", render: policies.render }), JSON.stringify(policies, null, 2)]) {
+      broken(() => writeFileSync(join(carried, "shell-policy.json"), text), "does not hold the shell's two policies, or its render policy has no sandbox");
     }
-  });
+    // a sandbox that hands the origin back takes nothing away: a rendered page would be the shell's origin
+    for (const render of ["sandbox allow-scripts allow-same-origin; default-src 'none'", "default-src 'none'; Sandbox Allow-Same-Origin", "sandbox allow-same-origin"]) {
+      broken(() => writeFileSync(join(carried, "shell-policy.json"), JSON.stringify({ page: policies.page, render })), "has allow-same-origin in its sandbox");
+    }
+    // the word outside the sandbox directive is not its token
+    rmSync(carried, { recursive: true, force: true });
+    carryShell(carried);
+    writeFileSync(join(carried, "shell-policy.json"), JSON.stringify({ page: policies.page, render: "sandbox allow-scripts; report-uri /allow-same-origin" }));
+    expect(check().status).toBe(0);
+    // the policies as they are written today pass, the render host's first word being its sandbox
+    expect(policies.render.startsWith("sandbox allow-scripts;")).toBe(true);
+    expect(policies.render).not.toContain("allow-same-origin");
+  }));
 
-  it("archives the store's iOS app only with a release's verified shell, as Gradle packages the Android one", () => {
-    const dir = mkdtempSync(join(tmpdir(), "app-shell-proof-"));
+  it("archives the store's iOS app only with a release's verified shell, as Gradle packages the Android one", () => withTempDir("app-shell-proof-", (dir) => {
     const shellJs = join(dir, "shell.js");
     const carried = join(dir, "bundled-shell");
     const check = (action: string, bundle: string) => spawnSync("sh", [join(app, "ios/check-hosted-origin.sh"), shellJs, "https://app.ovis.sh", "hosted", "bundled", carried, action, bundle], { encoding: "utf8" });
-    try {
-      writeFileSync(shellJs, 'export const APP_ORIGIN = "https://app.ovis.sh";\nexport const APP_HOME = "hosted";\n');
-      carryShell(carried, released);
-      expect(check("install", "sh.ovis.app").status).toBe(0);
-      for (const proof of [{ source: "checkout" }, { source: "folder" }, { source: "release", tag: "v0.5.10" }, { source: "release", tag: "main", sha256: "0".repeat(64) },
-        { source: "release", tag: "v0.5.10", sha256: "abc" }]) {
-        carryShell(carried, proof);
-        const refused = check("install", "sh.ovis.app");
-        expect(refused.status).toBe(1);
-        expect(refused.stdout).toContain("error: this archive of sh.ovis.app carries a shell that is no release's");
-        // a build to run, and a test app's archive, take any shell
-        expect(check("build", "sh.ovis.app").status).toBe(0);
-        expect(check("install", "sh.ovis.app.previewqa").status).toBe(0);
-      }
-      rmSync(join(carried, "shell-provenance.json"));
-      expect(check("install", "sh.ovis.app").status).toBe(1);
-      // what packShell writes for a release is what the check reads
-      const from = join(dir, "dist-shell"), packed = join(dir, "packed");
-      mkdirSync(join(from, "assets"), { recursive: true });
-      writeFileSync(join(from, "index.html"), `<!doctype html><html><head>${SHELL_META}<script type="module" src="/assets/index-0123456789.js"></script></head></html>`);
-      writeFileSync(join(from, "assets/index-0123456789.js"), "export {};");
-      writeFileSync(join(from, "render.html"), "<!doctype html>");
-      writeFileSync(join(from, "manifest.webmanifest"), "{}");
-      writeFileSync(join(from, "_headers"), shellHeaders());
-      packShell(from, packed, { source: "release", tag: "v0.5.10", sha256: "f".repeat(64) }, { floor: 0 });
-      rmSync(carried, { recursive: true });
-      cpSync(packed, carried, { recursive: true });
-      const real = check("install", "sh.ovis.app");
-      expect(real.stdout).toBe("");
-      expect(real.status).toBe(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    writeFileSync(shellJs, 'export const APP_ORIGIN = "https://app.ovis.sh";\nexport const APP_HOME = "hosted";\n');
+    carryShell(carried, released);
+    expect(check("install", "sh.ovis.app").status).toBe(0);
+    for (const proof of [{ source: "checkout" }, { source: "folder" }, { source: "release", tag: "v0.5.10" }, { source: "release", tag: "main", sha256: "0".repeat(64) },
+      { source: "release", tag: "v0.5.10", sha256: "abc" }]) {
+      carryShell(carried, proof);
+      const refused = check("install", "sh.ovis.app");
+      expect(refused.status).toBe(1);
+      expect(refused.stdout).toContain("error: this archive of sh.ovis.app carries a shell that is no release's");
+      // a build to run, and a test app's archive, take any shell
+      expect(check("build", "sh.ovis.app").status).toBe(0);
+      expect(check("install", "sh.ovis.app.previewqa").status).toBe(0);
     }
-  });
+    rmSync(join(carried, "shell-provenance.json"));
+    expect(check("install", "sh.ovis.app").status).toBe(1);
+    // what packShell writes for a release is what the check reads
+    const from = join(dir, "dist-shell"), packed = join(dir, "packed");
+    mkdirSync(join(from, "assets"), { recursive: true });
+    writeFileSync(join(from, "index.html"), `<!doctype html><html><head>${SHELL_META}<script type="module" src="/assets/index-0123456789.js"></script></head></html>`);
+    writeFileSync(join(from, "assets/index-0123456789.js"), "export {};");
+    writeFileSync(join(from, "render.html"), "<!doctype html>");
+    writeFileSync(join(from, "manifest.webmanifest"), "{}");
+    writeFileSync(join(from, "_headers"), shellHeaders());
+    packShell(from, packed, { source: "release", tag: "v0.5.10", sha256: "f".repeat(64) }, { floor: 0 });
+    rmSync(carried, { recursive: true });
+    cpSync(packed, carried, { recursive: true });
+    const real = check("install", "sh.ovis.app");
+    expect(real.stdout).toBe("");
+    expect(real.status).toBe(0);
+  }));
 
   it("carries the shell in the iOS app by default, as the Android app does, copied in by a build phase of its own", () => {
     const xcconfig = readFileSync(join(app, "ios/hosted-origin.xcconfig"), "utf8");
@@ -653,56 +845,51 @@ describe("the hosted origin a build gives the native apps", () => {
     expect(project).not.toContain("lastKnownFileType = folder; path = \"bundled-shell\"");
   });
 
-  it("puts the packed shell into a bundled iOS app, its two pages under names no host answers as a page, and takes a stale one out of a hosted one", () => {
-    const dir = mkdtempSync(join(tmpdir(), "app-shell-carry-"));
+  it("puts the packed shell into a bundled iOS app, its two pages under names no host answers as a page, and takes a stale one out of a hosted one", () => withTempDir("app-shell-carry-", (dir) => {
     const carry = (shell: string, action = "build") => spawnSync("sh", [join(app, "ios/carry-shell.sh"), shell, join(dir, "bundled-shell"), join(dir, "App.app"), action], { encoding: "utf8" });
     const inApp = (file: string) => join(dir, "App.app/bundled-shell", file);
-    try {
-      carryShell(join(dir, "bundled-shell"));
-      mkdirSync(join(dir, "App.app"));
-      expect(carry("bundled").status).toBe(0);
-      // the names ShellRoute.pageFile and renderFile read (apps/mobile/ios/OvisHomeCore/Sources/OvisHomeCore/Shell.swift)
-      const route = readFileSync(join(app, "ios/OvisHomeCore/Sources/OvisHomeCore/Shell.swift"), "utf8");
-      expect(route).toContain('public static let documentExtension = "shellpage"');
-      expect(readFileSync(inApp("shell/index.shellpage"), "utf8")).toContain('<meta name="ovis-shell"');
-      expect(readFileSync(inApp("shell/render.shellpage"), "utf8")).toBe("<!doctype html>");
-      expect(existsSync(inApp("shell/index.html"))).toBe(false);
-      expect(existsSync(inApp("shell/render.html"))).toBe(false);
-      expect(readFileSync(inApp("shell/assets/index-0123456789.js"), "utf8")).toBe("export {};");
-      expect(existsSync(inApp("shell-policy.json"))).toBe(true);
-      // what the build packed is left as it was, for the Android build
-      expect(existsSync(join(dir, "bundled-shell/shell/render.html"))).toBe(true);
-      // a second build replaces the copy instead of nesting it or keeping a file the new shell lacks
-      rmSync(join(dir, "bundled-shell/shell/assets/index-abcdefghij.css"));
-      expect(carry("bundled").status).toBe(0);
-      expect(existsSync(inApp("shell/assets/index-abcdefghij.css"))).toBe(false);
-      expect(existsSync(inApp("bundled-shell"))).toBe(false);
-      // while Xcode indexes it runs this phase too, beside a build of the same products folder: nothing is touched then
-      writeFileSync(inApp("left-by-the-build"), "");
-      expect(carry("bundled", "indexbuild").status).toBe(0);
-      expect(existsSync(inApp("left-by-the-build"))).toBe(true);
-      expect(carry("hosted", "indexbuild").status).toBe(0);
-      expect(existsSync(inApp("shell/index.shellpage"))).toBe(true);
-      const project = readFileSync(join(app, "ios/App/App.xcodeproj/project.pbxproj"), "utf8");
-      expect(project).toContain('\\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\\" \\"$ACTION\\"');
-      // a page the app has no route for fails the build, where it would otherwise sit under the app's own host as a page
-      writeFileSync(join(dir, "bundled-shell/shell/other.html"), "<!doctype html>");
-      const other = carry("bundled");
-      expect(other.status).toBe(1);
-      expect(other.stdout).toContain("holds a page the app does not know how to answer");
-      rmSync(join(dir, "bundled-shell/shell/other.html"));
-      // a hosted build of the same build folder carries none
-      expect(carry("hosted").status).toBe(0);
-      expect(existsSync(inApp(""))).toBe(false);
-      // and a bundled build with nothing to carry fails where the copy is made
-      rmSync(join(dir, "bundled-shell"), { recursive: true });
-      const none = carry("bundled");
-      expect(none.status).toBe(1);
-      expect(none.stdout).toContain("error: could not copy");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    carryShell(join(dir, "bundled-shell"));
+    mkdirSync(join(dir, "App.app"));
+    expect(carry("bundled").status).toBe(0);
+    // the names ShellRoute.pageFile and renderFile read (apps/mobile/ios/OvisHomeCore/Sources/OvisHomeCore/Shell.swift)
+    const route = readFileSync(join(app, "ios/OvisHomeCore/Sources/OvisHomeCore/Shell.swift"), "utf8");
+    expect(route).toContain('public static let documentExtension = "shellpage"');
+    expect(readFileSync(inApp("shell/index.shellpage"), "utf8")).toContain('<meta name="ovis-shell"');
+    expect(readFileSync(inApp("shell/render.shellpage"), "utf8")).toBe("<!doctype html>");
+    expect(existsSync(inApp("shell/index.html"))).toBe(false);
+    expect(existsSync(inApp("shell/render.html"))).toBe(false);
+    expect(readFileSync(inApp("shell/assets/index-0123456789.js"), "utf8")).toBe("export {};");
+    expect(existsSync(inApp("shell-policy.json"))).toBe(true);
+    // what the build packed is left as it was, for the Android build
+    expect(existsSync(join(dir, "bundled-shell/shell/render.html"))).toBe(true);
+    // a second build replaces the copy instead of nesting it or keeping a file the new shell lacks
+    rmSync(join(dir, "bundled-shell/shell/assets/index-abcdefghij.css"));
+    expect(carry("bundled").status).toBe(0);
+    expect(existsSync(inApp("shell/assets/index-abcdefghij.css"))).toBe(false);
+    expect(existsSync(inApp("bundled-shell"))).toBe(false);
+    // while Xcode indexes it runs this phase too, beside a build of the same products folder: nothing is touched then
+    writeFileSync(inApp("left-by-the-build"), "");
+    expect(carry("bundled", "indexbuild").status).toBe(0);
+    expect(existsSync(inApp("left-by-the-build"))).toBe(true);
+    expect(carry("hosted", "indexbuild").status).toBe(0);
+    expect(existsSync(inApp("shell/index.shellpage"))).toBe(true);
+    const project = readFileSync(join(app, "ios/App/App.xcodeproj/project.pbxproj"), "utf8");
+    expect(project).toContain('\\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\\" \\"$ACTION\\"');
+    // a page the app has no route for fails the build, where it would otherwise sit under the app's own host as a page
+    writeFileSync(join(dir, "bundled-shell/shell/other.html"), "<!doctype html>");
+    const other = carry("bundled");
+    expect(other.status).toBe(1);
+    expect(other.stdout).toContain("holds a page the app does not know how to answer");
+    rmSync(join(dir, "bundled-shell/shell/other.html"));
+    // a hosted build of the same build folder carries none
+    expect(carry("hosted").status).toBe(0);
+    expect(existsSync(inApp(""))).toBe(false);
+    // and a bundled build with nothing to carry fails where the copy is made
+    rmSync(join(dir, "bundled-shell"), { recursive: true });
+    const none = carry("bundled");
+    expect(none.status).toBe(1);
+    expect(none.stdout).toContain("error: could not copy");
+  }));
 
   it("ends the iOS checks script with a failure when a test, a compile or a check fails, and says passed only when all did", () => {
     // stand-ins for swift and swiftc, each failing when told to: the script itself is what is under test
@@ -749,21 +936,16 @@ chmod +x "$last"
     expect(readFileSync(join(app, "ios/App/App/HerdrShellPlugin.swift"), "utf8")).toContain('"stuck": PCStore.shellStuck');
   });
 
-  it("writes it where the Android and iOS builds read it, and removes it for a build without one", () => {
-    const dir = mkdtempSync(join(tmpdir(), "hosted-origin-"));
-    try {
-      mkdirSync(join(dir, "android/app"), { recursive: true });
-      mkdirSync(join(dir, "ios"), { recursive: true });
-      writeNativeOrigin(dir, preview);
-      expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe(`appOrigin=${preview}\n`);
-      expect(readFileSync(join(dir, "ios/hosted-origin.generated.xcconfig"), "utf8")).toBe("OVIS_APP_ORIGIN = https:/$()/relay-0510.ovis-app.pages.dev\n");
-      writeNativeOrigin(dir, null);
-      expect(existsSync(join(dir, "android/app/hosted-origin.properties"))).toBe(false);
-      expect(existsSync(join(dir, "ios/hosted-origin.generated.xcconfig"))).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it("writes it where the Android and iOS builds read it, and removes it for a build without one", () => withTempDir("hosted-origin-", (dir) => {
+    mkdirSync(join(dir, "android/app"), { recursive: true });
+    mkdirSync(join(dir, "ios"), { recursive: true });
+    writeNativeOrigin(dir, preview);
+    expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe(`appOrigin=${preview}\n`);
+    expect(readFileSync(join(dir, "ios/hosted-origin.generated.xcconfig"), "utf8")).toBe("OVIS_APP_ORIGIN = https:/$()/relay-0510.ovis-app.pages.dev\n");
+    writeNativeOrigin(dir, null);
+    expect(existsSync(join(dir, "android/app/hosted-origin.properties"))).toBe(false);
+    expect(existsSync(join(dir, "ios/hosted-origin.generated.xcconfig"))).toBe(false);
+  }));
 
   it("takes OVIS_APP_HOME as the first screen: the hosted one unless it says bundled, or the build has no account", () => {
     expect(appHome(undefined, true)).toBe("hosted");
@@ -776,26 +958,21 @@ chmod +x "$last"
     for (const text of ["Bundled", "local", "0", "true"]) expect(() => appHome(text, true)).toThrow("OVIS_APP_HOME must be hosted or bundled");
   });
 
-  it("writes the first screen beside the origin, and nothing for a build that takes both defaults", () => {
-    const dir = mkdtempSync(join(tmpdir(), "hosted-home-"));
-    try {
-      mkdirSync(join(dir, "android/app"), { recursive: true });
-      mkdirSync(join(dir, "ios"), { recursive: true });
-      writeNativeOrigin(dir, preview, "bundled");
-      expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe(`appOrigin=${preview}\nappHome=bundled\n`);
-      expect(readFileSync(join(dir, "ios/hosted-origin.generated.xcconfig"), "utf8")).toBe("OVIS_APP_ORIGIN = https:/$()/relay-0510.ovis-app.pages.dev\nOVIS_APP_HOME = bundled\n");
-      writeNativeOrigin(dir, null, "bundled");
-      expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe("appHome=bundled\n");
-      expect(readFileSync(join(dir, "ios/hosted-origin.generated.xcconfig"), "utf8")).toBe("OVIS_APP_HOME = bundled\n");
-      writeNativeOrigin(dir, preview, "hosted");
-      expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe(`appOrigin=${preview}\n`);
-      writeNativeOrigin(dir, null, "hosted");
-      expect(existsSync(join(dir, "android/app/hosted-origin.properties"))).toBe(false);
-      expect(existsSync(join(dir, "ios/hosted-origin.generated.xcconfig"))).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it("writes the first screen beside the origin, and nothing for a build that takes both defaults", () => withTempDir("hosted-home-", (dir) => {
+    mkdirSync(join(dir, "android/app"), { recursive: true });
+    mkdirSync(join(dir, "ios"), { recursive: true });
+    writeNativeOrigin(dir, preview, "bundled");
+    expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe(`appOrigin=${preview}\nappHome=bundled\n`);
+    expect(readFileSync(join(dir, "ios/hosted-origin.generated.xcconfig"), "utf8")).toBe("OVIS_APP_ORIGIN = https:/$()/relay-0510.ovis-app.pages.dev\nOVIS_APP_HOME = bundled\n");
+    writeNativeOrigin(dir, null, "bundled");
+    expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe("appHome=bundled\n");
+    expect(readFileSync(join(dir, "ios/hosted-origin.generated.xcconfig"), "utf8")).toBe("OVIS_APP_HOME = bundled\n");
+    writeNativeOrigin(dir, preview, "hosted");
+    expect(readFileSync(join(dir, "android/app/hosted-origin.properties"), "utf8")).toBe(`appOrigin=${preview}\n`);
+    writeNativeOrigin(dir, null, "hosted");
+    expect(existsSync(join(dir, "android/app/hosted-origin.properties"))).toBe(false);
+    expect(existsSync(join(dir, "ios/hosted-origin.generated.xcconfig"))).toBe(false);
+  }));
 
   it("is the hosted screen in the native builds unless the build says bundled", () => {
     const gradle = readFileSync(join(app, "android/app/build.gradle"), "utf8");

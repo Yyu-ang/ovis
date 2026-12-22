@@ -1,12 +1,15 @@
+import { remember } from "../platform/remember.ts";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import type { Stats } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import type { HerdrPane, InteractivePrompt, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { agentDriver } from "../agents/agent-driver.ts";
 import { OVIS_CODEX_SOURCE } from "../../../packages/protocol/live-session.ts";
 import { labelledAgent } from "../../../packages/protocol/supported-agents.ts";
 import { ompTranscriptPath, paneRunsOmo } from "./transcript-paths.ts";
 import { ConversationNotStarted } from "../agents/common/conversation-shared.ts";
-import { codexTranscriptPath, paneCodexHomePlaced, unansweredCodexQuestions } from "../agents/codex/codex.ts";
+import { codexTranscriptPath, paneCodexHomePlaced } from "../agents/codex/codex.ts";
+import { type QueuedQuestion, unansweredCodexQuestions } from "../agents/codex/codex-questions.ts";
 import { HerdrError, paneRead, paneScrollInfo } from "../herdr/client.ts";
 import { ovisWriter, admitted, inputController, inputLedger } from "../terminal/input-ledger.ts";
 import { piTranscriptPath } from "../agents/pi/pi.ts";
@@ -24,9 +27,10 @@ import { cmdPending } from "../approvals/cmd-card.ts";
 import { listPendingPermissions, listPendingQuestionForms, openCodePermissionsRead, openCodeService, withShellInput } from "../agents/opencode/opencode-service.ts";
 import { opencodeSessionId } from "../agents/opencode/opencode.ts";
 import { agentPickerWaits, registry, SCREEN_READ_AGENTS } from "../dialogs/registry.ts";
-import { ANSI_RE, KEY, type OmoAsk, type ParsedPrompt, type PromptDraft, cleanLine, findLastIndex, finishPrompt, isDivider, own, parsedByPublicPrompt, publicPrompt } from "../dialogs/shared.ts";
+import { KEY, type OmoAsk, type ParsedPrompt, type PromptDraft, cleanLine, findLastIndex, finishPrompt, isDivider, own, parsedByPublicPrompt, publicPrompt } from "../dialogs/shared.ts";
 import { liveScreen, parsePrompt } from "../dialogs/live.ts";
-import { codexAsyncAnswerMatches } from "../dialogs/codex.ts";
+import { servedPagedQuestion } from "../agents/codex/codex-question.ts";
+import { codexAsyncAnswered, codexAsyncAnswerMatches, codexPagedQuestionOpen } from "../dialogs/codex.ts";
 import { agyCardPending } from "../dialogs/agy.ts";
 import { sameText } from "../dialogs/omo.ts";
 import { OMP_REVIEW_HINT_RE, OMP_TABS_HINT_RE } from "../dialogs/omp.ts";
@@ -48,7 +52,7 @@ import { claudePaneTarget, selectedClaudePane } from "../agents/claude/claude-se
 import { OpenCodePromptState } from "../agents/opencode/opencode-prompt.ts";
 import { approvalHub, chatSent, heldCandidate, heldCandidates } from "./command-sends.ts";
 import { agyAskSeen, answersUnderWay, answerTurns, appliedClaudeReads, asked, askings, contentId, defaultOpenCodeState, FALLBACK_LOGGED_MAX, fallbackLogged, FORM_SETTLE_MS, formsAnswered, type OmpLookups, ompLookups, openCodeClosed, promptEpoch, QUEUE_ROLLOUT_MS, queueFronts, queueRollouts, trustsAnswered, waitingAskingId } from "./prompt-askings.ts";
-import { hermesOwnsInput, idleShellHoldsInput, kiroOwnsInput, ompAskReader, ompOwnsInput, piAskReader, piAskRefusesKeys, piOwnsInput } from "./prompt-answer-keys.ts";
+import { ompAskReader, ownsInput, piAskReader, piAskRefusesKeys } from "./prompt-answer-keys.ts";
 
 /**
  * Codex 0.156 holds the questions it asked with request_user_input_async in a queue above
@@ -82,7 +86,7 @@ let claudeReads = 0;
  * between two rules, or a dialog drawn under the box, is no input box.
  */
 function claudeInputBoxEndsScreen(screen: string): boolean {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = Bun.stripANSI(screen).split(/\r?\n/);
   const bottom = findLastIndex(lines, (line) => isDivider(line));
   const footer = lines.slice(bottom + 1).map(cleanLine).filter(Boolean);
   if (bottom < 0 || footer.length > 8 || footer.some((line) => line.startsWith("❯"))) return false;
@@ -91,11 +95,13 @@ function claudeInputBoxEndsScreen(screen: string): boolean {
 }
 
 // A live OmO call can own the prompt in a pane herdr labels Claude.
-export function claudeCardTarget(pane: HerdrPane, prompt: InteractivePrompt | null) {
-  return prompt && parsedByPublicPrompt.get(prompt)?.omoQuestion ? undefined : claudePaneTarget(pane);
+function claudeCardTarget(pane: HerdrPane, prompt: InteractivePrompt | null) {
+  const parsed = prompt ? parsedByPublicPrompt.get(prompt) : undefined;
+  // the folder-trust check comes before any session exists: its pane has none to pin (claudePendingTarget)
+  return parsed?.omoQuestion ? undefined : claudePaneTarget(pane, parsed?.responder === "claude-confirm");
 }
 
-export async function readPrompt(paneId: string, codexHome?: string, openCodeStateDir?: string, openCodeState = defaultOpenCodeState, signal?: AbortSignal, settling?: (prompt: InteractivePrompt | null) => boolean): Promise<{ agent: string; status: string; prompt: InteractivePrompt | null; pane: HerdrPane; panes: HerdrPane[]; snapshot: SessionSnapshot; screen?: string | undefined; stale?: boolean; inputUnverified?: true | undefined; agyTarget?: string | undefined }> {
+export async function readPrompt(paneId: string, codexHome?: string, openCodeStateDir?: string, openCodeState = defaultOpenCodeState, signal?: AbortSignal, settling?: (prompt: InteractivePrompt | null) => boolean): Promise<{ agent: string; status: string; prompt: InteractivePrompt | null; pane: HerdrPane; panes: HerdrPane[]; snapshot: SessionSnapshot; screen?: string | undefined; stale?: boolean; inputUnverified?: true | undefined; agyTarget?: string | undefined; claudeTarget?: ReturnType<typeof claudeCardTarget> }> {
   const epoch = promptEpoch, before = openCodeState.checkpoint();
   const snapshot = await openCodeState.snapshot();
   if (epoch !== promptEpoch) throw new HerdrError("pane_not_found", "The terminal server was replaced");
@@ -121,13 +127,14 @@ export async function readPrompt(paneId: string, codexHome?: string, openCodeSta
     return { agent, status, prompt: null, pane, panes, snapshot, stale: true };
   }
   const drawn = fallback ? fallback.prompt : known.prompt;
-  const target = claudeCardTarget(pane, drawn);
-  if (target && drawn && !await target.confirm()) {
+  // the target this read confirms is the one an answer to its card sends every key to (answerPrompt)
+  const claudeTarget = claudeCardTarget(pane, drawn);
+  if (claudeTarget && drawn && !await claudeTarget.confirm()) {
     return { agent, status, prompt: drawn, pane, panes, snapshot, screen: fallback?.screen ?? known.screen,
       inputUnverified: true, stale: epoch !== promptEpoch || pane.agent_session?.selection !== undefined };
   }
   if (epoch !== promptEpoch || !selectionCurrent(pane)) return { agent, status, prompt: null, pane, panes, snapshot, stale: true };
-  const selection = agyTarget ?? pane.agent_session?.selection;
+  const selection = agyTarget ?? claudeTarget?.selection() ?? pane.agent_session?.selection;
   if (claudeRead !== 0) {
     let obsolete = signal?.aborted === true;
     if (!obsolete && claudeRead < (appliedClaudeReads.get(paneId) ?? 0)) {
@@ -146,7 +153,7 @@ export async function readPrompt(paneId: string, codexHome?: string, openCodeSta
   if (!fallback) {
     fallbackLogged.delete(paneId);
     const prompt = settling?.(known.prompt) ? known.prompt : asked(paneId, known.prompt, turns, selection);
-    return { agent, status, prompt, pane, panes, snapshot, screen: known.screen, inputUnverified: known.inputUnverified, agyTarget };
+    return { agent, status, prompt, pane, panes, snapshot, screen: known.screen, inputUnverified: known.inputUnverified, agyTarget, claudeTarget };
   }
   if (!fallback.prompt) {
     fallbackLogged.delete(paneId);
@@ -161,7 +168,7 @@ export async function readPrompt(paneId: string, codexHome?: string, openCodeSta
     fallbackLogged.add(paneId);
     console.warn(`prompt: ${agent} pane ${paneId} is blocked on a screen no reader knows; fallback card (${prompt.options.length} options)`);
   }
-  return { agent, status, prompt, pane, panes, snapshot, screen: fallback.screen, inputUnverified: known.inputUnverified, agyTarget };
+  return { agent, status, prompt, pane, panes, snapshot, screen: fallback.screen, inputUnverified: known.inputUnverified, agyTarget, claudeTarget };
 }
 
 /**
@@ -210,8 +217,9 @@ async function fallbackCard(paneId: string, agent: string, status: string | unde
     || (agent === "claude" && claudeInputBoxEndsScreen(screen))
     // nor an Antigravity question before its dialog is drawn whole: its own card follows a read later (agyAwaitsDraw)
     || (agent === "agy" && agyAwaitsDraw(paneId, screen))) return { prompt: null, screen };
-  // nor the keys of a dialog Antigravity or Devin left above the shell they exited to
-  if ((agent === "agy" || agent === "devin") && (await idleShellHoldsInput(paneId))) return { prompt: null, screen };
+  // nor the keys of a dialog left above the shell its agent exited to
+  const keyboard = agentDriver(agent).prompt?.keyboard;
+  if (keyboard?.fallback && !(await ownsInput(keyboard, paneId))) return { prompt: null, screen };
   const fallback = parseFallbackPrompt(agent, screen);
   if (agent === "gjc" && parsedByPublicPrompt.get(fallback)?.responder === "fallback-gjc-menu") {
     return { prompt: await withGjcFallback(paneId, fallback, screen, true), screen };
@@ -232,9 +240,7 @@ async function withOmpMarkdown(paneId: string, cwd: string, prompt: InteractiveP
     if (cwd) {
       path = (await ompTranscriptPath(paneId, cwd)).path;
       open = ompAskReader.read(path);
-      lookups.delete(paneId);
-      lookups.set(paneId, { path, open, failures: 0 });
-      if (lookups.size > 64) lookups.delete(lookups.keys().next().value!);
+      remember(lookups, paneId, { path, open, failures: 0 }, 64);
     }
   } catch (error) {
     const last = lookups.get(paneId);
@@ -272,7 +278,9 @@ export async function queuedQuestionCurrent(paneId: string, queued: ParsedPrompt
   const rollout = () => queuePath(paneId, source.cwd, source.home);
   const matchesScreen = (screen: string): boolean => {
     if (target === "collapsed") return queuedQuestionCount(screen) === source.count;
-    const shown = parsePrompt("codex", screen);
+    // with a draft in its field, the question is read with it, so rows of a draft of several lines (or a
+    // free-form question's) are never taken for more of the question
+    const shown = target.draft === undefined ? parsePrompt("codex", screen) : codexAsyncAnswered(screen, target.draft);
     if (shown?.responder !== "codex-async-question" || shown.id !== target.menu.id || shown.selectedIndex !== target.cursor) return false;
     return target.draft === undefined ? shown.menuLabels.at(-1) === target.menu.menuLabels.at(-1)
       : codexAsyncAnswerMatches(screen, target.menu, target.draft);
@@ -281,12 +289,17 @@ export async function queuedQuestionCurrent(paneId: string, queued: ParsedPrompt
     const beforeServed = servedSelection(paneId)?.selection;
     const beforeInput = inputLedger.mark(paneId);
     if (await rollout() !== source.path) return false;
-    const before = statSync(source.path);
     if (rolloutHeader(source.path)?.id !== source.thread) return false;
-    if (target === "collapsed" || !target.answered) {
-      const unanswered = await unansweredCodexQuestions(source.path);
+    const answered = target !== "collapsed" && target.answered === true;
+    // the unanswered questions as the lookup starts, in order, and the rollout's last bytes, from a quiet pass
+    const first = await steadyRollout(source.path, !answered, source.thread);
+    if (first === null) return false;
+    const before = first.at, tail = first.tail;
+    let asked: string | null = null;
+    if (!answered) {
       // Skipping writes no reply. A new call can replace the current question even after a cursor move.
-      if (unanswered.at(-1)?.key !== source.latest || !unanswered.some(question => question.key === source.key)) return false;
+      if (first.unanswered.at(-1)?.key !== source.latest || !first.unanswered.some(question => question.key === source.key)) return false;
+      asked = questionKeys(first.unanswered);
     }
     // Resolve the owner after each viewport. Two conversations can show identical menus.
     const ownedScreen = async () => {
@@ -295,12 +308,22 @@ export async function queuedQuestionCurrent(paneId: string, queued: ParsedPrompt
     };
     if (await ownedScreen() === null) return false;
     if (beforeServed === undefined) {
-      // Without a selection token, require a stable viewport across the lookup too.
+      // Without a selection token, require a stable viewport across the lookup too: all but the clocks Codex redraws
+      // every second while it works (withoutCodexClocks); the editor, the cursor, the queue and the rest compared as they are
       const screen = await ownedScreen();
-      if (screen === null || await ownedScreen() !== screen) return false;
+      const again = screen === null ? null : await ownedScreen();
+      if (screen === null || again === null || withoutCodexClocks(again) !== withoutCodexClocks(screen)) return false;
     } else if (!matchesScreen(await liveScreen(paneId))) return false;
-    const after = statSync(source.path);
-    if (before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) return false;
+    // Only an append is let through: a shorter file, a same-length rewrite or a changed old end is refused
+    const last = await steadyRollout(source.path, !answered, source.thread, { size: before.size, tail });
+    if (last === null) return false;
+    const after = last.at;
+    if (before.ino !== after.ino) return false;
+    if (after.size < before.size || (after.size === before.size && after.mtimeMs !== before.mtimeMs)) return false;
+    // Then every unanswered question, in order, must be what it was: a reply to any of them, or a new one, changes that
+    if (!answered && (asked === null || questionKeys(last.unanswered) !== asked)) return false;
+    // and nothing written since that pass, such as a reply landing now
+    if (!sameStat(after, await stat(source.path))) return false;
     // Another Ovis client's key can precede its repaint.
     return servedSelection(paneId)?.selection === beforeServed && inputLedger.mark(paneId) === beforeInput;
   } catch { return false; }
@@ -508,6 +531,10 @@ export async function readKnownPrompt(
     if (card) return { prompt: publicPrompt(piAskUserPrompt(paneId, piTranscript.path, card)) };
   }
   let screen = await liveScreen(paneId);
+  if (agent === "codex" && codexPagedQuestionOpen(screen)) {
+    const card = servedPagedQuestion(paneId, screen);
+    return { prompt: card && publicPrompt(card), screen, suppressFallback: true };
+  }
   const question = dialogs?.question;
   const call = question?.shown(screen) ? await recordRequest(paneId, question.record) : null;
   if (question && !call) return { prompt: null };
@@ -519,7 +546,7 @@ export async function readKnownPrompt(
   const claudeTabs = agent === "claude" && (/^\s*\u2190\s+[\u2610\u2612\u2611\u2714].*\u2192\s*$/m.test(screen) || /^\s*Ask {2,}\S.*\s{2,}Submit\s*$/m.test(screen));
   let inputUnverified: true | undefined;
   const ompTabs = agent === "omp" && (OMP_TABS_HINT_RE.test(screen) || OMP_REVIEW_HINT_RE.test(screen));
-  const plain = (value: string): string => value.replace(ANSI_RE, "").replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+  const plain = (value: string): string => Bun.stripANSI(value)
     .split(/\r?\n/).map(line => line.trimEnd()).join("\n").trimEnd();
   if (piTabs || claudeTabs || ompTabs) {
     // Detection text has no styles. Background or neutral-vs-dim/green text identifies
@@ -570,8 +597,8 @@ export async function readKnownPrompt(
           return parsed ? [{ parsed, again: (drawn: string) => parsePiAsk(drawn, ask) }] : [];
         });
         if (matches.length === 1) ({ parsed: piNative, again: piNativeAgain } = matches[0]!);
-        else screen = screen.replace(ANSI_RE, ""); // no unambiguous call binding: labels, not navigation
-      } catch { screen = screen.replace(ANSI_RE, ""); }
+        else screen = Bun.stripANSI(screen); // no unambiguous call binding: labels, not navigation
+      } catch { screen = Bun.stripANSI(screen); }
     }
   }
   const held = agent === "claude" ? heldCandidate(paneId) : null;
@@ -604,32 +631,23 @@ export async function readKnownPrompt(
     rebind = read.rebind;
     if (read.unverified) inputUnverified = true;
   }
-  // every omp card answers by keys, and so would a fallback card: offered only while omp holds the input
-  if (agent === "omp" && (prompt !== null || pane.agent_status === "blocked") && !(await ompOwnsInput(paneId))) {
-    // The screen can still show the old form, including a pasted multiline textarea.
-    return { prompt: null, screen, suppressFallback: true, inputUnverified: true };
-  }
-  // Hermes's approval answers by keys that grant or refuse: offered only while Hermes holds the input.
+  // Every card whose answer is keys is offered only while its agent has the input (Keyboard, agent-prompt.ts).
   // Looked at before the read that settles a key, never after it: a look between that read's check and
-  // the key would let a cursor moved meanwhile take the Enter. A Hermes suspended during that read takes
+  // the key would let a cursor moved meanwhile take the Enter. An agent suspended during that read takes
   // that one key at the shell's fresh prompt, where an arrow or Enter runs nothing, and refuses the next
-  if (agent === "hermes" && prompt !== null && parsedByPublicPrompt.get(prompt)?.responder === "hermes-approval" && !(await hermesOwnsInput(paneId))) {
-    return { prompt: null, screen, suppressFallback: true };
-  }
-  // Kiro's approval answers by keys that grant or refuse: offered only while Kiro holds the input
-  if (agent === "kiro" && prompt !== null && parsedByPublicPrompt.get(prompt)?.responder === "kiro-approval" && !(await kiroOwnsInput(paneId))) {
-    return { prompt: null, screen, suppressFallback: true };
-  }
+  const keyboard = dialogs?.keyboard;
+  const lostInput = async (afterTrust: boolean): Promise<boolean> => keyboard !== undefined && (keyboard.afterTrust === true) === afterTrust
+    && (prompt === null ? keyboard.drafts === true && pane.agent_status === "blocked" : (parsedByPublicPrompt.get(prompt)?.responder ?? "").startsWith(keyboard.cards ?? ""))
+    && !(await ownsInput(keyboard, paneId));
+  const terminalOnly = { prompt: null, screen, suppressFallback: true as const, ...(keyboard?.drafts && { inputUnverified: true as const }) };
+  if (await lostInput(false)) return terminalOnly;
   const answeredTrust = trustsAnswered.get(paneId);
   if (prompt !== null && answeredTrust !== undefined && answeredTrust.content === contentId(prompt) && Date.now() - answeredTrust.at < FORM_SETTLE_MS) {
     return { prompt: null, screen, suppressFallback: true };
   }
   // redrawn since, or long enough: the same trust drawn again is asked again
   if (answeredTrust !== undefined) trustsAnswered.delete(paneId);
-  // Antigravity's and Devin's cards answer by keys too: not offered while an idle shell holds the input
-  if ((agent === "agy" || agent === "devin") && prompt !== null && (await idleShellHoldsInput(paneId))) {
-    return { prompt: null, screen, suppressFallback: true };
-  }
+  if (await lostInput(true)) return terminalOnly;
   // Bind the same native request again after the settling read. A different request drawn alike must not take a key.
   const responder = prompt && parsedByPublicPrompt.get(prompt)?.responder;
   if (prompt && dialogs?.approval && dialogs.approval.responder === responder) {
@@ -649,11 +667,6 @@ export async function readKnownPrompt(
       return parsed ? publicPrompt(live.bind(paneId, parsed)) : card;
     };
     prompt = rebind(prompt);
-  }
-  // and every card pi's own dialogs and questionnaires draw, which answer by keys (pi-ask's form answers
-  // through the extension and returned above; omo's cards on a pane herdr names pi keep their own checks)
-  if (agent === "pi" && prompt !== null && parsedByPublicPrompt.get(prompt)?.responder?.startsWith("pi-") && !(await piOwnsInput(paneId))) {
-    return { prompt: null, screen, suppressFallback: true };
   }
   if (prompt && await claudeHeldIsGrey(paneId, prompt)) return { prompt: null, screen };
   // pi-ask's form with no card: pi-ask takes no typed keys (its docs/remote-events.md), so no card
@@ -846,8 +859,15 @@ export type AnswerWay = "native" | "record" | "screen";
 export const readFromRecord = (parsed: ParsedPrompt): boolean =>
   parsed.omoQuestion !== undefined || parsed.ompCall !== undefined || parsed.copilotAsk !== undefined || parsed.record !== undefined || parsed.responder.startsWith("pi-questionnaire-");
 
-export function promptChanged(): Response {
-  return jsonResponse({ error: { code: "prompt_changed", message: "The interactive prompt changed; reopen it and try again." } }, 409);
+/**
+ * The answer's refusal. `answerTyped`: the answer's own text was written to the terminal (or its write's reply was lost)
+ * before the refusal, so it may stand in the agent's input now; said as `answer_typed`, the code unchanged. Why the
+ * prompt changed, and whether the text is still there, is not told: neither is known.
+ */
+export function promptChanged(answerTyped = false): Response {
+  return jsonResponse({ error: { code: "prompt_changed", message: answerTyped
+    ? "The answer could not be confirmed as sent; its text may be left in the agent's input."
+    : "The interactive prompt changed; reopen it and try again.", ...(answerTyped ? { answer_typed: true } : {}) } }, 409);
 }
 
 export interface PromptRequestOptions {
@@ -953,7 +973,7 @@ export async function shownPromptText(pane: HerdrPane, panes: HerdrPane[], optio
  * which only stands for a status someone reported. pi is not read here (shownPromptText).
  */
 const WAITING_RESPONDERS: ReadonlySet<string> = new Set([
-  "claude-approval", "claude-confirm", "claude-plan", "claude-question", "claude-submit", "cmd-question",
+  "claude-approval", "claude-confirm", "claude-plan", "claude-question", "claude-scrolled", "claude-submit", "cmd-question",
   "codex-approval", "codex-question", "codex-async-question", "codex-queued-question", "codex-menu",
   "agy-question", "agy-approval", "agy-trust", "devin-trust", "hermes-approval", "hermes-question", "hermes-input", "kiro-approval", "omo-question", "omo-review", "omo-pending",
   "omp-approval", "omp-form", "omp-question", "omp-submit", "opencode-v1-question", "opencode-question", "opencode-permission",
@@ -1018,4 +1038,75 @@ export const answeringListeners = new Set<AnsweringListener>();
 export function onPromptAnswering(listener: AnsweringListener): () => void {
   answeringListeners.add(listener);
   return () => { answeringListeners.delete(listener); };
+}
+
+/**
+ * A Codex screen without the two clocks it redraws while it works, and nothing else:
+ * - its status row, the last "• <what> (<time> • esc to interrupt)" row at the left edge, followed only by its "└"
+ *   detail rows and blank rows down to the queue's header or the editor ("Working (1m 5s • …", "Compacting context (0s • …")
+ * - the age of its queued questions, the row right under "• Queued follow-up inputs" ("  ? 2 questions · 11s")
+ * Every other row, spaces included, and the same text in the editor, an answer, a question, its options or a code block
+ * are compared as they are.
+ */
+const CLOCK = String.raw`(?:\d+h )?(?:\d+m )?\d+s`;
+const STATUS_ROW = new RegExp(String.raw`^(• [^\s(][^(]*\()${CLOCK}( • esc to interrupt\)(?: · .*)?)$`);
+const QUEUE_HEADER = /^• Queued follow-up inputs$/;
+const QUEUE_AGE = new RegExp(String.raw`^(  \? \d+ questions? · )${CLOCK}$`);
+
+function withoutCodexClocks(screen: string): string {
+  const rows = screen.split("\n");
+  const last = (test: (row: string) => boolean) => { for (let at = rows.length - 1; at >= 0; at -= 1) if (test(rows[at]!)) return at; return -1; };
+  const header = last(row => QUEUE_HEADER.test(row.trimEnd()));
+  const age = rows[header + 1];
+  if (header >= 0 && age !== undefined && QUEUE_AGE.test(age.trimEnd())) rows[header + 1] = age.trimEnd().replace(QUEUE_AGE, "$1");
+  const status = last(row => STATUS_ROW.test(row.trimEnd()));
+  if (status >= 0) {
+    let next = status + 1;
+    while (next < rows.length && (rows[next]!.trim() === "" || rows[next]!.startsWith("  └ "))) next += 1;
+    const below = rows[next]?.trimEnd();
+    if (below !== undefined && (QUEUE_HEADER.test(below) || /^[›»]/.test(below))) rows[status] = rows[status]!.trimEnd().replace(STATUS_ROW, "$1$2");
+  }
+  return rows.join("\n");
+}
+
+/**
+ * The rollout's stat, unanswered questions and last bytes from one pass in which it did not change. Codex appends while
+ * it works, so a pass that met an append is tried again (three passes in all). Any other change, or no quiet pass: null.
+ */
+async function steadyRollout(path: string, questions: boolean, thread: string, since?: { size: number; tail: Buffer }):
+  Promise<{ at: Stats; unanswered: QueuedQuestion[]; tail: Buffer } | null> {
+  let at = await stat(path);
+  let previous: { size: number; tail: Buffer } | undefined;
+  for (let tries = 0; tries < 3; tries += 1) {
+    // the end, the questions, then the ends known so far again: a rewrite during the pass is caught in it
+    const tail = await rolloutEnd(path, at.size);
+    const unanswered = questions ? await unansweredCodexQuestions(path) : [];
+    for (const end of [since, previous, { size: at.size, tail }]) {
+      if (end && !(await rolloutEnd(path, end.size)).equals(end.tail)) return null;
+    }
+    if (rolloutHeader(path)?.id !== thread) return null;
+    const then = await stat(path);
+    if (sameStat(at, then)) return { at, unanswered, tail };
+    if (then.ino !== at.ino || then.size <= at.size) return null;
+    previous = { size: at.size, tail };
+    at = then;
+  }
+  return null;
+}
+
+const sameStat = (one: Stats, other: Stats): boolean => one.ino === other.ino && one.size === other.size && one.mtimeMs === other.mtimeMs;
+const questionKeys = (questions: readonly { key: string }[]): string => questions.map(question => question.key).join("\n");
+
+/** the rollout's last bytes up to `size` (4 KiB at most), to tell an append from a file written over */
+async function rolloutEnd(path: string, size: number): Promise<Buffer> {
+  const length = Math.min(size, 4096);
+  if (length === 0) return Buffer.alloc(0);
+  const bytes = Buffer.alloc(length);
+  const fh = await open(path, "r");
+  try {
+    const { bytesRead } = await fh.read(bytes, 0, length, size - length);
+    return bytesRead === length ? bytes : bytes.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
 }

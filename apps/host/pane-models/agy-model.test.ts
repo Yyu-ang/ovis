@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { cliModelLists } from "../agents/agent-model-cli.ts";
-import { ModelChangeFailed } from "../agents/common/model-control.ts";
+import { ModelChangeFailed, ModelChangeUnconfirmed } from "../agents/common/model-control.ts";
 import { startScreenMetadata } from "../agents/common/start-screen.ts";
 import { agyChoices, agyModelControl, type AgyModelSources } from "./agy-model.ts";
 
@@ -56,6 +56,13 @@ it("takes a row for a level only where its name and its slug both end in it, and
   ]);
 });
 
+it("resolves Agy's status against the same list it presents, even at a cache boundary", async () => {
+  let asks = 0;
+  const { control } = recordedAgy(["model-set-60"], { offered: async () => ++asks === 1 ? LISTED : null });
+  expect((await control.read())?.current.model).toBe("gemini-4-neon");
+  expect(asks).toBe(1);
+});
+
 it("types Agy's own /effort and /model with a slug, and takes a change only once its status row names it (Agy 1.5.32)", async () => {
   const { control, typed } = recordedAgy(["effort-panel-120", "effort-set-120", "model-set-120"]);
   // read with Agy's own panel open, which leaves the row's left side blank
@@ -77,10 +84,10 @@ it("types Agy's own /effort and /model with a slug, and takes a change only once
 it("does not take a change Agy answered with why not: its status row stays as it was", async () => {
   const level = recordedAgy(["model-set-120", "effort-refused-120"]);
   expect(await level.control.change({ effort: "xhigh" }).catch((error: unknown) => error))
-    .toEqual(new ModelChangeFailed("Antigravity did not confirm the change; check its terminal"));
+    .toEqual(new ModelChangeUnconfirmed("Antigravity did not confirm the change; check its terminal"));
   const model = recordedAgy(["model-set-120", "model-refused-120"]);
   expect(await model.control.change({ model: "gemini-4-neon" }).catch((error: unknown) => error))
-    .toEqual(new ModelChangeFailed("Antigravity did not confirm the change; check its terminal"));
+    .toEqual(new ModelChangeUnconfirmed("Antigravity did not confirm the change; check its terminal"));
   expect([level.typed, model.typed, (await model.control.read())?.current]).toEqual([["/effort xhigh"], ["/model gemini-4-neon"], { model: "gemini-4-carbon", effort: "medium" }]);
 });
 

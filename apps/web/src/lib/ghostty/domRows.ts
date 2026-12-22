@@ -3,6 +3,7 @@ import { cellPaint, keepsGlyphColor } from "./cellPaint.ts";
 import { glyphBox, mayBePrivateUse, mayMisfit } from "./glyphBox.ts";
 import type { DrawnRun, RendererStyle } from "./renderer.ts";
 import { sameRuns, type RowSelection, type TextLayer } from "./textLayer.ts";
+import type { WheelFrame } from "./wheelMotion.ts";
 import { STYLE_BOLD, STYLE_ITALIC, STYLE_STRIKE, STYLE_UNDERLINE_MASK, type GhosttyColors, type GhosttyRun } from "./vt.ts";
 
 const NEEDS_HTML_ESCAPE = /[&<>"]/;
@@ -16,6 +17,16 @@ export const isKittyPlaceholder = (glyph: string): boolean => glyph.charCodeAt(0
 /** distinct glyphs measured before the measures start over: a long session of ever new graphemes must not grow without end */
 const MEASURED_MAX = 4096;
 const MAX_SHIFTS_PER_DIRECTION = 2;
+/** Purely horizontal box-drawing glyphs that must not be scaled vertically when lineHeight > 1. */
+const HORIZONTAL_BOX = new Set([0x2500, 0x2501, 0x2504, 0x2505, 0x2508, 0x2509, 0x254c, 0x254d, 0x2550, 0x2574, 0x2576, 0x2578, 0x257a, 0x257c, 0x257e]);
+
+/** Box-drawing and block glyphs that connect vertically across rows and leave gaps when cellH exceeds the font line box. */
+function needsVerticalFill(glyph: string): boolean {
+  if (glyph.length !== 1) return false;
+  const code = glyph.charCodeAt(0);
+  if (code >= 0x2580 && code <= 0x259f) return true;
+  return code >= 0x2500 && code <= 0x257f && !HORIZONTAL_BOX.has(code) && (code < 0x2571 || code > 0x2573);
+}
 
 interface DomRow {
   readonly element: HTMLDivElement;
@@ -39,6 +50,8 @@ export function createDomRows(
 ): DomRows {
   let rowCount = 0;
   let cellW = 0;
+  let cellH = 0;
+  let lineBoxPx: number | null = null;
   let edgeRuns: GhosttyRun[] | null = null;
   let edgeHtml = "";
   const rows: DomRow[] = [];
@@ -81,8 +94,29 @@ export function createDomRows(
     }
     return width;
   };
+  const verticalBoxScale = (): number => {
+    if (cellH <= 0) return 1;
+    if (lineBoxPx === null) {
+      measure ??= document.createElement("canvas").getContext("2d");
+      if (!measure) {
+        lineBoxPx = 0;
+      } else {
+        const { fontFamily, fontSize, fontWeight } = currentStyle();
+        const font = `${fontWeight ?? "normal"} ${fontSize}px ${fontFamily}`;
+        if (font !== lastMeasureFont) {
+          measure.font = font;
+          lastMeasureFont = font;
+        }
+        const metrics = measure.measureText("W");
+        const box = metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent;
+        lineBoxPx = Number.isFinite(box) && box > 0 ? Math.ceil(box) : 0;
+      }
+    }
+    return lineBoxPx > 0 && cellH > lineBoxPx + 0.5 ? +(cellH / lineBoxPx).toFixed(4) : 1;
+  };
   const lateFaces = followLateFaces(document.fonts as Iterable<FontFace> | undefined, (callback) => requestAnimationFrame(callback), () => {
     widths.clear();
+    lineBoxPx = null;
     redrawRows();
   });
   const fitBox = (cell: GhosttyRun["cells"][number], flags: number): ReturnType<typeof glyphBox> => {
@@ -99,6 +133,11 @@ export function createDomRows(
   const renderFitBox = (glyph: string, flags: number, box: NonNullable<ReturnType<typeof fitBox>>, own: string): string => {
     const bold = flags & STYLE_BOLD ? " xterm-bold" : "";
     const escaped = escapeHtml(glyph);
+    if (glyph === "\ue0b0" || glyph === "\ue0b2") {
+      // Keep the original character in the row while joining the two prompt backgrounds edge to edge.
+      const points = glyph === "\ue0b0" ? "0 0,100% 50%,0 100%" : "100% 0,0 50%,100% 100%";
+      return `<span class="ghostty-icon${bold}" style="background:currentColor;clip-path:polygon(${points});${own}">${escaped}</span>`;
+    }
     if (box.kind === "powerline") {
       const styleAttr = own ? `transform:scaleX(${box.scaleX});transform-origin:0 0;${own}` : `transform:scaleX(${box.scaleX});transform-origin:0 0`;
       return `<span class="ghostty-icon${bold}"><span class="ghostty-fit${bold}" style="${styleAttr}">${escaped}</span></span>`;
@@ -122,12 +161,16 @@ export function createDomRows(
   };
 
   const pieceHtml = (run: GhosttyRun, selected: boolean): string => {
-    const paint = cellPaint(run, selected, currentStyle(), palette());
+    const style = currentStyle();
+    const paint = cellPaint(run, selected, style, palette());
     const { flags } = run;
     const { background, fgAdjusted } = paint;
     let boxStyle = `left:calc(var(--ghostty-cw)*${run.x})`;
     if (background) boxStyle += `;background:${background}`;
-    if (flags & STYLE_BOLD) boxStyle += ";font-weight:bold";
+    if (flags & STYLE_BOLD) {
+      const boldWeight = style.fontWeightBold;
+      boxStyle += `;font-weight:${boldWeight !== undefined ? escapeHtml(String(boldWeight)) : "bold"}`;
+    }
 
     let restStyle = "";
     if (flags & STYLE_ITALIC) restStyle = "font-style:italic";
@@ -143,13 +186,14 @@ export function createDomRows(
     const cells = run.cells;
     const n = cells.length;
     const marker = (run as DrawnRun).predicted ? ' class="ghostty-predicted"' : "";
+    const vScale = verticalBoxScale();
 
-    // Fast path: check whether any cell needs box fitting or preserved box/Powerline colour.
+    // Fast path: check whether any cell needs box fitting, vertical box fill, or preserved box/Powerline colour.
     let needsComplex = false;
     for (let i = 0; i < n; i++) {
       const cell = cells[i]!;
       const t = cell.text;
-      if (cell.wide || mayBePrivateUse(t) || (fgAdjusted && keepsGlyphColor(t)) || (mayMisfit(t) && fitBox(cell, flags) !== null)) {
+      if (cell.wide || mayBePrivateUse(t) || (fgAdjusted && keepsGlyphColor(t)) || (vScale > 1 && needsVerticalFill(t)) || (mayMisfit(t) && fitBox(cell, flags) !== null)) {
         needsComplex = true;
         break;
       }
@@ -163,12 +207,17 @@ export function createDomRows(
 
     const keptInk = fgAdjusted ? paint.ink(paint.original) : null;
     const keptCss = keptInk ? `color:${keptInk}` : "";
+    const vFillStyle = vScale > 1 ? `transform:scaleY(${vScale})` : "";
     const boxes: (ReturnType<typeof fitBox>)[] = new Array(n);
+    const vFills: boolean[] = new Array(n);
     let allBoxed = glyphStyle !== "";
     for (let i = 0; i < n; i++) {
-      const box = fitBox(cells[i]!, flags);
+      const cell = cells[i]!;
+      const box = fitBox(cell, flags);
+      const vFill = vScale > 1 && !cell.wide && (box === null || box.kind === "cell") && needsVerticalFill(cell.text);
       boxes[i] = box;
-      if (box === null) allBoxed = false;
+      vFills[i] = vFill;
+      if (box === null && !vFill) allBoxed = false;
     }
     // a run that is only boxed cells gives the inherited values to the innermost box: an element under a parent with a
     // colour of its own misses the browser's style cache (a screen of coloured Korean recalculated styles many times over)
@@ -178,11 +227,13 @@ export function createDomRows(
     for (let i = 0; i < n; i++) {
       const cell = cells[i]!;
       const box = boxes[i]!;
+      const vFill = vFills[i]!;
       const keeps = fgAdjusted && keepsGlyphColor(cell.text);
-      if (box !== null) {
+      if (box !== null || vFill) {
         if (plain) { body += escapeHtml(plain); plain = ""; }
-        const own = allBoxed ? (keeps ? leafKept : glyphStyle) : (keeps ? keptCss : "");
-        body += renderFitBox(cell.text, flags, box, own);
+        const baseOwn = allBoxed ? (keeps ? leafKept : glyphStyle) : (keeps ? keptCss : "");
+        const own = vFill ? (baseOwn ? `${vFillStyle};${baseOwn}` : vFillStyle) : baseOwn;
+        body += renderFitBox(cell.text, flags, box ?? { kind: "cell" }, own);
       } else if (keeps) {
         if (plain) { body += escapeHtml(plain); plain = ""; }
         body += `<span style="${keptCss}">${escapeHtml(cell.text)}</span>`;
@@ -306,6 +357,49 @@ export function createDomRows(
     rows.forEach((row, y) => { if (row.runs) paintRow(row, row.runs, lastSelection(y), true); });
   };
 
+  // The real rows stay in grid order for copy and accessibility. Only the departing strip is extra.
+  const moved = new Set<HTMLElement>();
+  const leaving: HTMLDivElement[] = [];
+  let previous: WheelFrame | null = null;
+  const moveRows = (frame: WheelFrame | null): void => {
+    if (previous?.leaving !== frame?.leaving) {
+      for (const node of moved) {
+        node.style.transform = "";
+        node.style.clipPath = "";
+      }
+      moved.clear();
+      for (const node of leaving) node.remove();
+      leaving.length = 0;
+      for (const runs of frame?.leaving ?? []) {
+        const node = document.createElement("div");
+        node.className = "ghostty-edge";
+        node.setAttribute("aria-hidden", "true");
+        node.innerHTML = buildRowHtml(runs, null);
+        text.after(node);
+        leaving.push(node);
+      }
+    }
+    previous = frame;
+    if (!frame) return;
+    const { offset, top, end } = frame;
+    const position = (node: HTMLElement, y: number) => {
+      const cropTop = Math.max(0, (top - y) * cellH - offset);
+      const cropBottom = Math.max(0, (y + 1 - end) * cellH + offset);
+      node.style.transform = `translateY(${offset}px)`;
+      node.style.clipPath = cropTop || cropBottom ? `inset(${cropTop}px 0 ${cropBottom}px)` : "";
+    };
+    for (let y = top; y < end; y++) {
+      const node = rows[y]!.element;
+      moved.add(node);
+      position(node, y);
+    }
+    const first = offset > 0 ? top - leaving.length : end;
+    leaving.forEach((node, i) => {
+      node.style.top = `${(first + i) * cellH}px`;
+      position(node, first + i);
+    });
+  };
+
   return {
     kind: "dom",
     element: text,
@@ -313,6 +407,7 @@ export function createDomRows(
     clearMeasures() {
       widths.clear();
       asked.clear();
+      lineBoxPx = null;
     },
     setNativeScroll(enabled) {
       if (enabled) {
@@ -326,6 +421,7 @@ export function createDomRows(
     fit(grid, nativeScrollActive) {
       rowCount = grid.rows;
       cellW = grid.cellW;
+      cellH = grid.cellH;
       if (nativeScrollActive) return;
       rebuildRows();
       redrawRows();
@@ -335,7 +431,8 @@ export function createDomRows(
       redrawRows();
       paintEdge();
     },
-    paint(frame, selection, onRow) {
+    moveRows,
+    paint(frame, selection, motion) {
       lastSelection = selection;
       const dirty: number[] = [];
       const next: GhosttyRun[][] = [];
@@ -345,10 +442,8 @@ export function createDomRows(
         dirty.push(y);
       });
       recycleScrolledRows(dirty, next);
-      for (const y of dirty) {
-        paintRow(rows[y]!, next[y]!, selection(y));
-        onRow(y, next[y]!);
-      }
+      for (const y of dirty) paintRow(rows[y]!, next[y]!, selection(y));
+      if (motion && dirty.length) moveRows(motion());
       return { changed, dirty };
     },
     repaint(row, selection, dirty) {
@@ -386,6 +481,7 @@ export function createDomRows(
       edge.hidden = pixels === 0 || edgeHtml === "";
     },
     dispose() {
+      moveRows(null);
       lateFaces.stop();
     },
   };

@@ -84,6 +84,9 @@ test("the GitHub job token given to release downloads is step-local and runs onl
 
 // Existing non-download uses, each allowed only at this step's env.GH_TOKEN.
 const otherUses = [
+  "android-play.yml/verify/Verify release and download attested shell",
+  "android-play.yml/upload/Pick versionCode and versionName from Google Play",
+  "android-play.yml/upload/Upload to Google Play",
   "beta.yml/pick/Pick the beta version",
   "beta.yml/pick/Find the nightly APK",
   "beta.yml/pick/Find the Rust PTY host",
@@ -93,7 +96,7 @@ const otherUses = [
   "beta.yml/android-publish/Upload to the android-nightly prerelease",
   "ci-flakes.yml/report/Update the CI flakes issue",
   "ci-flakes.yml/report/Write the flake ledger's daily report",
-  "ci.yml/changes/Choose the Linux runner",
+  "ci.yml/changes/Choose the Linux runners",
   "ci.yml/changes/Find the last main commit CI passed",
   "ci.yml/changes/Find the merge queue run that passed this commit",
   "ci.yml/verdict/Check the pull request's current title and description",
@@ -101,6 +104,8 @@ const otherUses = [
   "desktop-rollout.yml/attach/Replace the release's update feeds",
   "desktop.yml/attach/Attach the desktop app to the release",
   "ios-testflight.yml/verify/Verify release and download attested shell",
+  "ios-testflight.yml/upload/Prepare signing keychain, build number and App Store profiles",
+  "ios-testflight.yml/submit/Wait for the build and submit it for review",
   "metrics.yml/report/Update the daily throughput issue",
   "metrics.yml/report/Update the weekly CI report issue",
   "pages.yml/current/Check the built commit is main's head",
@@ -112,7 +117,6 @@ const otherUses = [
   "queue-flakes.yml/record/Look for anything to record",
   "queue-flakes.yml/record/Record the run's flakes in the ledger",
   "relay-deploy.yml/changes/Compare with the newest deploy's receipt",
-  "soak.yml/admit/Ask the runners again",
   "release-validate.yml/reuse/Ask whether main's CI already passed this commit",
   "release-validate.yml/render/Find the last published Ovis release",
   "release.yml/publish/Publish the validated commit",

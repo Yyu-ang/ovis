@@ -143,8 +143,8 @@ describe("independently managed bridge updates", () => {
 });
 
 describe("machine boundaries", () => {
-  it("lets only this PC's owner answer, through it, another PC's card for a start there", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-fap-card-proxy-"));
+  it("forwards terminal prompts for a driver and reserves unknown card types for the owner", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "herdr-owner-card-proxy-"));
     const manager = new MachineManager(dir, {} as PushService, new CompletionTracker(null), async () => { throw new Error("fixture offline"); });
     const received: unknown[] = [];
     const bridge = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => { received.push(await request.json()); return Response.json({ ok: true }); } });
@@ -152,11 +152,15 @@ describe("machine boundaries", () => {
     const answer = (body: object, owner: boolean) => handleMachineRequest(new Request("http://localhost/api/machines/fixture/pane/prompt/answer", { method: "POST", headers: { "x-herdr-machine": "1", "content-type": "application/json" }, body: JSON.stringify(body) }),
       manager, { readOnly: false, owner });
     try {
-      const card = { pane_id: "t1", prompt_id: "fap-on.0123", option_index: 1 }, other = { pane_id: "t1", prompt_id: "cmd.1", option_index: 0 };
+      const card = { pane_id: "t1", prompt_id: "owner-only.0123", option_index: 1 }, other = { pane_id: "t1", prompt_id: "cmd.1", option_index: 0 };
+      const question = { ...other, prompt_id: "0123456789ab" };
+      const revision = { ...other, prompt_id: "0123456789ab.12345678" };
       expect((await answer(card, false)).status).toBe(403);
+      expect((await answer(question, false)).status).toBe(200);
+      expect((await answer(revision, false)).status).toBe(200);
       expect((await answer(other, false)).status).toBe(200);
       expect((await answer(card, true)).status).toBe(200);
-      expect(received).toEqual([other, card]);
+      expect(received).toEqual([question, revision, other, card]);
     } finally { endpoint.mockRestore(); await bridge.stop(true); await manager.stop(); rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -401,6 +405,8 @@ describe("machine boundaries", () => {
     // what a PC counted of its own relay traffic; nothing else of its relay, which is controlled on that PC alone
     expect(MACHINE_PROXY_PATH.test("relay/usage")).toBe(true);
     for (const path of ["relay", "relay/usage/extra", "relay/usages", "relay/start", "relay/stop", "relay/offer", "relay/code", "relay/pairings", "relay/reset-identity"]) expect(MACHINE_PROXY_PATH.test(path)).toBe(false);
+    expect(MACHINE_PROXY_PATH.test("usage/shared")).toBe(true);
+    for (const path of ["usage", "usage/peer", "usage/accounts", "usage/login", "usage/shared/extra"]) expect(MACHINE_PROXY_PATH.test(path)).toBe(false);
     for (const path of ["auth", "push", "updates/install", "machines/setup", "bridge", "../auth", "pane/../../auth", "pane/prompt/answer/extra", "pane/rewind", "tab/move/extra", "tab/close/extra"]) expect(MACHINE_PROXY_PATH.test(path)).toBe(false);
     for (const path of ["session", "agents", "integrations", "pane/files", "pane/find", "pane/image", "pane/prompt/answer", "pane/omo-tasks", "pane/background-agent", "pane/btw", "pane/input", "workspace/create", "tab/create", "tab/rename", "tab/close"]) expect(MACHINE_PROXY_PATH.test(path)).toBe(true);
     for (const path of ["session", "agents", "integrations", "pane/files", "pane/find", "pane/image", "pane/prompt/answer", "pane/split", "pane/zoom", "pane/swap", "pane/resize", "pane/clear", "workspace/create", "tab/create", "tab/rename", "tab/close"]) expect(MACHINE_PROXY_PATH.test(path)).toBe(true);
@@ -517,20 +523,18 @@ describe("setup job labels", () => {
         const runtime = drive.runtime({ id: "machine", name: "pc", kind: "ssh", enabled: true, target: { destination: "pc" }, snapshot: null, error: null });
         runtime.ssh = { run: async () => { throw new Error("no sh on Windows"); }, close() {} };
         const starts: boolean[] = [];
-        const start = spyOn(windowsHost, "start").mockImplementation(async (_ssh, options) => {
+        using _start = spyOn(windowsHost, "start").mockImplementation(async (_ssh, options) => {
           starts.push(options.headless === true);
           if (options.headless) throw new Error("forced launch failed");
         });
-        try {
-          const outcome = drive.prepare(runtime, job).then(() => null, (error: Error) => error);
-          await within(waiting.promise, "the setup did not wait for Windows sign-in");
-          if (decision === "move") expect(runtime.machine.action_required).not.toBe("windows_login");
-          manager.action("job", { action: decision === "cancel" ? "cancel" : "start_headless" });
-          resume.resolve();
-          expect((await outcome)?.message).toBe(decision === "cancel" ? "Setup cancelled" : "forced launch failed");
-          expect(starts).toEqual(decision === "cancel" ? [false] : [false, true]);
-          expect(job.headlessStart).toBe(false);
-        } finally { start.mockRestore(); }
+        const outcome = drive.prepare(runtime, job).then(() => null, (error: Error) => error);
+        await within(waiting.promise, "the setup did not wait for Windows sign-in");
+        if (decision === "move") expect(runtime.machine.action_required).not.toBe("windows_login");
+        manager.action("job", { action: decision === "cancel" ? "cancel" : "start_headless" });
+        resume.resolve();
+        expect((await outcome)?.message).toBe(decision === "cancel" ? "Setup cancelled" : "forced launch failed");
+        expect(starts).toEqual(decision === "cancel" ? [false] : [false, true]);
+        expect(job.headlessStart).toBe(false);
       }
     } finally { for (const mock of mocks) mock.mockRestore(); }
   });
@@ -813,6 +817,7 @@ describe("SSH output during setup", () => {
     const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n");
     expect(recentSshOutput(lines).split("\n")).toEqual(["line 12", "line 13", "line 14", "line 15", "line 16", "line 17", "line 18", "line 19"]);
     expect(recentSshOutput("\x1b[31mred\x1b[0m\r\n\n  \nspinner\rdone\x07\n")).toBe("red\nspinner\ndone");
+    expect(recentSshOutput("visit \x1b]8;;https://example.com\x07https://example.com\x1b]8;;\x07\x1bP1$r0m\x1b\\\x00\n")).toBe("visit https://example.com");
     expect(recentSshOutput("x".repeat(5000)).length).toBe(2048);
     expect(recentSshOutput("")).toBe("");
   });
@@ -1139,6 +1144,19 @@ describe("host detection", () => {
   it("refuses a Windows PC that is not x64, by name", async () => {
     await expect(detectHost(pc("sh: not found", windowsAnswer.replace("AMD64", "ARM64")))).rejects.toThrow(UNSUPPORTED_HOST);
   });
+  it("reports a Windows registry read failure once the profile answered, even without a shell error ID", async () => {
+    const ssh = pc("'sh' is not recognized as an internal or external command", windowsAnswer);
+    const profile = ssh.runPowerShell.bind(ssh);
+    ssh.runPowerShell = async (script) => {
+      if (script.includes("PROCESSOR_ARCHITECTURE")) return profile(script);
+      throw new Error("mux_client_request_session: send fds failed");
+    };
+    await expect(detectHost(ssh)).rejects.toThrow("send fds failed");
+  });
+  it("reports the PowerShell failure when PowerShell itself said sh was missing", async () => {
+    const ssh = pc("sh : 'sh' \uFFFD\uFFFD ...\r\n    + FullyQualifiedErrorId : CommandNotFoundException", new Error("Message too long"));
+    await expect(detectHost(ssh)).rejects.toThrow("Message too long");
+  });
   it("reports sh's own error for a PC that answers neither shell", async () => {
     await expect(detectHost(pc("ssh: connect to host pc port 22: Connection refused", new Error("Connection refused")))).rejects.toThrow("connect to host pc port 22");
   });
@@ -1219,13 +1237,14 @@ describe("bridge verification failures", () => {
       it(`connects the inspected Windows socket to its bridge for ${JSON.stringify(root)}, session ${session}`, async () => {
         const env = { XDG_CONFIG_HOME: root, APPDATA: "C:\\Users\\u\\AppData\\Roaming", HERDR_REMOTE_SESSION: session };
         const socket = String(bridgeSocket(true, { env }, win32.join, () => "C:\\Users\\u"));
-        const identity = { pid: process.pid, managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION, socket_path: socket, socket_id: "1:2", herdr: { protocol: 22 } };
+        const identity = { pid: process.pid, managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION, socket_path: socket, socket_id: "1:2", herdr: { protocol: 22, version: "0.9.3" } };
         const port = answering(200, JSON.stringify(identity));
         const descriptor = { ...identity, port, token: TOKEN, ...fixtureChannel(port) };
         const ssh = {
           run: async () => { throw new Error("'sh' is not recognized as an internal or external command"); },
           runPowerShell: async (script: string) => {
-            if (script.includes("PROCESSOR_ARCHITECTURE")) return `Windows\nAMD64\nC:\\Users\\u\n${env.APPDATA}\n${root}\nC:\\Users\\u\\AppData\\Local\nC:\\Programs\\herdr.exe\n${registryLine(descriptor)}\n`;
+            if (script.includes("PROCESSOR_ARCHITECTURE")) return `Windows\nAMD64\nC:\\Users\\u\n${env.APPDATA}\n${root}\nC:\\Users\\u\\AppData\\Local\nC:\\Programs\\herdr.exe\n`;
+            if (script.includes("Test-OvisOwnerOnly")) return registryLine(descriptor);
             if (script.includes("--version")) return "herdr 0.9.3";
             if (script.includes("Get-Process")) return "live";
             // the old folder, read only as the fallback: nothing there unless a test puts it there
@@ -1310,7 +1329,7 @@ describe("bridge verification failures", () => {
 
   it("caps the bridge identity without naming any of it", async () => {
     const socket = "/home/u/.config/herdr/herdr.sock";
-    const identity = { pid: process.pid, managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION, socket_path: socket, socket_id: "1:2", herdr: { protocol: 22 } };
+    const identity = { pid: process.pid, managed_remote: true, bridge_protocol: BRIDGE_PROTOCOL, bundle_version: REMOTE_BUNDLE_VERSION, socket_path: socket, socket_id: "1:2", herdr: { protocol: 22, version: "0.9.3" } };
     expect(await told(sized(200, identity, 64 * 1024).port, socket)).toBe("verified");
     const over = sized(200, identity, 64 * 1024 + 32 * MiB);
     expect(await told(over.port, socket)).toBe(new RemoteResponseTooLarge().message);
@@ -1335,16 +1354,14 @@ describe("bridge verification failures", () => {
   it("says a bridge that did not answer in time timed out, without HOST advice", async () => {
     // the channel opens; the bridge's answer to the request inside it is what times out
     const port = answering(200, "{}");
-    const timedOut = spyOn(globalThis, "fetch").mockRejectedValue(new DOMException("The operation timed out.", "TimeoutError"));
-    try {
-      expect(await told(port)).toBe(`This PC's Ovis did not answer at 127.0.0.1:${port} through SSH within 15 seconds. Reconnect after checking that it runs.`);
-    } finally { timedOut.mockRestore(); }
+    using _timedOut = spyOn(globalThis, "fetch").mockRejectedValue(new DOMException("The operation timed out.", "TimeoutError"));
+    expect(await told(port)).toBe(`This PC's Ovis did not answer at 127.0.0.1:${port} through SSH within 15 seconds. Reconnect after checking that it runs.`);
   });
 
   it("says a bridge that stops halfway through its answer timed out", async () => {
     // the deadline is what is tested: 200 ms here, not 15 s
     const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-    const short = spyOn(AbortSignal, "timeout").mockImplementation(() => realTimeout(200));
+    using _short = spyOn(AbortSignal, "timeout").mockImplementation(() => realTimeout(200));
     const manager = new MachineManager(temp(), {} as PushService, {} as CompletionTracker);
     stops.push(() => manager.stop());
     // the bridge behind its channel starts its answer and stops: the channel opens, the answer never ends
@@ -1357,9 +1374,7 @@ describe("bridge verification failures", () => {
     } } as unknown as SshConnection;
     const descriptor = { port: 18472, token: TOKEN, pid: process.pid, socket_path: "/s", bridge_protocol: 0, bundle_version: "", ...fixtureChannel(18472) } as BridgeDescriptor;
     const verify = (manager as unknown as { verify(ssh: SshConnection, descriptor: BridgeDescriptor, socket: string): Promise<unknown> }).verify.bind(manager);
-    try {
-      expect(await verify(ssh, descriptor, "/s").then(() => "verified", (error: Error) => error.message)).toBe("This PC's Ovis did not answer at 127.0.0.1:18472 through SSH within 15 seconds. Reconnect after checking that it runs.");
-    } finally { short.mockRestore(); }
+    expect(await verify(ssh, descriptor, "/s").then(() => "verified", (error: Error) => error.message)).toBe("This PC's Ovis did not answer at 127.0.0.1:18472 through SSH within 15 seconds. Reconnect after checking that it runs.");
   });
 
   it("tunnels only to the PC's loopback, whatever address a descriptor names", async () => {

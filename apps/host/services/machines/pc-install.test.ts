@@ -251,10 +251,10 @@ describe("installing Ovis on a PC over SSH", () => {
   });
 
   it("tells the installer's own last words when it fails there", async () => {
-    const pc = fixture({ installer: { exit: 1, output: "Ovis: needs herdr 0.9.0 or newer; this is 0.8.1." } });
+    const pc = fixture({ installer: { exit: 1, output: "Ovis: needs herdr 0.9.3 or newer. Found 0.9.2." } });
     const job = await pc.settled(pc.installer.start({ target }));
     expect(job).toMatchObject({ phase: "failed", error_code: "installer_failed" });
-    expect(job.error).toBe("The Ovis installer failed on that PC: Ovis: needs herdr 0.9.0 or newer; this is 0.8.1.");
+    expect(job.error).toBe("The Ovis installer failed on that PC: Ovis: needs herdr 0.9.3 or newer. Found 0.9.2.");
   });
 
   it("fails in plain words when the installed Ovis never starts, or the connect after it fails", async () => {
@@ -844,7 +844,7 @@ describe("installing Ovis on a PC over SSH", () => {
     expect(pc.alive.has(4242)).toBe(true);
     expect(installs(pc.commands)).not.toEqual([]);
     expect(pc.connects).toEqual([{ target, machine_id: "pc-1", update: false }]);
-    expect(pc.left).toEqual([["pc-1", { pid: 4242, ...(older.birth !== undefined ? { birth: older.birth } : {}) }]]);
+    expect(pc.left).toMatchObject([["pc-1", { pid: 4242, socket_path: older.socket_path, ...(older.birth !== undefined ? { birth: older.birth } : {}) }]]);
   });
 
   it("never stops a server found only in the old folder for a restart, nor one its launcher started there beside it", async () => {

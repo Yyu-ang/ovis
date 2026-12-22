@@ -3,12 +3,13 @@ import { appendFileSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, 
 import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
 import { releaseSupervisor as launcherSupervisor } from "../../managed.ts";
-import { isReleaseFolder, NOTES_FILE_LIMIT, readNotesFile, RELEASE_FOLDER_REASON, UPDATE_CHANNEL_FILE, updateChannel, Updater, runCommand, type Release } from "./updater.ts";
-import { updateStateDir } from "../../platform/update-state.ts";
+import { NOTES_FILE_LIMIT, readNotesFile, RELEASE_FOLDER_REASON, UPDATE_CHANNEL_FILE, updateChannel, Updater, runCommand, type Release } from "./updater.ts";
+import { isReleaseFolder, updateStateDir } from "../../platform/update-state.ts";
 import { spawnSync } from "node:child_process";
 import { symlinkSync } from "node:fs";
 import { herdrSocketPath } from "../../herdr/client.ts";
 import { copySupervisor } from "./supervisor-copy.fixture.ts";
+import { HC_UPDATE_REQUIRED } from "../../../../packages/protocol/hc-version.ts";
 import { latestTag, taggedVersion, type UpdateCommand } from "../../../../packages/protocol/update.ts";
 
 let directory: string, upstream: string, root: string, stateDir: string;
@@ -303,6 +304,62 @@ describe("managed source updates with real Git repositories and builds", () => {
     }
     expect(updater.status.error).toBeNull();
     expect(steps).toContain("build");
+  });
+
+  describe("a release that needs a newer Bun than the PC has (#7313, #7383)", () => {
+    const sentence = "Ovis 0.2.0 needs Bun 1.5 or newer; this PC has 1.4.2. Run `bun upgrade` on the PC, then press Update and restart.";
+    let bun: string;
+    const setBun = (version: string) => writeFileSync(join(directory, "bun-version"), `${version}\n`);
+    const needs = async (floor: string) => {
+      writeFileSync(join(upstream, "package.json"), JSON.stringify({ name: "updater-fixture", engines: { bun: floor }, scripts: { typecheck: "bun --eval ''", build: "bun build-fixture.ts" } }));
+      return release("needs a newer Bun", "v0.2.0");
+    };
+    beforeEach(() => {
+      // the PC's Bun: the one running this, by another version
+      bun = join(directory, "bun");
+      writeFileSync(bun, `#!/bin/sh\nif [ "$1" = --version ]; then cat '${join(directory, "bun-version")}'; else exec '${process.execPath}' "$@"; fi\n`, { mode: 0o755 });
+      setBun("1.4.2");
+      updater.options.bun = bun;
+    });
+
+    it.skipIf(process.platform === "win32")("is refused in one sentence before anything is downloaded, and installed once the PC's Bun is that one", async () => {
+      const target = await needs(">=1.5.0");
+      await updater.request("install");
+      expect(updater.status).toMatchObject({ phase: "error", step: null, error: sentence, available: true });
+      expect(steps).toEqual([null]);
+      expect(readdirSync(stateDir)).toEqual([]);
+      setBun("1.5.0");
+      await updater.request("install");
+      expect(updater.status).toMatchObject({ phase: "idle", error: null, current_revision: target });
+    });
+
+    it.skipIf(process.platform === "win32")("is tried again by an automatic check when the PC's Bun has changed, after a restart too", async () => {
+      updater.options.autoUpdate = true;
+      const target = await needs(">=1.5.0");
+      await updater.request("check");
+      await updater.request("check");
+      expect(updater.status.error).toBe(sentence);
+      const resumed = new Updater(updater.options);
+      await resumed.initialize();
+      setBun("1.5.1");
+      await resumed.request("check");
+      expect(resumed.status).toMatchObject({ phase: "idle", error: null, current_revision: target });
+      resumed.stop();
+    });
+
+    it.skipIf(process.platform === "win32")("is no refusal where the PC's Bun is the oldest it runs on, or the release names none", async () => {
+      const target = await needs(">=1.4.2");
+      await updater.request("install");
+      expect(updater.status).toMatchObject({ phase: "idle", error: null, current_revision: target });
+    });
+
+    it("asks for a restart where the Bun that runs Ovis is gone, as after brew upgrade bun", async () => {
+      await needs(">=1.4.0");
+      rmSync(bun);
+      await updater.request("install");
+      expect(updater.status).toMatchObject({ phase: "error", error: "Bun was replaced on this PC after Ovis started. Restart Ovis there, then press Update and restart." });
+      expect(readdirSync(stateDir)).toEqual([]);
+    });
   });
 
   it("checks without installing, then builds an exact revision without changing the source", async () => {
@@ -801,7 +858,7 @@ describe("managed source updates with real Git repositories and builds", () => {
     expect(managed.fetches).toBe(1);
     await managed.request("check", true);
     expect(managed.fetches).toBe(2);
-    expect(managed.status.error).toContain("unshallow fixture offline");
+    expect(managed.failureDetail).toContain("unshallow fixture offline");
     managed.stop();
   });
 
@@ -842,7 +899,7 @@ describe("managed source updates with real Git repositories and builds", () => {
       Bun.spawn = ((_argv: string[], options: { env: Record<string, string>; ipc: (message: unknown) => void }) => {
         bootId = options.env["OVIS_BOOT_ID"]!;
         ipc = options.ipc;
-        return { exitCode: null, kill() {}, exited: Promise.resolve(0), send(message: unknown) { sent.push(message); } };
+        return { exitCode: null, signalCode: null, kill() {}, exited: Promise.resolve(0), send(message: unknown) { sent.push(message); } };
       }) as unknown as typeof Bun.spawn;
       globalThis.fetch = (async () => ({ ok: true, json: async () => ({ web_ui: { boot_id: bootId } }) })) as unknown as typeof fetch;
       const { runSupervisor } = await import(supervisor);
@@ -876,6 +933,73 @@ describe("managed source updates with real Git repositories and builds", () => {
     }
   }, 20_000);
 
+  it("says why a new bridge refused to start where that names nothing of the PC, and serves the version before again", async () => {
+    const stateDir = realpathSync(mkdtempSync(join(directory, "refusal-state-")));
+    const old = join(stateDir, "old"), next = join(stateDir, "next"), personal = join(stateDir, "personal"), silent = join(stateDir, "silent");
+    const record = join(stateDir, "refusal-record.json");
+    const port = bridgePort();
+    for (const folder of [old, next, personal, silent]) mkdirSync(folder);
+    writeFileSync(join(old, "bridge.ts"), `Bun.serve({ hostname: "127.0.0.1", port: ${port}, fetch: () => Response.json({ ok: true, web_ui: { boot_id: process.env.OVIS_BOOT_ID } }) });
+      process.on("disconnect", () => process.exit(0));`);
+    const inUse = `Ovis cannot start: ${stateDir} is in use by the Ovis on 100.64.0.7:7421 (pid 4242).`;
+    const refusing = (reason: string) => `
+      import { refuseStart } from ${JSON.stringify(join(import.meta.dir, "../../platform/start-refusal.ts"))};
+      await refuseStart(new Error(${JSON.stringify(reason)}), "Ovis cannot start: ");
+    `;
+    writeFileSync(join(next, "bridge.ts"), refusing(HC_UPDATE_REQUIRED));
+    writeFileSync(join(personal, "bridge.ts"), refusing(inUse.slice("Ovis cannot start: ".length)));
+    writeFileSync(join(silent, "bridge.ts"), "process.exit(1);");
+    const script = join(stateDir, "refusal-stand-in.ts");
+    writeFileSync(script, `
+      import { mock } from "bun:test";
+      import { writeFileSync } from "node:fs";
+      const updater = ${JSON.stringify(join(import.meta.dir, "updater.ts"))};
+      const release = (directory: string) => ({ directory, revision: "0".repeat(40), source_revision: "0".repeat(40) });
+      const said: string[] = [];
+      const { Updater } = await import(updater);
+      class Activating extends Updater {
+        constructor(private readonly given: { activate: (next: unknown, commit: () => void) => Promise<void> }) { super(given as never); }
+        override async initialize() { return release(${JSON.stringify(old)}); }
+        override start() {
+          void (async () => {
+            const tried = async (folder: string, commit: () => void) => this.given.activate(release(folder), commit)
+              .catch((error: Error & { shown?: string }) => said.push(error.shown ?? "not for the app: " + error.message));
+            for (const folder of ${JSON.stringify([next, personal, silent])}) await tried(folder, () => said.push("committed"));
+            // one that starts, and cannot be recorded
+            await tried(${JSON.stringify(old)}, () => { throw new Error("EACCES: " + ${JSON.stringify(join(stateDir, "current.json"))}); });
+            const answers = await fetch("http://127.0.0.1:${port}/").then((response) => response.status, () => 0);
+            writeFileSync(${JSON.stringify(record)}, JSON.stringify({ said, answers }));
+            process.kill(process.pid, "SIGTERM");
+          })();
+        }
+      }
+      mock.module(updater, () => ({ Updater: Activating }));
+      const spawn = Bun.spawn;
+      Bun.spawn = ((_argv: string[], options: { cwd: string }) => spawn([process.execPath, "bridge.ts"], options as never)) as unknown as typeof Bun.spawn;
+      await (await import(${JSON.stringify(join(import.meta.dir, "../../supervisor.ts"))})).runSupervisor(${JSON.stringify(old)});
+    `);
+    const child = Bun.spawn([process.execPath, script], { env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", OVIS_STATE_DIR: stateDir,
+      XDG_CONFIG_HOME: join(stateDir, "config"), HERDR_SOCKET: join(stateDir, "no-herdr.sock"), OVIS_AUTO_UPDATE: "0" }, stdout: "pipe", stderr: "pipe" });
+    const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    const timer = setTimeout(() => child.kill("SIGKILL"), 40_000);
+    try {
+      await child.exited;
+      if (!existsSync(record)) throw new Error(`no record was written; the stand-in printed:\n${(await output).join("\n")}`);
+      expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({ answers: 200, said: [
+        `${HC_UPDATE_REQUIRED} Previous version restored.`,
+        "The new bridge failed its startup health check. Ovis's console or log on the PC says why. Previous version restored.",
+        "The new bridge failed its startup health check. Ovis's console or log on the PC says why. Previous version restored.",
+        "The update could not be started. Ovis's console or log on the PC says why. Previous version restored.",
+      ] });
+      // the log has each reason once and in full, ended by one full stop
+      const log = (await output)[1];
+      expect(log).toContain(`Ovis cannot start: ${HC_UPDATE_REQUIRED}\n`);
+      expect(log).toContain(`${inUse}\n`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }, 45_000);
+
   it("takes a bridge by its own answer, or by the whole one when it predates the bridge-scope boot id, and tells it", async () => {
     const asked = async (older: boolean, herdrSocket?: string, runtime = "herdr") => {
       const root = mkdtempSync(join(directory, "launch-root-"));
@@ -896,7 +1020,7 @@ describe("managed source updates with real Git repositories and builds", () => {
         let bootId = "";
         Bun.spawn = ((_argv: string[], options: { env: Record<string, string> }) => {
           bootId = options.env["OVIS_BOOT_ID"]!;
-          return { exitCode: null, kill() {}, exited: new Promise(() => {}), send(message: unknown) { sent.push(message); } };
+          return { exitCode: null, signalCode: null, kill() {}, exited: new Promise(() => {}), send(message: unknown) { sent.push(message); } };
         }) as unknown as typeof Bun.spawn;
         globalThis.fetch = (async (url: string) => {
           urls.push(new URL(url).search);
@@ -1030,7 +1154,7 @@ describe("managed source updates with real Git repositories and builds", () => {
     managed.controller.abort();
     await checking;
     expect(managed.fetches).toBe(1);
-    expect(managed.status.error).toContain("Update cancelled");
+    expect(managed.failureDetail).toContain("Update cancelled");
     expect(readdirSync(packDir).filter((name) => name.startsWith("tmp_pack_"))).toHaveLength(0);
     managed.stop();
   });
@@ -1044,7 +1168,7 @@ describe("managed source updates with real Git repositories and builds", () => {
     await managed.initialize();
     await managed.request("check");
     expect(managed.status.phase).toBe("error");
-    expect(managed.status.error).toContain("unshallow fixture offline");
+    expect(managed.failureDetail).toContain("unshallow fixture offline");
     expect(readdirSync(join(plugin, ".git", "objects", "pack"))).not.toContain("tmp_pack_new");
     managed.stop();
   });
@@ -1099,7 +1223,8 @@ describe("managed source updates with real Git repositories and builds", () => {
     managed.failure = `git fetch --no-tags failed: fatal: Unable to create '${plugin}/.git/shallow.lock': File exists.`;
     await managed.initialize();
     await managed.request("check");
-    expect(managed.status.error).toContain("File exists");
+    expect(managed.failureDetail).toContain("File exists");
+    expect(managed.status.error).toBe("Ovis could not check for updates. Ovis's console or log on the PC says why.");
     expect(readdirSync(packDir)).toContain("tmp_pack_other_git");
     managed.failure = "git fetch --no-tags failed: error: cannot lock ref 'refs/tags/v0.1.0': is at 1 but expected 2";
     managed.leaves = ["tmp_pack_other_ref"];
@@ -1149,7 +1274,7 @@ describe("managed source updates with real Git repositories and builds", () => {
     await managed.initialize();
     await managed.request("check");
     expect(managed.status.phase).toBe("error");
-    expect(managed.status.error).toContain("unshallow fixture offline");
+    expect(managed.failureDetail).toContain("unshallow fixture offline");
     managed.stop();
   });
 
@@ -1158,10 +1283,34 @@ describe("managed source updates with real Git repositories and builds", () => {
     await release("broken build", "v0.2.0", { failBuild: true });
     await updater.request("install");
     expect(updater.status.phase).toBe("error");
-    expect(updater.status.error).toContain("fixture build failure");
+    expect(updater.failureDetail).toContain("fixture build failure");
+    expect(updater.failureDetail).toContain(directory);
+    // every admitted device reads this one: no path of the PC in it, and where the rest is
+    expect(updater.status.error).toBe("The update could not be built. Ovis's console or log on the PC says why.");
     expect(steps).toEqual([null, "download", "dependencies", "typecheck", "build", null]);
     expect(updater.release).toBe(original);
     expect(readdirSync(stateDir).filter(name => name.startsWith("release-"))).toHaveLength(0);
+  });
+
+  it("says in the app what the release's type check step finds missing on the PC, and nothing else of what it printed", async () => {
+    const LOG = "Ovis's console or log on the PC says why.";
+    const print = join(directory, "printed.txt");
+    writeFileSync(join(upstream, "package.json"), JSON.stringify({ name: "updater-fixture", scripts: { build: "bun build-fixture.ts",
+      typecheck: `bun --eval 'console.error(await Bun.file(${JSON.stringify(print)}).text()); process.exit(3)'` } }));
+    await release("says it", "v0.2.0");
+    const at = "ENOENT: /home/somebody/.config/ovis (pid 4242, 100.64.0.7:7421)";
+    const bun = "Ovis 0.2.0 needs Bun 1.5 or newer; this PC has 1.4.2. Run `brew upgrade bun` on the PC and restart Ovis there, then press Update and restart.";
+    const core = "Ovis needs herdr-core 0.2.7 or newer. Run `herdr-core update` on the PC, then press Update and restart.";
+    for (const [printed, shown] of [
+      [`${at}\n${bun}`, bun], [`${at}\n${core}`, core],
+      [at, `The update did not pass its type check. ${LOG}`],
+      ["Ovis /home/somebody/ovis needs Bun 1.5 or newer; this PC has 1.4.2. Run `bun upgrade`", `The update did not pass its type check. ${LOG}`],
+    ] as const) {
+      writeFileSync(print, printed);
+      await updater.request("install");
+      expect(updater.status.error).toBe(shown);
+      expect(updater.failureDetail).toContain(printed);
+    }
   });
 
   it("does not persist a candidate that failed startup", async () => {
@@ -1170,7 +1319,8 @@ describe("managed source updates with real Git repositories and builds", () => {
     await release("bad startup", "v0.2.0");
     await updater.request("install");
     expect(updater.release).toBe(original);
-    expect(updater.status.error).toContain("health check failed");
+    expect(updater.failureDetail).toContain("health check failed");
+    expect(updater.status.error).toBe("The update could not be started. Ovis's console or log on the PC says why.");
     expect(readdirSync(stateDir)).not.toContain("current.json");
   });
 

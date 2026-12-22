@@ -27,6 +27,7 @@ export const BROWSER_KO: Record<string, string> = {
   "{pc} is disconnected.": "{pc} 연결이 끊겼습니다.",
   "Only the owner's own signed-in or paired devices can open a page of an SSH PC.": "SSH PC의 페이지는 소유자가 직접 로그인했거나 페어링한 기기에서만 열 수 있습니다.",
   "Update Ovis to open pages of other PCs.": "다른 PC의 페이지를 열려면 Ovis를 업데이트하세요.",
+  "A page on {pc}'s own localhost shows here while an agent there drives it. Open Ovis at {pc}'s own address to see it at other times.": "{pc}의 localhost 페이지는 그 PC의 에이전트가 조작하는 동안 여기에 보입니다. 다른 때에 보려면 {pc}의 자체 주소로 Ovis를 여세요.",
   "The page could not be opened.": "페이지를 열지 못했습니다.",
   "Opened {address}": "{address} 열기",
   "Read the page": "페이지 읽기",
@@ -43,7 +44,7 @@ export const BROWSER_KO: Record<string, string> = {
   "An agent is using this page": "에이전트가 이 페이지를 쓰는 중입니다",
   "Let the agent continue": "에이전트에게 돌려주기",
   "The agent's page. Click, scroll or type here to take it over.": "에이전트의 페이지입니다. 여기서 클릭, 스크롤, 입력하면 넘겨받습니다.",
-  "Starting the agent's browser…": "에이전트 브라우저 시작 중…",
   "The agent's browser on {pc}, with a profile of its own: not this browser's cookies or sign-ins": "{pc}의 에이전트 브라우저. 자체 프로필을 쓰며 이 브라우저의 쿠키와 로그인 정보는 쓰지 않습니다",
   "The agent's browser on {pc} shows this site while an agent drives it.": "이 사이트는 에이전트가 조작하는 동안 {pc}의 에이전트 브라우저가 보여 줍니다.",
+  "Starting the agent's browser…": "에이전트 브라우저 시작 중…",
 };

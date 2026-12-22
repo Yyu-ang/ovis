@@ -4,15 +4,11 @@ import { useRef } from "react";
 import { openPage, type Page } from "./page.fixture.ts";
 import { SHEET_QUERY, useSheetSwipe } from "./sheets.ts";
 
-const DOM_GLOBALS = ["Element", "HTMLElement"] as const;
 let page: Page;
 let realMatchMedia: typeof window.matchMedia;
-let savedGlobals: Map<string, PropertyDescriptor | undefined>;
 
 beforeEach(() => {
   page = openPage();
-  savedGlobals = new Map(DOM_GLOBALS.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  for (const name of DOM_GLOBALS) Object.defineProperty(globalThis, name, { configurable: true, value: page.window[name] });
   realMatchMedia = window.matchMedia;
   // a phone's width, where a dialog is a sheet
   window.matchMedia = ((query: string) => ({
@@ -30,10 +26,6 @@ beforeEach(() => {
 afterEach(async () => {
   window.matchMedia = realMatchMedia;
   await page.close();
-  for (const [name, descriptor] of savedGlobals) {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-    else Reflect.deleteProperty(globalThis, name);
-  }
 });
 
 /** A sheet holding a row of text and a drawing with one node that takes its own strokes. */
@@ -105,4 +97,21 @@ it.each(["a second finger", "touchcancel"])("resets a long drag interrupted by %
   strokeDown(row, 160);
   touch(row, "touchend");
   expect(dismissals).toBe(1);
+});
+
+it("cancels only the scrim's own animations on drag and leaves child spinner animations running", async () => {
+  await page.render(<Sheet />);
+  const row = page.one('[data-testid="row"]');
+  const surface = sheet();
+  const scrim = surface.parentElement!;
+  let scrimCancelled = 0;
+  let childCancelled = 0;
+  const scrimBeforeAnim = { effect: { target: scrim, pseudoElement: "::before" }, cancel: () => { scrimCancelled++; } };
+  const childSpinnerAnim = { effect: { target: row, pseudoElement: null }, cancel: () => { childCancelled++; } };
+  scrim.getAnimations = (() => [scrimBeforeAnim, childSpinnerAnim]) as unknown as typeof scrim.getAnimations;
+  surface.getAnimations = (() => []) as unknown as typeof surface.getAnimations;
+
+  strokeDown(row, 60);
+  expect(scrimCancelled).toBe(1);
+  expect(childCancelled).toBe(0);
 });

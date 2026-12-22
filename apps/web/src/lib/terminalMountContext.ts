@@ -90,9 +90,11 @@ export interface TerminalMount {
   foreignGrids: number;
 
   // the effect's own functions
+  readonly settingFontSize: () => number;
   readonly syncInputViewport: () => void;
   readonly keepsCoreGrid: () => boolean;
   readonly adopted: () => boolean;
+  readonly interactiveAdopted: () => boolean;
   readonly mirrorOnly: (pane: string | null) => boolean | null;
   readonly scrollableMirror: () => boolean;
   readonly usesNativeScroll: () => boolean;

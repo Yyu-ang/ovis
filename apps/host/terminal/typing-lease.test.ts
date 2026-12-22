@@ -1,3 +1,4 @@
+import { TestClock } from "../../../packages/protocol/time.test-helpers.ts";
 import { describe, expect, test } from "bun:test";
 import type { LeaseServerFrame } from "../../../packages/protocol/typing-lease.ts";
 import { decided, handOver, handOverHeld } from "../herdr/channel.ts";
@@ -6,23 +7,9 @@ import { LEASE_MARGIN_MS, LEASE_TTL_MS, type LeaseClock, TypingLeases } from "./
 
 /** A clock the test moves: timers run when it passes their time, in order, also those they set. */
 function fakeClock(): { clock: LeaseClock; advance(ms: number): void; now(): number } {
-  let at = 0;
-  const due: { at: number; run: () => void; live: boolean }[] = [];
-  return {
-    now: () => at,
-    clock: { now: () => at, after: (ms, run) => { const timer = { at: at + ms, run, live: true }; due.push(timer); return () => { timer.live = false; }; } },
-    advance(ms) {
-      const until = at + ms;
-      for (;;) {
-        const next = due.filter((timer) => timer.live && timer.at <= until).sort((a, b) => a.at - b.at)[0];
-        if (next === undefined) break;
-        at = next.at;
-        next.live = false;
-        next.run();
-      }
-      at = until;
-    },
-  };
+  const time = new TestClock();
+  const now = () => time.now();
+  return { clock: { now, after: (ms, run) => time.setTimeout(run, ms) }, advance: (ms) => time.advance(ms), now };
 }
 
 /** Whether `promise` has settled, read off the promise itself: the gate settles its own at once, in ack, leave or the clock. */
@@ -323,6 +310,23 @@ describe("TypingLeases: lifecycle", () => {
     time.advance(1);
     expect(settled(waiting)).toBe(true);
     expect(successor.enter("p", typingOf("d"))).not.toBeNull();
+  });
+
+  test("a write waiting on a holder revoke still waits for a fence installed before the holder releases", async () => {
+    const { gate, time, hold } = leases();
+    const seq = hold("a");
+    const waiting = gate.admit("p", typingOf("b"));
+    expect(settled(waiting)).toBe(false);
+    gate.fence();
+    gate.release("p", "a", seq);
+    expect(settled(waiting)).toBe(false);
+    expect(gate.opens("p", typingOf("b"))).toBe(false);
+    time.advance(SURELY_OVER - 1);
+    expect(settled(waiting)).toBe(false);
+    time.advance(1);
+    expect(settled(waiting)).toBe(true);
+    (await waiting).leave();
+    expect(gate.opens("p", typingOf("b"))).toBe(true);
   });
 
   test("a request's id comes back on its answer, so a late answer is never timed from a later renewal", () => {

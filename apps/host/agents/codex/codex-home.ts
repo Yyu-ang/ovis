@@ -1,4 +1,5 @@
 /** Where a Codex keeps its store (CODEX_HOME), and the store's database opened read-only. */
+import { remember } from "../../platform/remember.ts";
 import { constants as sqliteConstants, Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
@@ -6,10 +7,11 @@ import { homedir } from "node:os";
 import nodePath, { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { linuxChildren } from "../../platform/foreground-job.ts";
+import { argvWords } from "../../platform/linux-process.ts";
 import { processStartIdentity } from "../../platform/process-start.ts";
 import { windowsFileUsers } from "../../platform/windows-restart-manager.ts";
 import { envEntry, psEnvironmentLine, readLinuxEnviron } from "../../platform/process-env.ts";
-import { codexAppServerSocket, codexConversationMode } from "./codex-executable.ts";
+import { codexAppServerSocket, codexConversationMode } from "../../herdr-core/codex-executable.ts";
 import { record, string } from "./codex-transcript-parser.ts";
 import { linuxLockKey, windowsHolderBirth, WRITER_LOCK } from "./codex-held-threads.ts";
 import { rolloutMetaLine, codexRolloutPath } from "./codex-rollout-paths.ts";
@@ -84,9 +86,7 @@ export async function processCodexHome(pid: number, argv: readonly string[] = []
   const known = born === null ? undefined : processHomes.get(key);
   if (known && Date.now() - known.at < PROCESS_HOME_TTL_MS) return known.home ?? openProcessCodexHome(pid);
   const home = await readProcessCodexHome(pid);
-  processHomes.delete(key);
-  processHomes.set(key, { home, at: Date.now() });
-  if (processHomes.size > 256) processHomes.delete(processHomes.keys().next().value!);
+  remember(processHomes, key, { home, at: Date.now() }, 256);
   return home ?? openProcessCodexHome(pid);
 }
 
@@ -113,7 +113,7 @@ async function lockedStore(pid: number, fallback: string): Promise<ProcessStore 
   try {
     const homes = new Set([fallback]);
     for (const child of await linuxChildren(pid)) {
-      const argv = readFileSync(`/proc/${child}/cmdline`, "utf8").split("\0");
+      const argv = argvWords(readFileSync(`/proc/${child}/cmdline`, "utf8"));
       if (codexAppServerSocket(argv) === null) continue;
       const home = await certainProcessCodexHome(child, argv);
       if (home !== null) homes.add(home);

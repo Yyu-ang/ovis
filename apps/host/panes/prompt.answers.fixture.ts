@@ -1,22 +1,28 @@
-import { spyOn } from "bun:test";
+import { expect, spyOn } from "bun:test";
 import * as agy from "./agy-selection.ts";
 import * as claudeSessions from "../agents/claude/claude-sessions.ts";
+import * as herdr from "../herdr/client.ts";
+import * as processStart from "../platform/process-start.ts";
+import * as windowsProcesses from "../platform/windows-processes.ts";
 import { forgetAbsentClaudePanes } from "../agents/claude/claude-selection.ts";
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InteractivePrompt } from "../../../packages/protocol/protocol.ts";
+import { TestClock } from "../../../packages/protocol/time.test-helpers.ts";
 
 import { formsAnswered, promptWaitEnded } from "./prompt-askings.ts";
 
+import { listenAsHerdr } from "./prompt-socket.fixture.ts";
 import { handlePromptRequest } from "./prompt.ts";
 
 
 export interface Pane {
   agent: string; status: string; screen: string; sent: string[]; onSent?: ((sent: string) => void) | undefined;
   cwd?: string; rollout?: string;
+  /** the terminal's own grid, as herdr-core reports it (pane.get) */
+  grid?: { cols: number; rows: number };
   readDelay?: number;
   onRead?: (() => void) | undefined;
   nextReadFails?: boolean;
@@ -49,79 +55,69 @@ export async function withPane(agent: string, status: string, screen: string, ru
   const path = join(root, "herdr.sock");
   const pane: Pane = { agent, status, screen, sent: [], root };
   const owner = agent === "agy" ? spyOn(agy, "agySelection").mockResolvedValue("first") : undefined;
-  const sockets = new Set<Socket>();
-  const server = createServer((socket) => {
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-    socket.on("error", () => undefined);
-    let input = "";
-    socket.on("data", (chunk) => {
-      input += chunk.toString();
-      if (!input.includes("\n")) return;
-      const request = JSON.parse(input.split("\n")[0]!) as { id: string; method: string; params: { keys?: string[]; text?: string; format?: string; source?: string } };
-      const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-      const snapshotDelay = request.method === "session.snapshot" ? pane.nextSnapshotDelay : undefined;
-      if (snapshotDelay !== undefined) pane.nextSnapshotDelay = undefined;
-      if (request.method === "session.snapshot") return void setTimeout(() => answer({ snapshot: { panes: Array.from({ length: 1 + (pane.more ?? 0) }, (_, index) => ({ pane_id: `p_${index + 1}`, agent: pane.agent, agent_status: pane.status, cwd: pane.cwd, ...(pane.omo ? { agent_session: { agent: "omo", kind: "path", value: pane.omo.path } } : {}) })), layouts: [] } }), snapshotDelay ?? 0);
-      if (request.method === "pane.read") {
-        pane.onRead?.();
-        if (pane.nextReadFails) {
-          pane.nextReadFails = false;
-          return void socket.destroy();
-        }
-        const gate = pane.holdRead;
-        if (gate) {
-          pane.holdRead = undefined;
-          const text = request.params.source === "visible" && pane.visibleScreen !== undefined ? pane.visibleScreen : request.params.format === "ansi" ? pane.viewport ?? pane.screen : pane.screen;
-          pane.onReadHeld?.();
-          return void gate.then(() => answer({ read: { text } }));
-        }
-        const once = pane.nextRead;
-        pane.nextRead = undefined;
-        if (once) return void setTimeout(() => answer({ read: { text: once.text } }), once.delay);
-        return void setTimeout(() => answer({ read: { text: request.params.source === "visible" && pane.visibleScreen !== undefined ? pane.visibleScreen : request.params.format === "ansi" ? pane.viewport ?? pane.screen : pane.screen } }), pane.readDelay ?? 0);
+  const stopHerdr = await listenAsHerdr(path, (request, answer, socket) => {
+    if (request.method === "session.snapshot") {
+      const reply = () => answer({ snapshot: { panes: Array.from({ length: 1 + (pane.more ?? 0) }, (_, index) => ({ pane_id: `p_${index + 1}`, agent: pane.agent, agent_status: pane.status, cwd: pane.cwd, ...(index === 0 && pane.grid ? { grid: pane.grid } : {}), ...(pane.omo ? { agent_session: { agent: "omo", kind: "path", value: pane.omo.path } } : {}) })), layouts: [] } });
+      const delay = pane.nextSnapshotDelay;
+      pane.nextSnapshotDelay = undefined;
+      if (delay === undefined) return reply();
+      return void setTimeout(reply, delay);
+    }
+    if (request.method === "pane.read") {
+      pane.onRead?.();
+      if (pane.nextReadFails) {
+        pane.nextReadFails = false;
+        return void socket.destroy();
       }
-      if (request.method === "pane.process_info") {
-        pane.onProcessInfo?.();
-        return answer({ process_info: { foreground_processes: pane.omo?.live ? [{ pid: pane.omo.pid, argv: ["omo"] }]
-          : pane.agent === "claude" ? [{ pid: 4321, argv: ["claude"] }]
-          : pane.agent === "omp" ? [pane.ompStopped ? { pid: 4100, argv: ["/bin/bash"] } : { pid: 4242, argv: ["omp"] }]
-          : pane.agent === "pi" ? [pane.piGone ? { pid: 4100, argv: ["/bin/bash"] } : { pid: 4343, argv: ["node", "/usr/local/bin/pi"] }]
-          : pane.agent === "hermes" ? [pane.hermesStopped ? { pid: 4100, argv: ["/bin/zsh"] } : { pid: 4444, argv: pane.hermesArgv ?? ["/usr/local/bin/hermes"] }]
-          : pane.agent === "kiro" ? [{ pid: 4545, argv: ["kiro-cli", "chat"] }]
-          // a Codex pane runs Codex: its rollout is read only while one does
-          : pane.agent === "codex" ? [{ pid: 2147483647, argv: ["/usr/bin/codex"] }] : [] } });
+      const screen = () => request.params.source === "visible" && pane.visibleScreen !== undefined ? pane.visibleScreen : request.params.format === "ansi" ? pane.viewport ?? pane.screen : pane.screen;
+      const gate = pane.holdRead;
+      if (gate) {
+        pane.holdRead = undefined;
+        const text = screen();
+        pane.onReadHeld?.();
+        return void gate.then(() => answer({ read: { text } }));
       }
-      if (request.method === "pane.get") return answer({ pane: { pane_id: "p_1", agent: pane.agent, agent_status: pane.status } });
-      if (request.method === "agent.get" && pane.agentUnanswered) return;
-      if (request.method === "agent.get") return answer({ agent: pane.rollout ? { agent_session: { kind: "path", value: pane.rollout } } : {} });
-      if (request.method !== "pane.send_keys" && request.method !== "pane.send_text") throw new Error(`unexpected fixture RPC: ${request.method}`);
-      let lost = false;
-      for (const sent of request.params.keys ?? [`text:${request.params.text}`]) {
-        pane.sent.push(sent);
-        pane.onSent?.(sent);
-        lost ||= sent === pane.replyLostOn;
-      }
-      if (lost) return void socket.destroy();
-      const held = pane.holdSend;
-      pane.holdSend = undefined;
-      if (held) return void held.then(() => answer({}));
-      answer({});
-    });
+      const once = pane.nextRead;
+      pane.nextRead = undefined;
+      if (once) return void setTimeout(() => answer({ read: { text: once.text } }), once.delay);
+      const reply = () => answer({ read: { text: screen() } });
+      if (pane.readDelay === undefined) return reply();
+      return void setTimeout(reply, pane.readDelay);
+    }
+    if (request.method === "pane.process_info") {
+      pane.onProcessInfo?.();
+      return answer({ process_info: { foreground_processes: pane.omo?.live ? [{ pid: pane.omo.pid, argv: ["omo"] }]
+        : pane.agent === "claude" ? [{ pid: 4321, argv: ["claude"] }]
+        : pane.agent === "omp" ? [pane.ompStopped ? { pid: 4100, argv: ["/bin/bash"] } : { pid: 4242, argv: ["omp"] }]
+        : pane.agent === "pi" ? [pane.piGone ? { pid: 4100, argv: ["/bin/bash"] } : { pid: 4343, argv: ["node", "/usr/local/bin/pi"] }]
+        : pane.agent === "hermes" ? [pane.hermesStopped ? { pid: 4100, argv: ["/bin/zsh"] } : { pid: 4444, argv: pane.hermesArgv ?? ["/usr/local/bin/hermes"] }]
+        : pane.agent === "kiro" ? [{ pid: 4545, argv: ["kiro-cli", "chat"] }]
+        // a Codex pane runs Codex: its rollout is read only while one does
+        : pane.agent === "codex" ? [{ pid: 2147483647, argv: ["/usr/bin/codex"] }] : [] } });
+    }
+    if (request.method === "pane.get") return answer({ pane: { pane_id: "p_1", agent: pane.agent, agent_status: pane.status, ...(pane.grid ? { grid: pane.grid } : {}) } });
+    if (request.method === "agent.get" && pane.agentUnanswered) return;
+    if (request.method === "agent.get") return answer({ agent: pane.rollout ? { agent_session: { kind: "path", value: pane.rollout } } : {} });
+    if (request.method !== "pane.send_keys" && request.method !== "pane.send_text") throw new Error(`unexpected fixture RPC: ${request.method}`);
+    let lost = false;
+    for (const sent of request.params.keys ?? [`text:${request.params.text}`]) {
+      pane.sent.push(sent);
+      pane.onSent?.(sent);
+      lost ||= sent === pane.replyLostOn;
+    }
+    if (lost) return void socket.destroy();
+    const held = pane.holdSend;
+    pane.holdSend = undefined;
+    if (held) return void held.then(() => answer({}));
+    answer({});
   });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-  const previous = process.env["HERDR_SOCKET"];
-  process.env["HERDR_SOCKET"] = path;
   formsAnswered.delete("p_1");
   const selection = agent === "claude" ? spyOn(claudeSessions, "claudeForegroundSession").mockResolvedValue(crypto.randomUUID()) : null;
   try { await run(pane); } finally {
     owner?.mockRestore();
     selection?.mockRestore();
     if (selection) forgetAbsentClaudePanes([]);
-    if (previous === undefined) delete process.env["HERDR_SOCKET"];
-    else process.env["HERDR_SOCKET"] = previous;
-    for (const socket of sockets) socket.destroy();
-    server.close();
+    stopHerdr();
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -131,14 +127,38 @@ export async function card(codexHome?: string, paneId = "p_1"): Promise<Interact
   return ((await (await handlePromptRequest(new Request(url), url, { codexHome }))!.json()) as { prompt: InteractivePrompt | null }).prompt;
 }
 
-export async function answer(promptId: string, choice: { option_index?: number; option_indices?: number[]; custom_text?: string; step_back?: boolean; step_index?: number }, more: { signal?: AbortSignal; codexHome?: string; beforeKey?: () => Promise<void> } = {}): Promise<{ status: number; code?: string | undefined }> {
+/**
+ * Sends an answer whose deadlines never pass on their own. The server refuses an answer it could not check in 1.5 s,
+ * which a busy machine's few reads can take (CI job 157258379239): what the screen shows decides here, not how fast it
+ * was read. So its clock stands still; a move between questions polls on that clock, and gets a minute of the real one
+ * instead, or `answerDeadlineMs` where the test is about a move that never comes.
+ */
+export async function answer(promptId: string, choice: { option_index?: number; option_indices?: number[]; custom_text?: string; step_back?: boolean; step_index?: number }, more: { signal?: AbortSignal; codexHome?: string; beforeKey?: () => Promise<void>; answerDeadlineMs?: number } = {}): Promise<{ status: number; code?: string | undefined; answerTyped?: boolean | undefined }> {
   const url = new URL("http://127.0.0.1/api/pane/prompt/answer");
-  const response = (await handlePromptRequest(new Request(url, { method: "POST", signal: more.signal ?? null, body: JSON.stringify({ pane_id: "p_1", prompt_id: promptId, ...choice }) }), url, { codexHome: more.codexHome, ...(more.beforeKey ? { beforeKey: more.beforeKey } : {}) }))!;
-  const body = await response.json() as { error?: { code: string } };
-  return { status: response.status, code: body.error?.code };
+  const time = choice.step_back !== undefined || choice.step_index !== undefined ? { answerDeadlineMs: more.answerDeadlineMs ?? 60_000 } : { clock: new TestClock() };
+  const response = (await handlePromptRequest(new Request(url, { method: "POST", signal: more.signal ?? null, body: JSON.stringify({ pane_id: "p_1", prompt_id: promptId, ...choice }) }), url, { codexHome: more.codexHome, ...time, ...(more.beforeKey ? { beforeKey: more.beforeKey } : {}) }))!;
+  const body = await response.json() as { error?: { code: string; answer_typed?: boolean } };
+  return { status: response.status, code: body.error?.code, answerTyped: body.error?.answer_typed };
 }
 
+export function withCard(agent: string, status: string, screen: string, run: (pane: Pane, prompt: InteractivePrompt) => Promise<void>) {
+  return withPane(agent, status, screen, async (pane) => {
+    const prompt = await card();
+    if (!prompt) throw new Error(`Expected a ${agent} prompt before answering`);
+    await run(pane, prompt);
+  });
+}
 
+export async function expectAnswer(pane: Pane, id: string, choice: Parameters<typeof answer>[1], status: 200 | 409, sent: string[]) {
+  expect(await answer(id, choice)).toEqual(status === 200 ? { status, code: undefined } : { status, code: "prompt_changed" });
+  expect(pane.sent).toEqual(sent);
+}
+
+/** A successful choice dismisses the panel. Delayed redraws and a panel that never closes have their own tests. */
+export function dismiss(pane: Pane) {
+  pane.screen = "";
+  pane.status = "working";
+}
 
 export const omoRule = "─".repeat(100);
 
@@ -246,12 +266,8 @@ export const gjcCustomScreen = (at = 0, draft: string | null = null, question = 
 
 export async function pastSettle(run: (advance: (ms: number) => void) => Promise<void>): Promise<void> {
     let now = Date.now() + 60_000;
-    const clock = spyOn(Date, "now").mockImplementation(() => now);
-    try {
-      await run((ms) => { now += ms; });
-    } finally {
-      clock.mockRestore();
-    }
+    using _clock = spyOn(Date, "now").mockImplementation(() => now);
+    await run((ms) => { now += ms; });
   }
 
 export const previewQuestion = (at: number): string => {
@@ -339,3 +355,35 @@ export const ompPicker = (at: number) => {
   };
 
 export const rows = (labels: string[], at: number, numbered: boolean, indent = " ") => labels.map((label, index) => `${indent}${index === at ? "❯" : " "} ${numbered ? `${index + 1}. ` : ""}${label}`).join("\n");
+
+/**
+ * The Claude processes in front of a pane, none of which has named a session (its folder-trust check comes before that):
+ * `runs` says which, each by its pid and its start. The Windows table holds them too, below the pane's shell; `cim`: one
+ * PowerShell read, as Windows gives no handle. `leaves`: each has ended or lost the terminal, and its start can still be
+ * read (a Linux zombie or suspended job, a Windows process something holds a handle to).
+ */
+export function claudesWithNoSession(paneId = "p_1", cim = false) {
+  let births = new Map<number, number>(), left = false;
+  const session = spyOn(claudeSessions, "claudeForegroundSession").mockResolvedValue(null);
+  const spies = [
+    session,
+    spyOn(processStart, "processStartIdentity").mockImplementation((pid) => births.get(pid) ?? null),
+    spyOn(processStart, "foregroundStamp").mockImplementation((pid) => left ? null : births.get(pid)?.toString() ?? null),
+    spyOn(processStart, "processAlive").mockImplementation((pid) => !left && births.has(pid)),
+    spyOn(windowsProcesses, "windowsProcessStarted").mockImplementation((pid) => cim ? undefined : births.get(pid)),
+    spyOn(windowsProcesses, "tryWindowsProcessTable").mockImplementation(async () => [...births].map(([pid, started]) => (
+      { pid, parent: 1, path: "C:\\claude.exe", commandLine: "claude.exe", started, ...(cim && { startedFromCim: true as const }) }))),
+  ];
+  const front = spyOn(herdr, "paneProcessInfo");
+  return {
+    session,
+    runs(...claudes: [pid: number, started: number][]) {
+      births = new Map(claudes);
+      left = false;
+      // as Windows names it: the shell alone, with Claude below it
+      front.mockResolvedValue({ pane_id: paneId, shell_pid: 1, foreground_processes: process.platform === "win32" ? [] : claudes.map(([pid]) => ({ pid, name: "claude", argv: ["claude"] })) });
+    },
+    leaves() { left = true; },
+    [Symbol.dispose]() { for (const spy of [...spies, front]) spy.mockRestore(); windowsProcesses.forgetWindowsProcessTable(); },
+  };
+}

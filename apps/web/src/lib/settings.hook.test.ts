@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { act, createElement, StrictMode } from "react";
+import { act, createElement, memo, StrictMode } from "react";
 import { openPage, type Page } from "./page.fixture.ts";
-import { COMPOSER_ARTIFACTS_STORAGE_KEY, ENTER_SENDS_STORAGE_KEY, enterSendsOn, KEY_BAR_CUSTOM_STYLE_STORAGE_KEY, KEY_BAR_OWN_STORAGE_KEY, KEY_BAR_REVISION_STORAGE_KEY, KEY_BAR_STORAGE_KEY, PHONE_TABS_STORAGE_KEY, SettingsProvider, SIDEBAR_LIST_SWITCH_STORAGE_KEY, SIDEBAR_LISTS_STORAGE_KEY, useSettings, VOICE_ENGINE_STORAGE_KEY } from "./settings.ts";
+import { COMPOSER_ARTIFACTS_STORAGE_KEY, ENTER_SENDS_STORAGE_KEY, enterSendsOn, FOLD_UPDATES_STORAGE_KEY, FOLD_WORK_STORAGE_KEY, KEY_BAR_CUSTOM_STYLE_STORAGE_KEY, KEY_BAR_OWN_STORAGE_KEY, KEY_BAR_REVISION_STORAGE_KEY, KEY_BAR_STORAGE_KEY, PHONE_TABS_STORAGE_KEY, SettingsProvider, SIDEBAR_LIST_SWITCH_STORAGE_KEY, SIDEBAR_LISTS_STORAGE_KEY, TERMINAL_FONT_SIZE_STORAGE_KEY, terminalFontSize, useSettings, VOICE_ENGINE_STORAGE_KEY } from "./settings.ts";
+import { shallowEqual, useResolvedLanguage, useSettingsSelector, useSettingsStore } from "./settingsSelectors.ts";
+import { useLocale, useT } from "./i18n.ts";
 import { DEFAULT_SETTINGS, type Settings } from "./settings-model.ts";
 import { SETTINGS_STORAGE_KEY } from "./themeBoot.ts";
 import { RENDERER_KEY, settingsRenderer } from "./ghostty/rendererPick.ts";
@@ -53,12 +55,25 @@ describe("settings across tabs", () => {
   it("updates a mounted consumer when another tab saves an override", async () => {
     await open();
     expect(settings.shortcutOverrides).toEqual({});
-    writeRecord(SETTINGS_STORAGE_KEY, JSON.stringify({ shortcutOverrides: { palette: "ctrl+k" }, terminalFontSize: 22 }));
+    writeRecord(SETTINGS_STORAGE_KEY, JSON.stringify({ shortcutOverrides: { palette: "ctrl+k" }, chatWidth: "wide" }));
 
     await storage(SETTINGS_STORAGE_KEY);
 
     expect(settings.shortcutOverrides).toEqual({ palette: "ctrl+k" });
-    expect(settings.terminalFontSize).toBe(DEFAULT_SETTINGS.terminalFontSize);
+    expect(settings.chatWidth).toBe(DEFAULT_SETTINGS.chatWidth);
+    expect(writes).toBe(0);
+  });
+
+  it("takes both Collapse work values when either key changes in another tab", async () => {
+    await open();
+    writeRecord(FOLD_UPDATES_STORAGE_KEY, "true");
+    await storage(FOLD_UPDATES_STORAGE_KEY);
+    expect([settings.foldWork, settings.foldUpdates]).toEqual([true, true]);
+
+    writeRecord(FOLD_WORK_STORAGE_KEY, "false");
+    writeRecord(FOLD_UPDATES_STORAGE_KEY, "false");
+    await storage(FOLD_WORK_STORAGE_KEY);
+    expect([settings.foldWork, settings.foldUpdates]).toEqual([false, false]);
     expect(writes).toBe(0);
   });
 
@@ -73,14 +88,21 @@ describe("settings across tabs", () => {
     expect(JSON.parse(readRecord(SIDEBAR_LISTS_STORAGE_KEY) ?? "null")).toBe("all");
   });
 
-  it("shows the terminal renderer another tab chose, as a terminal opened here takes it", async () => {
+  it.each([
+    ["terminalRenderer", RENDERER_KEY, "auto", "dom"],
+    ["enterSends", ENTER_SENDS_STORAGE_KEY, null, false],
+    ["voiceEngine", VOICE_ENGINE_STORAGE_KEY, "auto", "browser"],
+    ["phoneTabs", PHONE_TABS_STORAGE_KEY, "row", "header"],
+    ["keyBarCustomStyle", KEY_BAR_CUSTOM_STYLE_STORAGE_KEY, "full", "lean"],
+    ["keyBarRevision", KEY_BAR_REVISION_STORAGE_KEY, 0, 4],
+  ] as const)("follows %s from another tab without writing it back or replacing the key bar", async (field, key, before, after) => {
     await open();
-    expect(settings.terminalRenderer).toBe("auto");
-    writeRecord(RENDERER_KEY, JSON.stringify("dom"));
-
-    await storage(RENDERER_KEY);
-
-    expect(settings.terminalRenderer).toBe("dom");
+    const drawn = settings.keyBarItems;
+    expect(settings[field]).toBe(before);
+    writeRecord(key, JSON.stringify(after));
+    await storage(key);
+    expect(settings[field]).toBe(after);
+    expect(settings.keyBarItems).toBe(drawn);
     expect(writes).toBe(0);
   });
 
@@ -250,39 +272,6 @@ describe("settings across tabs", () => {
     expect(enterSendsOn(settings, true)).toBe(true);
   });
 
-  it("follows Return's choice made in another tab", async () => {
-    await open();
-    expect(settings.enterSends).toBeNull();
-
-    writeRecord(ENTER_SENDS_STORAGE_KEY, "false");
-    await storage(ENTER_SENDS_STORAGE_KEY);
-
-    expect(settings.enterSends).toBe(false);
-    expect(writes).toBe(0);
-  });
-
-  it("follows the speech recognition chosen in another tab", async () => {
-    await open();
-    expect(settings.voiceEngine).toBe("auto");
-
-    writeRecord(VOICE_ENGINE_STORAGE_KEY, JSON.stringify("browser"));
-    await storage(VOICE_ENGINE_STORAGE_KEY);
-
-    expect(settings.voiceEngine).toBe("browser");
-    expect(writes).toBe(0);
-  });
-
-  it("moves a phone's tabs where another tab placed them", async () => {
-    await open();
-    expect(settings.phoneTabs).toBe("row");
-
-    writeRecord(PHONE_TABS_STORAGE_KEY, JSON.stringify("header"));
-    await storage(PHONE_TABS_STORAGE_KEY);
-
-    expect(settings.phoneTabs).toBe("header");
-    expect(writes).toBe(0);
-  });
-
   it("draws the key bar another tab arranged, and keeps the keys that tab made, without saving them again", async () => {
     await open();
     const drawn = settings.keyBarItems;
@@ -302,30 +291,6 @@ describe("settings across tabs", () => {
     expect(taken).not.toBe(drawn);
     await storage(SETTINGS_STORAGE_KEY);
     expect(settings.keyBarItems).toBe(taken);
-  });
-
-  it("draws a Custom key bar in the style another tab chose for it", async () => {
-    await open();
-    expect(settings.keyBarCustomStyle).toBe("full");
-
-    writeRecord(KEY_BAR_CUSTOM_STYLE_STORAGE_KEY, JSON.stringify("lean"));
-    await storage(KEY_BAR_CUSTOM_STYLE_STORAGE_KEY);
-
-    expect(settings.keyBarCustomStyle).toBe("lean");
-    expect(writes).toBe(0);
-  });
-
-  it("follows keyBarRevision across tabs without replacing equal keyBarItems array references", async () => {
-    await open();
-    const drawn = settings.keyBarItems;
-    expect(settings.keyBarRevision).toBe(0);
-
-    writeRecord(KEY_BAR_REVISION_STORAGE_KEY, JSON.stringify(4));
-    await storage(KEY_BAR_REVISION_STORAGE_KEY);
-
-    expect(settings.keyBarRevision).toBe(4);
-    expect(settings.keyBarItems).toBe(drawn);
-    expect(writes).toBe(0);
   });
 
   it("keeps keyBarRevision on a change of another setting while storage refuses every write", async () => {
@@ -358,5 +323,111 @@ describe("settings across tabs", () => {
     await storage("ovis:unrelated");
 
     expect(settings.shortcutOverrides).toEqual({});
+  });
+
+  it("skips re-rendering language, store, and selector consumers when unrelated settings change", async () => {
+    const renders = { lang: 0, i18n: 0, store: 0, font: 0, custom: 0 };
+    let seenFont = undefined as number | null | undefined;
+    let seenRows = "";
+    let storeUpdate!: (patch: Partial<Settings>) => void;
+
+    const LangConsumer = memo(function LangConsumer() {
+      renders.lang += 1;
+      useResolvedLanguage();
+      return null;
+    });
+    const I18nConsumer = memo(function I18nConsumer() {
+      renders.i18n += 1;
+      useT();
+      useLocale();
+      return null;
+    });
+    const StoreConsumer = memo(function StoreConsumer() {
+      renders.store += 1;
+      storeUpdate = useSettingsStore().update;
+      return null;
+    });
+    const FontConsumer = memo(function FontConsumer() {
+      renders.font += 1;
+      seenFont = useSettingsSelector((s) => s.terminalFontSize);
+      return null;
+    });
+    const CustomEqConsumer = memo(function CustomEqConsumer() {
+      renders.custom += 1;
+      const slice = useSettingsSelector(
+        (s) => ({ rows: s.sidebarRows }),
+        (a, b) => a.rows === b.rows,
+      );
+      seenRows = slice.rows;
+      return null;
+    });
+
+    await page.render(
+      createElement(
+        SettingsProvider,
+        null,
+        createElement(LangConsumer),
+        createElement(I18nConsumer),
+        createElement(StoreConsumer),
+        createElement(FontConsumer),
+        createElement(CustomEqConsumer),
+      ),
+    );
+    expect(renders).toEqual({ lang: 1, i18n: 1, store: 1, font: 1, custom: 1 });
+    expect(seenFont).toBe(DEFAULT_SETTINGS.terminalFontSize);
+    expect(seenRows).toBe(DEFAULT_SETTINGS.sidebarRows);
+
+    // Updating an unrelated operational setting must not re-render any of the narrow consumers.
+    await act(async () => { storeUpdate({ lockedAgents: ["pc:w1:p1"], usageHidden: ["codex:1"] }); });
+    expect(renders).toEqual({ lang: 1, i18n: 1, store: 1, font: 1, custom: 1 });
+
+    // Updating terminalFontSize re-renders only FontConsumer.
+    await act(async () => { storeUpdate({ terminalFontSize: 22 }); });
+    expect(renders).toEqual({ lang: 1, i18n: 1, store: 1, font: 2, custom: 1 });
+    expect(seenFont).toBe(22);
+
+    // Updating sidebarRows to a different value re-renders only CustomEqConsumer.
+    const nextRows = DEFAULT_SETTINGS.sidebarRows === "one" ? "two" : "one";
+    await act(async () => { storeUpdate({ sidebarRows: nextRows }); });
+    expect(renders).toEqual({ lang: 1, i18n: 1, store: 1, font: 2, custom: 2 });
+    expect(seenRows).toBe(nextRows);
+  });
+
+  it("propagates terminalFontSize choices (including explicit resolved defaults and resets) to already-open tabs", async () => {
+    await open();
+    expect(settings.terminalFontSize).toBeNull();
+    expect(terminalFontSize(settings, true)).toBe(13);
+    expect(terminalFontSize(settings, false)).toBe(14);
+
+    // Another tab explicitly picks the desktop default (14px): mirrored main value may match,
+    // so the dedicated key event must update this open tab and stay 14px across mobile/desktop transitions.
+    writeRecord(SETTINGS_STORAGE_KEY, JSON.stringify({ terminalFontSize: 14 }));
+    writeRecord(TERMINAL_FONT_SIZE_STORAGE_KEY, JSON.stringify({ value: 14, mirrored: 14 }));
+    await storage(TERMINAL_FONT_SIZE_STORAGE_KEY);
+    expect(settings.terminalFontSize).toBe(14);
+    expect(terminalFontSize(settings, true)).toBe(14);
+    expect(terminalFontSize(settings, false)).toBe(14);
+    expect(writes).toBe(0);
+
+    // Another tab explicitly picks 13px (mobile default): desktop viewport now resolves 13px too.
+    writeRecord(SETTINGS_STORAGE_KEY, JSON.stringify({ terminalFontSize: 13 }));
+    writeRecord(TERMINAL_FONT_SIZE_STORAGE_KEY, JSON.stringify({ value: 13, mirrored: 13 }));
+    await storage(TERMINAL_FONT_SIZE_STORAGE_KEY);
+    expect(settings.terminalFontSize).toBe(13);
+    expect(terminalFontSize(settings, false)).toBe(13);
+
+    // Another tab resets to automatic (null): viewport-aware defaults resume.
+    writeRecord(SETTINGS_STORAGE_KEY, JSON.stringify({ terminalFontSize: 13 }));
+    writeRecord(TERMINAL_FONT_SIZE_STORAGE_KEY, JSON.stringify({ value: null, mirrored: 13 }));
+    await storage(TERMINAL_FONT_SIZE_STORAGE_KEY);
+    expect(settings.terminalFontSize).toBeNull();
+    expect(terminalFontSize(settings, true)).toBe(13);
+    expect(terminalFontSize(settings, false)).toBe(14);
+  });
+
+  it("compares shallow selector slices accurately via shallowEqual", () => {
+    expect(shallowEqual({ a: 1, b: "x" }, { a: 1, b: "x" })).toBe(true);
+    expect(shallowEqual({ a: 1, b: "x" }, { a: 2, b: "x" })).toBe(false);
+    expect(shallowEqual({ a: 1 }, { a: 1, b: undefined } as Record<string, unknown>)).toBe(false);
   });
 });

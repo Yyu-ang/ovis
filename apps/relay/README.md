@@ -21,23 +21,9 @@ upgrade, and a request that is not an upgrade is `426`.
 | Socket | Query | Who |
 |---|---|---|
 | control | `role=server` | the PC, one per `server_id` |
-| client | `role=client[&channel=metered\|control]` | a phone or browser; the relay picks its `connection_id` (`channel` defaults to `metered`) |
+| client | `role=client` | a phone or browser; the relay picks its `connection_id` |
 | data | `role=server&connection_id=<id>` | the PC, one per client |
 | warm | `role=server&warm=<generation>` | the PC, at most one: a data socket opened before its client arrives |
-
-`GET /v1/pair?nameplate=<3 Crockford base32>&role=host|guest&v=1`, a WebSocket upgrade: the
-rendezvous for pairing with a typed code (`pair-room.ts`, [docs/relay.md](../../docs/relay.md#who-gets-in), "Pairing with a typed code").
-The PC holds a nameplate (`host`, one per nameplate, else `4409`; at most 11 minutes). A host that
-adds its PC's key (`&server_id=<id>&public_key=<64 hex>`) answers a server challenge for it first
-(role `pair-host`, `connection_id` the nameplate; `4401` otherwise) and holds the nameplate only
-once it has; while it proves, another host gets `4409` and a device `4404`. A device
-joins it (`guest`: `4404` with no host, `1013` while another guest is there, past 12 guests in the
-room's life or within 2 seconds of the last). Each guest gets a random attempt id the host hears in
-`{"type":"guest","attempt"}` and `{"type":"gone","attempt"}`; a guest's binary frames reach the
-host prefixed with that id, and the host's must start with the current guest's id, which is
-stripped (a stale one goes nowhere). `{"type":"drop","attempt"}` ends that guest. Frames are at
-most 4096 bytes; a guest has 30 seconds. The relay reads none of the exchange and keeps no limit
-the PC relies on.
 
 The PC proves every socket it opens (control and data): its query also carries
 `proof=1&public_key=<64 lowercase hex>`, its static X25519 public key, and its `server_id` must be
@@ -97,7 +83,7 @@ the PC with `4000` and retried. Refusing a data socket does not stop the control
 - Keepalive: a socket that sends exactly `{"type":"ping"}` gets `{"type":"pong"}` back, and nothing
   is passed on. The PC sends it on its control socket every 10 s and counts the relay gone after
   30 s without an answer. On Cloudflare the runtime answers it (`setWebSocketAutoResponse`)
-  without waking the Durable Object, so an idle PC costs nothing.
+  without waking the Durable Object. The room still pays for periodic idle checks.
 
 ## Relay pass
 
@@ -109,8 +95,7 @@ yourself stays open.
 
 **Ovis's own relays run with passes off** (`wrangler.toml` sets no `RELAY_PASS_MODE`; its staging copy
 enforces). An Ovis PC asks the account service for a pass, keeps and renews it (`apps/host/relay/pass.ts`, since
-0.5.1), and sends it on every PC socket (`apps/host/relay/link.ts`) and, since 0.5.2, with its typed-code pairing hosts
-(`apps/host/relay/pair-code.ts`). Only a PC in an account gets one (`no_account` otherwise), so
+0.5.1), and sends it on every PC socket (`apps/host/relay/link.ts`). Only a PC in an account gets one (`no_account` otherwise), so
 `enforce` would refuse every PC outside an account and every PC on an older release; `grace` only adds a notice.
 Turning passes on for Ovis's relays is the maintainer's call.
 
@@ -154,8 +139,8 @@ Turning passes on for Ovis's relays is the maintainer's call.
   arrived before or after the PC; otherwise it drops the frame. The PC's own devices, reconnecting
   or not, its other clients and its own sockets stay, and a client the PC has not identified hears
   nothing of the pass. `off` and `grace` let every client in whatever the pass says. An Ovis PC
-  names a client once a pairing on its session would make a device new to it (a code that holds, or
-  a comparison both people confirmed, with a key none of its devices holds), and only while `sync`
+  names a client once a pairing on its session would make a device new to it (a code that holds,
+  with a key none of its devices holds), and only while `sync`
   says passes are enforced ([docs/relay.md](../../docs/relay.md#relay-pass)). The relay refuses only
   whom the PC names, so the pass the PC holds decides: a room still holding an older pass refuses
   nobody by itself. Where the PC refuses a device on a pass the room does not hold yet (a renewal
@@ -187,28 +172,12 @@ Turning passes on for Ovis's relays is the maintainer's call.
   `RELAY_PASS_REVOKED` (`--pass-revoked`) lists `server_id`s refused whatever their pass. An unknown
   mode is `off`, with a log line. Other settings that do not parse stop the Bun relay from starting;
   the Worker logs them and runs with passes off, so it never stops routing.
-- **Typed-code pairing hosts.** A `/v1/pair` host offers the PC's key and sends the pass in the same
-  header. The pass is checked as a PC socket's is, for the `server_id` of that key, and the host
-  proves the key for its nameplate before it holds it, so a pass alone holds no nameplate and a proof
-  opens no other nameplate or PC socket. While enforced, a host without a pass that holds for the key
-  it offers (or offering none) closes `4402`, on Cloudflare in the Worker; a device that types a code
-  never needs one. A host keeps its nameplate only while that holds: once enforcement begins, or its
-  pass runs out (5 minutes allowed for clocks), it closes `4402` with its device, at the alarm set for
-  that moment or at the next frame or arrival in the room, whichever comes first; once the relay
-  revokes its PC or no longer trusts its pass's key, at the next frame, arrival or alarm that the new
-  settings reach: after a deploy, a Durable Object may run the previous version and its settings for
-  a few minutes, and a host admitted by a version older than this check names no pass key or PC. Any
-  revocation in the settings closes it the same way (nothing on it says which PC was revoked); a key
-  removed from the settings cannot be matched against one, so without a revocation it is held to its
-  pass's expiry and its 11-minute deadline. The PC then opens the nameplate again with the pass it
-  holds now.
-- **Storage.** With passes off, and for pairing rooms always, the Durable Object never reads its
-  storage.
+- **Storage.** With passes off, the Durable Object never reads its storage.
 
 ## Limits and close codes
 
 These two tables are for operators and clients; the values live in `apps/relay/core.ts` (`CLOSE`, `MAX_CLIENTS`,
-`MAX_PENDING`, `MAX_PROVING`, the timeouts), `apps/relay/pair-room.ts` and `apps/relay/bun-limits.ts`, and `apps/relay/bun.test.ts`
+`MAX_PENDING`, `MAX_PROVING`, the timeouts) and `apps/relay/bun-limits.ts`, and `apps/relay/bun.test.ts`
 and `apps/relay/worker.test.ts` exercise them. Change a table with its constant.
 
 | Limit | Value | Past it |
@@ -231,7 +200,6 @@ and `apps/relay/worker.test.ts` exercise them. Change a table with its constant.
 | address buckets (Bun) | 4096 | a new address gets `429` until an idle bucket expires |
 | outbound backpressure per socket (Bun) | 256 KiB | the stalled socket closes `1013` |
 | queued outbound bytes, all sockets / per address (Bun) | 64 MiB / 8 MiB | the stalled receiver closes `1013` |
-| monthly metered bytes per PC (Bun, optional, off by default) | `--max-bytes-per-pc` | metered clients close `4430`; PC control and `?channel=control` within its free bucket stay up |
 
 | Code | Meaning |
 |---|---|
@@ -240,10 +208,9 @@ and `apps/relay/worker.test.ts` exercise them. Change a table with its constant.
 | `1009` | a frame over 64 KiB |
 | `1012` | to a client: its data socket (the PC's side) went away, or the relay lost the frames it held (a Durable Object evicted mid-wait, noticed when the data socket attaches or the client sends again; each such close is counted in the room's `heldFramesLost`); reconnect |
 | `1013` | a limit above (including Bun outbound backpressure/queued byte budgets); try again later |
-| `4401` | to a PC socket, or a pairing host that offers a key: proof missing, a key that does not derive the `server_id`, or a wrong or late answer |
-| `4402` | to a PC socket or a pairing host: no relay pass that holds while the relay asks for one (`relay pass required`, `relay pass expired`, `relay pass invalid`) |
+| `4401` | to a PC socket: proof missing, a key that does not derive the `server_id`, or a wrong or late answer |
+| `4402` | to a PC socket: no relay pass that holds while the relay asks for one (`relay pass required`, `relay pass expired`, `relay pass invalid`) |
 | `4403` | to a client the PC identified as a device new to it, while passes are enforced and the PC's pass allows no new sessions (account limits; `no new sessions for this server`). Its other clients stay |
-| `4430` | to a metered client on a Bun relay with `--max-bytes-per-pc` enabled: the PC reached its monthly byte cap (`relay monthly byte cap reached`); PC control and `?channel=control` within its free bucket stay open |
 
 `4002`, `4003` and `4010` to `4012` are end-to-end codes of the phone and the PC, not the relay's.
 The relay never originates them and doesn't pass close codes from one side to the other. On
@@ -265,6 +232,42 @@ the backstop every PC shares. On Cloudflare the idle check runs from a Durable O
 socket is never closed sooner than 120 s after its last frame or keepalive. After the Durable
 Object was evicted, the relay knows only a last-seen time each socket saves at most every 30 s,
 and counts from 30 s after it, so such a socket closes at most 150 s after its last frame.
+When only a proven PC and its optional spare socket remain, a room waking from hibernation
+uses that same 30 s margin for the next keepalive check. A phone arriving in the meantime
+checks the PC's last activity immediately. Proof, handshake and pass deadlines still take priority.
+
+When two copies of a PC repeatedly take over the same control connection, the PC delays its
+retries only on that relay. A network loss after sync still gets the normal one-second retry
+with jitter. See [the retry rules](../../docs/relay.md#how-a-connection-is-made).
+
+### Stuck standby sockets
+
+The Worker checks for a proven control or warm socket still in `CLOSING` during its existing
+alarms. The same socket must stay there for ten quiet minutes in the same in-memory instance,
+with no live client, data socket or pending handshake. Hibernation or another request, frame,
+close or error clears the observation. If the last idle socket is still closing, the Worker
+keeps one follow-up alarm for that deadline. An empty room waking from hibernation leaves it off.
+
+Set `RELAY_STUCK_CLOSE_MODE` in the appropriate environment in `wrangler.toml`.
+
+- Production uses `observe`. It records one anonymous event per uninterrupted observation
+  and keeps the sockets open. The event uses the fixed index `standby`, the label
+  `stuck-close` and zeros in the four usage fields.
+- Staging uses `reset`. Cloudflare resets that room and records the fixed error
+  `Relay standby socket stuck closing`. The idle PC reconnects. Verify that a live
+  device prevents the reset and that a PC can accept a new client afterwards.
+- An absent or unknown value, including `off`, disables both actions.
+
+To compare candidate counts with the hourly Durable Objects duration in Cloudflare Analytics,
+run this query against the production usage dataset. Check whether the hours line up before
+considering a production reset. A candidate alone does not establish the cause of high duration.
+
+```sql
+SELECT toStartOfHour(timestamp) AS hour, SUM(_sample_interval) AS observations
+FROM ovis_relay_usage
+WHERE timestamp > NOW() - INTERVAL '7' DAY AND blob1 = 'stuck-close'
+GROUP BY hour ORDER BY hour
+```
 
 ## What it sees and keeps
 
@@ -277,8 +280,8 @@ logs them.
 It keeps usage counters and nothing else. Who each socket is lives in memory and, on Cloudflare, in
 the socket's own attachment, which is gone with the socket. A client's frames are held in memory
 only until its data socket attaches. The Durable Object's SQLite storage stays empty (it holds the
-idle alarm only), Workers Logs are off (`[observability] enabled = false`), and nothing writes a
-log line. A relay restart or a Cloudflare deploy drops every socket; the PC reconnects and
+idle alarm only). Workers Logs are off (`[observability] enabled = false`). A relay restart or
+a Cloudflare deploy drops every socket. The PC reconnects and
 announces itself again, and clients reconnect.
 
 Encryption changes in the app and the PC need nothing from the relay. A phone's hello may now carry
@@ -296,7 +299,7 @@ See [docs/relay.md](../../docs/relay.md#trust-model).
 ### Usage counters
 
 For capacity planning, the Cloudflare relay counts how much each PC uses it. When a PC's control
-socket or a phone's socket closes, and every 5 minutes while it stays open, it writes one data
+socket or a phone's socket closes, and at the first traffic or idle check after each 5 minutes while it stays open, it writes one data
 point to the `ovis_relay_usage` Workers Analytics Engine dataset (`USAGE` in `wrangler.toml`):
 
 | Field | Holds |
@@ -312,7 +315,7 @@ PC never answered is no session and writes nothing. The relay tells devices apar
 which is not written: a point says "a device of this PC", never which one. No frame content,
 address, public key or `connection_id` is written. The counts live in the socket's attachment
 until they are written, so an eviction loses none; a deploy or a reset of the Durable Object, which
-drops the sockets without their close, loses at most the last 5 minutes of each. Analytics Engine keeps each point three months
+drops the sockets without their close, loses the time since each socket's last report. Analytics Engine keeps each point three months
 and then drops it. The Bun server counts nothing.
 
 Only the Cloudflare account that runs the relay can read them, through the Analytics Engine SQL API
@@ -324,7 +327,7 @@ curl -s "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/an
     SELECT toStartOfDay(timestamp) AS day, index1 AS pc, blob1 AS side,
       SUM(_sample_interval * double1) AS bytes_up, SUM(_sample_interval * double2) AS bytes_down,
       SUM(_sample_interval * double3) / 60 AS minutes, SUM(_sample_interval * double4) AS sessions
-    FROM ovis_relay_usage WHERE timestamp > NOW() - INTERVAL '30' DAY
+    FROM ovis_relay_usage WHERE timestamp > NOW() - INTERVAL '30' DAY AND blob1 IN ('pc', 'device')
     GROUP BY day, pc, side ORDER BY day, pc, side FORMAT JSON"
 ```
 
@@ -379,8 +382,8 @@ Put the staging account service's public key in `RELAY_PASS_KEYS` under `[env.st
 without one the Worker logs `relay.pass.settings_invalid` and lets every PC in. A test PC reaches it
 with `OVIS_RELAY_URL=wss://ovis-relay-staging.<workers.dev subdomain>.workers.dev`,
 `OVIS_ACCOUNT_SERVICE_URL=https://account-staging.devswha.workers.dev` (Ovis's staging account
-service) and `OVIS_RELAY_STAGING=1`: the PC then uses that relay alone (no regional one beside it),
-asks the staging service for its pass and sends it there and nowhere else. With any other account
+service) and `OVIS_RELAY_STAGING=1`: the PC then uses that relay alone (skipping regional relay
+selection), asks the staging service for its pass and sends it there and nowhere else. With any other account
 service the setting does nothing but log `relay.staging.ignored`, and a pass only ever goes to the
 relays of the service that signed it (the production one's to Ovis's production relays).
 
@@ -416,74 +419,33 @@ all users behind a local proxy share the proxy's address bucket and open-socket 
 | `--global-per-minute` | `RELAY_GLOBAL_PER_MINUTE` | 600 |
 | `--max-sockets` | `RELAY_MAX_SOCKETS` | 1024 |
 | `--max-rooms` | `RELAY_MAX_ROOMS` | 256 |
-| `--max-pair-rooms` | `RELAY_MAX_PAIR_ROOMS` | 256 (pairing rooms for typed codes, apart from PCs' rooms) |
 | `--max-addresses` | `RELAY_MAX_ADDRESSES` | 4096 |
 | `--max-sockets-per-address` | `RELAY_MAX_SOCKETS_PER_ADDRESS` | 64 |
 | `--max-backpressure-bytes` | `RELAY_MAX_BACKPRESSURE_BYTES` | 262144 (256 KiB per socket) |
 | `--max-queued-bytes` | `RELAY_MAX_QUEUED_BYTES` | 67108864 (64 MiB total queued across all sockets) |
 | `--max-queued-per-address-bytes` | `RELAY_MAX_QUEUED_PER_ADDRESS_BYTES` | 8388608 (8 MiB queued per address) |
-| `--max-bytes-per-pc` | `RELAY_MAX_BYTES_PER_PC` | 0 (disabled; positive value enables monthly UTC byte metering) |
-| `--control-burst-bytes` | `RELAY_CONTROL_BURST_BYTES` | 33554432 (32 MiB free burst for `?channel=control` per PC) |
-| `--control-rate-bytes-per-sec` | `RELAY_CONTROL_RATE_BYTES_PER_SEC` | 8192 (8 KiB/s free refill for `?channel=control` per PC) |
-| `--meter-state` | `RELAY_METER_STATE` | unset (optional JSON file for persisting monthly meter counts) |
 | `--trusted-proxy` | `RELAY_TRUSTED_PROXY` | unset (comma-separated trusted proxy IPs/CIDRs for `X-Forwarded-For` / `X-Real-IP`) |
 | `--public-origin` | `RELAY_PUBLIC_ORIGIN` | unset (expected `http(s)://host[:port]`; mismatched `Host` gets `421` on WS routes) |
 
 Flags override environment. Rate, socket, room and queue values must be positive safe integers;
-zero, infinity, fractions and missing flag values fail startup (`--max-bytes-per-pc` takes a
-non-negative integer, `0` disables metering). `startBunRelay({ limits: { maxSockets: 2048, ... }, meter })`
+zero, infinity, fractions and missing flag values fail startup. `startBunRelay({ limits: { maxSockets: 2048, ... } })`
 accepts the same budgets as camel-case options (`perAddressPerMinute`, `globalPerMinute`,
-`maxSockets`, `maxRooms`, `maxPairRooms`, `maxAddresses`, `maxSocketsPerAddress`,
+`maxSockets`, `maxRooms`, `maxAddresses`, `maxSocketsPerAddress`,
 `maxBackpressureBytes`, `maxQueuedBytes`, `maxQueuedPerAddressBytes`). Programmatic options do not read environment.
-When metering is enabled (`apps/relay/meter.ts`), bidirectional relayed bytes on default (`metered`)
-clients count toward each PC's monthly UTC cap; once reached, metered clients close with `4430`,
-while the PC's control socket and lightweight `?channel=control` clients stay open as long as they
-stay within their per-PC control token bucket (sustained overflow past the bucket spills into
-metered bytes). If `--meter-state` is configured, corrupt files, invalid schemas or future-dated
-months fail startup closed rather than resetting counters to zero, and dirty counts flush atomically
-to disk periodically and on shutdown.
 `startBunRelay({ limiters })` can replace just the rate limiters; room/socket caps still hold.
 Admission reserves both caps synchronously before upgrade, rolls back failed upgrades and
 reclaims a room when its last pending/open socket leaves. `/health` remains available at capacity.
 All per-room and per-frame limits apply on both adapters.
 
-## A regional copy of the app
-
-A relay box can also serve a copy of the hosted app for its region, as `app-ap.ovis.sh` does
-beside `relay-ap.ovis.sh` (`REGIONAL_APPS` in `packages/protocol/relay-regions.ts`):
-
-1. A DNS record for the copy's address that points at the box directly (not through a CDN that
-   routes the region elsewhere).
-2. The Caddy site, printed from the same rules the Pages build writes (`_redirects`, `_headers`):
-   `bun scripts/shell-caddy.ts app-ap.ovis.sh >> /etc/caddy/Caddyfile`. It holds no policy of its
-   own: it sends the ones the copy's `_headers` gives Pages, which the mirror writes beside the copy
-   (`.policy-page`, `.policy-render`), read on every answer, so a release that changes them changes
-   them here too. A copy without them (or with one unreadable or empty) is answered 503, never served
-   without a policy: on a box whose site predates them, first put the current `apps/relay/shell-mirror.ts`,
-   `packages/protocol/web-policy.ts` and `packages/protocol/render-host.ts` in the mirror's folder (step 3) and run it once
-   (it installs the copy it serves again, with them), then put the new site in place of the old one
-   (replace its block: Caddy refuses the same address twice) and reload Caddy.
-3. `bun apps/relay/shell-mirror.ts --dir /opt/ovis-shell`, from a folder that holds `apps/relay/shell-mirror.ts`,
-   `packages/protocol/web-policy.ts` and `packages/protocol/render-host.ts`, run every few minutes (a systemd timer) as a user
-   that owns only that folder. Each run reads the commit `app.ovis.sh` serves from its
-   `build.json`, finds the GitHub release built from it, checks its `dist-shell.tar.gz` against the
-   SHA-256 published with it and its `build.json` against the commit, compares every file with
-   the same file fetched from `app.ovis.sh`, and swaps `current` to it only if `app.ovis.sh` still
-   serves that commit. It refuses a tarball with links, special files or paths outside it. A box
-   that serves the app delivers code that holds phones' keys, so keep it to that and the relay,
-   and keep `/opt/ovis-shell` writable by the mirror's user alone.
-
 ## Tests
 
 `bun test ./apps/relay` from the repository root. `bun.test.ts` runs the Bun relay on a free port and
 drives real WebSockets through it: pairing, holding and its limits, close codes, the client caps,
-oversized frames, outbound backpressure/queued-byte budgets, optional byte-cap metering (`4430` and
-`?channel=control` survival), byte-for-byte forwarding and a fake rate limiter. `meter.test.ts`
-exercises monthly UTC rollover, control-bucket overflow and fail-closed state persistence.
-`netsim.test.ts` runs an in-process network simulator (`apps/relay/netsim.ts`) across LAN, good 5G,
-lossy 4G, Wi-Fi→5G blackhole handoff and CGNAT relay-only profiles. `worker.test.ts` runs the
-Worker and the Durable Object over a fake Durable Object state, including an eviction between
-frames, the idle alarm and the limiters. In CI they run with the unit tests in Fast checks
+oversized frames, outbound backpressure/queued-byte budgets, byte-for-byte forwarding and a fake
+rate limiter. `netsim.test.ts` runs an in-process network simulator (`apps/relay/netsim.ts`) across
+LAN, good 5G, lossy 4G, Wi-Fi→5G blackhole handoff and CGNAT relay-only profiles. `worker.test.ts`
+runs the Worker and the Durable Object over a fake Durable Object state, including an eviction
+between frames, the idle alarm and the limiters. In CI they run with the unit tests in Fast checks
 (`scripts/ci-tests.ts`), as does the typecheck.
 
 `bun apps/relay/load-smoke.ts --pcs 200 --clients 4` starts the Bun relay, connects 200 PCs with 4

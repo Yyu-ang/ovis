@@ -1,5 +1,5 @@
 import { paneRead } from "../herdr/client.ts";
-import { ANSI_RE, type OmoAsk, PI_MODEL_HINT_RE, PROMPT_LINE_RE, type ParsedPrompt, SOLID_RULE_RE, cleanLine, findLastIndex, isDivider, wrapped } from "./shared.ts";
+import { type OmoAsk, PI_MODEL_HINT_RE, PROMPT_LINE_RE, type ParsedPrompt, SOLID_RULE_RE, cleanLine, findLastIndex, isDivider, wrapped } from "./shared.ts";
 import { registry } from "./registry.ts";
 import { CODEX_ASK_HINT_RE, CODEX_ASYNC_ASK_HINT_RE, CODEX_CONTINUE_HINT_RE } from "./codex.ts";
 import { OMO_FOOTER_LINES, OMO_HINT_LINES, OMO_NOT_FOOTER_RE, OMO_OPTIONS_HINT_RE, OMO_PENDING_HINT_RE, OMO_REVIEW_HINT_RE, OMO_TYPING_HINT_RE, omoModelListWaits } from "./omo.ts";
@@ -86,7 +86,7 @@ function omoFooterIsActive(lines: string[]): boolean {
 }
 
 export function promptTailIsActive(prompt: ParsedPrompt, screen: string): boolean {
-  const cleanLines = screen.replace(ANSI_RE, "").split(/\r?\n/).map(cleanLine);
+  const cleanLines = Bun.stripANSI(screen).split(/\r?\n/).map(cleanLine);
   const visible = cleanLines.filter((line) => line && !isDivider(line));
   // Claude Code 2.1.340 draws a hint below the review. Older panels end at the last answer row.
   const shown = prompt.responder === "claude-submit" ? withoutClaudeTasks(visible, (lines, end) => CLAUDE_SUBMIT_TAIL_RE.test(lines[end - 1] ?? "") || CLAUDE_ASK_KEYS_RE.test(lines[end - 1] ?? ""))
@@ -119,9 +119,13 @@ export function promptTailIsActive(prompt: ParsedPrompt, screen: string): boolea
   if (prompt.responder === "codex-async-question") return cleanLines.slice(-4).some((line) => CODEX_ASYNC_ASK_HINT_RE.test(line)) || ends(CODEX_ASYNC_ASK_HINT_RE);
   if (prompt.responder === "claude-question") return ends(CLAUDE_ASK_HINT_RE) || ends(CLAUDE_ASK_KEYS_RE);
   if (prompt.responder === "claude-submit") return CLAUDE_SUBMIT_TAIL_RE.test(last) || (CLAUDE_ASK_KEYS_RE.test(last) && CLAUDE_SUBMIT_TAIL_RE.test(shown.at(-2) ?? ""));
-  // Codex's folder trust prompt ends "enter continue · esc back" or, from 0.163, "· esc quit".
-  // Only those two: its update prompt ends "· esc skip" and must not read as an approval.
-  if (prompt.responder === "codex-approval") return ends(/press enter to confirm|esc to cancel|enter continue\s*·\s*esc (?:back|quit)$|^(?:[›>❯]\s*)?\d+\.\s+(?:No|Reject|Cancel|Deny)\b/i);
+  if (prompt.responder === "codex-approval") {
+    // 0.177.4 added the quit chord to startup folder trust, not to tool approvals or the update menu.
+    if (prompt.title === "Trust this folder?" && prompt.menuLabels.length === 2 && prompt.menuLabels[0] === "Trust and continue"
+      && /^(?:Back to Agent Command Center$|Go back to\s+\S)/i.test(prompt.menuLabels[1] ?? "")
+      && ends(/^enter\s+continue\s*·\s*esc\s+back\s*·\s*\^c\s+quit$/i)) return true;
+    return ends(/press enter to confirm|esc to cancel|enter continue\s*·\s*esc (?:back|quit)$|^(?:[›>❯]\s*)?\d+\.\s+(?:No|Reject|Cancel|Deny)\b/i);
+  }
   // the panel (with 18.13's composer under it), or the older Approve/Deny menu's rows
   if (prompt.responder === "omp-approval") return ompApprovalPanelShown(screen) || ends(/^(?:[›>❯•]\s*)?(?:Approve|Deny)$|esc.*cancel/i);
   if (prompt.responder === "kiro-approval") return ends(KIRO_APPROVAL_HINT_RE);
@@ -131,14 +135,12 @@ export function promptTailIsActive(prompt: ParsedPrompt, screen: string): boolea
   if (prompt.responder === "claude-approval") return ends(/esc to cancel.*(?:tab|ctrl\+e)|ctrl\+e to explain|^esc to cancel(?:\s*·\s*ctrl\+x ctrl\+k twice to stop background agents)?$|^(?:❯\s*)?\d+\.\s+No, and tell Claude what to do differently \(esc\)$/i);
   if (prompt.responder === "claude-confirm") return ends(CLAUDE_CONFIRM_HINT_RE);
   if (prompt.responder === "claude-held") return true;
+  // its reader takes the pill only among the screen's last rows
+  if (prompt.responder === "claude-scrolled") return true;
   if (prompt.responder === "omp-handoff") return true;
   if (prompt.responder === "claude-goal") return ends(/esc to dismiss$/i);
   if (prompt.responder === "claude-model") return claudeModelListWaits(screen);
   if (prompt.responder === "claude-effort") return ends(CLAUDE_EFFORT_HINT_RE);
-  // Letta's pickers end the screen with their own hint (parseLettaModel, parseLettaEffort)
-  // or, when its search matches nothing, with the line saying so
-  if (prompt.responder === "letta-model") return ends(/^(?:enter select · ↑↓ navigate · ←→\/tab switch · esc cancel|no models match your search\.)$/i);
-  if (prompt.responder === "letta-effort") return ends(/^enter select · ←→\/tab switch · esc back$/i);
   if (prompt.responder === "codex-model") return ends(/(?:^|\s)enter select\s*·\s*esc back$|(?:^|\s)enter (?:default|apply)\s*·\s*s session\s*·\s*esc back$/i);
   if (prompt.responder === "omo-question" || prompt.responder === "omo-review" || prompt.responder === "omo-typing") {
     // The form is live only with OmO's footer and extension status under its hint: blank lines, one

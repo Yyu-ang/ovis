@@ -4,6 +4,7 @@ import { act } from "react";
 import type { SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { App } from "./App.tsx";
 import { indexedAccountStore } from "../../../packages/account/store.ts";
+import { installAppGlobals } from "./lib/appWindow.fixture.ts";
 import { DeviceNoticeWire, NOTICE_SNAPSHOT } from "./lib/deviceNoticeWire.fixture.ts";
 import { GhosttyTerminal } from "./lib/ghostty/terminal.ts";
 import { openPage, reactProps, type Page } from "./lib/page.fixture.ts";
@@ -36,69 +37,38 @@ type Sent = { pathname: string; body: unknown };
 const tabCreated = (): Response => Response.json({ pane_id: "p9", tab_id: "t9", workspace_id: "w1" });
 
 async function renderApp(check: (sent: (pathname: string) => Sent[], wire: DeviceNoticeWire) => Promise<void>, tabCreate: (body: unknown) => Response = tabCreated): Promise<void> {
-  // each override registers its own undo as it is made, so a failed setup or a failed unmount still undoes what was done
-  const undo: Array<() => void> = [];
-  const install = (key: string, value: unknown): void => {
-    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
-    undo.push(() => { if (previous) Object.defineProperty(globalThis, key, previous); else Reflect.deleteProperty(globalThis, key); });
-    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  };
+  const { window } = page;
+  const matchesQuery = (query: string): boolean => query === "(min-width: 769px)" || query === "(hover: hover) and (pointer: fine)";
+  const matchMedia = (query: string) => Object.assign(new EventTarget(), { matches: matchesQuery(query), media: query });
+  Object.defineProperty(window, "matchMedia", { configurable: true, value: matchMedia });
+  window.happyDOM.setViewport({ width: 1440, height: 900 });
+  Object.defineProperty(window.history, "go", { configurable: true, value: () => {} });
+  page.setGlobals({ matchMedia, HTMLInputElement: window.HTMLInputElement, HTMLTextAreaElement: window.HTMLTextAreaElement });
+  const sockets: DeviceNoticeWire[] = [];
+  installAppGlobals(page, class extends DeviceNoticeWire {
+    constructor(url: string) { super(url); sockets.push(this); }
+  });
+
+  const calls: Sent[] = [];
+  const sent = (pathname: string): Sent[] => calls.filter((call) => call.pathname === pathname);
+  using _terminal = spyOn(GhosttyTerminal.prototype, "open").mockImplementation(() => {});
+  using _account = spyOn(indexedAccountStore, "get").mockResolvedValue(undefined);
+  using _fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const { pathname } = new URL(String(input), window.location.href);
+    if (pathname === "/api/health") return Response.json({ auth: { required: false, authenticated: true, role: "drive" }, herdr: { version: "0.9.5", protocol: 22 } });
+    calls.push({ pathname, body: typeof init?.body === "string" ? JSON.parse(init.body) : null });
+    if (pathname === "/api/machines") return Response.json({ machines: [{ id: "local", name: "Test PC", kind: "local", enabled: true, state: "connected", error: null, snapshot }] });
+    if (pathname === "/api/tab/create") return tabCreate(calls.at(-1)!.body);
+    return new Response(null, { status: 404 });
+  }, { preconnect: globalThis.fetch.preconnect }));
+
+  window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
+  storeSelection("local", "p1");
   try {
-    const { window } = page;
-    const matchesQuery = (query: string): boolean => query === "(min-width: 769px)" || query === "(hover: hover) and (pointer: fine)";
-    const matchMedia = (query: string) => Object.assign(new EventTarget(), { matches: matchesQuery(query), media: query });
-    Object.defineProperty(window, "matchMedia", { configurable: true, value: matchMedia });
-    window.happyDOM.setViewport({ width: 1440, height: 900 });
-    Object.defineProperty(window.document, "hasFocus", { configurable: true, value: () => true });
-    Object.defineProperty(window.navigator, "platform", { configurable: true, value: "Linux" });
-    install("localStorage", window.localStorage);
-    install("sessionStorage", window.sessionStorage);
-    install("location", window.location);
-    install("history", window.history);
-    Object.defineProperty(window.history, "go", { configurable: true, value: () => {} });
-    install("matchMedia", matchMedia);
-    install("HTMLElement", window.HTMLElement);
-    install("HTMLInputElement", window.HTMLInputElement);
-    install("HTMLTextAreaElement", window.HTMLTextAreaElement);
-    install("Element", window.Element);
-    install("Node", window.Node);
-    install("requestAnimationFrame", window.requestAnimationFrame.bind(window));
-    install("cancelAnimationFrame", window.cancelAnimationFrame.bind(window));
-    install("MutationObserver", class { observe() {} disconnect() {} });
-    install("ResizeObserver", class { observe() {} disconnect() {} });
-    const sockets: DeviceNoticeWire[] = [];
-    install("WebSocket", class extends DeviceNoticeWire {
-      constructor(url: string) { super(url); sockets.push(this); }
-    });
-    install("EventSource", class extends EventTarget { close() {} });
-    install("__HERDR_TEST_HOOKS__", false);
-
-    const calls: Sent[] = [];
-    const sent = (pathname: string): Sent[] => calls.filter((call) => call.pathname === pathname);
-    const terminal = spyOn(GhosttyTerminal.prototype, "open").mockImplementation(() => {});
-    undo.push(() => terminal.mockRestore());
-    const account = spyOn(indexedAccountStore, "get").mockResolvedValue(undefined);
-    undo.push(() => account.mockRestore());
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const { pathname } = new URL(String(input), window.location.href);
-      if (pathname === "/api/health") return Response.json({ auth: { required: false, authenticated: true, role: "drive" }, herdr: { version: "0.9.5", protocol: 22 } });
-      calls.push({ pathname, body: typeof init?.body === "string" ? JSON.parse(init.body) : null });
-      if (pathname === "/api/machines") return Response.json({ machines: [{ id: "local", name: "Test PC", kind: "local", enabled: true, state: "connected", error: null, snapshot }] });
-      if (pathname === "/api/tab/create") return tabCreate(calls.at(-1)!.body);
-      return new Response(null, { status: 404 });
-    }, { preconnect: globalThis.fetch.preconnect }));
-    undo.push(() => fetch.mockRestore());
-
-    window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    storeSelection("local", "p1");
     await page.render(<SettingsProvider><App /></SettingsProvider>);
-    try {
-      await check(sent, sockets.at(-1)!);
-    } finally {
-      await page.render(null);
-    }
+    await check(sent, sockets.at(-1)!);
   } finally {
-    for (const step of undo.reverse()) step();
+    await page.render(null);
   }
 }
 
@@ -138,14 +108,24 @@ it("moves to the next pane inside a tab, to the next tab, and round to the first
 });
 
 it("opens New workspace and the palette from their shortcuts", async () => {
+  const waitForSelector = async (selector: string) => {
+    const deadline = Date.now() + 5_000;
+    while (!page.window.document.querySelector(selector)) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${selector}`);
+      await Bun.sleep(10);
+      await act(async () => {});
+    }
+    return page.window.document.querySelector(selector);
+  };
   await renderApp(async () => {
     expect(page.window.document.querySelector(".new-session-modal")).toBeNull();
     await press("O", "KeyO");
-    const title = page.window.document.querySelector("#new-session-title")?.textContent ?? null;
+    const titleEl = await waitForSelector("#new-session-title");
+    const title = titleEl?.textContent ?? null;
     expect(title?.startsWith("New workspace")).toBe(true);
     expect(page.window.document.querySelector('.command-palette[role="dialog"]')).toBeNull();
     await press("K", "KeyK");
-    expect(page.window.document.querySelector('.command-palette[role="dialog"][aria-label="Command palette"]')).not.toBeNull();
+    expect(await waitForSelector('.command-palette[role="dialog"][aria-label="Command palette"]')).not.toBeNull();
   });
 });
 
@@ -249,13 +229,6 @@ it("keeps actionable PC and pairing requests outside NoticeSlot while folding pa
       });
       wire.read({
         type: "machine-event",
-        event: {
-          type: "pending-redemptions",
-          pending: [{ id: "key-1", label: "Tablet", fingerprint: "ABCD-1234", via: "relay", redeemed_at: new Date().toISOString(), slots: { used: 1, of: 5 } }],
-        },
-      });
-      wire.read({
-        type: "machine-event",
         event: { type: "device-removed", event_id: "ev-1", device_id: "dev-1", label: "Old phone", removed_at: new Date().toISOString() },
       });
       wire.read({
@@ -265,9 +238,6 @@ it("keeps actionable PC and pairing requests outside NoticeSlot while folding pa
     });
 
     const slot = page.one(".notice-slot");
-    const pending = page.one(".pending-keys");
-    expect(pending.closest(".notice-slot") === null).toBe(true);
-    expect(pending.hasAttribute("data-notice-folded")).toBe(false);
 
     const machineBanner = [...page.container.querySelectorAll<HTMLElement>(".update-notice")].find((el) => el.textContent?.includes("Build box"));
     expect(machineBanner !== undefined).toBe(true);

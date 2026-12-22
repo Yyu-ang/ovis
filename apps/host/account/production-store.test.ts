@@ -4,28 +4,23 @@
  * sign-in, a write's notice, a response or an older app's answer fails here.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { key, type Key } from "../services/access/device-store.fixture.ts";
+import { ACCOUNT } from "./account-devices.test-helpers.ts";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { accountDeviceId, exportAccountKey, newRecordId, signSafetyRecord } from "../../../packages/crypto/account-records.ts";
+import { accountDeviceId, newRecordId, signSafetyRecord } from "../../../packages/crypto/account-records.ts";
 import type { DeviceStore } from "../services/access/devices.ts";
 import { rotateRelayIdentity } from "../relay/identity.ts";
 import { relayConnection, relayFixture } from "../relay/test-helpers.ts";
 
-const ACCOUNT = "acct_1";
 const fixtures: ReturnType<typeof relayFixture>[] = [];
 const dirs: string[] = [];
 afterEach(async () => {
   for (const fixture of fixtures.splice(0)) await fixture.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-
-interface Key { keys: CryptoKeyPair; spki: string }
-async function key(): Promise<Key> {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
-  return { keys, spki: await exportAccountKey(keys.publicKey) };
-}
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
@@ -281,7 +276,7 @@ describe("what an older app still sends is answered as today", () => {
       signed_at: new Date().toISOString(), nonce: newRecordId() }, k.member.keys.privateKey);
   }
 
-  test("a notice acknowledgement and a Not me on the events socket: no answer to the first, record_invalid to the second, and the socket stays open", async () => {
+  test("retired notice frames on the events socket are ignored and the socket stays open", async () => {
     const { fixture, devices, k } = await accountPc();
     const block = await notMe(k);
     const socket = new WebSocket(`ws://127.0.0.1:${fixture.app.port}/ws`, { headers: { cookie: "ovis_device=c000000000000001" } } as unknown as string[]);
@@ -305,8 +300,7 @@ describe("what an older app still sends is answered as today", () => {
         };
       });
       expect({ replies, open: socket.readyState === WebSocket.OPEN, target: devices.has("a000000000000001") }).toEqual({
-        replies: [{ type: "notice-answer-result", id: "n1", receipts: [{ id: block.id, outcome: "refused", reason: "record_invalid" }] }],
-        open: true, target: true,
+        replies: [], open: true, target: true,
       });
     } finally { socket.close(); }
   });
@@ -320,7 +314,7 @@ describe("what an older app still sends is answered as today", () => {
     void request.stream.sendBody(new Response(JSON.stringify({ records: [block] })).body!).catch(() => {});
     const response = await request.response;
     expect({ status: response.status, body: await response.json(), target: devices.has("a000000000000001") }).toEqual({
-      status: 200, body: { results: [], receipts: [{ id: block.id, outcome: "refused", reason: "record_invalid" }] }, target: true,
+      status: 200, body: { results: [{ id: block.id, outcome: "refused", code: "record_invalid" }] }, target: true,
     });
   });
 });

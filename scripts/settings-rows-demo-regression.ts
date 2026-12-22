@@ -10,7 +10,9 @@ import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
 import { partUnits } from "./script-parts.ts";
 import { openSettingsFolds, openSettingsPage, themeSide } from "./settings-page.ts";
 import { SETTINGS, closeSettings, dialogOf, historyHolds, openPalette, openSettings } from "./settings-pages-harness.ts";
-import { DEFAULT_SETTINGS } from "../apps/web/src/lib/settings-model.ts";
+import { DEMO_HC_VERSION } from "../apps/web/site/demo/fixtures.ts";
+import machinesFixture from "../apps/web/site/demo/fixtures/machines.json";
+import { DEFAULT_SETTINGS, TERMINAL_FONT_DEFAULT_DESKTOP, TERMINAL_FONT_DEFAULT_MOBILE } from "../apps/web/src/lib/settings-model.ts";
 import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../apps/web/src/lib/settings-sanitize.ts";
 import { checkChromeTmpdir } from "./chrome-path.ts";
 
@@ -188,11 +190,13 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
       }
       assert.equal(await dialog.getByRole("tablist").isVisible(), width !== 390, `${width}px: a phone's results take the list's place`);
 
+      const baseSize = width === 390 ? TERMINAL_FONT_DEFAULT_MOBILE : TERMINAL_FONT_DEFAULT_DESKTOP;
+      const steppedSize = baseSize + 1;
       await results.getByRole("button", { name: "Increase terminal font size", exact: true }).click();
-      await page.waitForFunction(() => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize === 14);
+      await page.waitForFunction((expected) => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize === expected, steppedSize);
       const typedSize = results.getByRole("group", { name: "Terminal font size", exact: true }).getByRole("textbox", { name: "Terminal font size", exact: true });
-      assert.equal(await typedSize.inputValue(), "14");
-      assert.equal(await results.getByRole("group", { name: "Terminal font size", exact: true }).locator('[aria-live="polite"]').textContent(), "14px", `${width}px: a stepped size is announced`);
+      assert.equal(await typedSize.inputValue(), String(steppedSize));
+      assert.equal(await results.getByRole("group", { name: "Terminal font size", exact: true }).locator('[aria-live="polite"]').textContent(), `${steppedSize}px`, `${width}px: a stepped size is announced`);
       // a finger's typed size rests at the interface stepper's size and a tap arms it to --fs-input or larger, so iOS does
       // not zoom into it
       if (width === 390) {
@@ -212,7 +216,7 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
       }
       await typedSize.fill("30");
       await typedSize.press("Enter");
-      assert.equal(await typedSize.inputValue(), "14", `${width}px: a size out of range is refused`);
+      assert.equal(await typedSize.inputValue(), String(steppedSize), `${width}px: a size out of range is refused`);
       const rangeLine = results.locator(`[id="${await typedSize.getAttribute("aria-describedby")}"]`);
       assert.equal(await rangeLine.textContent(), "Enter 9–22px", `${width}px: the field is described by its range`);
       assert.equal(await rangeLine.isVisible(), true, `${width}px: a refused size shows the range`);
@@ -222,8 +226,8 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
       assert.equal(await typedSize.inputValue(), "200", `${width}px: a pasted number is kept whole`);
       assert.equal(await rangeLine.evaluate((node) => node.classList.contains("visually-hidden")), true, `${width}px: the next edit hides the range line`);
       await typedSize.press("Enter");
-      assert.equal(await typedSize.inputValue(), "14", `${width}px: a pasted size out of range is refused`);
-      assert.equal(await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => done(JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize)))), 14, `${width}px: a refused paste saves nothing`);
+      assert.equal(await typedSize.inputValue(), String(steppedSize), `${width}px: a pasted size out of range is refused`);
+      assert.equal(await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => done(JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize)))), steppedSize, `${width}px: a refused paste saves nothing`);
       await typedSize.fill("16");
       await typedSize.press("Enter");
       await page.waitForFunction(() => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize === 16);
@@ -232,9 +236,9 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
       await typedSize.press("Enter");
       await page.waitForFunction(() => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize === 18);
       assert.equal(await typedSize.inputValue(), "18", `${width}px: a full-width size is shown in plain digits`);
-      await typedSize.fill("14");
+      await typedSize.fill(String(steppedSize));
       await typedSize.press("Enter");
-      await page.waitForFunction(() => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize === 14);
+      await page.waitForFunction((expected) => JSON.parse(localStorage.getItem("ovis:settings") ?? "{}").terminalFontSize === expected, steppedSize);
 
       await search.fill("quick replies");
       // the Lean key bar carries a Quick replies key, so its layout row is found too
@@ -349,8 +353,15 @@ async function foldedGroups(browser: import("playwright-core").Browser, url: str
         ["Claude Code", "Codex", "GitHub Copilot", "Antigravity", "Command Code", "Hermes"], `${width}px: a found agent's model and effort sit on its own row, under its name`);
       await closeSettings(page);
 
-      await page.goto(`${url}?settings=chat&section=chat-more`);
-      await page.getByRole("switch", { name: "Collapse work", exact: true }).waitFor();
+      const chatSettings = `${url}?settings=chat&section=chat-more`;
+      await page.goto(chatSettings);
+      const collapse = page.getByRole("group", { name: "Collapse work", exact: true });
+      await collapse.getByRole("button", { name: "Commands only", pressed: true }).waitFor();
+      const rows = await collapse.getByRole("button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().top));
+      assert.equal(new Set(rows).size, 1, `${width}px: all three folding choices fit on one row`);
+      await collapse.getByRole("button", { name: "Commands & updates" }).click();
+      await page.goto(chatSettings);
+      await collapse.getByRole("button", { name: "Commands & updates", pressed: true }).waitFor();
       assert.equal(await page.locator(".settings-body:not([hidden]) [data-section='conversation']").evaluate((group) => document.activeElement === group), true, `${width}px: chat-more lands on Conversation`);
       await closeSettings(page);
 
@@ -367,6 +378,7 @@ async function foldedGroups(browser: import("playwright-core").Browser, url: str
 }
 
 async function runtimeInUse(browser: import("playwright-core").Browser, url: string): Promise<void> {
+  const inUse = `In use · ${machinesFixture.machines[0]!.snapshot.version}`;
   for (const width of [390, 1280]) {
     const context = await appContext(browser, { viewport: { width, height: width === 390 ? 844 : 800 }, isMobile: width === 390, hasTouch: width === 390, locale: "en" });
     try {
@@ -379,21 +391,21 @@ async function runtimeInUse(browser: import("playwright-core").Browser, url: str
       const panel = dialogOf(page).getByRole("tabpanel", { name: "Runtime", exact: true });
       const rowOf = (name: string) => panel.locator(".settings-row").filter({ has: page.locator(".settings-label").getByText(name, { exact: true }) });
       const core = rowOf("herdr-core"), tui = rowOf("herdr TUI");
-      await tui.locator(".settings-fact").filter({ hasText: /^In use · 0\.9\.0$/ }).waitFor();
+      await tui.getByText(inUse, { exact: true }).waitFor();
       assert.equal((await core.locator(".settings-fact").innerText()).trim(), "Default", `${width}px: herdr-core is the default, not installed here`);
       assert.equal(await panel.getByRole("button", { name: "Use this", exact: true }).count(), 0, `${width}px: one runtime installed, no switch`);
       await page.goto(`${url}?demo_runtime=both&settings=runtime`);
       const use = core.getByRole("button", { name: "Use this", exact: true });
       await use.waitFor();
-      assert.equal((await core.locator(".settings-fact").innerText()).trim(), "Default · 0.1.17", `${width}px: herdr-core installed, its version beside Use this`);
-      assert.equal((await tui.locator(".settings-fact").innerText()).trim(), "In use · 0.9.0", `${width}px: the runtime served is the one in use`);
+      assert.equal((await core.locator(".settings-fact").innerText()).trim(), `Default · ${DEMO_HC_VERSION}`, `${width}px: herdr-core installed, its version beside Use this`);
+      assert.equal((await tui.locator(".settings-fact").innerText()).trim(), inUse, `${width}px: the runtime served is the one in use`);
       assert.equal(await tui.getByRole("button", { name: "Use this", exact: true }).count(), 0, `${width}px: the runtime in use offers no switch to itself`);
       await use.click();
       const confirm = page.getByRole("alertdialog", { name: "Show the Herdr app's terminals?" });
       await confirm.waitFor();
       await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
       await confirm.waitFor({ state: "detached" });
-      assert.equal((await tui.locator(".settings-fact").innerText()).trim(), "In use · 0.9.0", `${width}px: cancelled, nothing switched`);
+      assert.equal((await tui.locator(".settings-fact").innerText()).trim(), inUse, `${width}px: cancelled, nothing switched`);
       assert.deepEqual(errors, []);
     } finally {
       await context.close();
@@ -714,13 +726,13 @@ async function rowResets(browser: import("playwright-core").Browser, url: string
     assert.equal(await reset("Terminal font").count(), 0, "no ↺ while the terminal font and size are the defaults");
     await page.getByRole("button", { name: "Increase terminal font size", exact: true }).click();
     await reset("Terminal font").waitFor();
-    assert.equal((await saved())["terminalFontSize"], DEFAULT_SETTINGS.terminalFontSize + 1);
+    assert.equal((await saved())["terminalFontSize"], TERMINAL_FONT_DEFAULT_DESKTOP + 1);
     await reset("Terminal font").focus();
     await page.keyboard.press("Enter");
     await reset("Terminal font").waitFor({ state: "detached" });
     assert.equal(await page.evaluate(() => document.activeElement?.closest(".settings-row")?.querySelector(".settings-label")?.textContent), "Terminal font", "the row keeps the focus once its ↺ goes");
     const fonts = await saved();
-    assert.deepEqual([fonts["terminalFontSize"], fonts["terminalFontFamily"] ?? DEFAULT_SETTINGS.terminalFontFamily], [DEFAULT_SETTINGS.terminalFontSize, DEFAULT_SETTINGS.terminalFontFamily], "↺ puts back the size and the font of its row");
+    assert.deepEqual([fonts["terminalFontSize"], fonts["terminalFontFamily"] ?? DEFAULT_SETTINGS.terminalFontFamily], [TERMINAL_FONT_DEFAULT_DESKTOP, DEFAULT_SETTINGS.terminalFontFamily], "↺ puts back the size and the font of its row");
 
     const uiFont = page.getByLabel("Interface font", { exact: true });
     await uiFont.selectOption("custom");
@@ -946,10 +958,10 @@ async function rowSentences(browser: import("playwright-core").Browser, url: str
     await page.keyboard.press("Shift+Tab");
     await page.keyboard.press("Tab");
     await sentence.waitFor();
-    await size.fill(String(DEFAULT_SETTINGS.terminalFontSize + 2));
+    await size.fill(String(TERMINAL_FONT_DEFAULT_DESKTOP + 2));
     await sentence.waitFor({ state: "detached" });
     await page.keyboard.press("Escape");
-    assert.equal(await size.inputValue(), String(DEFAULT_SETTINGS.terminalFontSize), "Escape still takes a typed size back");
+    assert.equal(await size.inputValue(), String(TERMINAL_FONT_DEFAULT_DESKTOP), "Escape still takes a typed size back");
     assert.equal(await page.locator(".settings-dialog").count(), 1);
     await appearance(page);
     await size.click();

@@ -1,15 +1,16 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn } from "bun:test";
+import { tempFolders } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript-api";
+import * as ts from "typescript/ast";
+import { parseSourceFile } from "../../../../scripts/ts-api.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { CompletionTracker } from "../../panes/completion.ts";
 import { HerdrProfileState } from "./herdr-profile-state.ts";
 import type { PushService } from "../notify/push-payload.ts";
 import { MachineManager } from "./machines.ts";
-import { type FieldKind, ROW_FIELDS, remoteSnapshot } from "./remote-frames.ts";
+import { type FieldKind, ROW_FIELDS, remoteFrame, remoteSnapshot } from "./remote-frames.ts";
 
 const protocol = join(import.meta.dir, "../../../../packages/protocol");
 /** What a named type of the wire types holds, as remote-frames.ts reads it. */
@@ -36,10 +37,10 @@ function kindOf(type: ts.TypeNode): FieldKind {
 
 /** The fields of `name` (an interface, or a type that adds a literal to one) in `file`, by kind. */
 function fieldsOf(file: string, name: string): Record<string, FieldKind> {
-  const source = ts.createSourceFile(file, readFileSync(join(protocol, file), "utf8"), ts.ScriptTarget.Latest, true);
+  const source = parseSourceFile(file, readFileSync(join(protocol, file), "utf8"));
   const fields: Record<string, FieldKind> = {};
   const take = (members: ts.NodeArray<ts.TypeElement>) => {
-    for (const member of members) if (ts.isPropertySignature(member) && member.type && ts.isIdentifier(member.name)) fields[member.name.text] = kindOf(member.type);
+    for (const member of members) if (ts.isPropertySignatureDeclaration(member) && member.type && ts.isIdentifier(member.name)) fields[member.name.text] = kindOf(member.type);
   };
   source.forEachChild((node) => {
     if (ts.isInterfaceDeclaration(node) && node.name.text === name) take(node.members);
@@ -90,12 +91,26 @@ it("preserves a remote Codex selection and refuses malformed selections on eithe
   }
 });
 
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const newDir = tempFolders("ovis-remote-frames-");
+afterEach(newDir.removeAll);
+
+it("sets a damaged profile aside byte for byte and requires fresh approvals (#2045)", () => {
+  const dir = newDir();
+  const path = join(dir, "herdr-profile-state.json");
+  const damage = Buffer.from([0, 255, 254, 0, 128]);
+  writeFileSync(path, damage);
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const state = new HerdrProfileState(dir);
+    expect(existsSync(path)).toBe(false);
+    expect(readFileSync(state.setAside!)).toEqual(damage);
+    expect(state.approved("profile", { destination: "Fixture" })).toBe(false);
+    expect(state.connectionApproved("profile", { destination: "Fixture" })).toBe(false);
+  } finally { logged.mockRestore(); }
+});
 
 it("restores a herdr profile's approvals without a cached snapshot it cannot read, and keeps one it can", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-remote-frames-"));
-  dirs.push(dir);
+  const dir = newDir();
   // the binding herdr-profile-state.ts keeps for a profile of destination "pc" on the default session
   const bound = createHash("sha256").update(JSON.stringify(["pc", null, "default"])).digest("hex");
   writeFileSync(join(dir, "herdr-profile-state.json"), JSON.stringify([
@@ -109,8 +124,7 @@ it("restores a herdr profile's approvals without a cached snapshot it cannot rea
 });
 
 it("restores a saved PC without a saved snapshot it cannot read, and keeps one it can", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-remote-frames-"));
-  dirs.push(dir);
+  const dir = newDir();
   const good = snapshot([pane]) as unknown as SessionSnapshot;
   const id = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
   writeFileSync(join(dir, "machines.json"), JSON.stringify([
@@ -125,5 +139,19 @@ it("restores a saved PC without a saved snapshot it cannot read, and keeps one i
     expect(listed.get(id(2))).toMatchObject({ name: "unreadable", snapshot: null });
   } finally {
     await manager.stop();
+  }
+});
+
+it("checks the same status evidence on full remote rows and deltas", () => {
+  const event = { type: "pane-status", pane_id: "p1", agent_status: "working" } as const;
+  for (const fields of [
+    { context: { used: [], window: 90 } }, { background_wait: "no" }, { background_tasks: -1 },
+    { core_status_time: { status_ms: -1, state: "working" } }, { plan: { done: 1, total: 4, current: {} } },
+  ]) {
+    expect(remoteFrame(JSON.stringify({ ...event, ...fields }))).toBeNull();
+    expect(remoteSnapshot(snapshot([{ ...pane, ...fields }]))).toBeNull();
+  }
+  for (const fields of [{}, { context: null, plan: null }, { agent_status: "a-future-word", extra: true }]) {
+    expect(remoteFrame(JSON.stringify({ ...event, ...fields }))).toEqual({ ...event, ...fields });
   }
 });

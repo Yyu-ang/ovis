@@ -6,7 +6,7 @@ import { pcLinks } from "../../../../packages/protocol/pc-links.ts";
 import { resolveHerdrKeys } from "../../../../packages/protocol/herdr-keys.ts";
 import type { DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, OmoActivity, PairedDevice, PairingCode, PluginActionsResponse, PortalStatus, RelayStatus, RelayUsage, UsageReport, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../../../packages/protocol/protocol.ts";
 import type { PushSubscriptionStatus, SessionHistoryAgent, SessionHistoryResponse, SessionResumeResponse } from "../../../../packages/protocol/protocol.ts";
-import type { GitResolveResponse, PullRequestsOverviewResponse, WorkspaceCloneResponse } from "../../../../packages/protocol/pull-request.ts";
+import type { GitHubCliStatus, GitResolveResponse, PullRequestsOverviewResponse, WorkspaceCloneResponse } from "../../../../packages/protocol/pull-request.ts";
 import type { SystemReport } from "../../../../packages/protocol/system.ts";
 import type { AgentSkillsResponse } from "../../../../packages/protocol/agent-skills.ts";
 import { VOICE_DEFAULTS, type VoiceStatus } from "../../../../packages/protocol/voice.ts";
@@ -17,7 +17,7 @@ import { thisDeviceLabel } from "../../src/lib/phone.ts";
 import { DEMO_AGENT_CATALOG, DEMO_AGENT_CATALOG_EMPTY, DEMO_AGENT_CATALOG_NONE, DEMO_PUSH, PROMPT, SESSION_HISTORY_AGENTS, sessionHistoryRows, SPECS } from "./fixtures.ts";
 import agentsFixture from "./fixtures/agents.json";
 import { error, json, noStore, noContent, demoOk, readOnly, bodyOf, layoutBodyOf } from "./respond.ts";
-import { snapshot, sockets, ago, emitSse, demoRelayServerId, readSnapshot, local, integrationsFixture, keyOfPane, promptId, BACKGROUND_TASKS, demoSecurity, DEMO_SECURITY_FACTS, DEMO_RUNTIME_FACTS, orderOf, machines, verifySourceBoot, note, orderControl, readRoster, preferences, changePreferences, rotateRelayIdentity, repositories, structureChanged, worktreeMetadata } from "./state.ts";
+import { snapshot, sockets, ago, emitSse, demoRelayServerId, demoRelayPublicKey, readSnapshot, local, integrationsFixture, keyOfPane, promptId, BACKGROUND_TASKS, demoSecurity, DEMO_SECURITY_FACTS, DEMO_RUNTIME_FACTS, orderOf, machines, verifySourceBoot, note, orderControl, readRoster, preferences, changePreferences, rotateRelayIdentity, repositories, structureChanged, worktreeMetadata } from "./state.ts";
 import { promptOpen, outcomesByPane, paneCommandRows } from "./turns.ts";
 import { PLUGINS, closeDemoWorkspaces, createDemoWorkspace, paneRoute } from "./paneRoutes.ts";
 
@@ -52,13 +52,93 @@ const SIGN_IN_DEMO = new URLSearchParams(location.search).get("demo_sign_in") ==
 const signInDemo = { panes: new Map<string, { provider: "claude" | "codex"; account: string; reads: number; code: boolean }>(), signedIn: new Set<string>(), next: 1 };
 const CLAUDE_SIGN_IN_URL = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference&code_challenge=demo&code_challenge_method=S256&state=demo";
 
-function usageReport(): UsageReport {
+function usageReport(machineId?: string): UsageReport {
   const now = Date.now();
   const at = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
   // Claude and Codex state a window's length (5 h, 7 days), so the server knows when it began; the others do not
   const session = (hours: number) => ({ resets_at: at(hours), starts_at: at(hours - 5) });
   const week = (hours: number) => ({ resets_at: at(hours), starts_at: at(hours - 168) });
   const checked = new Date(now).toISOString();
+  if (USAGE_STATE === "multi-pc") {
+    const newer = new Date(now - 30_000).toISOString();
+    const older = new Date(now - 5 * 60_000).toISOString();
+    if (machineId === "home-server") {
+      return {
+        server_time: checked,
+        providers: [
+          { id: "claude", key: "claude:work-uuid", account: "hako@work.dev", plan: "ultra", problem: null, checked_at: newer, windows: [
+            { kind: "session", scope: null, used_percent: 15, ...session(3.8) },
+            { kind: "week", scope: null, used_percent: 48, ...week(64) },
+            { kind: "week", scope: "Fable", used_percent: 32, ...week(64) },
+            { kind: "week", scope: "Sonnet", used_percent: 11, ...week(64) },
+            { kind: "week", scope: "Opus", used_percent: 22, ...week(64) },
+          ] },
+          { id: "claude", key: "claude:cliproxy:team.json", account: "team@ovis.sh", plan: "max", problem: null, checked_at: newer, windows: [
+            { kind: "session", scope: null, used_percent: 71, ...session(1.6) },
+            { kind: "week", scope: null, used_percent: 66, ...week(42) },
+          ] },
+          { id: "claude", key: "claude:cliproxy:backup.json", account: "backup@ovis.sh", plan: "pro", problem: null, checked_at: newer, windows: [
+            { kind: "session", scope: null, used_percent: 4, ...session(4.7) },
+            { kind: "week", scope: null, used_percent: 19, ...week(151) },
+          ] },
+          { id: "codex", key: "codex:user1__ws-work", account: "hako@work.dev", plan: "pro", problem: null, checked_at: newer, windows: [
+            { kind: "session", scope: null, used_percent: 9, ...session(4.4) },
+            { kind: "week", scope: null, used_percent: 58, ...week(88) },
+          ], credits: { kind: "balance", balance: 2400, unlimited: false } },
+          { id: "codex", key: "codex:cliproxy:team.json", account: "team@ovis.sh", plan: "plus", problem: null, checked_at: newer, windows: [
+            { kind: "session", scope: null, used_percent: 88, ...session(0.6) },
+            { kind: "week", scope: null, used_percent: 92, ...week(14) },
+          ] },
+          { id: "antigravity", key: "antigravity@home-server", account: "hako@gmail.com", plan: null, problem: null, checked_at: newer, windows: [
+            { kind: "session", scope: null, used_percent: 42, resets_at: at(2.1), starts_at: null },
+            { kind: "week", scope: null, used_percent: 67, resets_at: at(54), starts_at: null },
+            { kind: "session", scope: "Other models", used_percent: 15, resets_at: at(2.1), starts_at: null },
+            { kind: "week", scope: "Other models", used_percent: 24, resets_at: at(54), starts_at: null },
+          ] },
+          { id: "opencode", key: "opencode:hs-go", account: null, plan: "Go", problem: null, checked_at: newer, windows: [
+            { kind: "session", scope: null, used_percent: 10, resets_at: at(3.2), starts_at: null },
+            { kind: "week", scope: null, used_percent: 28, resets_at: at(18), starts_at: null },
+            { kind: "month", scope: null, used_percent: 15, resets_at: at(520), starts_at: null },
+          ] },
+        ],
+      };
+    }
+    return {
+      server_time: checked,
+      providers: [
+        { id: "claude", key: "claude:work-uuid", account: "hako@work.dev", plan: "max", problem: null, checked_at: older, windows: [
+          { kind: "session", scope: null, used_percent: 38, ...session(2.4) },
+          { kind: "week", scope: null, used_percent: 62, ...week(78) },
+          { kind: "week", scope: "Sonnet", used_percent: 14, ...week(78) },
+          { kind: "week", scope: "Opus", used_percent: 0, ...week(78) },
+        ], credits: { kind: "spend", currency: "USD", used: 12.19, limit: 15.39, used_percent: 79.2 } },
+        { id: "claude", key: "claude:cliproxy:personal.json", account: "hako@personal.me", plan: "pro", problem: null, checked_at: newer, windows: [
+          { kind: "session", scope: null, used_percent: 12, ...session(4.1) },
+          { kind: "week", scope: null, used_percent: 29, ...week(132) },
+          { kind: "week", scope: "Sonnet", used_percent: 6, ...week(132) },
+        ] },
+        { id: "codex", key: "codex:user1__ws-work", account: "hako@work.dev", plan: "pro", problem: null, checked_at: older, windows: [
+          { kind: "session", scope: null, used_percent: 22, ...session(1.2) },
+          { kind: "week", scope: null, used_percent: 84, ...week(97) },
+        ], credits: { kind: "balance", balance: 1232, unlimited: false }, resets: { available: 1, expires_at: at(52) } },
+        { id: "codex", key: "codex:user1__ws-home", account: "hako@personal.me", plan: "plus", problem: null, checked_at: newer, windows: [
+          { kind: "session", scope: null, used_percent: 5, ...session(3.1) },
+          { kind: "week", scope: null, used_percent: 31, ...week(140) },
+        ] },
+        { id: "antigravity", key: "antigravity@macbook", account: "hako@gmail.com", plan: null, problem: null, checked_at: older, windows: [
+          { kind: "session", scope: null, used_percent: 18, resets_at: at(3.4), starts_at: null },
+          { kind: "week", scope: null, used_percent: 41, resets_at: at(116), starts_at: null },
+          { kind: "session", scope: "Other models", used_percent: 9, resets_at: at(3.4), starts_at: null },
+          { kind: "week", scope: "Other models", used_percent: 0, resets_at: at(116), starts_at: null },
+        ] },
+        { id: "cursor", key: "cursor:local-pro", account: "hako@work.dev", plan: "pro", problem: null, checked_at: newer, windows: [
+          { kind: "month", scope: null, used_percent: 27, resets_at: at(290), starts_at: null },
+          { kind: "month", scope: "Cursor models", used_percent: 19, resets_at: at(290), starts_at: null },
+          { kind: "month", scope: "Other models", used_percent: 8, resets_at: at(290), starts_at: null },
+        ] },
+      ],
+    };
+  }
   const report: UsageReport = { providers: [
     USAGE_STATE === "refused" && !demoStatusline
       ? { id: "claude", key: "claude:demo-claude", account: "sam@example.com", plan: "max", problem: "expired", checked_at: null, windows: [], statusline_offer: true }
@@ -159,7 +239,6 @@ const NO_PORTAL: PortalStatus = { supported: false, version: null, min_version: 
 /** Nothing here opens a socket or holds a credential. */
 const DEMO_RELAY = "wss://relay.ovis.sh";
 const DEMO_RELAY_APP = "https://app.ovis.sh";
-const DEMO_RELAY_PUBLIC_KEY = btoa(String.fromCharCode(...Array.from({ length: 32 }, (_, index) => (index * 37 + 11) & 0xff)));
 const DEMO_RELAY_PARAM = new URLSearchParams(location.search).get("demo_relay");
 const DEMO_RELAY_PASS = new URLSearchParams(location.search).get("demo_relay_pass");
 let demoRelayOnline = DEMO_RELAY_PARAM === "on" || DEMO_RELAY_PASS !== null;
@@ -203,7 +282,7 @@ function demoRelayUsage(): RelayUsage {
 function demoRelayOffer(): Response {
   if (!demoRelayOnline) return error("relay_off", "Start the relay before pairing.", 409);
   const pairing = activeDemoPairing() ?? startDemoPairing();
-  const url = encodeOffer({ v: 1, server_id: demoRelayServerId(), server_public_key: DEMO_RELAY_PUBLIC_KEY, relay: DEMO_RELAY, code: pairing.code }, DEMO_RELAY_APP);
+  const url = encodeOffer({ v: 1, server_id: demoRelayServerId(), server_public_key: demoRelayPublicKey(), relay: DEMO_RELAY, code: pairing.code }, DEMO_RELAY_APP);
   return json({ url, expires_at: pairing.expires_at }, 200, { "cache-control": "no-store" });
 }
 /**
@@ -254,10 +333,10 @@ const STATIC_ROUTES: Record<string, (paneId: string) => Response> = {
   "/api/sessions/stopped": () => noStore({ restart: null, sessions: [] }),
   "/api/herdr/update": () => noStore({ supported: false, phase: "idle", server_version: null, binary_version: null, stale: false, output: null, finished_at: null }),
   "/api/portal": () => noStore(demoPortal()),
-  "/api/relay": () => noStore(demoRelayStatus()),
+  "/api/relay": () => noStore({ ...demoRelayStatus(), ...(demoAuth.via === "device" ? {} : {
+    server_id: demoRelayServerId(), public_key: demoRelayPublicKey(), name: local.name, relay_account: null,
+  }) } satisfies RelayStatus),
   "/api/relay/usage": () => noStore(demoRelayUsage()),
-  // the demo is this PC's own window, with no account join waiting or Tailscale device kept out, nor one asking to get back in (apps/host/services/access/tailnet-nodes.ts)
-  "/api/relay/joins": () => noStore({ joins: [] }),
   "/api/devices/tailnet-nodes": () => noStore({ pending: null, nodes: [] }),
   ...sameRoutes(["/api/portal/start", "/api/portal/stop", "/api/portal/invite"], () => error("portal_unsupported", "The demo opens no public address.", 409)),
   "/api/herdr-ui": () => noStore({ copy_on_select: true, keys: resolveHerdrKeys(undefined) }),
@@ -276,6 +355,12 @@ const STATIC_ROUTES: Record<string, (paneId: string) => Response> = {
   "/api/plugins/actions": () => json({ plugins: PLUGINS } satisfies PluginActionsResponse),
   "/api/voice": () => noStore({ configured: false, source: null, ...VOICE_DEFAULTS } satisfies VoiceStatus),
   "/api/voice/config": () => error("demo", "the demo saves no OpenAI key", 409),
+  "/api/commands/artifact": () => error("artifact_missing", "No worker files in the demo.", 404),
+  "/api/commands/worker": () => error("task_unavailable", "The demo does not start workers.", 409),
+  "/api/commands/jobs": () => error("exec_unsupported", "The demo does not run jobs.", 409),
+  "/api/commands/exec": () => error("exec_unsupported", "The demo does not run commands.", 409),
+  ...sameRoutes(["/api/native-tasks", "/api/native-tasks/start", "/api/native-tasks/cancel", "/api/native-tasks/report"],
+    () => error("task_unavailable", "The demo does not run native workers.", 409)),
   "/api/voice/transcribe": () => error("voice_not_configured", "transcription is unavailable in the demo", 409),
 };
 
@@ -298,7 +383,8 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
     }
     // the LAN warning is drawn only where a real server would send it: an other-address bind, no token, nothing paired
     const lan = variant === "unknown" ? { lan_exposure: { host: "0.0.0.0" } } : {};
-    return noStore({ ok: true, herdr: { version: "0.9.0", protocol: 22, terminal_attach: true }, auth, relay: demoRelayStatus(), ...lan, ...facts, ...DEMO_RUNTIME_FACTS, web_ui: { boot_id: orderOf(local.id).epoch, revision: null } });
+    const { version, protocol } = snapshot();
+    return noStore({ ok: true, herdr: { version, protocol, terminal_attach: true }, auth, relay: demoRelayStatus(), ...lan, ...facts, ...DEMO_RUNTIME_FACTS, web_ui: { boot_id: orderOf(local.id).epoch, revision: null } });
   }
   if (path === "/api/devices/pair/start") {
     if (demoAuth.role === "watch") return readOnly();
@@ -380,22 +466,11 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
     return changePreferences(raw);
   }
   if (path === "/api/relay/start" || path === "/api/relay/stop" || path === "/api/relay/offer" || path === "/api/relay/reset-identity"
-    || path === "/api/relay/link" || path === "/api/relay/link/close" || path === "/api/relay/pairing" || path === "/api/relay/code" || path === "/api/relay/code/cancel" || path === "/api/relay/direct" || path === "/api/relay/join") {
+    || path === "/api/relay/direct" || path === "/api/relay/offer/keep") {
     if (method !== "POST") return error("method_not_allowed", "Use GET for status and POST for relay actions.", 405);
     if (demoAuth.role === "watch") return readOnly();
     if (path === "/api/relay/offer") return demoRelayOffer();
-    if (path === "/api/relay/link") {
-      if (!demoRelayOnline) return error("relay_off", "Start the relay before pairing.", 409);
-      return noStore({ url: encodeOffer({ v: 1, server_id: demoRelayServerId(), server_public_key: DEMO_RELAY_PUBLIC_KEY, relay: DEMO_RELAY }, DEMO_RELAY_APP) });
-    }
-    if (path === "/api/relay/code") {
-      if (!demoRelayOnline) return error("relay_off", "Start the relay before pairing.", 409);
-      const pairing = startDemoPairing();
-      return noStore({ code: "7K3QD-M2XHA", expires_at: pairing.expires_at, server_id: demoRelayServerId() });
-    }
-    if (path === "/api/relay/code/cancel" || path === "/api/relay/link/close") return noStore({ ok: true });
-    if (path === "/api/relay/join") return error("relay_pairing_gone", "That device is no longer waiting: it left, was decided, or its time ran out.", 404);
-    if (path === "/api/relay/pairing") return error("relay_pairing_gone", "That phone is no longer waiting: it left, was decided, or its time ran out.", 404);
+    if (path === "/api/relay/offer/keep") return noStore({ state: "unknown" });
     if (path === "/api/relay/direct") {
       const body = await layoutBodyOf(method, init, input);
       if (body instanceof Response) return body;
@@ -421,6 +496,10 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
     const report = usageReport();
     const removed = report.providers.filter((account) => removedUsageAccounts.has(account.key));
     return noStore({ ...report, providers: report.providers.filter((account) => !removedUsageAccounts.has(account.key)), ...(removed.length > 0 ? { removed } : {}) });
+  }
+  if (path === "/api/usage/shared") {
+    const report = usageReport();
+    return noStore({ ...report, providers: report.providers.filter((account) => !removedUsageAccounts.has(account.key)).map(({ statusline_offer: _offer, ...account }) => account) });
   }
   if (path === "/api/usage/accounts") {
     if (method !== "DELETE" && method !== "POST") return error("method_not_allowed", "Use DELETE or POST /api/usage/accounts", 405);
@@ -502,7 +581,17 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
   }
   if (path === "/api/push" || path.startsWith("/api/push/")) return pushRoute(path, method, init);
   if (path === "/api/alerts/webhook" || path === "/api/alerts/webhook/test") return alertWebhookRoute(path, method, init);
-  if (path.startsWith("/api/machines/")) return error("demo", "remote PCs need a real machine", 404);
+  if (path.startsWith("/api/machines/")) {
+    const sharedMatch = /^\/api\/machines\/([^/]+)\/usage\/shared$/u.exec(path);
+    if (USAGE_STATE === "multi-pc" && sharedMatch) {
+      const targetId = decodeURIComponent(sharedMatch[1]!);
+      if (targetId === "home-server") {
+        return noStore(usageReport("home-server"));
+      }
+      return error("machine_offline", "Machine is offline", 503);
+    }
+    return error("demo", "remote PCs need a real machine", 404);
+  }
 
   if (path === "/api/sessions/history") {
     if (method !== "GET") return error("method_not_allowed", "use GET", 400);
@@ -639,6 +728,13 @@ export async function route(url: URL, method: string, init: RequestInit | undefi
       cli_warning: null,
     };
     return json(response);
+  }
+  if (path === "/api/workspace/github/status" && method === "GET") {
+    return json({ gh: "found", accounts: [{ host: "github.com", login: "demo", active: true }] } satisfies GitHubCliStatus);
+  }
+  if (path === "/api/workspace/github/sign-in" && method === "POST") {
+    // the demo PC has no shell to run gh in
+    return error("demo_only", "The demo PC has no GitHub CLI to sign in with.", 409);
   }
   if (path === "/api/workspace/git-resolve" && method === "POST") {
     const body = await bodyOf(init, input);

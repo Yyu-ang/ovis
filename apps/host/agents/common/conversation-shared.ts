@@ -21,7 +21,7 @@ export const COPILOT_STORE_DIAGNOSTICS = [
 ] as const;
 export const COPILOT_UNAVAILABLE_REASONS = [
   ...COPILOT_STORE_DIAGNOSTICS,
-  "copilot_report_invalid", "copilot_process_lookup_failed", "copilot_process_set_unproved",
+  "copilot_report_invalid", "copilot_process_lookup_failed", "copilot_process_unread", "copilot_process_set_unproved",
   "copilot_peer_process_replaced", "copilot_handoff_unproved", "copilot_peer_conflict",
   "copilot_foreground_unproved", "copilot_resume_unproved",
   "copilot_report_missing", "copilot_report_mismatch", "copilot_transcript_unreadable",
@@ -147,7 +147,7 @@ export class HistoryChanged extends Error {
 
 export type RecognizedConversation = {
   activity?: "thinking" | "working" | "idle";
-  source: "dsh-transcript" | "kiro-transcript" | "copilot-transcript" | "grok-transcript" | "agy-transcript" | "muse-transcript" | "letta-transcript" | "kimi-transcript" | "claude-transcript" | "omp-transcript" | "omo-transcript" | "gjc-transcript" | "gemini-transcript" | "pi-transcript" | "cmd-transcript" | "codex-transcript" | "devin-transcript" | "opencode-transcript" | "hermes-transcript";
+  source: "dsh-transcript" | "kiro-transcript" | "copilot-transcript" | "grok-transcript" | "agy-transcript" | "muse-transcript" | "kimi-transcript" | "claude-transcript" | "omp-transcript" | "omo-transcript" | "gjc-transcript" | "gemini-transcript" | "pi-transcript" | "cmd-transcript" | "codex-transcript" | "devin-transcript" | "opencode-transcript" | "hermes-transcript";
   turns: ConversationTurn[];
   metadata: ConversationMetadata;
   screen?: true;

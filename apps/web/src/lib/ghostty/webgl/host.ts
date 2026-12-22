@@ -1,5 +1,5 @@
 import { autoRenderer, forcedRenderer, probeGpu, RENDERER_KEY, settingsRenderer, type AutoPick, type GpuProbe } from "../rendererPick.ts";
-import { ATLAS_SIZE, GlyphAtlas } from "./atlas.ts";
+import { ATLAS_MIN_HEIGHT, ATLAS_SIZE, chooseAtlasSize, GlyphAtlas } from "./atlas.ts";
 import { LINES_PER_CELL } from "./lines.ts";
 import { GLYPH_FLOATS, GLYPH_FRAGMENT, GLYPH_VERTEX, RECT_FLOATS, RECT_FRAGMENT, RECT_VERTEX } from "./shaders.ts";
 
@@ -27,10 +27,12 @@ export interface PaneBuffers {
   readonly places: WebGLTexture;
 }
 
-/** a context lost this long without coming back drops the page to DOM for good */
+/** a context lost this long without coming back temporarily falls back to DOM while still listening for restore */
 const RESTORE_WAIT_MS = 1000;
 const LOSSES_IN = 60_000;
 const MAX_LOSSES = 2;
+/** grace period before shrinking the backdrop canvas to 1×1 while hidden or with 0 visible WebGL panes */
+const BACKDROP_SHRINK_MS = 2000;
 /** what the backdrop's context asks for; Auto's look at the GPU asks for the same */
 const CONTEXT: WebGLContextAttributes = { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: true, powerPreference: "low-power" };
 /** sessionStorage: the context was lost MAX_LOSSES times in a minute, so Auto draws with DOM for the rest of the session */
@@ -50,6 +52,7 @@ interface Programs {
   glyphPerSlot: WebGLUniformLocation;
   atlasSize: WebGLUniformLocation;
   atlasUnit: WebGLUniformLocation;
+  darkInk: WebGLUniformLocation;
 }
 
 function compile(gl: WebGL2RenderingContext, vertex: string, fragment: string): WebGLProgram {
@@ -86,24 +89,28 @@ function instanced(gl: WebGL2RenderingContext, quad: WebGLBuffer, buffer: WebGLB
   return vao;
 }
 
-const ATTRIBUTES: Readonly<Record<Pass, readonly number[]>> = { under: [4, 4], glyphs: [4, 4, 4, 1], over: [4, 4] };
+const ATTRIBUTES: Readonly<Record<Pass, readonly number[]>> = { under: [4, 4], glyphs: [4, 2, 4, 3], over: [4, 4] };
 
 function build(gl: WebGL2RenderingContext, onFace: () => void): Programs {
+  const atlasSize = chooseAtlasSize(gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || ATLAS_SIZE;
+  const initialHeight = Math.min(atlasSize, ATLAS_MIN_HEIGHT);
   const quad = gl.createBuffer()!;
   gl.bindBuffer(gl.ARRAY_BUFFER, quad);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
   const texture = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, ATLAS_SIZE, ATLAS_SIZE);
+  // Mutable RGBA8 storage starts at 4096×256 (4 MiB) and grows height on demand up to atlasSize×atlasSize.
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, atlasSize, initialHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
   for (const param of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, param, gl.NEAREST);
   for (const param of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, param, gl.CLAMP_TO_EDGE);
   const rect = compile(gl, RECT_VERTEX, RECT_FRAGMENT), glyph = compile(gl, GLYPH_VERTEX, GLYPH_FRAGMENT);
   return {
-    rect, glyph, quad, atlas: new GlyphAtlas(gl, texture, onFace),
+    rect, glyph, quad, atlas: new GlyphAtlas(gl, texture, onFace, atlasSize, initialHeight),
     rectSize: gl.getUniformLocation(rect, "size")!, glyphSize: gl.getUniformLocation(glyph, "size")!,
     rectPlaces: gl.getUniformLocation(rect, "places")!, rectPerSlot: gl.getUniformLocation(rect, "perSlot")!,
     glyphPlaces: gl.getUniformLocation(glyph, "places")!, glyphPerSlot: gl.getUniformLocation(glyph, "perSlot")!,
     atlasSize: gl.getUniformLocation(glyph, "atlasSize")!, atlasUnit: gl.getUniformLocation(glyph, "atlas")!,
+    darkInk: gl.getUniformLocation(glyph, "darkInk")!,
   };
 }
 
@@ -130,11 +137,13 @@ const sameBox = (a: Box, b: Box): boolean => a.x === b.x && a.y === b.y && a.wid
  * compositor one picture whatever the pane count, and every element of a pane (cursor, IME composition, pictures above
  * the text, menus, scrollbars, borders) stays above the text and takes the pointer. The drawing buffer is kept between
  * frames: a pane that did not change is not drawn again. Browsers keep about 16 contexts per page, so 50 panes share this
- * one. A context that does not come back within a second, or a third loss within a minute, drops the page to DOM for good
- * (`dropped`, then `onDrop`).
+ * one. A context lost past RESTORE_WAIT_MS temporarily renders via DOM while still listening for `webglcontextrestored`;
+ * MAX_LOSSES within LOSSES_IN (or a failed rebuild) drops the page to DOM for good (`dropped`, then `onDrop`).
  */
 export class GlHost {
   dropped = false;
+  /** temporarily fell back to DOM after RESTORE_WAIT_MS while keeping the canvas alive for `webglcontextrestored` */
+  suspended = false;
   /** dropped because the context was lost MAX_LOSSES times in a minute (Auto then keeps the session on DOM) */
   lostRepeatedly = false;
   /** for browser scripts: rows encoded for the GPU and mirror rows written, over the page's life */
@@ -142,7 +151,11 @@ export class GlHost {
   private programs: Programs | null;
   private readonly losses: number[] = [];
   private restoreTimer: ReturnType<typeof setTimeout> | null = null;
+  private shrinkTimer: ReturnType<typeof setTimeout> | null = null;
+  private shrunk = false;
   private readonly dropListeners = new Set<() => void>();
+  private readonly suspendListeners = new Set<() => void>();
+  private readonly restoreListeners = new Set<() => void>();
   private readonly repaintListeners = new Set<() => void>();
   /** the panes drawn on the backdrop, in the order they were made */
   private readonly panes = new Set<BackdropPane>();
@@ -155,6 +168,18 @@ export class GlHost {
   private readonly sizer = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.layoutChanged()) : null;
   private scale: MediaQueryList | null = null;
   private readonly scaleChanged = (): void => this.layoutChanged();
+  private readonly onVisibilityChange = (): void => {
+    if (this.dropped) return;
+    if (document.hidden) {
+      this.scheduleShrink();
+      return;
+    }
+    this.cancelShrink();
+    if (!this.suspended && (this.shrunk || this.panes.size > 0)) {
+      this.shrunk = false;
+      this.layoutChanged();
+    }
+  };
   /** taken before any loss: a lost context answers getExtension with null, so it could not be asked for then */
   private readonly loseContext: WEBGL_lose_context | null;
   /** goes up with every context the host builds: pane buffers of an older one are gone */
@@ -167,6 +192,7 @@ export class GlHost {
     canvas.addEventListener("webglcontextlost", (event) => {
       event.preventDefault();
       this.programs = null;
+      this.cancelShrink();
       // the backdrop draws nothing while the context is away: the panes' own DOM selection shows meanwhile
       this.container?.setAttribute("data-backdrop-lost", "");
       const now = performance.now();
@@ -175,8 +201,9 @@ export class GlHost {
       if (this.losses.length >= MAX_LOSSES) {
         this.lostRepeatedly = true;
         this.drop(`the context was lost ${MAX_LOSSES} times in a minute`);
+      } else {
+        this.restoreTimer ??= setTimeout(() => this.suspend("the context did not come back within a second"), RESTORE_WAIT_MS);
       }
-      else this.restoreTimer ??= setTimeout(() => this.drop("the context did not come back within a second"), RESTORE_WAIT_MS);
     });
     canvas.addEventListener("webglcontextrestored", () => {
       if (this.dropped) return;
@@ -190,13 +217,22 @@ export class GlHost {
       }
       if (this.restoreTimer !== null) clearTimeout(this.restoreTimer);
       this.restoreTimer = null;
+      const wasSuspended = this.suspended;
+      this.suspended = false;
+      this.shrunk = false;
+      this.canvas.hidden = false;
       this.container?.removeAttribute("data-backdrop-lost");
+      if (wasSuspended) {
+        if (this.container?.isConnected) this.container.setAttribute("data-backdrop", "");
+        for (const listener of [...this.restoreListeners]) listener();
+      }
       // a new context holds nothing: every pane is placed and drawn again, whatever moved while it was gone
       this.layoutChanged();
       this.repaint();
     });
     // a face that loads late (the Hangul and icon fonts load on demand) changes glyphs a slot already holds: start over
     document.fonts?.addEventListener("loadingdone", () => this.facesArrived());
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
   }
 
   private facesPending = false;
@@ -207,7 +243,7 @@ export class GlHost {
     this.facesPending = true;
     queueMicrotask(() => {
       this.facesPending = false;
-      if (!this.programs || this.dropped) return;
+      if (!this.programs || this.dropped || this.suspended) return;
       this.programs.atlas.fontsChanged();
       this.repaint();
     });
@@ -223,7 +259,7 @@ export class GlHost {
     // The buffer is kept: a pane draws only when it changed, and every other pane's text must stay on the backdrop
     const gl = canvas.getContext("webgl2", CONTEXT);
     if (!gl) return null;
-    if ((gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) < ATLAS_SIZE) return null;
+    if (chooseAtlasSize(gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) === 0) return null;
     try {
       return new GlHost(canvas, gl);
     } catch {
@@ -239,13 +275,24 @@ export class GlHost {
     return () => this.dropListeners.delete(listener);
   }
 
+  /** told when the context stays lost past RESTORE_WAIT_MS and panes should render via DOM temporarily */
+  onSuspend(listener: () => void): () => void {
+    this.suspendListeners.add(listener);
+    return () => this.suspendListeners.delete(listener);
+  }
+
+  /** told when a temporarily suspended context recovers via `webglcontextrestored` */
+  onRestore(listener: () => void): () => void {
+    this.restoreListeners.add(listener);
+    return () => this.restoreListeners.delete(listener);
+  }
+
   /** told when every pane must draw again: the context came back, or the glyphs were drawn again */
   onRepaint(listener: () => void): () => void {
     this.repaintListeners.add(listener);
     return () => this.repaintListeners.delete(listener);
   }
 
-  /** told when every pane must draw its rows again where they are now: the backdrop was resized, so its buffer is empty */
   /** a pane drawn on the backdrop: composed with the others whenever any of them moves; call the answer when it goes */
   addPane(pane: BackdropPane): () => void {
     this.panes.add(pane);
@@ -265,26 +312,40 @@ export class GlHost {
     if (this.composeFrame !== 0 || typeof requestAnimationFrame !== "function") return;
     this.composeFrame = requestAnimationFrame(() => {
       this.composeFrame = 0;
-      if (this.layoutDirty) this.compose();
+      // Pane motion changes the clip and origin without a DOM mutation on each frame.
+      // Sample the animated boxes before paint, including the final frame after the move.
+      const moving = this.container?.hasAttribute("data-pane-motion");
+      if (this.layoutDirty || moving) this.compose();
+      if (moving && !this.dropped && !this.suspended) this.layoutChanged();
     });
   }
 
   /**
-   * shows `pane`'s rows, just encoded: drawn alone into its own box while no pane moved, else the whole backdrop is
-   * composed again. Two panes never draw into each other's boxes: a pane drawn later cannot wipe one drawn before it
+   * shows `pane`'s rows: drawn alone into its own box while no pane moved, else the whole backdrop is composed again.
+   * Hidden panes return early without calling `drawAt` (and therefore without running `prepare()`). Two panes never
+   * draw into each other's boxes: a pane drawn later cannot wipe one drawn before it.
    */
   show(pane: BackdropPane): void {
-    if (this.layoutDirty || !this.panes.has(pane)) { this.compose(); return; }
+    if (!this.programs || this.dropped || this.suspended) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this.shrunk || this.layoutDirty || !this.panes.has(pane)) { this.compose(); return; }
     const at = pane.place();
     if (!at) return;
+    this.cancelShrink();
     if (pane.drawn && !sameBox(at.clip, pane.drawn)) { this.compose(); return; }
     pane.drawAt(at);
   }
 
-  /** clears the backdrop and draws every pane where it is now, from the rows already on the GPU (nothing is encoded) */
+  /** clears the backdrop and draws every visible pane where it is now */
   private compose(): void {
-    // a lost context composes nothing: the layout stays dirty for the composition that follows its return
-    if (!this.programs || this.dropped) return;
+    // a lost or suspended context composes nothing: the layout stays dirty for the composition that follows its return
+    if (!this.programs || this.dropped || this.suspended) return;
+    if (typeof document !== "undefined" && document.hidden) {
+      this.scheduleShrink();
+      return;
+    }
+    this.cancelShrink();
+    this.shrunk = false;
     this.layoutDirty = false;
     this.fitBackdrop();
     const { gl } = this;
@@ -292,6 +353,7 @@ export class GlHost {
     // backdrop is then composed once more, from rows written against the new atlas
     for (let attempt = 0; attempt < 2; attempt++) {
       const epoch = this.programs.atlas.epoch;
+      let visibleCount = 0;
       gl.disable(gl.SCISSOR_TEST);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -299,9 +361,44 @@ export class GlHost {
         pane.forgetPlace();
         pane.drawn = null;
         const at = pane.place();
-        if (at) pane.drawAt(at);
+        if (at) {
+          visibleCount++;
+          pane.drawAt(at);
+        }
       }
-      if (!this.programs || this.programs.atlas.epoch === epoch) return;
+      if (!this.programs || this.programs.atlas.epoch === epoch) {
+        if (visibleCount === 0) this.scheduleShrink();
+        else this.cancelShrink();
+        return;
+      }
+    }
+  }
+
+  private hasVisiblePane(): boolean {
+    for (const pane of this.panes) {
+      if (pane.place() !== null) return true;
+    }
+    return false;
+  }
+
+  /** Shrinks the drawing buffer to 1×1 after a grace period while hidden or with 0 visible WebGL panes to free VRAM. */
+  private scheduleShrink(): void {
+    if (this.shrunk || this.shrinkTimer !== null || this.dropped || this.suspended) return;
+    this.shrinkTimer = setTimeout(() => {
+      this.shrinkTimer = null;
+      if (this.dropped || this.suspended || this.shrunk) return;
+      if (typeof document !== "undefined" && !document.hidden && this.hasVisiblePane()) return;
+      this.shrunk = true;
+      if (this.canvas.width !== 1) this.canvas.width = 1;
+      if (this.canvas.height !== 1) this.canvas.height = 1;
+      for (const pane of this.panes) pane.drawn = null;
+    }, BACKDROP_SHRINK_MS);
+  }
+
+  private cancelShrink(): void {
+    if (this.shrinkTimer !== null) {
+      clearTimeout(this.shrinkTimer);
+      this.shrinkTimer = null;
     }
   }
 
@@ -341,13 +438,15 @@ export class GlHost {
       this.scale.addEventListener("change", this.scaleChanged);
     }
     this.dpr = dpr;
-    const width = Math.max(1, Math.round(container.clientWidth * dpr)), height = Math.max(1, Math.round(container.clientHeight * dpr));
+    // clientWidth/clientHeight round to CSS pixels first, losing a device pixel on fractional layouts.
+    const box = this.backdropBox();
+    const width = Math.max(1, Math.round(box.width * dpr)), height = Math.max(1, Math.round(box.height * dpr));
     if (this.canvas.width !== width) this.canvas.width = width;
     if (this.canvas.height !== height) this.canvas.height = height;
   }
 
   private repaint(): void {
-    for (const listener of this.repaintListeners) listener();
+    for (const listener of [...this.repaintListeners]) listener();
   }
 
   /** whether `pane` still holds buffers of the current context at its size (else the pane makes new ones and uploads every row) */
@@ -358,7 +457,7 @@ export class GlHost {
   /** buffers for a pane of `rows` and `cols`, every instance zero sized; null when the context is lost */
   paneBuffers(rows: number, cols: number, previous: PaneBuffers | null): PaneBuffers | null {
     const p = this.programs;
-    if (!p || this.dropped) return null;
+    if (!p || this.dropped || this.suspended) return null;
     this.freePane(previous);
     const { gl } = this;
     const vaos = {} as Record<Pass, WebGLVertexArrayObject>, buffers = {} as Record<Pass, WebGLBuffer>;
@@ -375,19 +474,21 @@ export class GlHost {
     const places = gl.createTexture()!;
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, places);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RG32F, rows + 1, 1);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, rows + 1, 1);
     for (const param of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, param, gl.NEAREST);
     gl.activeTexture(gl.TEXTURE0);
     return { rows, cols, generation: this.generation, vaos, buffers, lengths, places };
   }
 
-  /** where each slot is drawn now: `places` holds a top and a height for each of the pane's rows + 1 slots */
+  /** Each slot has a top, height and vertical clip interval. */
   placeRows(pane: PaneBuffers, places: Float32Array): void {
     if (!this.programs || pane.generation !== this.generation) return;
     const { gl } = this;
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, pane.places);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pane.rows + 1, 1, gl.RG, gl.FLOAT, places);
+    // Atlas uploads premultiply pixels. All four components here are independent coordinates.
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pane.rows + 1, 1, gl.RGBA, gl.FLOAT, places);
     gl.activeTexture(gl.TEXTURE0);
   }
 
@@ -424,11 +525,11 @@ export class GlHost {
 
   /**
    * draws `pane`'s rows on the backdrop: the pane's picture is `area` (its row over the first included), cut to `clip`,
-   * the pane's own box. `previous` is where the pane last drew: cleared first when it moved. False when the context is lost
+   * the pane's own box. False when the context is lost
    */
   drawPane(pane: PaneBuffers, area: Box, clip: Box): boolean {
     const p = this.programs;
-    if (!p || this.dropped || pane.generation !== this.generation || area.width < 1 || area.height < 1) return false;
+    if (!p || this.dropped || this.suspended || pane.generation !== this.generation || area.width < 1 || area.height < 1) return false;
     const { gl, canvas } = this;
     this.scissor(clip);
     const { width, height } = area;
@@ -450,7 +551,8 @@ export class GlHost {
       if (pass === "glyphs") {
         gl.useProgram(p.glyph);
         gl.uniform2f(p.glyphSize, width, height);
-        gl.uniform2f(p.atlasSize, ATLAS_SIZE, ATLAS_SIZE);
+        gl.uniform2f(p.atlasSize, p.atlas.width, p.atlas.height);
+        gl.uniform1i(p.darkInk, p.atlas.darkInk ? 1 : 0);
         gl.uniform1i(p.glyphPlaces, 1);
         gl.uniform1i(p.glyphPerSlot, perSlot);
         gl.bindTexture(gl.TEXTURE_2D, p.atlas.texture);
@@ -484,43 +586,66 @@ export class GlHost {
   restoreForTest(): Promise<void> {
     if (!this.loseContext) return Promise.reject(new Error("WEBGL_lose_context is not available"));
     const settled = new Promise<void>((resolve) => {
-      const done = (): void => { stopRepaint(); stopDrop(); resolve(); };
+      const done = (): void => { stopRepaint(); stopDrop(); stopRestore(); resolve(); };
       const stopRepaint = this.onRepaint(done);
       const stopDrop = this.onDrop(done);
+      const stopRestore = this.onRestore(done);
     });
     this.loseContext?.restoreContext();
     return settled;
   }
 
+  private suspend(reason: string): void {
+    if (this.dropped || this.suspended) return;
+    this.suspended = true;
+    console.warn(`WebGL2 text layer: ${reason}; temporarily drawing with DOM until the context restores`);
+    if (this.restoreTimer !== null) clearTimeout(this.restoreTimer);
+    this.restoreTimer = null;
+    this.cancelShrink();
+    if (this.composeFrame !== 0) cancelAnimationFrame(this.composeFrame);
+    this.composeFrame = 0;
+    // keep the canvas attached (1×1, hidden) so `webglcontextrestored` can still fire and recover WebGL2
+    this.shrunk = true;
+    if (this.canvas.width !== 1) this.canvas.width = 1;
+    if (this.canvas.height !== 1) this.canvas.height = 1;
+    this.canvas.hidden = true;
+    this.container?.removeAttribute("data-backdrop");
+    this.container?.removeAttribute("data-backdrop-lost");
+    for (const listener of [...this.suspendListeners]) listener();
+  }
+
   private drop(reason: string): void {
     if (this.dropped) return;
     this.dropped = true;
+    this.suspended = false;
     console.warn(`WebGL2 text layer: ${reason}; the page draws its terminals with DOM until it reloads`);
     if (this.restoreTimer !== null) clearTimeout(this.restoreTimer);
     this.restoreTimer = null;
+    this.cancelShrink();
     // the frames take their own background again, and no stale text is left under the DOM rows that draw now
     this.sizer?.disconnect();
     this.canvas.remove();
     this.container?.removeAttribute("data-backdrop");
     this.container?.removeAttribute("data-backdrop-lost");
     this.scale?.removeEventListener("change", this.scaleChanged);
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
     if (this.composeFrame !== 0) cancelAnimationFrame(this.composeFrame);
     this.composeFrame = 0;
-    for (const listener of this.dropListeners) listener();
+    for (const listener of [...this.dropListeners]) listener();
   }
 }
 
 let host: GlHost | null | undefined;
 
-/** the page's host, made on first use; null for good where the browser cannot draw this way or the page dropped to DOM */
+/** the page's host, made on first use; null while suspended or dropped to DOM */
 export function glHost(): GlHost | null {
   if (host === undefined) host = GlHost.create();
-  return host && !host.dropped ? host : null;
+  return host && !host.dropped && !host.suspended ? host : null;
 }
 
-/** whether the page had a host and dropped it to DOM for good (else it never had one: the browser cannot draw this way) */
+/** whether the page had a host and dropped (or temporarily suspended) it to DOM due to context loss */
 export function hostDropped(): boolean {
-  return host?.dropped === true;
+  return host?.dropped === true || host?.suspended === true;
 }
 
 function storedRenderer(): string | null {

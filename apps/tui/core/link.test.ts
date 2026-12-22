@@ -4,7 +4,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeFrame, FRAME_CLOSE, FRAME_DATA, HcError, type HcTransport, makeFrameReader } from "../../../packages/hc/connection.ts";
-import { FakeHcCore } from "../../../packages/hc/core.fake.ts";
+import { FakeHcCore, TEST_HC_VERSION } from "../../../packages/hc/core.fake.ts";
 import { LINE_SILENCE_MS, LINE_STABLE_MS, RECONNECT_FIRST_MS, RECONNECT_MOST_MS } from "../model/deadlines.ts";
 import type { CoreLink, LinkNotice, LinkOptions } from "./link.ts";
 
@@ -17,13 +17,13 @@ const WAIT_MS = 5000;
  */
 const standInRun = process.env["OVIS_STANDIN_RUN"];
 /** the cases of the first block: the last block checks that the stand-in run passed every one */
-const LINK_CASES = 34;
+const LINK_CASES = 35;
 /** the named cases, which the last block finds by name among those that passed */
 const NAMED = ["EOF", "missed", "stale socket", "incompatible names the methods", "a call while offline opens no socket"];
 
 /** every method a fake core answers, for a core that leaves some out */
 const ANSWERED = ["terminal.list", "terminal.get", "terminal.run", "terminal.kill", "terminal.rm", "terminal.label", "terminal.attach", "doc.get", "doc.set", "events.subscribe", "machine.list"];
-const HELLO = { generation: 1, framed: true, version: "0.1.18", core: { id: "s1", name: "scripted" }, methods: ANSWERED, features: [] };
+const HELLO = { generation: 1, framed: true, version: TEST_HC_VERSION, core: { id: "s1", name: "scripted" }, methods: ANSWERED, features: [] };
 /** what a scripted core's handler answers to keep a call waiting */
 const HOLD = Symbol("hold");
 
@@ -572,6 +572,15 @@ describe.skipIf(process.platform === "win32" || standInRun === undefined)("the c
     link.fire();
     expect(link.state).toMatchObject({ kind: "Offline", code: "silent" });
     expect(await pending).toBe("closed");
+  });
+
+  it("stops on an old core without subscribing or trying to replace it", async () => {
+    const { cores, path } = await scripted(subscribing(), { ...HELLO, version: "0.1.22" });
+    const link = start(path);
+    await until("Incompatible", () => link.state.kind === "Incompatible");
+    expect(link.state).toMatchObject({ kind: "Incompatible", code: "bad_hello", reason: expect.stringContaining("0.1.23") });
+    expect(cores[0]!.calls).toEqual(["hello"]);
+    expect([...link.deadlines()]).toEqual([]);
   });
 
   it("code bad_hello: a core of another protocol generation", async () => {

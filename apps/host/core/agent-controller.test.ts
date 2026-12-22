@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { typingLeases } from "../terminal/typing-lease.ts";
 import * as herdr from "../herdr/client.ts";
+import * as claudeProgram from "../agents/claude/claude-program.ts";
 import * as launcher from "../panes/agent-launch.ts";
+import * as served from "../runtime/capabilities.ts";
 import { launchedAgents } from "../panes/launched-agents.ts";
 import { AgentController } from "./agent-controller.ts";
 import { SessionManager } from "./session-manager.ts";
@@ -14,7 +16,7 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("only s
   const host = join(root, "host");
   const sessions = new SessionManager(() => "runtime");
   const agents = new AgentController({ codexStatuslineHome: () => host }, sessions);
-  const create = spyOn(sessions, "create").mockResolvedValue({ workspace_id: "w", pane_id: "local-codex" });
+  const create = spyOn(sessions, "create").mockResolvedValue({ workspace_id: "w", pane_id: "local-codex", terminal_id: "local-codex" });
   const start = spyOn(herdr, "agentStart").mockResolvedValue({});
   const agent = { kind: "codex", name: "local-codex" };
   try {
@@ -38,11 +40,11 @@ for (const result of ["ready", "unavailable", "replaced", "queue failed", "repla
     const sessions = new SessionManager(() => runtime);
     const agents = new AgentController({}, sessions);
     const steps: string[] = [];
-    const create = spyOn(sessions, "create").mockImplementation(async () => {
+    using _create = spyOn(sessions, "create").mockImplementation(async () => {
       steps.push("create");
-      return { workspace_id: "w", pane_id: "p" };
+      return { workspace_id: "w", pane_id: "p", terminal_id: "terminal" };
     });
-    const launch = spyOn(launcher, "agentLaunch").mockImplementation(async (paneId, agent, launched) => {
+    using _launch = spyOn(launcher, "agentLaunch").mockImplementation(async (paneId, agent, launched) => {
       steps.push(`launch ${paneId} ${String(agent.kind)}`);
       if (result === "unavailable") return { agent_started: false, error: { code: "agent_start_failed", message: "no agent" } };
       if (result === "replaced") runtime = "new";
@@ -50,34 +52,29 @@ for (const result of ["ready", "unavailable", "replaced", "queue failed", "repla
       return { agent_started: true };
     });
     const ask = { at: (pane: string) => { steps.push(`bound ${pane}`); }, end: () => { steps.push("end"); } };
-    try {
-      const opening = agents.open({ workspaceId: "w" }, { kind: "omo" }, {
-        text: "message", requester: "page",
-        ask: requester => { steps.push(`ask ${requester}`); return ask; },
-        queue: async (pane, text, kind, request, pid) => {
-          steps.push(`queue ${pane} ${kind} ${pid} ${text}`);
-          expect(request).toBe(ask);
-          if (result === "queue failed") throw new herdr.HerdrError("cancelled", "page left");
-          if (result === "replaced while queuing") runtime = "new";
-          return { id: "id", state: "held", error: { code: "unattended", message: "page left" }, created_at: "", request_id: 1, text };
-        },
-      });
-      if (result === "replaced" || result === "replaced while queuing") {
-        await expect(opening).rejects.toMatchObject(result === "replaced" ? { code: "connect_failed" }
-          : { code: "first_message_interrupted", receipt: { id: "id", held: "unattended" } });
-        expect(steps).toEqual(["ask page", "create", "bound p", "launch p omo", ...(result === "replaced" ? [] : ["queue p omo 42 message"]), "end"]);
-        return;
-      }
-      const answer = await opening;
-      expect(steps).toEqual(["ask page", "create", "bound p", "launch p omo", ...(result === "unavailable" ? [] : ["queue p omo 42 message"]), "end"]);
-      expect(answer).toMatchObject({ workspace_id: "w", pane_id: "p", agent_started: result !== "unavailable" });
-      if (result === "ready") expect(answer.first_message).toEqual({ id: "id", held: "unattended" });
-      if (result === "unavailable") expect(answer.first_message).toBeNull();
-      if (result === "queue failed") expect(answer.first_message).toMatchObject({ error: { code: "cancelled" } });
-    } finally {
-      create.mockRestore();
-      launch.mockRestore();
+    const opening = agents.open({ workspaceId: "w" }, { kind: "omo" }, {
+      text: "message", requester: "page",
+      ask: requester => { steps.push(`ask ${requester}`); return ask; },
+      queue: async (pane, text, kind, request, pid) => {
+        steps.push(`queue ${pane} ${kind} ${pid} ${text}`);
+        expect(request).toBe(ask);
+        if (result === "queue failed") throw new herdr.HerdrError("cancelled", "page left");
+        if (result === "replaced while queuing") runtime = "new";
+        return { id: "id", state: "held", error: { code: "unattended", message: "page left" }, created_at: "", request_id: 1, text };
+      },
+    });
+    if (result === "replaced" || result === "replaced while queuing") {
+      await expect(opening).rejects.toMatchObject(result === "replaced" ? { code: "connect_failed" }
+        : { code: "first_message_interrupted", receipt: { id: "id", held: "unattended" } });
+      expect(steps).toEqual(["ask page", "create", "bound p", "launch p omo", ...(result === "replaced" ? [] : ["queue p omo 42 message"]), "end"]);
+      return;
     }
+    const answer = await opening;
+    expect(steps).toEqual(["ask page", "create", "bound p", "launch p omo", ...(result === "unavailable" ? [] : ["queue p omo 42 message"]), "end"]);
+    expect(answer).toMatchObject({ workspace_id: "w", pane_id: "p", agent_started: result !== "unavailable" });
+    if (result === "ready") expect(answer.first_message).toEqual({ id: "id", held: "unattended" });
+    if (result === "unavailable") expect(answer.first_message).toBeNull();
+    if (result === "queue failed") expect(answer.first_message).toMatchObject({ error: { code: "cancelled" } });
   });
 }
 
@@ -107,21 +104,16 @@ it("checks the runtime after admission, before notifying the pane of HTTP keys",
   let runtime = "one";
   const agents = new AgentController({}, new SessionManager(() => runtime));
   const admitted = typingLeases.admit.bind(typingLeases);
-  const admission = spyOn(typingLeases, "admit").mockImplementation(async (pane, writer) => {
+  using _admission = spyOn(typingLeases, "admit").mockImplementation(async (pane, writer) => {
     const pass = await admitted(pane, writer);
     runtime = "replacement";
     return pass;
   });
-  const writes = spyOn(herdr, "paneSendKeys").mockResolvedValue(undefined);
+  using writes = spyOn(herdr, "paneSendKeys").mockResolvedValue(undefined);
   const typed: string[] = [];
-  try {
-    await expect(agents.interrupt("p", { personTyped: pane => typed.push(pane) })).rejects.toMatchObject({ code: "connect_failed" });
-    expect(typed).toEqual([]);
-    expect(writes).not.toHaveBeenCalled();
-  } finally {
-    writes.mockRestore();
-    admission.mockRestore();
-  }
+  await expect(agents.interrupt("p", { personTyped: pane => typed.push(pane) })).rejects.toMatchObject({ code: "connect_failed" });
+  expect(typed).toEqual([]);
+  expect(writes).not.toHaveBeenCalled();
 });
 
 it("verifies an Antigravity side question in its pane lane and keeps the guard until dispatch", async () => {
@@ -132,11 +124,11 @@ it("verifies an Antigravity side question in its pane lane and keeps the guard u
     order.push("start " + paneId);
     try { return await work(); } finally { order.push("end"); }
   };
-  const transcript = spyOn(agents, "transcript").mockImplementation(async () => {
+  using transcript = spyOn(agents, "transcript").mockImplementation(async () => {
     order.push("check");
     return { source: "agy-transcript" as const, path: "history", agy: { root: "root", path: "history", session: "s", pid: 42, started: "now" } };
   });
-  const prompt = spyOn(herdr, "agentPrompt").mockImplementation(async (_pane, _text, _socket, guard) => {
+  using prompt = spyOn(herdr, "agentPrompt").mockImplementation(async (_pane, _text, _socket, guard) => {
     order.push("prompt");
     expect(guard?.()).toBe(true);
     runtime = "replacement";
@@ -144,18 +136,13 @@ it("verifies an Antigravity side question in its pane lane and keeps the guard u
   });
   const controller = new AbortController();
   const ask = (session: string) => agents.askAgy("p", "/btw hello", session, serialize, controller.signal);
-  try {
-    await ask("s");
-    expect(order).toEqual(["start p", "check", "prompt", "end"]);
-    await expect(ask("stale")).rejects.toMatchObject({ code: "pending_target_changed" });
-    controller.abort();
-    await expect(ask("s")).rejects.toMatchObject({ code: "cancelled" });
-    expect(prompt).toHaveBeenCalledTimes(1);
-    expect(transcript).toHaveBeenCalledTimes(2);
-  } finally {
-    prompt.mockRestore();
-    transcript.mockRestore();
-  }
+  await ask("s");
+  expect(order).toEqual(["start p", "check", "prompt", "end"]);
+  await expect(ask("stale")).rejects.toMatchObject({ code: "pending_target_changed" });
+  controller.abort();
+  await expect(ask("s")).rejects.toMatchObject({ code: "cancelled" });
+  expect(prompt).toHaveBeenCalledTimes(1);
+  expect(transcript).toHaveBeenCalledTimes(2);
 });
 
 it("parallelizes and deduplicates has(kind) calls in available()", async () => {
@@ -187,4 +174,17 @@ it("parallelizes and deduplicates has(kind) calls in available()", async () => {
     which.mockRestore();
     manifests.mockRestore();
   }
+});
+
+it("counts a Claude Code only its native installer's file has as installed where the runtime starts it by that file", async () => {
+  const agents = new AgentController({}, new SessionManager(() => "one"));
+  using _manifests = spyOn(herdr, "agentManifests").mockResolvedValue({ manifests: [{ agent: "claude" }] } as unknown as Awaited<ReturnType<typeof herdr.agentManifests>>);
+  using _which = spyOn(Bun, "which").mockReturnValue(null);
+  using _file = spyOn(claudeProgram, "nativeClaude").mockReturnValue("/home/me/.local/bin/claude");
+  using runtime = spyOn(served, "capabilities");
+  const installed = async () => (await agents.available(async () => false)).find((entry) => entry.kind === "claude")?.installed;
+  runtime.mockReturnValue(served.HERDR_CORE);
+  expect(await installed()).toBe(true);
+  runtime.mockReturnValue(served.HERDR);
+  expect(await installed()).toBe(false);
 });

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { X } from "lucide-react";
 import { flickVelocity, onDismissBlockedDroplet, onDroplet, type PressSample, type QueuedDroplet } from "../lib/droplet.ts";
 import { useT } from "../lib/i18n.ts";
-import { useSettings } from "../lib/settings.ts";
+import { useSettingsSelector } from "../lib/settingsSelectors.ts";
 import { STATUS_WORD } from "../lib/status.ts";
 import { StatusMark } from "./StatusMark.tsx";
 import { AgentMark } from "./AgentMark.tsx";
@@ -32,7 +32,7 @@ function reducedMotion(): boolean {
 
 export function Droplet({ onOpen }: { onOpen: (machineId: string, paneId: string) => void }) {
   const t = useT();
-  const { settings } = useSettings();
+  const statusIndicators = useSettingsSelector((settings) => settings.statusIndicators);
   const [current, setCurrent] = useState<QueuedDroplet | null>(null);
   const [phase, setPhase] = useState<Phase>("in");
   const [drag, setDrag] = useState(0);
@@ -216,21 +216,21 @@ export function Droplet({ onOpen }: { onOpen: (machineId: string, paneId: string
         onPointerUp={(event) => endPress(event, false)}
         onPointerCancel={(event) => endPress(event, true)}
       >
-        <span className="droplet-mark inline-flex items-center justify-center w-8 h-8 rounded-pill bg-[var(--droplet-mark-bg)] [@media(max-width:768px)]:w-7 [@media(max-width:768px)]:h-7 [@media(max-width:768px)]:[&_svg]:w-[18px] [@media(max-width:768px)]:[&_svg]:h-[18px]">
-          {current.agent ? <AgentMark agent={current.agent} size={22} /> : <span className="droplet-mark-blank w-[10px] h-[10px] rounded-pill bg-[var(--droplet-text-dim)]" />}
+        <span className="droplet-mark inline-flex items-center justify-center w-8 h-8 rounded-pill bg-[var(--droplet-mark-bg)] [@media(max-width:768px)]:w-7 [@media(max-width:768px)]:h-7 [@media(max-width:768px)]:[&_svg]:w-[var(--icon-size)] [@media(max-width:768px)]:[&_svg]:h-[var(--icon-size)]">
+          {current.agent ? <AgentMark agent={current.agent} size={22} /> : <span className="droplet-mark-blank w-[var(--space-2-5)] h-[var(--space-2-5)] rounded-pill bg-[var(--droplet-text-dim)]" />}
         </span>
-        <span className="droplet-text flex flex-col min-w-0 gap-[2px] [@media(max-width:768px)]:flex-row [@media(max-width:768px)]:items-baseline [@media(max-width:768px)]:gap-[6px]">
+        <span className="droplet-text flex flex-col min-w-0 gap-[var(--space-half)] [@media(max-width:768px)]:flex-row [@media(max-width:768px)]:items-baseline [@media(max-width:768px)]:gap-[var(--space-1-5)]">
           <span className="droplet-title overflow-hidden text-md font-semibold leading-[var(--lh-tight)] whitespace-nowrap text-ellipsis [@media(max-width:768px)]:min-w-0">{current.title}</span>
           <span className="droplet-detail overflow-hidden text-xs leading-[var(--lh-tight)] whitespace-nowrap text-ellipsis text-[var(--droplet-tone)] [@media(max-width:768px)]:flex-none [@media(max-width:768px)]:text-sm">{detail}</span>
         </span>
         {current.kind === "blocked" || current.kind === "done"
-          ? <span className="droplet-dot droplet-state inline-flex items-center justify-center w-auto min-w-2 h-auto rounded-none bg-transparent text-[var(--droplet-tone)] [&>.sidebar-status-glyph]:text-inherit [@media(max-width:768px)]:hidden" data-status={current.kind} aria-hidden="true"><StatusMark status={current.kind} indicators={settings.statusIndicators} /></span>
+          ? <span className="droplet-dot droplet-state inline-flex items-center justify-center w-auto min-w-2 h-auto rounded-none bg-transparent text-[var(--droplet-tone)] [&>.sidebar-status-glyph]:text-inherit [@media(max-width:768px)]:hidden" data-status={current.kind} aria-hidden="true"><StatusMark status={current.kind} indicators={statusIndicators} /></span>
           : <span className="droplet-dot w-2 h-2 rounded-pill bg-[var(--droplet-tone)] [@media(max-width:768px)]:hidden" aria-hidden="true" />}
       </button>
       <button
         type="button"
         className={cn(
-          "droplet-close absolute top-[calc(var(--droplet-top)+(var(--droplet-h)-var(--droplet-close))/2)] left-[calc(50%+var(--droplet-w)/2-var(--droplet-close)-var(--droplet-close-inset))] inline-flex items-center justify-center w-[var(--droplet-close)] h-[var(--droplet-close)] p-0 border-0 rounded-pill bg-transparent text-[var(--droplet-text-dim)] cursor-pointer [translate:0_var(--droplet-drag,0px)] [-webkit-tap-highlight-color:transparent] hover:bg-[var(--droplet-mark-bg)] hover:text-[var(--droplet-text)] focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)]",
+          "droplet-close absolute top-[calc(var(--droplet-top)+(var(--droplet-h)-var(--droplet-close))/2)] left-[calc(50%+var(--droplet-w)/2-var(--droplet-close)-var(--droplet-close-inset))] inline-flex items-center justify-center w-[var(--droplet-close)] h-[var(--droplet-close)] p-0 border-0 rounded-pill bg-transparent text-[var(--droplet-text-dim)] cursor-pointer [translate:0_var(--droplet-drag,0px)] [-webkit-tap-highlight-color:transparent] hover-fine:hover:bg-[var(--droplet-mark-bg)] hover-fine:hover:text-[var(--droplet-text)] focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)] pointer-coarse:before:content-[''] pointer-coarse:before:absolute pointer-coarse:before:top-1/2 pointer-coarse:before:left-1/2 pointer-coarse:before:-translate-x-1/2 pointer-coarse:before:-translate-y-1/2 pointer-coarse:before:w-[var(--touch-target)] pointer-coarse:before:h-[var(--touch-target)]",
           phase === "out" ? "pointer-events-none" : "pointer-events-auto",
           dragTransition,
         )}

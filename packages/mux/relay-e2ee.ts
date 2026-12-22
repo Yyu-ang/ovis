@@ -11,7 +11,7 @@ import { importPublicKey as importKey } from "../crypto/vendor/paseo-e2ee/e2ee.t
 import type { SecureChannel as Channel } from "../crypto/vendor/paseo-e2ee/e2ee.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { concatBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { toBase64Url } from "../crypto/relay-pair-sas.ts";
+import { toBase64Url } from "../crypto/base64url.ts";
 import { MAX_FRAME_BYTES } from "./relay-mux.ts";
 import type { ResumeTrafficKeys } from "../crypto/resume-keys.ts";
 
@@ -98,8 +98,8 @@ const lengthPrefixed = (bytes: Uint8Array): Uint8Array => {
 /**
  * 32 bytes both ends of one protected handshake agree on and nobody else can make them share. Suite 1: SHA-256 over a
  * domain, the PC's static key and the two handshake messages, unchanged so an older peer agrees. Suite 2: SHA-256 over
- * another domain, the PC's static key and the handshake hash, which covers both messages and the prologue. The pairing
- * by comparing digits (shared/relay-pair-sas.ts) is bound to it.
+ * another domain, the PC's static key and the handshake hash, which covers both messages and the prologue.
+ * The PC and client bind session resumption to this handshake.
  */
 export function channelBinding(channel: Channel): Uint8Array | undefined {
   const entry = bindings.get(channel);

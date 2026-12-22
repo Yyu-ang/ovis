@@ -1,14 +1,17 @@
+import { countRuntime } from "../../runtime/quality.ts";
+import { isAgentAtRest } from "../../../../packages/protocol/agent-status.ts";
 import type { MoveNode, MovePane, MovePlan, MoveStatus } from "../../../../packages/protocol/runtime-move.ts";
 import { EXIT_COMMANDS } from "./runtime-move.ts";
 import { takeJournalLock, writeHeldJournal, type JournalKey, type MoveJournal } from "./runtime-move-journal.ts";
 
 export interface MoveSource {
-  pane: (paneId: string) => Promise<{ agent: string | null; status: string; session: string | null; shellInFront: boolean | null } | null>;
+  pane: (paneId: string) => Promise<{ terminal?: string | undefined; agent: string | null; status: string; session: string | null; shellInFront: boolean | null } | null>;
   holdsPending: (paneId: string) => boolean;
   inputEmpty: (paneId: string, agent: string) => Promise<boolean | null>;
   /** sends the command as a message to the agent (herdr's agent.prompt: pasted, then Enter) */
   /** Types the exit, or answers why it typed nothing. It throws only when it cannot say whether the keys went out. */
-  sendExit: (paneId: string, agent: string, session: string | null, command: string) => Promise<"sent" | "agent_busy" | "input_left" | "plan_changed" | `failed: ${string}`>;
+  sendExit: (paneId: string, agent: string, session: string | null, command: string, terminal?: string) => Promise<"sent" | "agent_busy" | "input_left" | "plan_changed" | `failed: ${string}`>;
+  confirmRestored?: (pane: string, session: string, agent: string) => Promise<boolean>;
   runsConversation: (agent: string, session: string) => Promise<boolean>;
   start: (paneId: string, argv: readonly string[]) => Promise<void>;
 }
@@ -59,7 +62,14 @@ const firstPane = (node: MoveNode): string => "pane" in node ? node.pane : first
 export async function runMove(stateDir: string, port: JournalKey, id: string, plan: MovePlan, source: MoveSource | null, destination: MoveDestination, options: MoveRunOptions): Promise<MoveJournal> {
   const lock = takeJournalLock(stateDir, port);
   if (lock === null) throw new MoveAbort("journal_busy");
-  try { return await runHeldMove(stateDir, port, id, plan, source, destination, options); } finally { lock.release(); }
+  try {
+    const outcome = await runHeldMove(stateDir, port, id, plan, source, destination, options);
+    if (source) countRuntime(outcome.state === "committed" ? "move_committed" : "move_rolled_back");
+    return outcome;
+  } catch (error) {
+    if (source) countRuntime("move_interrupted");
+    throw error;
+  } finally { lock.release(); }
 }
 
 async function runHeldMove(stateDir: string, port: JournalKey, id: string, plan: MovePlan, source: MoveSource | null, destination: MoveDestination, options: MoveRunOptions): Promise<MoveJournal> {
@@ -80,6 +90,7 @@ async function runHeldMove(stateDir: string, port: JournalKey, id: string, plan:
   save();
   try {
     if (!plan.ready) throw new MoveAbort("not_ready");
+    if (starts.some(pane => pane.verdict.kind === "fresh" && pane.verdict.session_id !== undefined)) throw new MoveAbort("plan_changed");
     if (await destination.appArranged()) throw new MoveAbort("herdr_app");
     for (const [index, pane] of agents.entries()) {
       // no source to act on (the desktop app's import): no agent is ended there, the person closes it first
@@ -93,7 +104,7 @@ async function runHeldMove(stateDir: string, port: JournalKey, id: string, plan:
       const busyOf = (seen: Awaited<ReturnType<MoveSource["pane"]>>): { reason: string; transient: boolean } | null => !seen ? { reason: "gone", transient: false }
         : seen.agent !== verdict.agent ? { reason: `agent ${seen.agent ?? "none"}`, transient: false }
         : source.holdsPending(pane.pane_id) ? { reason: "held by Ovis (a queued message or a background task)", transient: false }
-        : seen.status !== "idle" && seen.status !== "done" ? { reason: `herdr ${seen.status}`, transient: seen.status === "working" || seen.status === "unknown" }
+        : !isAgentAtRest(seen.status) ? { reason: `herdr ${seen.status}`, transient: seen.status === "working" || seen.status === "unknown" }
         : null;
       let now = await source.pane(pane.pane_id);
       let busy = busyOf(now);
@@ -105,14 +116,14 @@ async function runHeldMove(stateDir: string, port: JournalKey, id: string, plan:
       if (busy !== null || !now) throw new MoveAbort("agent_busy", `${pane.pane_id} ${verdict.agent}: ${busy?.reason ?? "gone"}`);
       // the conversation shown is the one ended: one switched to since (or started on a fresh pane) would be lost or reopened wrong
       const expectedSession = verdict.kind === "resume" ? verdict.session_id : (verdict.session_id ?? null);
-      if (now.session !== expectedSession) throw new MoveAbort("plan_changed");
+      if ((pane.terminal_id !== undefined && now.terminal !== pane.terminal_id) || now.session !== expectedSession) throw new MoveAbort("plan_changed");
       // only into an input box read empty: unreadable is not empty
       if (await source.inputEmpty(pane.pane_id, verdict.agent) !== true) throw new MoveAbort("input_left");
       const command = EXIT_COMMANDS[verdict.agent];
       if (command === undefined) throw new MoveAbort("no_exit_command");
-      journal.ended.push({ pane_id: pane.pane_id, agent: verdict.agent, argv: verdict.kind === "resume" ? verdict.argv : [verdict.agent], session: verdict.kind === "resume" ? verdict.session_id : null });
+      journal.ended.push({ pane_id: pane.pane_id, ...(pane.terminal_id && { terminal: pane.terminal_id }), agent: verdict.agent, argv: verdict.kind === "resume" ? verdict.argv : [verdict.agent], session: verdict.kind === "resume" ? verdict.session_id : null });
       save();
-      const exit = await source.sendExit(pane.pane_id, verdict.agent, expectedSession, command);
+      const exit = await source.sendExit(pane.pane_id, verdict.agent, expectedSession, command, pane.terminal_id);
       // refused, so nothing was typed: it was not ended and a rollback has nothing to put back there
       if (exit !== "sent") { journal.ended.pop(); throw new MoveAbort(exit, `${pane.pane_id} ${verdict.agent}: exit refused`); }
       let gone = false;
@@ -123,7 +134,7 @@ async function runHeldMove(stateDir: string, port: JournalKey, id: string, plan:
         if (after && after.agent === null && after.shellInFront === true) { gone = true; break; }
         // it took the command as work, or turned to a question: nothing more is typed into it
         // only while herdr still names it: a pane with no agent reports `unknown`, which is no work
-        if (after && after.agent !== null && after.status !== "idle" && after.status !== "done") throw new MoveAbort("agent_busy", `${pane.pane_id} ${verdict.agent}: took the exit as work (herdr ${after.status})`);
+        if (after && after.agent !== null && !isAgentAtRest(after.status)) throw new MoveAbort("agent_busy", `${pane.pane_id} ${verdict.agent}: took the exit as work (herdr ${after.status})`);
         await pause(200);
       }
       if (!gone) throw new MoveAbort("agent_did_not_exit");
@@ -215,10 +226,13 @@ async function rollBack(journal: MoveJournal, source: MoveSource | null, destina
         await pause(200);
         now = await source.pane(entry.pane_id);
       }
-      if (!now) { journal.left.push({ pane_id: entry.pane_id, agent: entry.agent, why: "pane_gone" }); continue; }
+      if (!now || (entry.terminal && entry.terminal !== now.terminal)) { journal.left.push({ pane_id: entry.pane_id, agent: entry.agent, why: "pane_gone" }); continue; }
       if (now.agent !== null || now.shellInFront !== true) { journal.left.push({ pane_id: entry.pane_id, agent: entry.agent, why: "agent_still_there" }); continue; }
       if (entry.session !== null && await source.runsConversation(entry.agent, entry.session)) { journal.left.push({ pane_id: entry.pane_id, agent: entry.agent, why: "conversation_open_elsewhere" }); continue; }
       await source.start(entry.pane_id, entry.argv);
+      if (entry.session !== null && source.confirmRestored && !await source.confirmRestored(entry.pane_id, entry.session, entry.agent)) {
+        journal.left.push({ pane_id: entry.pane_id, agent: entry.agent, why: "reopen_unconfirmed" });
+      }
     } catch (error) {
       journal.left.push({ pane_id: entry.pane_id, agent: entry.agent, why: `start_failed: ${error instanceof Error ? error.message : String(error)}` });
     }

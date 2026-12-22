@@ -70,6 +70,11 @@ function useRetryIn(at: number | null): number | null {
   return left > 0 ? left : null;
 }
 
+/** The pause a screen reader gets between a PC's state and what is said under it. Not drawn, and left out of a selection. */
+export function SpokenBreak() {
+  return <span className="visually-hidden select-none"> · </span>;
+}
+
 /**
  * A PC that does not answer, on its sidebar row: one word for its state, why under it, and Check again (the
  * account's PCs list and Needs you say the same, relayPcState.tsx). The caller supplies the row word. Without `onCheck` (a device that only watches) the
@@ -88,11 +93,11 @@ export function MachineOffLine({ word, reason, nextStep = null, title, retryAt, 
     <div className="machine-off-words min-w-0 flex-[1_1_8rem]">
       <p className="machine-state is-off m-0 flex flex-col gap-[calc(var(--hairline)*2)] p-0 text-xs leading-[var(--lh-tight)]" role="status" title={title}>
         <span className="machine-state-word font-medium text-text-dim">{word}</span>
-        {reason !== null && <span className="machine-state-detail block overflow-visible leading-[var(--lh-base)] wrap-anywhere text-text-dim select-text [-webkit-touch-callout:default]"><span className="visually-hidden"> · </span>{reason}</span>}
-        {nextStep !== null && <span className="machine-state-next text-text">{nextStep}</span>}
+        {reason !== null && <span className="machine-state-detail block overflow-visible leading-[var(--lh-base)] wrap-anywhere text-text-dim select-text [-webkit-touch-callout:default]"><SpokenBreak />{reason}</span>}
+        {nextStep !== null && <span className="machine-state-next text-text"><SpokenBreak />{nextStep}</span>}
       </p>
       {/* outside the status: read when the reader comes to it, not out loud every second */}
-      {retryIn !== null && <p className="machine-state-detail machine-retry-in m-0 block overflow-visible text-xs leading-[var(--lh-base)] wrap-anywhere text-text-dim select-text [-webkit-touch-callout:default]">{t("Trying again in {n} s", { n: retryIn })}</p>}
+      {retryIn !== null && <p className="machine-state-detail machine-retry-in m-0 block overflow-visible text-xs tabular-nums leading-[var(--lh-base)] wrap-anywhere text-text-dim select-text [-webkit-touch-callout:default]">{t("Trying again in {n} s", { n: retryIn })}</p>}
     </div>
     {onCheck !== undefined && <button ref={button} type="button" className="btn machine-recheck flex-none aria-disabled:cursor-default aria-disabled:opacity-55 hover:aria-disabled:bg-elevated" aria-disabled={checking || undefined} aria-busy={checking || undefined} onClick={() => { if (!checking) onCheck(); }}>{t(checking ? "Checking…" : "Check again")}</button>}
     {/* a removed PC: its one way back (PagePcs.addBack) */}

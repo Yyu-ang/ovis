@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { tempFolders } from "../../../packages/protocol/fs-test-helpers.ts";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { exportAccountKey, newRecordId, signAccountRecord } from "../../../packages/crypto/account-records.ts";
 import { DeviceStore } from "../services/access/devices.ts";
@@ -9,49 +9,35 @@ import type { StoredDevice } from "../services/access/device-registry.ts";
 import { relayConnection, relayDevice, relayFixture } from "../relay/test-helpers.ts";
 import { ADMISSION_FILE } from "./admission-order.ts";
 import { bindingFs, PcAccountState, withFileLock } from "./pc-binding.ts";
-import { PendingRedemptions } from "./pending.ts";
-import { signPairProof } from "../../../packages/protocol/pair-fingerprint.ts";
 
 const SERVER_ID = "0123456789abcdef0123456789abcdef";
 const ACCOUNT = "acct_1";
-const dirs: string[] = [];
+const stateDir = tempFolders("ovis-pc-binding-");
 const fixtures: ReturnType<typeof relayFixture>[] = [];
 afterEach(async () => {
   for (const fixture of fixtures.splice(0)) await fixture.close();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  stateDir.removeAll();
 });
 
-function stateDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-pc-binding-"));
-  dirs.push(dir);
-  return dir;
-}
-
-test("a rolled-back first link does not publish a binding change or cancel another pending pairing", async () => {
+test("a rolled-back first link does not publish a binding change", async () => {
   const dir = stateDir();
   const binding = PcAccountState.open(dir);
   const devices = new DeviceStore(dir, null, null, { pc: binding });
-  const key = await accountKey(), waitingKey = await accountKey();
+  const key = await accountKey();
   const row = devices.pairRelay(devices.startPairing().code, "First link", key.spki);
   if (!row) throw new Error("First link fixture did not pair");
-  const pending = new PendingRedemptions({ serverId: SERVER_ID, journalDrop() {} });
-  const { challenge } = pending.name("123456", "Other phone", waitingKey.spki, "relay");
-  const entry = await pending.prove(challenge, await signPairProof(SERVER_ID, challenge, waitingKey.spki, waitingKey.keys.privateKey));
-  if (!entry) throw new Error("Unrelated proven key did not enter the pending queue");
   const changes: (string | null)[] = [];
   const stop = binding.onBindingChange(() => {
     changes.push(binding.account());
-    for (const item of pending.list()) pending.decline(item.id);
   });
   try {
     rmSync(join(dir, "devices.json"));
     mkdirSync(join(dir, "devices.json"));
     expect(() => devices.linkAccountKey(row.device.id, key.spki, key.spki, ACCOUNT)).toThrow();
     expect(pcFile(dir).binding).toBeNull();
-    expect({ changes, pending: pending.list().map(item => item.id) }).toEqual({ changes: [], pending: [entry.id] });
+    expect(changes).toEqual([]);
     binding.bind(ACCOUNT, key.spki).commit();
     expect(changes).toEqual([ACCOUNT]);
-    expect(pending.list()).toEqual([]);
     expect(binding.clear("unlisted", "account")).toBe(true);
     binding.bindByService(ACCOUNT);
     expect(changes).toEqual([ACCOUNT, null, ACCOUNT]);
@@ -434,8 +420,7 @@ describe("the binding's file, shared by the Ovis servers of one folder", () => {
 });
 
 test("a stale lock another server took over first is not removed again: only the lock seen stale goes", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "ovis-lock-race-"));
-  dirs.push(dir);
+  const dir = stateDir("ovis-lock-race-");
   const path = join(dir, ADMISSION_FILE);
   const lock = `${path}.lock`;
   // a lock whose process is gone, and a server that is alive

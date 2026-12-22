@@ -1,7 +1,8 @@
 /**
  * On herdr-core an agent's status is what it reports (OSC 7501), and some ask without saying so: Codex keeps
- * `working` while its question waits, Claude Code reports nothing at its folder-trust prompt. While the server
- * reads such an asking on a terminal's screen (prompt-read.ts `waitingCard`), the terminal waits for its user: blocked,
+ * `working` while its question waits, Claude Code reports nothing at its folder-trust prompt. The server
+ * checks for missed Claude or Codex prompts on herdr too. When a live screen shows such a question
+ * (prompt-read.ts `waitingCard`), the terminal waits for its user: blocked,
  * with the card's kind where the agent's own report gives none. Read, never guessed: only a card a reader returns
  * for that terminal counts, and a terminal no agent runs in is never read. The agent's own `blocked` stands over
  * it, kind and words included. The wait is only what is shown and alerted: what the agent reported stays what the
@@ -26,9 +27,9 @@
  * per-asking identity (`asking`, from `apps/host/panes/prompt-askings.ts`), bound to the pane's `lifetime`. An answer delivered while a
  * wait is active ends that wait at its next post-delivery read without a card; an answer delivered before any periodic
  * read sighted the card is remembered for that exact asking and lifetime so a subsequent read catching it still tearing
- * down starts no spurious wait or alert. A form answered field by field is one wait throughout, whatever its last
- * field's card is; a later asking in the same words has a distinct asking identity and is never suppressed or ended by
- * an earlier answer.
+ * down starts no spurious wait or alert, and so is each of several, in whatever order their answers are told. A form
+ * answered field by field is one wait throughout, whatever its last field's card is; a later asking in the same words has
+ * a distinct asking identity and is never suppressed or ended by an earlier answer.
  */
 import { agentSessionKey } from "../../../packages/protocol/live-session.ts";
 import type { AgentStatus, HerdrPane, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
@@ -42,12 +43,14 @@ const EMPTY_READS_END = 2;
 /** reads in a row that say nothing before a wait ends */
 const FAILED_READS_END = 10;
 const READS_AT_ONCE = 4;
+/** answered askings kept for a pane until a read tells which are gone; the reads of some agents never do */
+const ANSWERS_KEPT = 8;
 
 /** the agent a read or a wait is for: its name, and its session where the pane says one */
 interface Asker { readonly agent: string; readonly session: string | undefined }
 interface Wait { readonly kind: WaitingKind; readonly id: string; asking: string | undefined; readonly generation: number; readonly lifetime: number; asker: Asker; empty: number; failed: number }
-/** an asking whose answer was delivered before a wait for it existed, bound to the pane's lifetime and read count at delivery */
-interface AnsweredAsking { readonly asking: string; readonly lifetime: number; readonly atRead: number }
+/** the answer to an asking, delivered before a wait for it existed: the pane's lifetime and the read count at delivery */
+interface AnsweredAsking { readonly lifetime: number; readonly atRead: number }
 /** one pane picked for a read: whose it was, and under which count of its agents, as the tick began */
 interface Picked { readonly pane: HerdrPane; readonly asker: Asker; readonly lifetime: number }
 /**
@@ -68,19 +71,15 @@ function sameAsker(one: Asker, other: Asker): boolean {
   return one.agent === other.agent && (one.session === undefined || other.session === undefined || one.session === other.session);
 }
 
-/** Whether the agent told for a pane now is not the one told before: another name, another session of it, or none any more. */
-export function changedHands(before: Hands, now: Hands): boolean {
-  const ran = askerOf(before);
-  const runs = askerOf(now);
-  return ran !== null && (runs === null || !sameAsker(ran, runs));
-}
-
 export class CardWaits {
   private readonly waits = new Map<string, Wait>();
   /** panes a card's answer went to since their last read that found no card, at the read count when delivered */
   private readonly answered = new Map<string, number>();
-  /** per-asking answers delivered before any wait for that asking existed, so a later read of that same asking starts no wait */
-  private readonly answeredAskings = new Map<string, AnsweredAsking>();
+  /**
+   * per pane, the newest askings answered before any wait for them existed, so a later read of one starts no wait. They
+   * are told in any order: an answer whose form had yet to move on comes after the next card's
+   */
+  private readonly answeredAskings = new Map<string, Map<string, AnsweredAsking>>();
   /** panes picked for a read under way or still queued, that still count: forgetting a pane drops its read (ticks never overlap: the caller runs one at a time) */
   private readonly reading = new Set<string>();
   private generations = 0;
@@ -129,18 +128,28 @@ export class CardWaits {
     if (generation !== undefined && wait?.generation === generation) {
       this.answered.set(paneId, this.reads);
       if (asking !== undefined && lifetime !== undefined && wait.asking !== undefined && wait.asking !== asking) {
-        this.answeredAskings.set(paneId, { asking, lifetime, atRead: this.reads });
+        this.remember(paneId, asking, lifetime);
       }
       return;
     }
     if (asking === undefined || lifetime === undefined) return;
     const sameWait = generation !== undefined && (beganAsking === undefined || beganAsking === asking);
     if (sameWait) return;
-    if (wait !== undefined) {
-      if (wait.asking === asking && wait.lifetime === lifetime) this.answered.set(paneId, this.reads);
-      return;
-    }
-    this.answeredAskings.set(paneId, { asking, lifetime, atRead: this.reads });
+    if (wait?.asking === asking && wait.lifetime === lifetime) this.answered.set(paneId, this.reads);
+    else this.remember(paneId, asking, lifetime);
+  }
+
+  private remember(paneId: string, asking: string, lifetime: number): void {
+    const kept = [...this.answeredAskings.get(paneId) ?? []].slice(1 - ANSWERS_KEPT);
+    this.answeredAskings.set(paneId, new Map(kept).set(asking, { lifetime, atRead: this.reads }));
+  }
+
+  /** Forgets the pane's answered askings that `gone` picks. */
+  private letGo(paneId: string, gone: (answer: AnsweredAsking, asking: string) => boolean): void {
+    const answers = this.answeredAskings.get(paneId);
+    if (!answers) return;
+    for (const [asking, answer] of answers) if (gone(answer, asking)) answers.delete(asking);
+    if (answers.size === 0) this.answeredAskings.delete(paneId);
   }
 
   /** The pane is gone, or what is reported next tells its status: what it waited on goes, told to nobody. */
@@ -164,10 +173,7 @@ export class CardWaits {
     for (const paneId of [...this.waits.keys()]) if (!listed.has(paneId)) this.forget(paneId);
     for (const paneId of [...this.answeredAskings.keys()]) if (!listed.has(paneId)) this.answeredAskings.delete(paneId);
     for (const pane of panes) {
-      const remembered = this.answeredAskings.get(pane.pane_id);
-      if (remembered !== undefined && (askerOf(pane) === null || owned(pane.pane_id) || remembered.lifetime !== roster.lifetime(pane.pane_id))) {
-        this.answeredAskings.delete(pane.pane_id);
-      }
+      this.letGo(pane.pane_id, ({ lifetime }) => askerOf(pane) === null || owned(pane.pane_id) || lifetime !== roster.lifetime(pane.pane_id));
       const wait = this.waits.get(pane.pane_id);
       if (!wait) continue;
       const asker = askerOf(pane);
@@ -201,24 +207,23 @@ export class CardWaits {
 
   private settle({ pane: { pane_id: paneId }, asker, lifetime }: Picked, read: CardRead, readStarted: number): void {
     const wait = this.waits.get(paneId);
-    const remembered = this.answeredAskings.get(paneId);
-    if (remembered !== undefined && remembered.lifetime !== lifetime) this.answeredAskings.delete(paneId);
-    const matchedRemembered = remembered !== undefined && remembered.lifetime === lifetime
-      && read !== null && read !== undefined && read.asking !== undefined && remembered.asking === read.asking;
+    this.letGo(paneId, (answer) => answer.lifetime !== lifetime);
     if (read === undefined) {
       if (wait && ++wait.failed >= FAILED_READS_END) this.end(paneId);
       return;
     }
+    // a read begun after an answer, with another card or none on screen, saw that asking gone
+    this.letGo(paneId, ({ atRead }, asking) => asking !== read?.asking && readStarted > atRead);
     if (read === null) {
-      if (remembered !== undefined && readStarted > remembered.atRead) this.answeredAskings.delete(paneId);
       if (!wait) return;
       wait.failed = 0;
       const answeredAt = this.answered.get(paneId);
       if ((answeredAt !== undefined && readStarted > answeredAt) || ++wait.empty >= EMPTY_READS_END) this.end(paneId);
       return;
     }
-    if (matchedRemembered) {
-      if (wait && wait.id === read.id) {
+    if (read.asking !== undefined && this.answeredAskings.get(paneId)?.has(read.asking)) {
+      // in the same words as the wait's, it is still another card where the wait's asking is known
+      if (wait && wait.id === read.id && wait.asking === undefined) {
         wait.empty = 0;
         wait.failed = 0;
         return;
@@ -226,7 +231,6 @@ export class CardWaits {
       if (wait) this.end(paneId);
       return;
     }
-    if (remembered !== undefined && readStarted > remembered.atRead) this.answeredAskings.delete(paneId);
     const sameAsking = wait !== undefined && wait.id === read.id
       && !(this.answered.has(paneId) && wait.asking !== undefined && read.asking !== undefined && wait.asking !== read.asking);
     if (sameAsking) {
@@ -254,22 +258,24 @@ export class CardWaits {
   }
 
   /** A snapshot with each waiting pane blocked, its card's kind where the agent's own report gives none. */
-  apply(raw: SessionSnapshot): SessionSnapshot {
-    const snapshot = this.withCards(raw);
+  apply(raw: SessionSnapshot, applies?: (pane: HerdrPane) => boolean): SessionSnapshot {
+    const snapshot = this.withCards(raw, applies);
     return this.sidebar?.(snapshot) ?? snapshot;
   }
 
-  private withCards(snapshot: SessionSnapshot): SessionSnapshot {
+  private withCards(snapshot: SessionSnapshot, applies?: (pane: HerdrPane) => boolean): SessionSnapshot {
     if (this.waits.size === 0) return snapshot;
-    const waiting = (pane: { pane_id: string; agent_status: AgentStatus }) => this.waits.has(pane.pane_id) && pane.agent_status !== "blocked";
-    return {
-      ...snapshot,
-      panes: snapshot.panes.map((pane) => {
-        if (!waiting(pane)) return pane;
-        const kind = this.waits.get(pane.pane_id)!.kind;
-        return { ...pane, agent_status: "blocked" as const, ...(kind ? { agent_kind: kind } : {}) };
-      }),
-      agents: snapshot.agents.map((agent) => waiting(agent) ? { ...agent, agent_status: "blocked" as const } : agent),
-    };
+    const blocked = new Set<string>();
+    const panes = snapshot.panes.map((pane) => {
+      const wait = this.waits.get(pane.pane_id);
+      if (!wait || pane.agent_status === "blocked" || applies?.(pane) === false) return pane;
+      const asker = askerOf(pane);
+      if (!asker || !sameAsker(wait.asker, asker)) return pane;
+      blocked.add(pane.pane_id);
+      const { turn_failed: _failure, ...rest } = pane;
+      return { ...rest, agent_status: "blocked" as const, ...(wait.kind ? { agent_kind: wait.kind } : {}) };
+    });
+    if (!blocked.size) return snapshot;
+    return { ...snapshot, panes, agents: snapshot.agents.map(agent => blocked.has(agent.pane_id) ? { ...agent, agent_status: "blocked" } : agent) };
   }
 }

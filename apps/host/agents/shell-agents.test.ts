@@ -1,4 +1,5 @@
 import { afterEach, expect, it, jest, mock, spyOn } from "bun:test";
+import { withTempDir } from "../../../packages/protocol/fs-test-helpers.ts";
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -448,58 +449,45 @@ it("reads an edit that arrives while the interactive shell is still running (#37
 it("an interactive shell that outruns its time leaves the login PATH, is not run again within the gap, and says why, once", async () => {
   const f = rcFixture('echo x >> "$HOME/rc-runs"; sleep 30');
   const runs = () => readFileSync(join(f.home, "rc-runs"), "utf8").split("\n").filter(Boolean).length;
-  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-  try {
-    const probe = agentPathProbe({ shell: f.shell, env: f.env, timeoutMs: 300, rereadGapMs: 60_000 });
-    expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    expect(probe.problem()).toContain("timed out after 300 ms");
-    expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    expect(runs()).toBe(1);
-    expect(warn.mock.calls.filter(([line]) => String(line).includes("interactive shell PATH not read"))).toHaveLength(1);
-    expect(catalogLocator({ probe, servicePath: () => "/nonexistent" }).problem?.()).toContain("timed out");
-  } finally {
-    warn.mockRestore();
-  }
+  using warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  const probe = agentPathProbe({ shell: f.shell, env: f.env, timeoutMs: 300, rereadGapMs: 60_000 });
+  expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  expect(probe.problem()).toContain("timed out after 300 ms");
+  expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  expect(runs()).toBe(1);
+  expect(warn.mock.calls.filter(([line]) => String(line).includes("interactive shell PATH not read"))).toHaveLength(1);
+  expect(catalogLocator({ probe, servicePath: () => "/nonexistent" }).problem?.()).toContain("timed out");
 });
 
 it("reads the interactive shell again behind a lookup after a run that timed out, so a slow first start does not hide its agents until a restart", async () => {
   // slow on its first run only, as nvm's .zshrc can be while a Mac is still starting its apps
   const f = rcFixture('echo x >> "$HOME/rc-runs"; [ -e "$HOME/warm" ] || { : > "$HOME/warm"; sleep 30; }');
   const runs = () => readFileSync(join(f.home, "rc-runs"), "utf8").split("\n").filter(Boolean).length;
-  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  using _warn = spyOn(console, "warn").mockImplementation(() => undefined);
   const recovered = Promise.withResolvers<void>();
-  const log = spyOn(console, "log").mockImplementation((line: unknown) => { if (String(line).includes("read after an earlier miss")) recovered.resolve(); });
-  try {
-    const probe = agentPathProbe({ shell: f.shell, env: f.env, timeoutMs: 300, rereadGapMs: 0 });
-    expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    expect(probe.problem()).toContain("timed out after 300 ms");
-    // this lookup gets the miss and starts the next run behind it
-    expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    await within(recovered.promise, 5_000, "the interactive shell was not read again");
-    expect(await once(probe)).toEqual({ path: `${f.rcBin}:${f.loginBin}:/usr/bin:/bin` });
-    expect(probe.problem()).toBeNull();
-    expect(runs()).toBe(2);
-  } finally {
-    warn.mockRestore();
-    log.mockRestore();
-  }
+  using _log = spyOn(console, "log").mockImplementation((line: unknown) => { if (String(line).includes("read after an earlier miss")) recovered.resolve(); });
+  const probe = agentPathProbe({ shell: f.shell, env: f.env, timeoutMs: 300, rereadGapMs: 0 });
+  expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  expect(probe.problem()).toContain("timed out after 300 ms");
+  // this lookup gets the miss and starts the next run behind it
+  expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  await within(recovered.promise, 5_000, "the interactive shell was not read again");
+  expect(await once(probe)).toEqual({ path: `${f.rcBin}:${f.loginBin}:/usr/bin:/bin` });
+  expect(probe.problem()).toBeNull();
+  expect(runs()).toBe(2);
 });
 
 it("never holds a lookup up while it reads an always slow interactive shell again", async () => {
   const f = rcFixture('echo x >> "$HOME/rc-runs"; [ -p "$HOME/retried" ] && echo again > "$HOME/retried"; sleep 30');
-  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-  try {
-    const probe = agentPathProbe({ shell: f.shell, env: f.env, timeoutMs: 3_000, rereadGapMs: 0 });
-    expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    const retried = fifo(join(f.home, "retried"));
-    // answered well before the 3 s the retry it starts may take
-    expect(await within(once(probe), 1_500, "the lookup waited for the slow shell")).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    expect(await retried).toBe("again");
-    expect(await within(once(probe), 1_500, "the lookup waited for the slow shell")).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-  } finally {
-    warn.mockRestore();
-  }
+  using _warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  const probe = agentPathProbe({ shell: f.shell, env: f.env, timeoutMs: 3_000, rereadGapMs: 0 });
+  expect(await once(probe)).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  const retried = fifo(join(f.home, "retried"));
+  // answered well before the 3 s the retry it starts may take
+  expect(await within(once(probe), 1_500, "the lookup waited for the slow shell")).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  expect(await retried).toBe("again");
+  expect(await within(once(probe), 1_500, "the lookup waited for the slow shell")).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
 });
 
 it("waits longer for the interactive shell than for the plain login shell's 2 s", async () => {
@@ -555,41 +543,36 @@ it("reads an alias zsh or bash printed as its path, and none that is more than o
 
 for (const name of ["bash", "zsh"]) {
   const shell = Bun.which(name) ?? "";
-  it.skipIf(shell === "" || process.platform === "win32")(`finds an agent ${name} reaches only through an alias as the file it names, never running it (#3727)`, async () => {
-    const home = mkdtempSync(join(tmpdir(), "ovis-alias-"));
-    try {
-      const ran = join(home, "ran");
-      for (const file of [".claude/local/claude", "bin/codex", "bin/gemini", "bin/amp"]) {
-        mkdirSync(join(home, file, ".."), { recursive: true });
-        writeFileSync(join(home, file), `#!/bin/sh\necho "$0" >> '${ran}'\n`, { mode: 0o755 });
-      }
-      const rc = "alias claude=~/.claude/local/claude\nalias codex='~/bin/codex'\nalias gemini='~/bin/gemini --yolo'\nalias amp='$HOME/bin/amp'\n";
-      // what a pane's shell reads: zsh's .zshrc, and for bash's login shell .bash_profile
-      writeFileSync(join(home, name === "zsh" ? ".zshrc" : ".bash_profile"), rc);
-      const probe = agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: "/usr/bin:/bin" }, aliases: ["claude", "codex", "gemini", "amp", "kimi"] });
-      const locate = catalogLocator({ probe, servicePath: () => "/nonexistent" });
-      expect(await locate("claude")).toBe(join(home, ".claude/local/claude"));
-      expect(await locate("codex")).toBe(join(home, "bin/codex"));
-      for (const other of ["gemini", "amp", "kimi"]) expect(await locate(other)).toBeNull();
-      expect(locate.alias?.("claude")).toBe(join(home, ".claude/local/claude"));
-      const detector = new AgentDetector({ home, locate });
-      expect(await detector.aliasTarget("claude")).toBe(join(home, ".claude/local/claude"));
-      // a copy on the PATH wins over the alias, as before: that copy is detected and started by name
-      mkdirSync(join(home, "path"), { recursive: true });
-      writeFileSync(join(home, "path/claude"), "#!/bin/sh\n", { mode: 0o755 });
-      const onPath = catalogLocator({ probe: agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: `${join(home, "path")}:/usr/bin:/bin` }, aliases: ["claude"] }), servicePath: () => "/nonexistent" });
-      expect(await onPath("claude")).toBe(join(home, "path/claude"));
-      expect(await new AgentDetector({ home, locate: onPath }).aliasTarget("claude")).toBeNull();
-      // nor when the alias names that same PATH file: the agent is started by name, as before
-      writeFileSync(join(home, name === "zsh" ? ".zshrc" : ".bash_profile"), `${rc}alias claude=${join(home, "path/claude")}\n`);
-      const same = catalogLocator({ probe: agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: `${join(home, "path")}:/usr/bin:/bin` }, aliases: ["claude"] }), servicePath: () => "/nonexistent" });
-      expect(await same("claude")).toBe(join(home, "path/claude"));
-      expect(await new AgentDetector({ home, locate: same }).aliasTarget("claude")).toBeNull();
-      expect(existsSync(ran)).toBe(false);
-    } finally {
-      rmSync(home, { recursive: true, force: true });
+  it.skipIf(shell === "" || process.platform === "win32")(`finds an agent ${name} reaches only through an alias as the file it names, never running it (#3727)`, () => withTempDir("ovis-alias-", async (home) => {
+    const ran = join(home, "ran");
+    for (const file of [".claude/local/claude", "bin/codex", "bin/gemini", "bin/amp"]) {
+      mkdirSync(join(home, file, ".."), { recursive: true });
+      writeFileSync(join(home, file), `#!/bin/sh\necho "$0" >> '${ran}'\n`, { mode: 0o755 });
     }
-  });
+    const rc = "alias claude=~/.claude/local/claude\nalias codex='~/bin/codex'\nalias gemini='~/bin/gemini --yolo'\nalias amp='$HOME/bin/amp'\n";
+    // what a pane's shell reads: zsh's .zshrc, and for bash's login shell .bash_profile
+    writeFileSync(join(home, name === "zsh" ? ".zshrc" : ".bash_profile"), rc);
+    const probe = agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: "/usr/bin:/bin" }, aliases: ["claude", "codex", "gemini", "amp", "kimi"] });
+    const locate = catalogLocator({ probe, servicePath: () => "/nonexistent" });
+    expect(await locate("claude")).toBe(join(home, ".claude/local/claude"));
+    expect(await locate("codex")).toBe(join(home, "bin/codex"));
+    for (const other of ["gemini", "amp", "kimi"]) expect(await locate(other)).toBeNull();
+    expect(locate.alias?.("claude")).toBe(join(home, ".claude/local/claude"));
+    const detector = new AgentDetector({ home, locate });
+    expect(await detector.aliasTarget("claude")).toBe(join(home, ".claude/local/claude"));
+    // a copy on the PATH wins over the alias, as before: that copy is detected and started by name
+    mkdirSync(join(home, "path"), { recursive: true });
+    writeFileSync(join(home, "path/claude"), "#!/bin/sh\n", { mode: 0o755 });
+    const onPath = catalogLocator({ probe: agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: `${join(home, "path")}:/usr/bin:/bin` }, aliases: ["claude"] }), servicePath: () => "/nonexistent" });
+    expect(await onPath("claude")).toBe(join(home, "path/claude"));
+    expect(await new AgentDetector({ home, locate: onPath }).aliasTarget("claude")).toBeNull();
+    // nor when the alias names that same PATH file: the agent is started by name, as before
+    writeFileSync(join(home, name === "zsh" ? ".zshrc" : ".bash_profile"), `${rc}alias claude=${join(home, "path/claude")}\n`);
+    const same = catalogLocator({ probe: agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: `${join(home, "path")}:/usr/bin:/bin` }, aliases: ["claude"] }), servicePath: () => "/nonexistent" });
+    expect(await same("claude")).toBe(join(home, "path/claude"));
+    expect(await new AgentDetector({ home, locate: same }).aliasTarget("claude")).toBeNull();
+    expect(existsSync(ran)).toBe(false);
+  }));
 }
 
 it("service miss resolves the same executable for offer and start", async () => {
@@ -796,22 +779,18 @@ it("says why the login shell gave no PATH once each time the reason changes", as
   };
   let clock = 0;
   const locator = new ShellAgentLocator({ platform: "linux", servicePath: f.servicePath, probe, now: () => clock });
-  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-  try {
-    const results: (string | null)[] = [];
-    for (let round = 0; round < 10; round += 1) {
-      results.push(await locator.executable("gjc"));
-      clock += 60_000;
-    }
-    expect(answers).toHaveLength(0);
-    expect(results).toEqual([null, null, null, null, f.gjc, f.gjc, null, null, null, null]);
-    const said = warn.mock.calls.map(([line]) => ["reason-a", "reason-b", "reason-c"].filter((reason) => String(line).includes(reason)));
-    expect(said).toEqual([["reason-a"], ["reason-b"], ["reason-b"], ["reason-c"]]);
-    // the PATH itself is never logged
-    for (const [line] of warn.mock.calls) expect(String(line)).not.toContain(f.loginBin);
-  } finally {
-    warn.mockRestore();
+  using warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  const results: (string | null)[] = [];
+  for (let round = 0; round < 10; round += 1) {
+    results.push(await locator.executable("gjc"));
+    clock += 60_000;
   }
+  expect(answers).toHaveLength(0);
+  expect(results).toEqual([null, null, null, null, f.gjc, f.gjc, null, null, null, null]);
+  const said = warn.mock.calls.map(([line]) => ["reason-a", "reason-b", "reason-c"].filter((reason) => String(line).includes(reason)));
+  expect(said).toEqual([["reason-a"], ["reason-b"], ["reason-b"], ["reason-c"]]);
+  // the PATH itself is never logged
+  for (const [line] of warn.mock.calls) expect(String(line)).not.toContain(f.loginBin);
 });
 
 it("hung or oversized login probe is killed and reaped, and each miss says why", async () => {
@@ -933,18 +912,13 @@ it.skipIf(Bun.which("setsid") === null)("answers with the PATH when a process ou
 
 it("clears every timer it set once it answered", async () => {
   const f = fixture();
-  const set = spyOn(globalThis, "setTimeout");
-  const cleared = spyOn(globalThis, "clearTimeout");
-  try {
-    expect(await once(loginPathProbe({ shell: f.shell, env: f.env, graceMs: 1000 }))).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
-    const timers = set.mock.results.map((result) => result.value as unknown);
-    expect(timers.length).toBeGreaterThanOrEqual(2);
-    const clearedTimers = new Set(cleared.mock.calls.map(([timer]) => timer as unknown));
-    for (const timer of timers) expect(clearedTimers.has(timer)).toBe(true);
-  } finally {
-    set.mockRestore();
-    cleared.mockRestore();
-  }
+  using set = spyOn(globalThis, "setTimeout");
+  using cleared = spyOn(globalThis, "clearTimeout");
+  expect(await once(loginPathProbe({ shell: f.shell, env: f.env, graceMs: 1000 }))).toEqual({ path: `${f.loginBin}:/usr/bin:/bin` });
+  const timers = set.mock.results.map((result) => result.value as unknown);
+  expect(timers.length).toBeGreaterThanOrEqual(2);
+  const clearedTimers = new Set(cleared.mock.calls.map(([timer]) => timer as unknown));
+  for (const timer of timers) expect(clearedTimers.has(timer)).toBe(true);
 });
 
 it("Windows does not invoke a Unix login shell", async () => {
@@ -965,33 +939,25 @@ it("stop cancels refresh without leaking a child", async () => {
   const { probe, runs } = counted(loginPathProbe({ shell: f.shell, env: f.env, timeoutMs: 30_000 }));
   let clock = 0;
   const locator = new ShellAgentLocator({ platform: "linux", servicePath: f.servicePath, probe, now: () => clock });
-  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-  try {
-    const read = locator.executable("gjc");
-    const pid = Number(await shellPid);
-    expect(await running(pid)).toBe(true);
-    const started = Date.now();
-    await locator.stop();
-    expect(Date.now() - started).toBeLessThan(5000);
-    expect(await ends(pid)).toBe(true);
-    expect(await read).toBeNull();
-    clock += 60 * 60_000;
-    expect(await locator.executable("gjc")).toBeNull();
-    expect(runs()).toBe(1);
-    expect(warn).not.toHaveBeenCalled();
-  } finally {
-    warn.mockRestore();
-  }
+  using warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  const read = locator.executable("gjc");
+  const pid = Number(await shellPid);
+  expect(await running(pid)).toBe(true);
+  const started = Date.now();
+  await locator.stop();
+  expect(Date.now() - started).toBeLessThan(5000);
+  expect(await ends(pid)).toBe(true);
+  expect(await read).toBeNull();
+  clock += 60 * 60_000;
+  expect(await locator.executable("gjc")).toBeNull();
+  expect(runs()).toBe(1);
+  expect(warn).not.toHaveBeenCalled();
 });
 
 it("offers OmO on Windows when its launcher is on PATH", () => {
-  const which = spyOn(Bun, "which").mockReturnValue("C:\\tools\\omo.exe");
-  try {
-    expect(shellAgentExecutable("omo", "win32")).toBe("C:\\tools\\omo.exe");
-    expect(which).toHaveBeenCalledWith("omo", { PATH: process.env["PATH"] ?? "" });
-    which.mockReturnValue(null);
-    expect(shellAgentExecutable("omo", "win32")).toBeNull();
-  } finally {
-    which.mockRestore();
-  }
+  using which = spyOn(Bun, "which").mockReturnValue("C:\\tools\\omo.exe");
+  expect(shellAgentExecutable("omo", "win32")).toBe("C:\\tools\\omo.exe");
+  expect(which).toHaveBeenCalledWith("omo", { PATH: process.env["PATH"] ?? "" });
+  which.mockReturnValue(null);
+  expect(shellAgentExecutable("omo", "win32")).toBeNull();
 });

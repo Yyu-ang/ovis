@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
 import { watch } from "node:fs";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { platform, tmpdir, uptime } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 
@@ -22,6 +22,7 @@ import { processStartSync } from "../../packages/protocol/desktop-process.ts";
 import { testGitEnv } from "../../scripts/test-git.ts";
 import { recordDesktopListener } from "../host/services/desktop-listener.ts";
 import { RENAMED } from "../host/platform/legacy-env.ts";
+import { filterSurfaceEntries } from "../../packages/sdk/index.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 let scratch: string;
@@ -98,6 +99,11 @@ async function pcOffRealPorts<T extends { app: { port: number }; close(): Promis
   return pc;
 }
 const serveOffRealPorts = ((options: Parameters<typeof Bun.serve>[0]) => offRealPorts(() => Bun.serve(options))) as typeof Bun.serve;
+
+function loopback(fetch: (request: Request) => Response | Promise<Response>, hostname = "127.0.0.1") {
+  const server = serveOffRealPorts({ hostname, port: 0, fetch });
+  return { port: server.port!, [Symbol.asyncDispose]: () => server.stop(true) };
+}
 
 /**
  * The command's environment. PORT is a quiet port unless `extra` names it: with none, the command would ask DEFAULT_PORT
@@ -1180,74 +1186,54 @@ describe("port", () => {
     expect((await run("status", { PORT: undefined })).out).toContain("down http://127.0.0.1:1");
   });
 
-  it("does not start on another port when the PORT the user set cannot be opened, and says so", async () => {
-    const holder = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 404 }) });
-    try {
-      writeFileSync(join(configDir, ".env"), `PORT=${holder.port}\n`);
-      const started = await run("start");
-      expect(started.exitCode).toBe(1);
-      expect(started.err).toContain(`port ${holder.port} on 127.0.0.1 cannot be opened`);
-      expect(started.err).toContain(`Set another PORT in ${join(configDir, ".env")}`);
-      expect(readFileSync(join(scratch, "state", "server.log"), "utf8")).toContain(`start: port ${holder.port} on 127.0.0.1 cannot be opened`);
-      expect(existsSync(join(scratch, "state", "server.pid"))).toBe(false);
-      expect(existsSync(join(scratch, ".config", "ovis", "plugin-port"))).toBe(false);
-    } finally { await holder.stop(true); }
+  it.each(["404", "HTML", "ok", "wrong bridge", "failed bridge"])("keeps a configured port and rejects another server's %s reply", async (reply) => {
+    await using holder = loopback((request) => {
+      if (reply === "404") return new Response(null, { status: 404 });
+      if (reply === "HTML") return new Response("<html>not us</html>", { headers: { "content-type": "text/html" } });
+      if (reply === "ok") return Response.json({ ok: true });
+      if (new URL(request.url).searchParams.get("scope") !== "bridge") {
+        return Response.json({ error: { code: "unavailable", message: "not us" } }, { status: 503 });
+      }
+      return reply === "wrong bridge" ? Response.json({ ok: true }) : Response.json(BRIDGE_HEALTH, { status: 503 });
+    });
+    const file = join(configDir, ".env");
+    writeFileSync(file, `PORT=${holder.port}\n`);
+    const started = await run("start");
+    const blocked = `port ${holder.port} on 127.0.0.1 cannot be opened`;
+    expect(started.exitCode).toBe(1);
+    expect(started.err).toContain(blocked);
+    expect(started.out).not.toContain("already running");
+    expect(started.err).not.toContain("Ovis is running");
+    expect(started.err).toContain(`Set another PORT in ${file}`);
+    expect(readFileSync(join(scratch, "state", "server.log"), "utf8")).toContain(`start: ${blocked}`);
+    expect(existsSync(join(scratch, "state", "server.pid"))).toBe(false);
+    expect(existsSync(join(scratch, ".config", "ovis", "plugin-port"))).toBe(false);
   });
 
-  it("does not take another program's 200 on the port for the app", async () => {
-    const stranger = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("<html>not us</html>", { headers: { "content-type": "text/html" } }) });
-    try {
-      writeFileSync(join(configDir, ".env"), `PORT=${stranger.port}\n`);
-      const started = await run("start");
-      expect(started.out).not.toContain("already running");
-      expect(started.exitCode).toBe(1);
-      expect(started.err).toContain(`port ${stranger.port} on 127.0.0.1 cannot be opened`);
-    } finally { await stranger.stop(true); }
-  });
+  function recordPort(port: number) {
+    keep(port);
+    mkdirSync(join(scratch, "state"), { recursive: true });
+    writeFileSync(join(scratch, "state", "server.pid"), `${process.pid}\n`);
+  }
 
-  it("does not take another program's JSON, or the app's shape with a failing status, for the app's bridge health", async () => {
-    for (const bridge of [Response.json({ ok: true }), Response.json(BRIDGE_HEALTH, { status: 503 })]) {
-      const stranger = serveOffRealPorts({
-        hostname: "127.0.0.1",
-        port: 0,
-        fetch: (request) => new URL(request.url).searchParams.get("scope") === "bridge"
-          ? bridge.clone()
-          : Response.json({ error: { code: "unavailable", message: "not us" } }, { status: 503 }),
-      });
-      try {
-        writeFileSync(join(configDir, ".env"), `PORT=${stranger.port}\n`);
-        const started = await run("start");
-        expect(started.err).not.toContain("Ovis is running");
-        expect(started.exitCode).toBe(1);
-        expect(started.err).toContain(`port ${stranger.port} on 127.0.0.1 cannot be opened`);
-      } finally { await stranger.stop(true); }
-    }
-  });
+  function expectKept(port: number) {
+    expect(readFileSync(join(scratch, ".config", "ovis", "plugin-port"), "utf8")).toBe(`${port}\n`);
+    expect(readFileSync(join(scratch, "state", "server.pid"), "utf8")).toBe(`${process.pid}\n`);
+  }
 
-  it("does not take another program answering ok on both health URLs for the app", async () => {
-    const stranger = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ ok: true }) });
-    try {
-      writeFileSync(join(configDir, ".env"), `PORT=${stranger.port}\n`);
-      const started = await run("start");
-      expect(started.out).not.toContain("already running");
-      expect(started.exitCode).toBe(1);
-      expect(started.err).toContain(`port ${stranger.port} on 127.0.0.1 cannot be opened`);
-    } finally { await stranger.stop(true); }
-  });
-
-  it("follows a start that is coming up on another port instead of opening a second server", async () => {
-    const ours = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(APP_HEALTH) });
-    const stranger = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: () => { keep(ours.port!); return new Response(null, { status: 404 }); } });
-    try {
-      keep(stranger.port!);
-      mkdirSync(join(scratch, "state"), { recursive: true });
-      writeFileSync(join(scratch, "state", "server.pid"), `${process.pid}\n`);
-      const started = await run("start", { PORT: undefined });
-      expect(started.out).toContain(`already running at http://127.0.0.1:${ours.port}`);
-      expect(started.exitCode).toBe(0);
-      expect(readFileSync(join(scratch, "state", "server.pid"), "utf8")).toBe(`${process.pid}\n`);
-      expect(readFileSync(join(scratch, ".config", "ovis", "plugin-port"), "utf8")).toBe(`${ours.port}\n`);
-    } finally { await Promise.all([ours.stop(true), stranger.stop(true)]); }
+  it.each([1, 2])("follows a start that moves to another port during health check %i", async (moveAt) => {
+    await using ours = loopback(() => Response.json(APP_HEALTH));
+    let asked = 0;
+    await using stranger = loopback(() => {
+      if (++asked === moveAt) keep(ours.port);
+      return new Response(null, { status: 404 });
+    });
+    recordPort(stranger.port);
+    const started = await run("start", { PORT: undefined });
+    expect(started.out, started.err).toContain(`already running at http://127.0.0.1:${ours.port}`);
+    expect(started.exitCode).toBe(0);
+    expect(asked).toBe(moveAt);
+    expectKept(ours.port);
   });
 
   const ipv6 = (() => {
@@ -1258,76 +1244,50 @@ describe("port", () => {
   })();
 
   it.skipIf(!ipv6)("with OVIS_IPV6_LOOPBACK=1, does not start on a PORT that ::1 cannot open, though 127.0.0.1 can", async () => {
-    const holder = serveOffRealPorts({ hostname: "::1", port: 0, fetch: () => new Response(null, { status: 404 }) });
+    await using holder = loopback(() => new Response(null, { status: 404 }), "::1");
     const root = join(scratch, "root");
     mkdirSync(join(root, "apps", "host"), { recursive: true });
-    writeFileSync(join(root, "apps", "host", "managed.ts"), `require("node:fs").writeFileSync(${JSON.stringify(join(scratch, "spawned"))}, ""); process.exit(1);\n`);
-    try {
-      const started = await run("start", { HERDR_PLUGIN_ROOT: root, PORT: String(holder.port), OVIS_IPV6_LOOPBACK: "1" });
-      expect(started.err).toContain(`port ${holder.port} on 127.0.0.1 cannot be opened`);
-      expect(started.exitCode).toBe(1);
-      expect(existsSync(join(scratch, "spawned"))).toBe(false);
-    } finally { await holder.stop(true); }
+    writeFileSync(join(root, "apps", "host", "managed.ts"), `require("node:fs").writeFileSync(${JSON.stringify(join(scratch, "spawned"))}, "yes");`);
+    const started = await run("start", { HERDR_PLUGIN_ROOT: root, PORT: String(holder.port), OVIS_IPV6_LOOPBACK: "1" });
+    expect(started.err).toContain(`port ${holder.port} on 127.0.0.1 cannot be opened`);
+    expect(started.exitCode).toBe(1);
+    expect(existsSync(join(scratch, "spawned"))).toBe(false);
   });
 
-  it("follows a start that moves to another port while it waits on its own port, and finds its server there", async () => {
-    const ours = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(APP_HEALTH) });
-    let asked = 0;
-    // its second request is the start's health check in its turn, after it read the kept port: the move comes after that
-    const stranger = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: () => { if (++asked >= 2) keep(ours.port!); return new Response(null, { status: 404 }); } });
-    try {
-      keep(stranger.port!);
-      mkdirSync(join(scratch, "state"), { recursive: true });
-      writeFileSync(join(scratch, "state", "server.pid"), `${process.pid}\n`);
-      const started = await run("start", { PORT: undefined });
-      expect(started.out, started.err).toContain(`already running at http://127.0.0.1:${ours.port}`);
-      expect(started.exitCode).toBe(0);
-      expect(asked).toBe(2);
-    } finally { await Promise.all([ours.stop(true), stranger.stop(true)]); }
-  });
-
-  it("keeps the port of its own server that cannot reach herdr instead of moving the app (#428)", async () => {
-    const ours = serveOffRealPorts({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: (request) => new URL(request.url).searchParams.get("scope") === "bridge"
-        ? Response.json(BRIDGE_HEALTH)
-        : Response.json({ error: { code: "connect_failed", message: "herdr socket unreachable" } }, { status: 502 }),
-    });
-    try {
-      keep(ours.port!);
-      mkdirSync(join(scratch, "state"), { recursive: true });
-      writeFileSync(join(scratch, "state", "server.pid"), `${process.pid}\n`);
-      // a start that moves anyway spawns no real server: there is no apps/host/managed.ts under this root
-      const started = await run("start", { HERDR_PLUGIN_ROOT: scratch, PORT: undefined });
-      expect(started.out).not.toContain("instead");
-      expect(started.exitCode).toBe(1);
-      expect(started.err).toContain(`Ovis is running at http://127.0.0.1:${ours.port} (pid ${process.pid}) but cannot reach herdr: herdr socket unreachable`);
-      expect(readFileSync(join(scratch, ".config", "ovis", "plugin-port"), "utf8")).toBe(`${ours.port}\n`);
-      expect(readFileSync(join(scratch, "state", "server.pid"), "utf8")).toBe(`${process.pid}\n`);
-    } finally { await ours.stop(true); }
-  }, 40_000);
-
-  it("reports its own server as running when herdr comes back while start asks why it cannot reach it", async () => {
+  it.each([false, true])("keeps its own port while herdr is unreachable (#428, recovers during diagnosis: %s)", async (recovers) => {
+    // Only the spawned command's retry clock is virtual. Every health request still crosses the loopback socket.
+    const preload = join(scratch, "retry-clock.js");
+    const log = join(scratch, "waits");
+    writeFileSync(preload, `
+      import { writeFileSync } from "node:fs";
+      const waits = [];
+      let now = Date.now();
+      Date.now = () => now;
+      Bun.sleep = async ms => { waits.push(ms); now += ms; };
+      process.on("exit", () => writeFileSync(${JSON.stringify(log)}, JSON.stringify(waits)));
+    `);
     let afterBridge = -1;
-    const ours = serveOffRealPorts({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: (request) => {
-        if (new URL(request.url).searchParams.get("scope") === "bridge") { afterBridge = 0; return Response.json(BRIDGE_HEALTH); }
-        if (afterBridge >= 0 && afterBridge++ >= 1) return Response.json(APP_HEALTH);
-        return Response.json({ error: { code: "connect_failed", message: "herdr socket unreachable" } }, { status: 502 });
-      },
+    await using ours = loopback((request) => {
+      if (new URL(request.url).searchParams.get("scope") === "bridge") {
+        afterBridge = 0;
+        return Response.json(BRIDGE_HEALTH);
+      }
+      if (recovers && afterBridge >= 0 && afterBridge++ >= 1) return Response.json(APP_HEALTH);
+      return Response.json({ error: { code: "connect_failed", message: "herdr socket unreachable" } }, { status: 502 });
     });
-    try {
-      keep(ours.port!);
-      mkdirSync(join(scratch, "state"), { recursive: true });
-      writeFileSync(join(scratch, "state", "server.pid"), `${process.pid}\n`);
-      const started = await run("start", { HERDR_PLUGIN_ROOT: scratch, PORT: undefined });
+    recordPort(ours.port);
+    const started = await run("start", { HERDR_PLUGIN_ROOT: scratch, PORT: undefined }, { preload });
+    expect(JSON.parse(readFileSync(log, "utf8"))).toEqual(Array(80).fill(250));
+    expectKept(ours.port);
+    if (recovers) {
       expect(started.err).not.toContain("cannot reach herdr");
       expect(started.exitCode).toBe(0);
       expect(started.out).toContain(`Ovis already running at http://127.0.0.1:${ours.port}`);
-    } finally { await ours.stop(true); }
+    } else {
+      expect(started.out).not.toContain("instead");
+      expect(started.exitCode).toBe(1);
+      expect(started.err).toContain(`Ovis is running at http://127.0.0.1:${ours.port} (pid ${process.pid}) but cannot reach herdr: herdr socket unreachable`);
+    }
   }, 40_000);
 });
 
@@ -1480,87 +1440,6 @@ describe("the state dir when run by hand", () => {
   });
 });
 
-it("does not send a desktop approval request after the listener was withdrawn during health", async () => {
-  const record = join(scratch, "desktop.json");
-  const withdraw = recordDesktopListener(record, process.pid);
-  const requests: string[] = [];
-  const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    const path = new URL(request.url).pathname;
-    requests.push(path);
-    if (path === "/api/health") {
-      withdraw();
-      return Response.json(APP_HEALTH);
-    }
-    return Response.json({ pairings: [], joins: [] });
-  } });
-  try {
-    writeSaved(record, { port: Number(server.port), server: { pid: process.pid, ready: true, bun: process.execPath, started: processStartSync(process.pid) } });
-    const result = await run("approve", { PORT: String(server.port), OVIS_DESKTOP_COMMAND: "1", OVIS_DESKTOP_COMMAND_RECORD: record });
-    expect(requests).toEqual(["/api/health"]);
-    expect(result.exitCode).toBe(1);
-  } finally { withdraw(); await server.stop(true); }
-});
-
-it.skipIf(process.platform === "win32").each(["restart", "proxy"] as const)("keeps a typed desktop approval on the original local server (%s)", async (scenario) => {
-  const record = join(scratch, "desktop.json");
-  const direct: string[] = [];
-  const proxied: string[] = [];
-  const answer = (seen: string[]) => async (request: Request) => {
-    const path = new URL(request.url).pathname;
-    switch (path) {
-      case "/api/health": return Response.json(APP_HEALTH);
-      case "/api/relay/pairings": return Response.json({ pairings: [] });
-      case "/api/relay/joins": return Response.json({ joins: [{ id: "j1", label: "Fixture phone" }] });
-      case "/api/relay/join":
-        seen.push(await request.text());
-        return new Response(null, { status: 204 });
-      default: return new Response(null, { status: 404 });
-    }
-  };
-  const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: answer(direct) });
-  const proxy = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch: answer(proxied) });
-  const next = scenario === "restart" ? Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { env: process.env, stdin: "ignore" }) : null;
-  const save = (pid: number) => {
-    writeSaved(record, { port: server.port as number, server: { pid, ready: true, bun: process.execPath, started: processStartSync(pid) } });
-    return recordDesktopListener(record, pid);
-  };
-  let withdraw = save(process.pid);
-  let out = "";
-  let typed = false;
-  let reply: ReturnType<typeof setTimeout> | undefined;
-  const child = Bun.spawn([process.execPath, "apps/cli/plugin.ts", "approve"], {
-    cwd: ROOT,
-    env: launchEnv({
-      PORT: String(server.port), OVIS_DESKTOP_COMMAND: "1", OVIS_DESKTOP_COMMAND_RECORD: record,
-      ...(scenario === "proxy" ? { HTTP_PROXY: proxy.url.origin, http_proxy: proxy.url.origin, NO_PROXY: "", no_proxy: "" } : {}),
-    }),
-    timeout: 6_000, killSignal: "SIGKILL",
-    terminal: { cols: 80, rows: 24, data(terminal, bytes) {
-      out += new TextDecoder().decode(bytes);
-      if (typed || !out.endsWith("leave it waiting: ")) return;
-      typed = true;
-      if (next !== null) { withdraw(); withdraw = save(next.pid); }
-      // An answer typed too soon to have read the prompt is discarded by the command.
-      reply = setTimeout(() => terminal.write("123456\n"), 1_550);
-    } },
-  });
-  try {
-    const exit = await child.exited;
-    expect(typed, out).toBe(true);
-    expect({ direct, proxied }).toEqual({
-      direct: scenario === "proxy" ? ['{"id":"j1","digits":"123456"}'] : [], proxied: [],
-    });
-    expect(exit, out).toBe(scenario === "proxy" ? 0 : 1);
-  } finally {
-    clearTimeout(reply);
-    child.terminal?.close();
-    if (next !== null) { next.kill(); await next.exited; }
-    withdraw();
-    await server.stop(true);
-    await proxy.stop(true);
-  }
-}, 8_000);
-
 describe("ovis sdk and ovis mcp in a terminal of an Ovis", () => {
   const EMPTY_SNAPSHOT = { snapshot: { protocol: 22, version: "1", workspaces: [], tabs: [], panes: [], agents: [], layouts: [] } };
   const LIST = ["call", "workspaces.list"];
@@ -1619,28 +1498,17 @@ describe("ovis sdk and ovis mcp in a terminal of an Ovis", () => {
   });
 
   const LIST_CALL = { name: "workspaces.list", arguments: {} };
-  const AGENTS_CALL = { name: "agents.list", arguments: {} };
-  const FAP_HELLO = { link: 1, wire: 1, vocabularies: [1, 2], ops: ["thread_list"], access: "operate", preset_ceiling: "auto" };
 
   /**
-   * A server on `port` that writes down each request as `who path auth`: an Ovis (the bridge health, the session, and a
-   * FAP link that greets and answers its calls), or another program whose every answer is JSON that says ok.
+   * A server on `port` that writes down each request as `who path auth`: an Ovis (the bridge health and the session), or another program whose every answer is JSON that says ok.
    */
   const hostAt = (who: "ovis" | "stray", port: number, sent: string[]) => serveOffRealPorts({
     hostname: "127.0.0.1", port,
-    fetch(request, server) {
+    fetch(request) {
       const url = new URL(request.url);
       sent.push(`${who} ${url.pathname}${url.search} ${request.headers.get("authorization") ?? "none"}`);
       if (who === "stray") return Response.json({ ok: true });
-      if (url.pathname === "/ws/fap") return server.upgrade(request) ? undefined : new Response(null, { status: 400 });
       return Response.json(url.pathname === "/api/health" ? BRIDGE_HEALTH : EMPTY_SNAPSHOT);
-    },
-    websocket: {
-      message(socket, data) {
-        const frame = JSON.parse(String(data)) as { id?: number; method?: string };
-        if (frame.method === "hello") socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: FAP_HELLO }));
-        else if (frame.method === "call") socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { kind: "ok", threads: [] } }));
-      },
     },
   });
 
@@ -1676,6 +1544,67 @@ describe("ovis sdk and ovis mcp in a terminal of an Ovis", () => {
     return { child, call, end };
   }
 
+  it.skipIf(process.platform === "win32")("exits on one SIGTERM while an MCP named-pipe reader does not read", async () => {
+    const fifo = join(scratch, "mcp-output.fifo");
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const writer = openSync(fifo, "w");
+    const child = Bun.spawn(["bun", "apps/cli/plugin.ts", "mcp"], {
+      cwd: ROOT,
+      env: launchEnv({ OVIS_URL: "http://127.0.0.1:1" }),
+      stdin: "pipe",
+      stdout: writer,
+      stderr: "ignore",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
+    closeSync(writer);
+    try {
+      const request = `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`;
+      await child.stdin.write(request.repeat(20));
+      await child.stdin.flush();
+      const byte = Buffer.alloc(1);
+      let sawOutput = false;
+      const deadline = Date.now() + 30_000;
+      while (!sawOutput && Date.now() < deadline) {
+        try { sawOutput = readSync(reader, byte) === 1; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error; }
+        if (!sawOutput) await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      expect(sawOutput).toBe(true);
+      child.kill("SIGTERM");
+      expect(await child.exited).toBe(0);
+    } finally {
+      closeSync(reader);
+      child.kill();
+    }
+  }, 30_000);
+
+  it.skipIf(process.platform === "win32")("exits on one SIGTERM while MCP starts through a desktop record", async () => {
+    const record = join(scratch, "mcp-desktop.json");
+    const seen: string[] = [];
+    const server = standIn(seen);
+    const desktop = { PORT: String(server.port), OVIS_DESKTOP_COMMAND: "1", OVIS_DESKTOP_COMMAND_RECORD: record };
+    writeSaved(record, { port: Number(server.port), server: { pid: process.pid, ready: true, bun: process.execPath, started: processStartSync(process.pid) } });
+    const withdraw = recordDesktopListener(record, process.pid);
+    try {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        seen.length = 0;
+        const child = Bun.spawn(["bun", "apps/cli/plugin.ts", "mcp"], { cwd: ROOT, env: launchEnv(desktop), stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL" });
+        await child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspaces.list", arguments: {} } })}\n`);
+        await child.stdin.flush();
+        const deadline = Date.now() + 30_000;
+        while (seen.length === 0 && Date.now() < deadline) await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(seen.length).toBeGreaterThan(0);
+        child.kill("SIGTERM");
+        expect(await child.exited).toBe(0);
+      }
+    } finally {
+      withdraw();
+      await server.stop(true);
+    }
+  }, 30_000);
+
   it("starts `ovis mcp` with a token while its Ovis is down, and sends that Ovis the token once it answers as one", async () => {
     const port = quietPort();
     const sent: string[] = [];
@@ -1696,49 +1625,6 @@ describe("ovis sdk and ovis mcp in a terminal of an Ovis", () => {
     } finally {
       mcp.child.kill();
       await ovis?.stop(true);
-    }
-  });
-
-  it("opens a found Ovis's link (agents.*) once it answered as an Ovis, for `ovis sdk` and the first call of `ovis mcp`", async () => {
-    const sent: string[] = [];
-    const ovis = hostAt("ovis", 0, sent);
-    const env = { PORT: String(ovis.port), OVIS_TOKEN: "SENTINEL_TOKEN" };
-    let mcp: ReturnType<typeof liveMcp> | undefined;
-    try {
-      const sdk = await run("sdk", env, { args: ["call", "agents.list"] });
-      expect(sdk.exitCode, sdk.err).toBe(0);
-      expect(sent).toEqual(["ovis /api/health?scope=bridge none", "ovis /ws/fap Bearer SENTINEL_TOKEN"]);
-      sent.length = 0;
-      mcp = liveMcp(env);
-      const first = await mcp.call("tools/call", AGENTS_CALL);
-      expect(first.result.isError, JSON.stringify(first)).toBeFalsy();
-      expect(sent).toEqual(["ovis /api/health?scope=bridge none", "ovis /ws/fap Bearer SENTINEL_TOKEN"]);
-      expect(await mcp.end()).toBe(0);
-    } finally {
-      mcp?.child.kill();
-      await ovis.stop(true);
-    }
-  });
-
-  it("asks a found host again after its link ended, so a program that takes the port next gets no token over a link", async () => {
-    const port = quietPort();
-    const sent: string[] = [];
-    let host = hostAt("ovis", port, sent);
-    const mcp = liveMcp({ PORT: String(port), OVIS_TOKEN: "SENTINEL_TOKEN" });
-    try {
-      expect((await mcp.call("tools/call", LIST_CALL)).result.isError).toBeFalsy();
-      expect((await mcp.call("tools/call", AGENTS_CALL)).result.isError).toBeFalsy();
-      await host.stop(true);
-      // answered only after the command saw its link to the stopped Ovis end
-      expect((await mcp.call("tools/call", AGENTS_CALL)).result.isError).toBe(true);
-      sent.length = 0;
-      host = hostAt("stray", port, sent);
-      expect((await mcp.call("tools/call", AGENTS_CALL)).result.isError).toBe(true);
-      expect(sent).toEqual(["stray /api/health?scope=bridge none"]);
-      expect(await mcp.end()).toBe(0);
-    } finally {
-      mcp.child.kill();
-      await host.stop(true);
     }
   });
 
@@ -2182,7 +2068,6 @@ describe("add and login", () => {
   it("take the code back when the output went away: a write that fails stops the run as its signal would", async () => {
     const key = generateKeyPair();
     const calls: string[] = [];
-    let codes = 0;
     let cancelled: (() => void) | null = null;
     const taken = new Promise<void>((resolve) => { cancelled = resolve; });
     const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch(request) {
@@ -2191,13 +2076,12 @@ describe("add and login", () => {
       calls.push(`${request.method} ${path}`);
       if (path === "/api/relay") return Response.json({ phase: "online", blocked: null });
       const soon = new Date(Date.now() + 1_000).toISOString();
-      if (path === "/api/relay/code") return Response.json({ code: `ABCD-EFGH-J${++codes}`, expires_at: soon, server_id: "0123456789abcdef0123456789abcdef" });
       if (path === "/api/relay/offer") return Response.json({ url: encodeOffer({ v: 1, server_id: "0123456789abcdef0123456789abcdef", server_public_key: exportPublicKey(key.publicKey), relay: "wss://relay.ovis.sh", code: "123456" }, "https://app.ovis.sh"), expires_at: soon });
       if (path === "/api/devices/pair/cancel") { cancelled?.(); return Response.json({ ok: true, cancelled: true }); }
       return new Response(null, { status: 404 });
     } });
     writeFileSync(join(configDir, ".env"), `PORT=${server.port}\n`);
-    const child = Bun.spawn(["sh", "-c", "bun apps/cli/plugin.ts link --code | head -n 2"], {
+    const child = Bun.spawn(["sh", "-c", "bun apps/cli/plugin.ts pair --relay | head -n 2"], {
       cwd: ROOT, stdout: "pipe", stderr: "pipe",
       env: launchEnv({ HOST: "127.0.0.1", HERDR_PLUGIN_ROOT: ROOT, HERDR_PLUGIN_CONFIG_DIR: configDir, OVIS_STATE_DIR: join(scratch, "app-state"), OVIS_TOKEN: "" }),
     });
@@ -2245,7 +2129,7 @@ describe("add and login", () => {
     expect([code, out.split(" ")[0]]).toEqual([0, "down"]);
   });
 
-  it.each(["recover", "confirm"])("%s is not offered, even with the old release flag", async word => {
+  it.each(["approve", "recover", "confirm"])("%s is not offered, even with the old release flag", async word => {
     const env = { HERDR_PLUGIN_CONFIG_DIR: configDir, OVIS_ACCOUNT_OPENS_ALL: "1" };
     const result = await run(word, env);
     expect([result.exitCode, result.err]).toEqual([2, `ovis: unknown command ${word}\nRun ovis --help for the commands.\n`]);
@@ -2288,7 +2172,6 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
       if (instead !== undefined) return instead;
       if (path === "/api/health") return Response.json({ ...APP_HEALTH, auth: { required: false, authenticated: true, via: "local", role: "drive" }, machine_profile: { engine: "herdr", runtime_down: false, reason: null } });
       if (path === "/api/account/status") return Response.json({ account: "acct_1", unlinked: [], removals: [], adds: [], blocked: [] });
-      if (path === "/api/relay/pairings") return Response.json({ pairings: [] });
       return new Response(null, { status: 404 });
     } });
     chmodSync(socket, 0o600);
@@ -2313,24 +2196,19 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
     return text;
   };
 
-  it("is read on its owner socket as http://localhost: status says it runs, add reads its account there, pair --approve its waiting devices", async () => {
+  it("is read on its owner socket as http://localhost: status says it runs, add reads its account there", async () => {
     const pc = profilePc();
     try {
       const status = await run("status", pc.env);
       expect(status.out.split("\n")[0], status.err).toBe(`running http://127.0.0.1:${pc.port}`);
       const add = await run("add", pc.env);
       expect([add.out, add.exitCode], add.err).toEqual(["This PC is already in an Ovis account (acct_1).\n", 0]);
-      const approve = await run("pair", pc.env, { args: ["--approve"] });
-      expect([approve.out, approve.exitCode], approve.err).toEqual(["No device is waiting to pair.\n", 0]);
-      printed(pc, status, add, approve);
+      printed(pc, status, add);
     } finally { await pc.stop(); }
     expect(pc.calls).toEqual([
       { door: "socket", call: "GET /api/health", host: "localhost", origin: null },
       { door: "socket", call: "GET /api/health", host: "localhost", origin: null },
       { door: "socket", call: "GET /api/account/status", host: "localhost", origin: null },
-      { door: "socket", call: "GET /api/health", host: "localhost", origin: null },
-      { door: "socket", call: "GET /api/relay/pairings", host: "localhost", origin: "http://localhost" },
-      { door: "socket", call: "GET /api/relay/joins", host: "localhost", origin: "http://localhost" },
     ]);
   }, 30_000);
 
@@ -2467,7 +2345,7 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
     expect(pc.calls.map((call) => `${call.door} ${call.call}`)).toEqual(["socket GET /api/health"]);
   }, 30_000);
 
-  it("keeps the door a command's health check passed on: with the record gone after that, the later requests of pair --approve and add still go to the socket", async () => {
+  it("keeps the door a command's health check passed on: with the record gone after that, the later requests of add still go to the socket", async () => {
     let record = "";
     const pc: ReturnType<typeof profilePc> = profilePc({ door: 1 }, { owner: (path) => {
       if (path === "/api/health") rmSync(join(pc.state, "serve.lock", "http.json"), { force: true });
@@ -2476,14 +2354,11 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
     } });
     record = readFileSync(join(pc.state, "serve.lock", "http.json"), "utf8");
     try {
-      for (const [command, args] of [["pair", ["--approve"]], ["add", []]] as const) {
-        writeFileSync(join(pc.state, "serve.lock", "http.json"), record);
-        printed(pc, await run(command, pc.env, { args: [...args] }));
-      }
+      writeFileSync(join(pc.state, "serve.lock", "http.json"), record);
+      printed(pc, await run("add", pc.env));
     } finally { await pc.stop(); }
     expect(pc.calls.filter((call) => call.door === "tcp")).toEqual([]);
     expect(pc.calls.map((call) => call.call)).toEqual([
-      "GET /api/health", "GET /api/relay/pairings", "GET /api/relay/joins",
       "GET /api/health", "GET /api/account/status",
     ]);
   }, 60_000);
@@ -2491,11 +2366,10 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
   it("sends no token on its owner socket, while the same commands send it over TCP", async () => {
     const pc = profilePc({ door: 1 }, { tcp: true });
     try {
-      for (const [command, args] of [["status", []], ["add", []], ["pair", ["--approve"]]] as const) printed(pc, await run(command, pc.env, { args: [...args] }));
+      for (const command of ["status", "add"]) printed(pc, await run(command, pc.env));
       expect(pc.bearers.filter((call) => call.startsWith("tcp"))).toEqual([]);
       expect(pc.bearers.filter((call) => call.includes(" with "))).toEqual([]);
       expect(pc.bearers).toContain("socket GET /api/account/status without authorization");
-      expect(pc.bearers).toContain("socket GET /api/relay/pairings without authorization");
       // control: no profile, so TCP, where the token goes as before
       pc.bearers.length = 0;
       for (const command of ["add", "pair"]) printed(pc, await run(command, { ...pc.env, OVIS_PROFILE: undefined }));
@@ -2524,12 +2398,11 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
       pc.settings(`OVIS_STATE_DIR=${other}\n`);
       const status = await run("status", pc.env);
       const add = await run("add", pc.env);
-      const approve = await run("pair", pc.env, { args: ["--approve"] });
       const wayOut = `${join(configDir, ".env")} sets OVIS_STATE_DIR to ${other}, which wins over ${pc.state}. Run it with that profile's HERDR_PLUGIN_CONFIG_DIR, or set the same OVIS_STATE_DIR in the file.\n`;
       const stopped = `Ovis is not running at http://127.0.0.1:${pc.port}; start it first\n${wayOut}`;
       // status's stdout keeps its one line, which install.sh reads
-      expect([status.out.split("\n")[0], status.err, add.err, add.exitCode, approve.err, approve.exitCode]).toEqual([`down http://127.0.0.1:${pc.port}`, wayOut, stopped, 1, stopped, 1]);
-      printed(pc, status, add, approve);
+      expect([status.out.split("\n")[0], status.err, add.err, add.exitCode]).toEqual([`down http://127.0.0.1:${pc.port}`, wayOut, stopped, 1]);
+      printed(pc, status, add);
       pc.settings(`OVIS_STATE_DIR=${pc.state}\n`);
       const same = await run("status", pc.env);
       expect(same.out.split("\n")[0], same.err).toBe(`running http://127.0.0.1:${pc.port}`);
@@ -2596,7 +2469,7 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
       const setup = await run("phone-setup", pc.env);
       for (const [label, ran, code] of [["pair", pair, 1], ["phone-setup", setup, 0]] as const) {
         const text = printed(pc, ran);
-        expect([label, ran.exitCode, text.includes("link --code"), text.includes(" add "), text.includes("tailscale serve"), text.includes("open the app's address"), text.includes("Pairing code"), text.includes("App on this PC")]).toEqual([label, code, true, true, false, false, false, false]);
+        expect([label, ran.exitCode, text.includes(" login "), text.includes(" add)"), text.includes("link --code"), text.includes("tailscale serve"), text.includes("open the app's address"), text.includes("Pairing code"), text.includes("App on this PC")]).toEqual([label, code, true, true, false, false, false, false, false]);
       }
     } finally { await pc.stop(); }
     expect(pc.calls).toEqual([]);
@@ -2610,7 +2483,7 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
     try {
       const phone = await run("phone", pc.env);
       const text = printed(pc, phone);
-      expect([phone.exitCode, text.includes("link --code"), text.includes("tailscale serve"), existsSync(calls)]).toEqual([0, true, false, false]);
+      expect([phone.exitCode, text.includes(" login "), text.includes("link --code"), text.includes("tailscale serve"), existsSync(calls)]).toEqual([0, true, false, false, false]);
     } finally { await pc.stop(); }
     expect(pc.calls).toEqual([]);
   }, 30_000);
@@ -2664,8 +2537,8 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
       const env = { HOST: "127.0.0.1", HERDR_PLUGIN_ROOT: ROOT, HERDR_PLUGIN_CONFIG_DIR: configDir, OVIS_STATE_DIR: state, OVIS_TOKEN: TOKEN, OVIS_ACCOUNT_SERVICE_URL: "https://account.test" };
       const status = await run("status", env);
       expect(status.out.split("\n")[0], status.err).toBe(`running http://127.0.0.1:${server.port}`);
-      const add = await run("add", env, { args: ["--print"] });
-      expect([add.out, add.exitCode], add.err).toEqual(["Adding this PC needs a terminal: the QR code and the code to type are a key to this PC, so they are never written to a pipe, a file or a log. Run ovis add in a terminal (over ssh, run ssh -t).\n", 1]);
+      const add = await run("add", env);
+      expect([add.out, add.exitCode], add.err).toEqual(["Adding this PC needs a terminal: there it asks whether the account that signed in is yours. Run ovis add in a terminal (over ssh, run ssh -t).\n", 1]);
       printed({ socket }, status, add);
       herdr.stop(true);
       rmSync(join(scratch, "herdr.sock"), { force: true });
@@ -2680,240 +2553,6 @@ describe.skipIf(platform() === "win32")("a machine profile, under the fleet prev
       else process.env["HERDR_SOCKET"] = herdrSocket;
     }
   }, 60_000);
-});
-
-describe("pair --approve", () => {
-  function waitingPc() {
-    const decisions: unknown[] = [];
-    const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/health") return Response.json(APP_HEALTH);
-      if (path === "/api/relay/pairings") return Response.json({ pairings: [{ id: "p1", label: "Phone one", digits: "111222" }, { id: "p2", label: "Phone two", digits: "333444" }] });
-      if (path === "/api/relay/pairing") { decisions.push(await request.json()); return Response.json({ ok: true }); }
-      return new Response(null, { status: 404 });
-    } });
-    return { server, decisions };
-  }
-
-  it("answers nothing with lines piped in, whatever they carry: it is not a terminal, so it says so and fails, and no request is declined", async () => {
-    const { server, decisions } = waitingPc();
-    try {
-      const result = await run("pair", { PORT: String(server.port) }, { args: ["--approve"], stdin: "222\n444\n" });
-      expect(result.exitCode, result.err).toBe(1);
-      expect(result.out).toBe("This is not run in a terminal, so no request can be answered here. Nothing was declined: the requests keep waiting. Run this in a terminal to answer them (over ssh, run ssh -t).\n");
-      expect(decisions).toEqual([]);
-    } finally { await server.stop(true); }
-  });
-
-  /** `pair --approve` at a real terminal (script), against the Ovis on `port`: what it shows, and what is typed at it. */
-  function atTerminal(port: number, extra: Record<string, string> = {}) {
-    const env = launchEnv({ PORT: String(port), ...extra });
-    // util-linux takes the command as one string, BSD (macOS) as arguments after the file it records to. Behind cat:
-    // Bun hands a child a socket for stdin, which macOS's script refuses (tcgetattr), and cat gives it a pipe
-    const command = platform() === "darwin" ? "script -q /dev/null bun apps/cli/plugin.ts pair --approve" : "script -qfec 'bun apps/cli/plugin.ts pair --approve' /dev/null";
-    const child = Bun.spawn(["sh", "-c", `cat | ${command}`], { cwd: ROOT, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-    let screen = "";
-    const reading = (async () => { for await (const chunk of child.stdout) screen += Buffer.from(chunk).toString(); })();
-    return {
-      child,
-      get screen() { return screen; },
-      type: async (text: string): Promise<void> => { await Promise.all([child.stdin.write(text), child.stdin.flush()]); },
-      shows: async (text: string): Promise<void> => {
-        const deadline = Date.now() + 20_000;
-        while (!screen.includes(text)) {
-          if (Date.now() > deadline) throw new Error(`the terminal never showed ${JSON.stringify(text)}: ${JSON.stringify(screen)}`);
-          await Bun.sleep(25);
-        }
-      },
-      close: async (): Promise<void> => {
-        try { await child.stdin.end(); } catch {}
-        child.kill();
-        await reading.catch(() => undefined);
-      },
-    };
-  }
-
-  it.skipIf(platform() === "win32" || Bun.which("script") === null)("discards what was typed at a real terminal before the question showed: digits begun ahead of it are no part of the Enter pressed at it", async () => {
-    const decisions: unknown[] = [];
-    let asked = (): void => undefined;
-    const typedAhead = new Promise<void>((resolve) => { asked = resolve; });
-    const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, async fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/health") return Response.json(APP_HEALTH);
-      if (path === "/api/relay/pairings") { await typedAhead; return Response.json({ pairings: [{ id: "p1", label: "Phone one", digits: "111222" }] }); }
-      if (path === "/api/relay/pairing") { decisions.push(await request.json()); return Response.json({ ok: true }); }
-      return new Response(null, { status: 404 });
-    } });
-    const terminal = atTerminal(server.port!);
-    try {
-      await terminal.type("222");
-      await terminal.shows("222");
-      asked();
-      await terminal.shows("press Enter to decline: ");
-      // fixed wait: a line counts only a second and a half after its question showed, by the command's own clock
-      await Bun.sleep(1_700);
-      await terminal.type("\n");
-      // kept, the digits would head the line this Enter sends and approve the request; discarded, the line is empty
-      await terminal.shows("Declined.");
-      expect(decisions).toEqual([{ id: "p1", decision: "decline" }]);
-      expect(terminal.screen).not.toContain("That line answered nothing");
-      await terminal.child.stdin.end();
-      expect(await terminal.child.exited).toBe(0);
-    } finally {
-      await terminal.close();
-      await server.stop(true);
-    }
-  }, 40_000);
-
-  /** A PC with a members-only account join waiting (#28): `refusal` answers every relay read, as a locked PC does. */
-  function joinWaitingPc(options: { refusal?: "locked" | "strict"; answer?: Response } = {}) {
-    const typed: { body: unknown; machine: string | null }[] = [];
-    const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, async fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/health") return Response.json(APP_HEALTH);
-      if (options.refusal !== undefined && path.startsWith("/api/relay/")) return Response.json({ error: { code: options.refusal, message: "refused" } }, { status: 403 });
-      if (path === "/api/relay/pairings") return Response.json({ pairings: [] });
-      if (path === "/api/relay/joins") return Response.json({ joins: [{ id: "j1", label: "Galaxy Tab", asked_at: new Date().toISOString(), left_ms: 60_000 }] });
-      if (path === "/api/relay/join") { typed.push({ body: await request.json(), machine: request.headers.get("x-herdr-machine") }); return options.answer ?? Response.json({ ok: true }); }
-      return new Response(null, { status: 404 });
-    } });
-    return { server, typed };
-  }
-
-  it.skipIf(platform() === "win32" || Bun.which("script") === null)("#28: lists a members join and lets it in with the six digits typed at the terminal, through this PC's own route", async () => {
-    const { server, typed } = joinWaitingPc();
-    const terminal = atTerminal(server.port!);
-    try {
-      await terminal.shows("Galaxy Tab");
-      await terminal.shows(": ");
-      // fixed wait: a line counts only a second and a half after its question showed, by the command's own clock
-      await Bun.sleep(1_700);
-      await terminal.type("123456\n");
-      await terminal.shows("Approved");
-      expect(typed).toEqual([{ body: { id: "j1", digits: "123456" }, machine: "1" }]);
-      await terminal.child.stdin.end();
-      expect(await terminal.child.exited).toBe(0);
-    } finally {
-      await terminal.close();
-      await server.stop(true);
-    }
-  }, 40_000);
-
-  it("#28: approves no members join with lines piped in: it says it is not a terminal, fails, and types nothing", async () => {
-    const { server, typed } = joinWaitingPc();
-    try {
-      const result = await run("pair", { PORT: String(server.port) }, { args: ["--approve"], stdin: "123456\n" });
-      expect(result.exitCode, result.err).toBe(1);
-      expect(result.out).toContain("not run in a terminal");
-      expect(typed).toEqual([]);
-    } finally { await server.stop(true); }
-  });
-
-  it("#28: refuses on a locked or strict PC and says so", async () => {
-    for (const refusal of ["locked", "strict"] as const) {
-      const { server, typed } = joinWaitingPc({ refusal });
-      try {
-        const result = await run("pair", { PORT: String(server.port) }, { args: ["--approve"], stdin: "123456\n" });
-        expect(result.exitCode).toBe(1);
-        expect(result.out + result.err).toContain(refusal === "locked" ? "This PC is locked" : "safety log");
-        expect(typed).toEqual([]);
-      } finally { await server.stop(true); }
-    }
-  });
-
-  /**
-   * A PC added in one press, with no member yet, that the first device opening it asks to join: a first join, which
-   * comes with its digits for this PC's own window (GET /api/relay/joins) and which only this PC may let in.
-   */
-  function firstJoinWaitingPc(answer: (body: { id: string; digits: string }) => Response | undefined = () => undefined) {
-    const typed: unknown[] = [];
-    const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, async fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/health") return Response.json(APP_HEALTH);
-      if (path === "/api/relay/pairings") return Response.json({ pairings: [] });
-      if (path === "/api/relay/joins") {
-        return Response.json({ joins: [
-          { id: "f1", label: "Pixel", asked_at: FIRST_ASKED_AT, left_ms: 80_000, digits: "482913" },
-          { id: "f2", label: "Galaxy", asked_at: FIRST_ASKED_AT, left_ms: 80_000, digits: "555666" },
-        ] });
-      }
-      if (path === "/api/account/status") return Response.json({ account: "acct_1a2b3c4d5e6f", members: 0 });
-      if (path === "/api/relay/join") {
-        const body = await request.json() as { id: string; digits: string };
-        typed.push(body);
-        return answer(body) ?? Response.json({ ok: true });
-      }
-      return new Response(null, { status: 404 });
-    } });
-    return { server, typed };
-  }
-  const FIRST_ASKED_AT = "2026-11-24T09:41:00.000Z";
-  // the command names the time on this PC's clock: UTC here, for the child as for the test
-  const firstAsked = (label: string) => `${label} asks to open this PC (from Ovis account acct_1a2b3c4, asked at 09:41)`;
-
-  it.skipIf(platform() === "win32" || Bun.which("script") === null)("lets a first join in with the six digits its device shows typed at the terminal, naming the device, its account and when it asked, and showing none of the digits", async () => {
-    const { server, typed } = firstJoinWaitingPc();
-    const terminal = atTerminal(server.port!, { TZ: "UTC" });
-    try {
-      await terminal.shows(`${firstAsked("Pixel")}. Type the six digits Pixel shows (one wrong entry ends this request), or press Enter to skip: `);
-      expect(terminal.screen).not.toMatch(/482|913/);
-      // fixed wait: a line counts only a second and a half after its question showed, by the command's own clock
-      await Bun.sleep(1_700);
-      await terminal.type("482913\n");
-      await terminal.shows("Pixel is let in; it opens this PC in a moment.");
-      await terminal.shows("Galaxy shows (one wrong entry ends this request), or press Enter to skip: ");
-      // fixed wait: as above, for the next question
-      await Bun.sleep(1_700);
-      await terminal.type("\n");
-      await terminal.shows("Galaxy is left waiting until its time runs out.");
-      expect(typed).toEqual([{ id: "f1", digits: "482913" }]);
-      await terminal.child.stdin.end();
-      expect(await terminal.child.exited).toBe(0);
-    } finally {
-      await terminal.close();
-      await server.stop(true);
-    }
-  }, 40_000);
-
-  it.skipIf(platform() === "win32" || Bun.which("script") === null)("says so when the digits typed for a first join are not its device's, which ends that join here", async () => {
-    const { server, typed } = firstJoinWaitingPc((body) => body.id === "f1" ? Response.json({ error: { code: "wrong_digits", message: "Those are not the digits the new device shows; it was not let in." } }, { status: 409 }) : undefined);
-    const terminal = atTerminal(server.port!);
-    try {
-      await terminal.shows("Pixel shows (one wrong entry ends this request), or press Enter to skip: ");
-      // fixed wait: a line counts only a second and a half after its question showed, by the command's own clock
-      await Bun.sleep(1_700);
-      await terminal.type("000000\n");
-      await terminal.shows("That is not the number Pixel shows, so it was not let in. To try again, have Pixel ask again, then run ovis approve again.");
-      expect(terminal.screen).not.toContain("Pixel is let in");
-      expect(typed).toEqual([{ id: "f1", digits: "000000" }]);
-    } finally {
-      await terminal.close();
-      await server.stop(true);
-    }
-  }, 40_000);
-
-  it("lists a first join where its input is not a terminal, with the way to let it in, and approves nothing", async () => {
-    const { server, typed } = firstJoinWaitingPc();
-    try {
-      const result = await run("pair", { PORT: String(server.port), TZ: "UTC" }, { args: ["--approve"], stdin: "482913\n" });
-      expect(result.exitCode, result.err).toBe(1);
-      expect(result.out).toContain(`${firstAsked("Pixel")}. Run ovis approve in a terminal on this PC and type the six digits Pixel shows.\n`);
-      expect(result.out).toContain("This is not run in a terminal");
-      expect(result.out).not.toContain("No device is waiting");
-      expect(typed).toEqual([]);
-    } finally { await server.stop(true); }
-  });
-
-  it("says so when no device waits", async () => {
-    const server = serveOffRealPorts({ hostname: "127.0.0.1", port: 0, fetch(request) {
-      const path = new URL(request.url).pathname;
-      return path === "/api/health" ? Response.json(APP_HEALTH) : path === "/api/relay/pairings" ? Response.json({ pairings: [] }) : new Response(null, { status: 404 });
-    } });
-    try {
-      const result = await run("pair", { PORT: String(server.port) }, { args: ["--approve"], stdin: "" });
-      expect([result.out, result.exitCode], result.err).toEqual(["No device is waiting to pair.\n", 0]);
-    } finally { await server.stop(true); }
-  });
 });
 
 /**
@@ -2956,16 +2595,6 @@ function lateAnswerPc(late: string, answer: (path: string) => Response | undefin
 
 describe("pair's first requests to a server that answered health", () => {
   const clocked = () => { const file = join(scratch, "fake-clock.ts"); writeFileSync(file, FAKE_CLOCK); return file; };
-
-  it("pair --approve gives up on the waiting pairings at the 15 s its later reads have, and says so", async () => {
-    const pc = lateAnswerPc("/api/relay/pairings");
-    try {
-      const result = await run("pair", { PORT: String(pc.server.port) }, { args: ["--approve"], stdin: "", timeout: 10_000, preload: clocked() });
-      expect([result.exitCode, result.out], result.err).toEqual([1, ""]);
-      expect(pc.limits["/api/relay/pairings"]).toBe("15000");
-      expect(result.err).toBe(`Ovis at http://127.0.0.1:${pc.server.port} did not answer in time; try again\n`);
-    } finally { await pc.server.stop(true); }
-  }, 20_000);
 
   it("pair gives up on starting a pairing at the 5 s its relay requests have, and says a code it never got may be live", async () => {
     let made = 0;
@@ -3221,7 +2850,6 @@ describe("a checkout whose packages are not installed", () => {
       if (path === "/api/health") return Response.json(APP_HEALTH);
       if (path === "/api/access") return Response.json({ tailscale: { serving_url: "https://pc.example.ts.net", serve_command: null } });
       if (path === "/api/devices/pair/start") return Response.json({ code: "123456", expires_at: new Date(Date.now() + 600_000).toISOString() });
-      if (path === "/api/relay/pairings") return Response.json({ pairings: [] });
       return new Response(null, { status: 404 });
     } });
     const calls = join(scratch, "tailscale-calls");
@@ -3234,7 +2862,7 @@ esac
 `);
     chmodSync(join(scratch, "bin", "tailscale"), 0o755);
     try {
-      for (const args of [["pair"], ["phone-setup"], ["phone"], ["link"], ["pair", "--approve"]]) {
+      for (const args of [["pair"], ["pair", "--relay"], ["phone-setup"], ["phone"], ["link"]]) {
         const { err, code } = await runIn(copy, args, server.port!);
         expect({ args, failed: code !== 0, missing: /Cannot find (package|module)/.test(err) }, err).toEqual({ args, failed: true, missing: true });
       }
@@ -3269,5 +2897,41 @@ describe("ovis audit", () => {
     // the reader starts a second late, so the command's writes outrun the pipe: all it printed must still arrive
     const counted = await Bun.$`bun apps/cli/plugin.ts audit --tail 4000 | (sleep 1; wc -c)`.cwd(ROOT).env(launchEnv({ OVIS_STATE_DIR: state, PORT: "1" }) as Record<string, string>).text();
     expect(Number(counted.trim())).toBe(Buffer.byteLength(line) * 4000);
+  });
+
+  it("prints long SDK JSON whole through a full pipe to a reader that starts late", async () => {
+    const expected = Buffer.byteLength(`${JSON.stringify(filterSurfaceEntries(), null, 2)}\n`);
+    const env = launchEnv({ PORT: "1" });
+    const child = Bun.spawn([
+      "bash",
+      "-o",
+      "pipefail",
+      "-c",
+      `(head -c 60000 /dev/zero; bun apps/cli/plugin.ts sdk list --json) | (sleep 1; wc -c)`,
+    ], { cwd: ROOT, env, stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL" });
+    const [out, err, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ exitCode, err, bytes: Number(out.trim()) }).toEqual({ exitCode: 0, err: "", bytes: 60000 + expected });
+    expect(expected).toBeGreaterThan(8192);
+
+    const early = Bun.spawn(["bash", "-o", "pipefail", "-c", "bun apps/cli/plugin.ts sdk list --json | head -n 1"], { cwd: ROOT, env, stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL" });
+    const [earlyOut, earlyErr, earlyCode] = await Promise.all([new Response(early.stdout).text(), new Response(early.stderr).text(), early.exited]);
+    expect({ earlyCode, earlyOut, earlyErr }).toEqual({ earlyCode: 0, earlyOut: "[\n", earlyErr: "" });
+  });
+
+  it.skipIf(process.platform !== "linux")("fails briefly when stdout is a full disk", async () => {
+    const child = Bun.spawn(["bash", "-o", "pipefail", "-c", "bun apps/cli/plugin.ts sdk list --json > /dev/full"], { cwd: ROOT, env: launchEnv({ PORT: "1" }), stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL" });
+    const [out, err, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ exitCode, out, err }).toEqual({ exitCode: 1, out: "", err: expect.stringContaining("output") });
+  });
+
+  it.skipIf(process.platform !== "linux")("reports a full disk on version without a stack trace", async () => {
+    const child = Bun.spawn(["bash", "-o", "pipefail", "-c", "bun apps/cli/plugin.ts --version > /dev/full"], { cwd: ROOT, env: launchEnv({ PORT: "1" }), stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL" });
+    const [out, err, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ exitCode, out, err }).toEqual({ exitCode: 1, out: "", err: expect.stringContaining("output") });
+    expect(err).not.toContain("at ");
   });
 });

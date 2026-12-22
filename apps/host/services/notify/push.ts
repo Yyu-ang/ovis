@@ -1,5 +1,7 @@
 /** The Web Push service. What it is told and keeps (its files, the alert timing, the PushService contract) is in push-payload.ts, which describes it all. */
 
+import { remember } from "../../platform/remember.ts";
+import { isAgentAtRest, isAgentBusy } from "../../../../packages/protocol/agent-status.ts";
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -345,9 +347,7 @@ export function createPushService(options: PushServiceOptions): PushService {
       const shared = (previous !== undefined && previous.owner === undefined)
         || [...store().values()].some((held) => held.endpoint !== subscription.endpoint && retiredKey(held.endpoint) === mark && held.device_id !== identity.owner);
       const owner = shared ? undefined : identity.owner;
-      retired.delete(mark);
-      retired.set(mark, { at: (options.now ?? Date.now)(), ...(owner === undefined ? {} : { owner }) });
-      if (retired.size > RETIRED_LIMIT) retired.delete(retired.keys().next().value!);
+      remember(retired, mark, { at: (options.now ?? Date.now)(), ...(owner === undefined ? {} : { owner }) }, RETIRED_LIMIT);
       rewriteRetired();
       const next = without((endpoint) => endpoint === subscription.endpoint);
       if (next) {
@@ -383,14 +383,16 @@ export function createPushService(options: PushServiceOptions): PushService {
   }
 
   /** `pane` is the alert's own record: a move while the pane is read rekeys it, and its window is under the new key. */
-  async function lookUp(pane: { readonly key: string; readonly paneId: string }, machineId: string): Promise<{ title: string; agentKind: string | undefined }> {
+  async function lookUp(pane: Pick<Scheduled, "key" | "paneId" | "place">, machineId: string): Promise<{ title: string; agentKind: string | undefined }> {
     if (machineId === "local") {
       try {
         const fresh = await options.lookupPane?.(pane.paneId);
-        if (fresh?.title) return { title: withWindowName(fresh.title, windows.get(pane.key) ?? null), agentKind: fresh.agent_kind };
+        const title = pane.place ?? fresh?.title;
+        if (title) return { title: withWindowName(title, windows.get(pane.key) ?? null), agentKind: fresh?.agent_kind };
       } catch {
       }
     }
+    if (pane.place !== undefined) return { title: withWindowName(pane.place, windows.get(pane.key) ?? null), agentKind: undefined };
     return { title: titles.get(pane.key) ?? pane.paneId, agentKind: kinds.get(pane.key) };
   }
 
@@ -450,8 +452,8 @@ export function createPushService(options: PushServiceOptions): PushService {
   }
 
   /** an alert under way for it, its timer already fired, is silenced too; and with no status left a late one is not told */
-  function forget(key: string): void {
-    for (const entry of unsent) if (entry.key === key) entry.silenced = true;
+  function forget(key: string, questionsOnly = false): void {
+    for (const entry of unsent) if (entry.key === key && (!questionsOnly || entry.questionAt !== undefined)) entry.silenced = true;
     callOff(key);
     changes.delete(key);
     turnStart.delete(key);
@@ -580,32 +582,35 @@ export function createPushService(options: PushServiceOptions): PushService {
   /** `timed`: a turn this change begins is timed from now; a first reading came after its turn began. `reported`: status without card-wait overlay, which long-turn duration is measured from. */
   async function statusChanged(paneId: string, status: AgentStatus, machineId: string, timed: boolean, reported: AgentStatus = status): Promise<void> {
     const key = paneStorageId(machineId, paneId);
-    const busy = (value: AgentStatus | undefined): boolean => value === "working" || value === "blocked";
     const previousReported = lastReported.get(key);
     lastReported.set(key, reported);
     let worked: number | null = null;
     if (previousReported !== reported) {
-      if (timed && busy(reported) && previousReported !== undefined && !busy(previousReported)) {
+      if (timed && isAgentBusy(reported) && previousReported !== undefined && !isAgentBusy(previousReported)) {
         turnStart.set(key, now());
         turnWorked.delete(key);
       }
-      if (!busy(reported)) {
+      if (!isAgentBusy(reported)) {
         const start = turnStart.get(key);
         worked = start === undefined ? null : now() - start;
         turnStart.delete(key);
-        if (busy(status)) turnWorked.set(key, worked);
+        if (isAgentBusy(status)) turnWorked.set(key, worked);
         else turnWorked.delete(key);
       }
-    } else if (!busy(reported)) {
+    } else if (!isAgentBusy(reported)) {
       worked = turnWorked.get(key) ?? null;
-      if (!busy(status)) turnWorked.delete(key);
+      if (!isAgentBusy(status)) turnWorked.delete(key);
     }
     const previous = lastStatus.get(key);
     lastStatus.set(key, status);
     if (previous === status) return;
-    const presenceDeadline = performance.now() + FOCUSED_ALERT_WAIT_MS;
     callOff(key);
-    if (!shouldNotifyStatus(previous, status)) return;
+    if (shouldNotifyStatus(previous, status)) alertFor(key, machineId, paneId, status, worked);
+  }
+
+  /** `worked`: how long the turn that ended took, where it is known */
+  function alertFor(key: string, machineId: string, paneId: string, status: AgentStatus, worked: number | null): void {
+    const presenceDeadline = performance.now() + FOCUSED_ALERT_WAIT_MS;
     if (muted(machineId, paneId)) return;
     const groups = new Map<number, PushSubscriptionRecord[]>();
     for (const subscription of store().values()) {
@@ -639,6 +644,7 @@ export function createPushService(options: PushServiceOptions): PushService {
       });
       const hook = delay === hookDelay && options.webhook?.wants(kind) === true;
       if (live.length === 0 && !hook) return;
+      pane.sent = true;
       const message = statusMessage(pane.paneId, title, status, kind);
       if (hook) tellWebhook(pane.key, machineId, pane.paneId, message, hookAt, ignorePresence ? statusAt : undefined);
       if (live.length === 0) return;
@@ -657,14 +663,18 @@ export function createPushService(options: PushServiceOptions): PushService {
     publicKey: () => keys().publicKey,
     parse: (value) => parseSubscription(value, options),
 
-    subscribe(subscription, alerts, deviceId, browserKeys = []) {
+    subscribe(subscription, alerts, deviceId, browserKeys = [], replaces) {
       const previous = store().get(subscription.endpoint);
-      const kept = alerts ?? previous?.alerts;
+      // only a record of the caller's own is taken over: an endpoint names a browser and proves no owner
+      const named = replaces === undefined || replaces === subscription.endpoint ? undefined : store().get(replaces);
+      const replaced = named?.device_id === deviceId ? named : undefined;
+      const kept = alerts ?? previous?.alerts ?? replaced?.alerts;
       // one endpoint is one browser: a re-registration adds the keys it carries (a browser that lost its
       // key cookie is issued a new one) to those it was registered with, the newest kept within the limit
-      const merged = [...new Set([...(previous?.browser_keys ?? []), ...browserKeys])].slice(-8);
+      const merged = [...new Set([...(replaced?.browser_keys ?? []), ...(previous?.browser_keys ?? []), ...browserKeys])].slice(-8);
       const browser = merged.length > 0 ? merged : undefined;
       const next = new Map(store());
+      if (replaced) next.delete(replaced.endpoint);
       next.set(subscription.endpoint, { ...subscription, ...(kept === undefined ? {} : { alerts: kept }),
         ...(deviceId === undefined ? {} : { device_id: deviceId }),
         ...(browser === undefined ? {} : { browser_keys: browser }) });
@@ -672,7 +682,8 @@ export function createPushService(options: PushServiceOptions): PushService {
       persist(next);
       // the record of the subscription this replaces (another owner, other keys) is not the new one's
       const identity = identityOf({ ...subscription, device_id: deviceId });
-      forgetDeliveries((record) => record.hash !== identity.hash || (identity.owner !== undefined && record.owner === identity.owner && record.keys === identity.keys));
+      const replacedHash = replaced ? endpointHash(replaced.endpoint) : null;
+      forgetDeliveries((record) => record.hash !== identity.hash ? record.hash !== replacedHash : (identity.owner !== undefined && record.owner === identity.owner && record.keys === identity.keys));
     },
 
     revokeDevice(id) {
@@ -750,7 +761,7 @@ export function createPushService(options: PushServiceOptions): PushService {
       const statuses = new Map(panes.map((pane) => [pane.pane_id, pane.agent_status]));
       const stale = (paneId: string, question: boolean): boolean => {
         const status = statuses.get(paneId);
-        return question ? status !== "blocked" : status !== "done" && status !== "idle";
+        return question ? status !== "blocked" : !isAgentAtRest(status);
       };
       // Snapshots can race a status frame not yet delivered. Don't take its place as the baseline
       // or it could hide the ordinary alert; only disarm the long fallback for an older change.
@@ -771,7 +782,6 @@ export function createPushService(options: PushServiceOptions): PushService {
     },
 
     resync(panes, newer, machineId = "local", reported) {
-      const busy = (value: AgentStatus | undefined): boolean => value === "working" || value === "blocked";
       gone(panes, newer, machineId);
       for (const pane of panes) {
         if (newer.has(pane.pane_id)) continue;
@@ -779,7 +789,7 @@ export function createPushService(options: PushServiceOptions): PushService {
         const reportedStatus = reported?.get(pane.pane_id) ?? pane.agent_status;
         const previousReported = lastReported.get(key);
         lastReported.set(key, reportedStatus);
-        if (previousReported !== undefined && busy(reportedStatus) !== busy(previousReported)) {
+        if (previousReported !== undefined && isAgentBusy(reportedStatus) !== isAgentBusy(previousReported)) {
           turnStart.delete(key);
           turnWorked.delete(key);
         }
@@ -788,7 +798,7 @@ export function createPushService(options: PushServiceOptions): PushService {
         if (previous === status) continue;
         // done and idle are both at rest: herdr reports a finish nobody has seen as idle. No
         // alert is called off for it, but it is what the next event is measured against
-        if (previous !== undefined && !busy(previous) && !busy(status)) { lastStatus.set(key, status); continue; }
+        if (previous !== undefined && !isAgentBusy(previous) && !isAgentBusy(status)) { lastStatus.set(key, status); continue; }
         lastStatus.set(key, status);
         if (previous === undefined) continue;
         callOff(key);
@@ -808,6 +818,18 @@ export function createPushService(options: PushServiceOptions): PushService {
 
     closed(paneId, machineId = "local") {
       forget(paneStorageId(machineId, paneId));
+    },
+
+    newConversation({ terminal_title: _title, terminal_title_stripped: _stripped, ...pane }, machineId = "local") {
+      const key = paneStorageId(machineId, pane.pane_id);
+      const question = currentQuestion(key);
+      if (lastStatus.get(key) === "blocked" && pane.agent_status !== "blocked") forget(key, true);
+      else if (question && !question.sent) {
+        // its words and buttons may have been read before this row: they are read again for the one the pane asks now
+        callOff(key);
+        alertFor(key, machineId, pane.pane_id, "blocked", null);
+      }
+      for (const entry of unsent) if (entry.key === key && entry.questionAt === undefined) entry.place = pushPaneTitle(pane);
     },
 
     movedQuestion(from, to, destinationNewer) {
@@ -871,8 +893,7 @@ export function createPushService(options: PushServiceOptions): PushService {
 
     firstStatus(paneId, created, status, machineId = "local", reported = status) {
       const key = paneStorageId(machineId, paneId);
-      const atRest = (value: AgentStatus): boolean => value === "idle" || value === "done";
-      if (lastStatus.has(key) || (atRest(created) && atRest(status))) return Promise.resolve();
+      if (lastStatus.has(key) || (isAgentAtRest(created) && isAgentAtRest(status))) return Promise.resolve();
       lastStatus.set(key, created);
       lastReported.set(key, created);
       return statusChanged(paneId, status, machineId, false, reported);

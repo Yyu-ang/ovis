@@ -1,17 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { command, pauseRead, permissionHooks, screenPermission } from "./claude-permission.fake.ts";
-import { claudeProjectDir, forgetClaudeSessions } from "../agents/claude/claude-store.ts";
+import { claudeForegroundWaiting, claudeProjectDir, forgetClaudeSessions } from "../agents/claude/claude-store.ts";
 import type { ApprovalHub } from "../approvals/hub.ts";
 import * as pi from "../agents/pi/pi.ts";
 import * as herdr from "../herdr/client.ts";
 import { claudeQueue } from "../core/claude-queue.fake.ts";
 import { parseInteractivePrompt, readPrompt, withHeldPermission } from "./prompt-read.ts";
 import { answerPrompt } from "./prompt-answer.ts";
+import { claudesWithNoSession } from "./prompt.answers.fixture.ts";
+import { recentProcessTable } from "../agents/common/agent-processes.ts";
+import * as processStart from "../platform/process-start.ts";
+import * as windowsProcesses from "../platform/windows-processes.ts";
 import { claudeTranscriptPath } from "../agents/claude/transcript-claude.ts";
-import { claudeGeneration, claudeObservationEpoch, claudeWriteTarget, foregroundChoice, forgetAbsentClaudePanes, selectedClaudePane } from "../agents/claude/claude-selection.ts";
+import * as claudeSessions from "../agents/claude/claude-sessions.ts";
+import { claudeGeneration, claudeGenerationAt, claudeObservationEpoch, claudePendingTarget, claudeWriteTarget, currentClaudePane, foregroundChoice, forgetAbsentClaudePanes, selectedClaudePane, selectedPane } from "../agents/claude/claude-selection.ts";
 
 const pane = "claude-selection";
 const original = crypto.randomUUID();
@@ -93,6 +98,364 @@ describe.skipIf(process.platform !== "linux")("foreground Claude selection", () 
     await expect(claudeTranscriptPath(pane, [root])).rejects.toMatchObject({ name: "ConversationUnavailable" });
   });
 
+  /**
+   * As Claude Code 2.1.345 and 2.1.354 leave it after `←`: the conversation goes on in a background job, the pane's own
+   * Claude keeps its PID record on the old session and names the job, and Enter opens the job in the same process (#6943).
+   */
+  describe("whose conversation moved to a background job", () => {
+    const moved = crypto.randomUUID();
+    const job = moved.slice(0, 8);
+    let children: ReturnType<typeof Bun.spawn>[] = [];
+    const started = (pid: number) => {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[19]!;
+    };
+    const record = (pid: number, fields: Record<string, unknown>) =>
+      writeFileSync(join(root, "sessions", `${pid}.json`), JSON.stringify({ pid, procStart: started(pid), ...fields }));
+    const live = () => {
+      const child = Bun.spawn(["sleep", "60"], { env: { PATH: process.env["PATH"] ?? "", CLAUDE_CONFIG_DIR: root }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      children.push(child);
+      return child.pid;
+    };
+    /** The background worker of a job, which Claude flags `unwatched` while no terminal shows it. */
+    const worker = (sessionId: string, watched: boolean, pid = live(), fields: Record<string, unknown> = {}) => {
+      record(pid, { kind: "bg", sessionId, jobId: sessionId.slice(0, 8), startedAt: Date.now() - 60_000, status: "idle", ...watched ? {} : { unwatched: true }, ...fields });
+      return pid;
+    };
+    const journals = () => join(root, "daemon", "attach-journal");
+    /** A minute passes with no terminal coming or leaving. */
+    const settle = () => utimesSync(journals(), new Date(), new Date(Date.now() - 60_000));
+    /** What an attached terminal keeps for as long as it shows a job, whichever one that is. */
+    const attach = (pid: number, fields: Record<string, unknown> = {}) => {
+      const file = join(journals(), `${crypto.randomUUID()}.json`);
+      mkdirSync(journals(), { recursive: true });
+      writeFileSync(file, JSON.stringify({ surface: "fleet", startedAtEpochMs: Date.now(), pid, procStart: started(pid), ...fields }));
+      settle();
+      return () => rmSync(file);
+    };
+    const leave = (from: string, to: string, pid = front.pid) => {
+      writeFileSync(path(from), [
+        { type: "user", sessionId: from, entrypoint: "cli", message: { content: "before the move" } },
+        { type: "continued-in", sessionId: from, continuedInSessionId: to },
+        { type: "last-prompt", sessionId: from },
+      ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      record(pid, { kind: "interactive", sessionId: from, parkedJobId: to.slice(0, 8) });
+      mkdirSync(join(root, "jobs", to.slice(0, 8)), { recursive: true });
+      writeFileSync(join(root, "jobs", to.slice(0, 8), "state.json"), JSON.stringify({ state: "working", sessionId: to, resumeSessionId: to }));
+    };
+    let pid: number;
+    let detach: () => void;
+
+    beforeEach(() => {
+      write(moved);
+      leave(original, moved);
+      pid = worker(moved, true);
+      detach = attach(front.pid);
+    });
+    afterEach(async () => {
+      for (const child of children) { child.kill(); await child.exited; }
+      children = [];
+    });
+    /** The pane's Claude goes back to its list of agents. */
+    const list = () => { detach(); worker(moved, false, pid); };
+
+    it("shows the transcript the conversation goes on in, and sends to it", async () => {
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+      const queue = claudeQueue(pane, Promise.resolve());
+      await queue.submit();
+      expect(await queue.drain()).toEqual(["paste", "Enter"]);
+      expect(queue.list()).toEqual([]);
+    });
+
+    it("keeps the old transcript until the job writes its own, which it does with its first message", async () => {
+      rmSync(path(moved));
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(original));
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+    });
+
+    it("holds a message queued before the move, neither lost, doubled nor sent to where the pane went", async () => {
+      select(original);
+      write(original);
+      expect((await foregroundChoice(pane))?.value).toBe(original);
+      const queue = claudeQueue(pane, Promise.resolve());
+      await queue.submit();
+      leave(original, moved);
+      expect(await queue.drain()).toEqual([]);
+      expect(queue.list()).toMatchObject([{ state: "held" }]);
+      expect(await queue.steer()).toMatchObject({ ok: false, code: "pending_target_changed" });
+      expect(await queue.drain()).toEqual([]);
+      expect(queue.list()).toMatchObject([{ state: "held" }]);
+    });
+
+    it.each(["paste", "Enter"])("stops at the queued %s when the pane goes back to the list of agents", async step => {
+      await foregroundChoice(pane);
+      const queue = claudeQueue(pane, Promise.resolve(), at => { if (at === step) list(); });
+      await queue.submit();
+      expect(await queue.drain()).toEqual(step === "paste" ? [] : ["paste"]);
+      expect(queue.list()).toMatchObject([{ state: step === "paste" ? "held" : "uncertain" }]);
+    });
+
+    it("sends nothing while the pane shows its list of agents, and keeps the conversation readable", async () => {
+      await foregroundChoice(pane);
+      list();
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      expect(await foregroundChoice(pane)).toBeNull();
+      const queue = claudeQueue(pane, Promise.resolve());
+      await queue.submit();
+      expect(await queue.drain()).toEqual([]);
+      expect(queue.list()).toMatchObject([{ state: "held" }]);
+    });
+
+    it("offers the terminal while the pane shows another job", async () => {
+      worker(moved, false, pid);
+      write(next);
+      worker(next, true);
+      expect(await foregroundChoice(pane)).toBeNull();
+      await expect(claudeTranscriptPath(pane, [root])).rejects.toMatchObject({ name: "ConversationUnavailable" });
+    });
+
+    it.each(["the pane opened a job", "another terminal left"])("sends nothing the moment after %s, when a worker may still say what it said before", async what => {
+      if (what === "another terminal left") attach(live())();
+      else { detach(); attach(front.pid); utimesSync(journals(), new Date(), new Date()); }
+      expect(await foregroundChoice(pane)).toBeNull();
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      settle();
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+    });
+
+    it("sends nothing while the job's worker is new, which leaves out at first that no terminal shows it", async () => {
+      for (const startedAt of [Date.now() - 600, undefined]) {
+        worker(moved, true, pid, { startedAt });
+        expect(await foregroundChoice(pane)).toBeNull();
+        expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      }
+    });
+
+    it("keeps two Claudes of one folder apart, and sends to neither while both show a job", async () => {
+      const second = live(), first = crypto.randomUUID(), other = `${pane}-2`;
+      write(next);
+      leave(first, next, second);
+      const free = worker(next, true);
+      const leaves = attach(second);
+      const info = await herdr.paneProcessInfo(pane);
+      spyOn(herdr, "paneProcessInfo").mockImplementation(async id => id === other
+        ? { pane_id: other, foreground_processes: [{ pid: second, name: "claude", argv: ["claude"] }] } : info);
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      expect(await foregroundChoice(pane)).toBeNull();
+      expect(await claudeTranscriptPath(other, [root])).toBe(path(next));
+      expect(await foregroundChoice(other)).toBeNull();
+      leaves();
+      settle();
+      worker(next, false, free);
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+      expect(await foregroundChoice(other)).toBeNull();
+    });
+
+    it.each(["the old transcript names no job", "another conversation follows in it"])("stays on the old session when %s", async why => {
+      write(next);
+      if (why === "the old transcript names no job") write(original);
+      else writeFileSync(path(original), JSON.stringify({ type: "continued-in", sessionId: original, continuedInSessionId: next }) + "\n");
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(original));
+      expect(await foregroundChoice(pane)).toBeNull();
+    });
+
+    it("follows a conversation that was still empty when it moved, which left no transcript to say so", async () => {
+      rmSync(path(original));
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      rmSync(path(moved));
+      await expect(claudeTranscriptPath(pane, [root])).rejects.toMatchObject({ name: "ConversationNotStarted", sessionId: moved });
+      list();
+      expect(await foregroundChoice(pane)).toBeNull();
+    });
+
+    it("asks more than the newest file: a terminal attached to nothing Claude can name proves no job", async () => {
+      detach();
+      for (const fields of [{ procStart: "1" }, { pid: 5_999_999 }]) {
+        const gone = attach(front.pid, fields);
+        expect(await foregroundChoice(pane)).toBeNull();
+        gone();
+      }
+      attach(front.pid);
+      // what a terminal that is gone left behind is no other terminal
+      attach(front.pid, { pid: 5_999_999 });
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+      writeFileSync(join(journals(), `${crypto.randomUUID()}.json`), "{");
+      settle();
+      expect(await foregroundChoice(pane)).toBeNull();
+    });
+
+    it("goes along when /clear moves the job on to another session", async () => {
+      worker(next, true, pid, { jobId: job });
+      writeFileSync(join(root, "jobs", job, "state.json"), JSON.stringify({ state: "working", sessionId: moved, resumeSessionId: next }));
+      expect((await foregroundChoice(pane))?.value).toBe(next);
+      await expect(claudeTranscriptPath(pane, [root])).rejects.toMatchObject({ name: "ConversationNotStarted", sessionId: next });
+      write(next);
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(next));
+    });
+
+    /** What the old transcript holds, by who wrote it: a link to the job of `to`, or a turn said in it. */
+    const old = (...entries: ({ to: string } | { said: string })[]) => writeFileSync(path(original), entries.map(entry => JSON.stringify("to" in entry
+      ? { type: "continued-in", timestamp: new Date().toISOString(), sessionId: original, continuedInSessionId: entry.to }
+      : { type: "user", sessionId: original, entrypoint: "cli", message: { role: "user", content: entry.said } })).join("\n") + "\n");
+
+    it.each([[2, false], [2, true], [3, false], [3, true]])("goes along when the conversation is left and opened %i times, with /clear in between: %p", async (times, cleared) => {
+      let at = moved;
+      for (let time = 1; time < times; time++) {
+        if (cleared) {
+          worker(at = crypto.randomUUID(), true, pid, { jobId: job });
+          writeFileSync(join(root, "jobs", job, "state.json"), JSON.stringify({ state: "working", sessionId: moved, resumeSessionId: at }));
+          write(at);
+        }
+        detach();
+        worker(at, false, pid, { jobId: job });
+        expect(await foregroundChoice(pane)).toBeNull();
+        expect(await claudeTranscriptPath(pane, [root])).toBe(path(at));
+        detach = attach(front.pid);
+        worker(at, true, pid, { jobId: job });
+        expect((await foregroundChoice(pane))?.value).toBe(at);
+        expect(await claudeTranscriptPath(pane, [root])).toBe(path(at));
+      }
+    });
+
+    it("stays with its job when another terminal resumes the old conversation and moves it to a job of its own", async () => {
+      write(next);
+      old({ said: "before the move" }, { to: moved }, { said: "elsewhere" }, { to: next });
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+    });
+
+    it("finds the move far back in an old conversation that went on elsewhere", async () => {
+      old({ said: "before the move" }, { to: moved }, ...Array.from({ length: 30 }, () => ({ said: "x".repeat(100_000) })));
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+    });
+
+    it("looks again only at what was written since, a link cut in two included", async () => {
+      const file = path(original), link = JSON.stringify({ type: "continued-in", sessionId: original, continuedInSessionId: moved });
+      old({ said: "x".repeat(200_000) });
+      expect(await foregroundChoice(pane)).toBeNull();
+      // Claude writes nothing there: only a second look at the whole file finds it
+      writeFileSync(file, readFileSync(file, "utf8").replace(/^.*$/m, line => `${link}\n${line.slice(link.length + 1)}`));
+      appendFileSync(file, link.slice(0, -20));
+      expect(await foregroundChoice(pane)).toBeNull();
+      appendFileSync(file, `${link.slice(-20)}\n`);
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+    });
+
+    it("takes no link that is only quoted in a message, or another conversation's", async () => {
+      const link = { type: "continued-in", sessionId: original, continuedInSessionId: moved };
+      old({ said: JSON.stringify(link) });
+      expect(await foregroundChoice(pane)).toBeNull();
+      writeFileSync(path(original), [{ ...link, sessionId: next }, { ...link, type: "user" }, { ...link, continuedInSessionId: `${job}-1` }].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      expect(await foregroundChoice(pane)).toBeNull();
+      old({ to: moved });
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+    });
+
+    it("goes back to the old conversation when it is resumed in the job", async () => {
+      old({ said: "before the move" }, { to: moved }, { said: "resumed in the job" });
+      worker(original, true, pid, { jobId: job });
+      expect((await foregroundChoice(pane))?.value).toBe(original);
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(original));
+    });
+
+    it("stays on the job's transcript when that one names the old one again", async () => {
+      writeFileSync(path(moved), JSON.stringify({ type: "continued-in", sessionId: moved, continuedInSessionId: original }) + "\n");
+      expect(await claudeTranscriptPath(pane, [root])).toBe(path(moved));
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+    });
+
+    it.each(["the job's worker died and left its record", "a terminal's journal was written again in place"])("stops a write once %s", async what => {
+      let unchanged = () => false;
+      expect((await foregroundChoice(pane, undefined, check => { unchanged = check; }))?.value).toBe(moved);
+      expect(unchanged()).toBe(true);
+      if (what.startsWith("the job")) {
+        const child = children.find(one => one.pid === pid)!;
+        child.kill("SIGKILL");
+        await child.exited;
+      } else {
+        const file = join(journals(), readdirSync(journals())[0]!);
+        writeFileSync(file, readFileSync(file, "utf8").replace("fleet", "other"));
+      }
+      expect(unchanged()).toBe(false);
+    });
+
+    it("reads the job anew when its worker wrote its record during the check", async () => {
+      await foregroundChoice(pane);
+      const target = claudeWriteTarget(pane, claudeGeneration(pane, moved));
+      expect(await target.confirm(async () => { worker(moved, true, pid, { status: "busy" }); return true; })).toBe(false);
+      expect(target.rewritten()).toBe(true);
+      expect(await target.confirm()).toBe(true);
+    });
+
+    describe("beside a record that Claude is just writing, in place", () => {
+      /** Another Claude, in a pane of its own. */
+      const other = () => {
+        const it = live();
+        record(it, { kind: "interactive", sessionId: next });
+        return it;
+      };
+      /** Empties the record of `who`; `write` makes it whole again. */
+      const emptied = (who: number) => {
+        const file = join(root, "sessions", `${who}.json`), whole = readFileSync(file, "utf8");
+        writeFileSync(file, "");
+        return { write: () => writeFileSync(file, whole) };
+      };
+
+      it.each([["the job's worker", () => pid], ["another pane's Claude", other]] as const)("lets the write go, and keeps the conversation, when it is that of %s", async (_whose, who) => {
+        const target = claudeWriteTarget(pane, (await foregroundChoice(pane))?.selection);
+        const { write } = emptied(who());
+        const pause = spyOn(Bun, "sleep").mockImplementationOnce(async () => write());
+        expect(await target.confirm(async () => true)).toBe(true);
+        expect(pause).toHaveBeenCalledTimes(1);
+        expect([target.current(), target.selected(), target.rewritten()]).toEqual([true, true, false]);
+      });
+
+      it("proves nothing with records that stay empty, and waits twice in all for however many", async () => {
+        const all = [other(), other(), other()].map(emptied);
+        const waiting: (() => void)[] = [];
+        let pauses = 0;
+        spyOn(Bun, "sleep").mockImplementation(() => new Promise<void>(go => {
+          // each pause ends once every record waits in it
+          if (waiting.push(go) < all.length) return;
+          pauses++;
+          for (const one of waiting.splice(0)) one();
+        }));
+        expect(await foregroundChoice(pane)).toBeNull();
+        expect([pauses, waiting.length]).toEqual([2, 0]);
+        for (const { write } of all) write();
+        expect((await foregroundChoice(pane))?.value).toBe(moved);
+      });
+
+      it("does not wait for one that a Claude which is gone left behind", async () => {
+        writeFileSync(join(root, "sessions", "5999999.json"), "");
+        const pause = spyOn(Bun, "sleep");
+        expect((await foregroundChoice(pane))?.value).toBe(moved);
+        expect(pause).not.toHaveBeenCalled();
+      });
+    });
+
+    it("proves no conversation for a message that came before anyone looked", async () => {
+      expect((await foregroundChoice(pane))?.value).toBe(moved);
+      expect(await claudeGenerationAt(pane, Date.now() + 60_000)).toBeUndefined();
+    });
+
+    it("gives a key meant for Claude's folder check no way in", async () => {
+      list();
+      expect(await claudePendingTarget(pane).confirm()).toBe(false);
+    });
+
+    it("reads what the job waits on from its worker, and nothing at the list of agents", async () => {
+      const processes = [{ pid: front.pid, name: "claude", argv: ["claude"] }];
+      worker(moved, true, pid, { status: "waiting", waitingFor: "permission prompt" });
+      expect(await claudeForegroundWaiting(processes)).toBe("permission prompt");
+      list();
+      worker(moved, false, pid, { status: "waiting", waitingFor: "permission prompt" });
+      expect(await claudeForegroundWaiting(processes)).toBeNull();
+    });
+  });
+
   function launch(pinned = false) {
     const hooks = permissionHooks(root, pane, front.pid, pinned);
     hub = hooks.approvals;
@@ -132,6 +495,76 @@ describe.skipIf(process.platform !== "linux")("foreground Claude selection", () 
     expect(queue.list()).toMatchObject([{ state: "queued" }]);
     expect(await queue.drain()).toEqual(mode === "stable" ? ["paste", "Enter"] : []);
     expect(queue.list()).toMatchObject(mode === "stable" ? [] : [{ state: "held" }]);
+  });
+
+  // the first message after a start: nothing has asked for this Claude's conversation yet
+  describe("a message sent at once before anyone looked at this Claude", () => {
+    const record = () => join(root, "sessions", `${front.pid}.json`);
+    /** The message comes a minute after Claude started and made its record. */
+    const later = () => {
+      const now = Date.now.bind(Date);
+      spyOn(Date, "now").mockImplementation(() => now() + 60_000);
+    };
+    /** The record written by that clock: a file's own times go by the real one. */
+    const rewritten = (sessionId: string) => {
+      select(sessionId);
+      utimesSync(record(), Date.now() / 1000, Date.now() / 1000);
+    };
+
+    it("goes to the conversation Claude's record named before the message came", async () => {
+      later();
+      const bound = await claudeQueue(pane, Promise.resolve()).now();
+      expect(bound).toEqual([claudeGeneration(pane, original)]);
+      expect(bound[0]).toBeDefined();
+    });
+
+    it.each([
+      ["names another conversation", () => rewritten(next)],
+      ["was written again, so nothing says what it named then", () => rewritten(original)],
+      ["is gone", () => rmSync(record())],
+    ])("is refused once the record %s since the message came", async (_what, happens) => {
+      later();
+      const lane = Promise.withResolvers<void>();
+      const queue = claudeQueue(pane, lane.promise);
+      const sent = queue.now();
+      happens();
+      lane.resolve();
+      expect(await sent).toEqual([]);
+      expect(queue.refusal()).toBe("pending_target_changed");
+    });
+
+    it.each([
+      // read again, it has the time of the new one
+      ["once", (reads: number) => { if (reads === 1) rewritten(next); }],
+      // each time another size, by the real clock: only the guard tells
+      ["at every read", (reads: number) => { select(next); appendFileSync(record(), " ".repeat(reads)); }],
+    ] as const)("has no conversation proven by a record written again after it was opened and before it is read, %s", async (_what, write) => {
+      later();
+      const read = claudeSessions.claudeForegroundSession;
+      let reads = 0;
+      spyOn(claudeSessions, "claudeForegroundSession").mockImplementationOnce((front, home, capture) =>
+        read(front, home, (unchanged, writtenAt) => { capture?.(unchanged, writtenAt); write(++reads); }));
+      expect(await claudeGenerationAt(pane, Date.now())).toBeUndefined();
+      // the read did name the new one
+      expect(claudeGeneration(pane, next)).toBeString();
+    });
+
+    it.each([
+      ["has only just made its record", () => select(original)],
+      ["has not made its record yet", () => rmSync(record())],
+    ])("is told to wait while a Claude that just started %s", async (_what, happens) => {
+      happens();
+      const queue = claudeQueue(pane, Promise.resolve());
+      expect(await queue.now()).toEqual([]);
+      expect(queue.refusal()).toBe("agent_not_ready");
+    });
+
+    it("is refused while something else has the pane's input", async () => {
+      later();
+      const queue = claudeQueue(pane, Promise.resolve(), undefined, true);
+      expect(await queue.now()).toEqual([]);
+      expect(queue.refusal()).toBe("pending_target_changed");
+    });
   });
 
   it.each(["paste", "Enter"])("rereads the foreground at the queued %s write", async step => {
@@ -403,6 +836,26 @@ describe.skipIf(process.platform !== "linux")("foreground Claude selection", () 
       child.kill();
       await child.exited;
     }
+  });
+
+  // Claude writes its record in place: it empties the file, then writes it
+  describe.each([["before what was opened is read", true], ["after an empty one was read", false]] as const)("with a record that Claude writes %s", (_when, opened) => {
+    it.each([["the same conversation", original, true], ["another conversation", next, false]] as const)("lets the write go only to %s", async (_what, sessionId, passes) => {
+      const target = claudeWriteTarget(pane, (await foregroundChoice(pane))?.selection);
+      writeFileSync(join(root, "sessions", `${front.pid}.json`), "");
+      if (opened) {
+        const read = claudeSessions.claudeForegroundSession;
+        let written = false;
+        spyOn(claudeSessions, "claudeForegroundSession").mockImplementation((processes, home, capture, strict) =>
+          read(processes, home, capture && ((...guard) => {
+            capture(...guard);
+            if (!written) select(sessionId);
+            written = true;
+          }), strict));
+      } else spyOn(Bun, "sleep").mockImplementationOnce(async () => select(sessionId));
+      expect(await target.confirm(async () => true)).toBe(passes);
+      expect([target.current(), target.selected(), target.rewritten()]).toEqual([passes, passes, false]);
+    });
   });
 
   it.each(["same", "different"])("rejects the same approval on a replacement foreground PID with the %s session", async session => {
@@ -765,6 +1218,54 @@ describe.skipIf(process.platform !== "linux")("foreground Claude selection", () 
     expect(claudeGeneration(pane)).toBe(state === "cleared" ? undefined : newer?.selection);
   });
 
+  describe("a read that another one overtook, beside a record that was only written again", () => {
+    /** The next read of the record tells no conversation, and one that began later has told the same one as before. */
+    const overtaken = () => spyOn(claudeSessions, "claudeForegroundSession").mockImplementationOnce(async () => {
+      expect((await foregroundChoice(pane))?.value).toBe(original);
+      return null;
+    });
+
+    it.each(["before the screen", "after it"])("ends a send's check for good, %s: it may have seen another conversation", async when => {
+      const target = claudeWriteTarget(pane, (await foregroundChoice(pane))?.selection);
+      if (when === "before the screen") overtaken();
+      expect(await target.confirm(async () => { if (when !== "before the screen") overtaken(); return true; })).toBe(false);
+      expect([target.selected(), target.rewritten()]).toEqual([true, false]);
+    });
+
+    it("is not what a check says whose record was written again while another read ran", async () => {
+      const target = claudeWriteTarget(pane, (await foregroundChoice(pane))?.selection);
+      expect(await target.confirm(async () => { select(original); await foregroundChoice(pane); return true; })).toBe(false);
+      expect([target.selected(), target.rewritten()]).toEqual([true, true]);
+      expect(await target.confirm(async () => true)).toBe(true);
+    });
+
+    it("proves no conversation for a first message", async () => {
+      const later = Date.now() + 60_000;
+      expect(await claudeGenerationAt(pane, later)).toBe(claudeGeneration(pane, original)!);
+      overtaken();
+      expect(await claudeGenerationAt(pane, later)).toBeUndefined();
+    });
+  });
+
+  it("does not repeat a read of the pane that failed for another reason", async () => {
+    const reads = spyOn(herdr, "paneGet").mockRejectedValue(new herdr.HerdrError("pane_not_found", "gone"));
+    await expect(selectedPane(pane)).rejects.toMatchObject({ code: "pane_not_found" });
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for the process in front again when another read overtakes one that rests on a snapshot's processes", async () => {
+    spyOn(herdr, "snapshotProcessInfo").mockReturnValue({ pane_id: pane, foreground_processes: [{ pid: process.pid, name: "claude", argv: ["claude"] }] });
+    const overtaken = () => spyOn(claudeSessions, "claudeForegroundSession").mockImplementationOnce(async () => {
+      expect((await foregroundChoice(pane))?.value).toBe(original);
+      return null;
+    });
+    const raw = await herdr.agentGet(pane);
+    overtaken();
+    await expect(selectedClaudePane(raw)).rejects.toMatchObject({ code: "cancelled", check: "claude-read-overtaken" });
+    overtaken();
+    expect((await currentClaudePane(raw)).agent_session).toMatchObject({ value: original, selection: claudeGeneration(pane) });
+  });
+
   it.each(["switched", "returned", "unreadable", "unchanged"])("rechecks the record before returning a decision: %s", async state => {
     const switched = state !== "unchanged";
     const { approvals, held, ask } = launch();
@@ -840,5 +1341,166 @@ describe.skipIf(process.platform !== "linux")("foreground Claude selection", () 
     const afterSweep = await post;
     expect(afterSweep.agent_session?.value).toBe(original);
     expect(afterSweep.agent_session?.selection).toBeDefined();
+  });
+});
+
+// Claude's folder-trust check comes before it writes its PID record, so no session can be pinned for it: the pane's one
+// Claude process is, and only while it has named no session
+describe("pre-session Claude target", () => {
+  const paneId = "claude-pending";
+
+  it("belongs to the one Claude its first confirm finds, and to no other process, two of them, or a named session", async () => {
+    using claude = claudesWithNoSession(paneId);
+    const found = async (...claudes: [number, number][]) => {
+      claude.runs(...claudes);
+      const target = claudePendingTarget(paneId);
+      expect(target.current()).toBe(false);
+      expect(await target.confirm(async () => true)).toBe(true);
+      expect(target.current()).toBe(true);
+      return target;
+    };
+    const first = await found([4101, 1]);
+    claude.runs([4102, 2]);
+    expect(await first.confirm()).toBe(false);
+    expect(first.current()).toBe(false);
+    // a target that lost its Claude stays lost, and a new one is of the new Claude
+    claude.runs([4101, 1]);
+    expect(await first.confirm()).toBe(false);
+    const second = await found([4102, 2]);
+    expect(second.selection()).not.toBe(first.selection());
+    claude.runs([4102, 2], [4103, 3]);
+    expect(await second.confirm()).toBe(false);
+    const third = await found([4102, 2]);
+    claude.session.mockResolvedValue(crypto.randomUUID());
+    expect(await third.confirm()).toBe(false);
+    expect(third.current()).toBe(false);
+  });
+
+  it("tells a later Claude with the same pid by its start, and takes none whose start is not known", async () => {
+    using claude = claudesWithNoSession(paneId);
+    claude.runs([4101, 1]);
+    const target = claudePendingTarget(paneId);
+    expect(await target.confirm()).toBe(true);
+    claude.runs([4101, 2]);
+    expect(await target.confirm()).toBe(false);
+    if (process.platform === "win32") spyOn(windowsProcesses, "tryWindowsProcessTable").mockResolvedValue(null);
+    else spyOn(processStart, "processStartIdentity").mockReturnValue(null);
+    expect(await claudePendingTarget(paneId).confirm()).toBe(false);
+  });
+
+  it("refuses when another Claude takes the pane during the last dialog read", async () => {
+    using claude = claudesWithNoSession(paneId);
+    claude.runs([4401, 1]);
+    let reads = 0;
+    expect(await claudePendingTarget(paneId).confirm(async () => {
+      if (++reads === 2) claude.runs([4402, 2]);
+      return true;
+    })).toBe(false);
+    expect(reads).toBe(2);
+  });
+
+  it.each([["linux", false], ["win32", false], ["win32", true]] as const)("refuses when its Claude ends while its session record is read, and right after the last look (%s, table by PowerShell: %p)", async (os, cim) => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: os });
+    try {
+      using claude = claudesWithNoSession(paneId, cim);
+      claude.runs([4501, 1]);
+      const target = claudePendingTarget(paneId);
+      expect(await target.confirm(async () => true)).toBe(true);
+      let looks = 0;
+      claude.session.mockImplementation(async () => {
+        if (++looks === 3) claude.runs([4502, 2]);
+        return null;
+      });
+      expect(await target.confirm(async () => true)).toBe(false);
+      expect(looks).toBe(3);
+      // between a confirm that held and the key itself
+      const next = claudePendingTarget(paneId);
+      expect(await next.confirm(async () => true)).toBe(true);
+      claude.runs([4503, 3]);
+      expect(next.current()).toBe(false);
+      // it ended or was suspended, and the system still tells its start
+      const last = claudePendingTarget(paneId);
+      expect(await last.confirm(async () => true)).toBe(true);
+      claude.leaves();
+      expect(last.current()).toBe(false);
+    } finally { Object.defineProperty(process, "platform", platform); }
+  });
+
+  it.skipIf(process.platform !== "linux")("refuses once the kernel gives the terminal to another foreground group, its Claude still running", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-pending-"));
+    mkdirSync(join(dir, "sessions"));
+    const ready = Promise.withResolvers<void>(), switched = Promise.withResolvers<void>();
+    let output = "";
+    const child = Bun.spawn(["bash", "-c", "set -m; echo ready; read -r line; bash -c 'echo switched; read -r line'; :"], {
+      env: { PATH: process.env["PATH"] ?? "", CLAUDE_CONFIG_DIR: dir },
+      terminal: { cols: 80, rows: 24, data: (_terminal, bytes) => {
+        output += new TextDecoder().decode(bytes);
+        if (output.includes("ready")) ready.resolve();
+        if (output.includes("switched")) switched.resolve();
+      } },
+    });
+    using _front = spyOn(herdr, "paneProcessInfo").mockResolvedValue({
+      pane_id: paneId, foreground_processes: [{ pid: child.pid, name: "claude", argv: ["claude"] }],
+    });
+    try {
+      await ready.promise;
+      const target = claudePendingTarget(paneId);
+      expect(await target.confirm(async () => true)).toBe(true);
+      expect(target.current()).toBe(true);
+      child.terminal!.write("\n");
+      await switched.promise;
+      expect(target.current()).toBe(false);
+      expect(await claudePendingTarget(paneId).confirm()).toBe(false);
+    } finally {
+      child.terminal?.close();
+      child.kill();
+      await child.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("looks in a process table read now on Windows, not in the one the polls share for a few seconds", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      using claude = claudesWithNoSession(paneId);
+      windowsProcesses.forgetWindowsProcessTable();
+      claude.runs([51, 1]);
+      const target = claudePendingTarget(paneId);
+      expect(await target.confirm()).toBe(true);
+      expect((await recentProcessTable()).map((row) => row.pid)).toEqual([51]);
+      claude.runs([52, 2]);
+      expect(await target.confirm(async () => true)).toBe(false);
+      const next = claudePendingTarget(paneId);
+      expect(await next.confirm(async () => true)).toBe(true);
+      expect(next.selection()).toBe("pending:52@2");
+    } finally { Object.defineProperty(process, "platform", platform); }
+  });
+
+  it("takes no unreadable PID record for a Claude with no session", async () => {
+    const pid = 4_190_002;
+    const dir = mkdtempSync(join(tmpdir(), "ovis-pending-"));
+    // a directory where the record should be: there, and not readable as one
+    mkdirSync(join(dir, "sessions", `${pid}.json`), { recursive: true });
+    const argv = process.platform === "win32" ? "claude.exe" : "claude";
+    claudeSessions.processDirs.set(`${pid}\0${argv}`, { read: { source: { state: "override", dir }, legacy: dir }, at: Date.now() });
+    using claude = claudesWithNoSession(paneId);
+    claude.session.mockRestore();
+    claude.runs([pid, 1]);
+    try {
+      expect(await claudePendingTarget(paneId).confirm()).toBe(false);
+      rmSync(join(dir, "sessions"), { recursive: true });
+      expect(await claudePendingTarget(paneId).confirm()).toBe(true);
+    } finally {
+      claudeSessions.processDirs.delete(`${pid}\0${argv}`);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses when the dialog no longer matches", async () => {
+    using claude = claudesWithNoSession(paneId);
+    claude.runs([4201, 1]);
+    expect(await claudePendingTarget(paneId).confirm(async () => false)).toBe(false);
   });
 });

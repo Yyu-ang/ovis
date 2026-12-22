@@ -1,5 +1,5 @@
-import { describe, expect, it } from "bun:test";
-import { ConnectionDiagnostics, transportFailureCode } from "./connection-diagnostics.ts";
+import { describe, expect, it, spyOn } from "bun:test";
+import { ConnectionDiagnostics, logSubmitRefused, transportFailureCode } from "./connection-diagnostics.ts";
 
 function fixture() {
   let now = Date.parse("2026-10-19T00:00:00Z");
@@ -100,25 +100,17 @@ describe("connection diagnostics", () => {
     expect(records()[1].machine_id).toBeUndefined();
   });
 
-  it("bounds retained failures for peers that never recover", () => {
+  it("reports recovery only for the 128 most recently failing peers (#1838)", () => {
     const { diagnostics, records } = fixture();
-    for (let i = 0; i < 129; i++) diagnostics.failed(`peer-${i}`, "timeout", { operation: "session.snapshot" });
-    diagnostics.recovered("peer-0", { operation: "session.snapshot" });
+    const peers = Array.from({ length: 144 }, (_, n) => `peer.${n}`);
+    const fail = (key: string) => diagnostics.failed(key, "timeout", { operation: key });
+    peers.slice(0, 129).forEach(fail);
     expect(records()).toHaveLength(129);
-    diagnostics.recovered("peer-1", { operation: "session.snapshot" });
-    expect(records()).toHaveLength(130);
-  });
-
-  it("evicts the least recently used key, not the oldest inserted", () => {
-    const { diagnostics, records } = fixture();
-    for (let i = 0; i < 128; i++) diagnostics.failed(`peer-${i}`, "timeout", { operation: "session.snapshot" });
-    diagnostics.failed("peer-0", "timeout", { operation: "session.snapshot" });
-    diagnostics.failed("peer-128", "timeout", { operation: "session.snapshot" });
-    const before = records().length;
-    diagnostics.recovered("peer-0", { operation: "session.snapshot" });
-    expect(records()).toHaveLength(before + 1);
-    diagnostics.recovered("peer-1", { operation: "session.snapshot" });
-    expect(records()).toHaveLength(before + 1);
+    // The first overflow evicts peer 0. Repeated failures move 1 and 3 behind the other 126.
+    for (const key of ["peer.1", "peer.3", "peer.1", ...peers.slice(129)]) fail(key);
+    for (const key of peers) diagnostics.recovered(key, { operation: key });
+    const recovered = records().filter((row) => row.event === "herdr.rpc.recovered");
+    expect(recovered.map((row) => row.operation)).toEqual(["peer.1", "peer.3", ...peers.slice(18)]);
   });
 
   it("does not change connection handling when the log writer throws", () => {
@@ -132,5 +124,28 @@ describe("connection diagnostics", () => {
     expect(transportFailureCode("server_unavailable")).toBe("server_unavailable");
     expect(transportFailureCode("pane_not_found")).toBeNull();
     expect(transportFailureCode("private-secret")).toBeNull();
+  });
+});
+
+describe("submit refusal log", () => {
+  it("logs the code, the check, the agent and the delivery, and nothing else", () => {
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    try {
+      logSubmitRefused("pending_target_changed", "claude-selection-changed", "claude", "queue");
+      logSubmitRefused("submit_failed", undefined, undefined, "now");
+      logSubmitRefused("Not sent: /home/me/secret", "has spaces and text", undefined, "now");
+      const lines = info.mock.calls.map((call) => JSON.parse(String(call[0])));
+      expect(lines).toEqual([
+        { time: expect.any(String), event: "submit.refused", code: "pending_target_changed", check: "claude-selection-changed", agent: "claude", delivery: "queue" },
+        { time: expect.any(String), event: "submit.refused", code: "submit_failed", check: "untagged", delivery: "now" },
+        { time: expect.any(String), event: "submit.refused", code: "other", check: "untagged", delivery: "now" },
+      ]);
+    } finally { info.mockRestore(); }
+  });
+
+  it("never throws into delivery", () => {
+    const info = spyOn(console, "info").mockImplementation(() => { throw new Error("sink closed"); });
+    try { expect(() => logSubmitRefused("pending_target_changed", "x", undefined, "now")).not.toThrow(); }
+    finally { info.mockRestore(); }
   });
 });

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, jest, mock, setSystemTime, spyOn } from "bun:test";
 import { crossingMs, OUTPUT_HARD_BYTES, OUTPUT_HIGH_BYTES, OUTPUT_JOIN_BYTES_PER_SECOND, OUTPUT_PAUSE_MAX_MS, OUTPUT_STALL_MS, OutputWindow, ReplayBuffer, wireBytes } from "../terminal/output-window.ts";
-import { connectionData, send } from "./connections.ts";
+import { connectionData, send, type Client } from "./connections.ts";
 import { codexResumeHint } from "../agents/codex/codex-resume-hint.ts";
 import { createInputLane } from "./input.ts";
 import type { PaneAttachment } from "./terminal-process.ts";
@@ -16,7 +16,8 @@ import { HERDR_CORE, serveRuntime } from "../runtime/capabilities.ts";
 import type { ServerMessage } from "../../../packages/protocol/protocol.ts";
 import { LIMITS_V1 } from "../../../packages/mux/relay-mux.ts";
 import { TERMINAL_ZSTD, TERMINAL_ZSTD_MIN_BYTES, zstdStream } from "../../../packages/protocol/terminal-zstd.ts";
-import { inputLedger, ovisWriter } from "../terminal/input-ledger.ts";
+import { inputLedger, ovisWriter, typingOf } from "../terminal/input-ledger.ts";
+import { MIRROR_ACTIVE_MS } from "../terminal/mirror.ts";
 import { LEASE_MARGIN_MS, LEASE_TTL_MS, typingLeases } from "../terminal/typing-lease.ts";
 import type { LeaseServerFrame } from "../../../packages/protocol/typing-lease.ts";
 
@@ -163,12 +164,14 @@ it("pauses a pane whose output waits behind a large frame queued after its attac
   }
 });
 
-for (const [peers, core, name] of [
-  [0, true, "keeps a slow phone that is a herdr-core pane's only viewer paused, not stopped,"],
-  [1, true, "stops a slow viewer that holds a peer's herdr-core attach paused"],
-  [0, false, "stops a slow only viewer of a herdr attach, whose PTY host drops an exited attach's held output at 15 s,"],
+for (const [peers, core, target] of [
+  [0, true, "the only viewer of a herdr-core pane"],
+  [1, true, "a viewer sharing a herdr-core pane"],
+  [0, false, "the only viewer of a herdr attach"],
 ] as const) {
-  it(`${name} past ${OUTPUT_PAUSE_MAX_MS} ms while it acknowledges`, async () => {
+  // A core pane with no peer can wait. The legacy PTY host drops held output 15 s after exit.
+  const kept = core && peers === 0;
+  it.each(["slow", "silent"] as const)(`${kept ? "pauses" : "stops"} ${target} with %s ACKs`, async (acks) => {
     const ended: string[] = [];
     const flow: string[] = [];
     const viewer = () => ({
@@ -191,57 +194,23 @@ for (const [peers, core, name] of [
       for (const client of clients) await registry.terminalFrames.attach(client, { type: "attach", pane_id: "p", cols: 80, rows: 24, keep_size: true, flow_control: "ack" });
       const window = slow.data.output.get("p")!;
       window.write(OUTPUT_HIGH_BYTES);
-      let acknowledged = 0;
-      for (let at = 0; at <= OUTPUT_PAUSE_MAX_MS; at += OUTPUT_STALL_MS / 2) {
-        setSystemTime(start + at);
-        registry.terminalFrames["pty-ack"](slow, { type: "pty-ack", pane_id: "p", stream_id: window.id, offset: acknowledged += 1024 });
+      if (acks === "slow") {
+        let acknowledged = 0;
+        for (let at = 0; at <= OUTPUT_PAUSE_MAX_MS; at += OUTPUT_STALL_MS / 2) {
+          setSystemTime(start + at);
+          registry.terminalFrames["pty-ack"](slow, { type: "pty-ack", pane_id: "p", stream_id: window.id, offset: acknowledged += 1024 });
+        }
+        expect(ended).toEqual(kept ? [] : ["stalled"]);
+        if (kept) expect(flow.at(-1)).toBe("pause");
+        return;
       }
-      const kept = core && !peers;
-      expect(ended).toEqual(kept ? [] : ["stalled"]);
-      if (kept) expect(flow.at(-1)).toBe("pause");
-    } finally {
-      setSystemTime();
-      registry.closeAttachment("p");
-      registry.conversations.stop();
-    }
-  });
-}
 
-for (const [peers, core, name] of [
-  [0, true, "holds a herdr-core pane's only viewer whose ACKs stand still, then lets output flow when they move again,"],
-  [1, true, "stops a silent viewer that holds a peer's herdr-core attach paused"],
-  [0, false, "stops a silent only viewer of a herdr attach, whose PTY host drops an exited attach's held output at 15 s,"],
-] as const) {
-  it(`${name} once ${OUTPUT_STALL_MS} ms pass without an ACK`, async () => {
-    const ended: string[] = [];
-    const flow: string[] = [];
-    const viewer = () => ({
-      data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN,
-      getBufferedAmount: () => 0, send: (text: string) => text.length, close() {},
-    });
-    const slow = viewer();
-    attachment = {
-      kind: "pty", ready: true, cols: 80, rows: 24, clients: new Set(), grids: new Map(), stalled: new Map(), replay: new ReplayBuffer(1024),
-      process: Object.assign(Object.create(core ? coreAttach.CoreAttachSession.prototype : Object.prototype), { exited: Promise.resolve(), pause() { flow.push("pause"); }, resume() { flow.push("resume"); }, resize() {}, winch() {}, kill() {}, write() {} }) as Extract<PaneAttachment, { kind: "pty" }>["process"],
-    };
-    const clients = new Set([slow, ...Array.from({ length: peers }, viewer)]);
-    const registry = createTerminalRegistry({
-      options: {}, clients, stopped: () => false, terminalAttach: async () => true,
-      holdFor: 0, heldRetry: 0, retryFor: 0, relookupFor: 0,
-      holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end: (client, reason) => { if (client === slow) ended.push(reason); },
-    });
-    const start = Date.now();
-    try {
-      for (const client of clients) await registry.terminalFrames.attach(client, { type: "attach", pane_id: "p", cols: 80, rows: 24, keep_size: true, flow_control: "ack" });
-      const window = slow.data.output.get("p")!;
-      window.write(OUTPUT_HIGH_BYTES);
       let stoppedAt: number | null = null;
       for (let at = 0; at <= 5 * OUTPUT_STALL_MS && stoppedAt === null; at += OUTPUT_STALL_MS / 2) {
         setSystemTime(start + at);
         registry.reconcileOutput("p");
         if (ended.length > 0) stoppedAt = at;
       }
-      const kept = core && !peers;
       expect({ ended, stoppedAt }).toEqual(kept ? { ended: [], stoppedAt: null } : { ended: ["stalled"], stoppedAt: OUTPUT_STALL_MS });
       if (!kept) return;
       expect(flow.at(-1)).toBe("pause");
@@ -464,6 +433,56 @@ for (const readOnly of [false, true]) {
   });
 }
 
+async function firstAttach() {
+  mock.restore();
+  spyOn(herdr, "sessionSnapshot").mockResolvedValue({
+    panes: [{ pane_id: "p", terminal_id: "term_0", workspace_id: "w", tab_id: "t", cwd: "/fixture", focused: false, revision: 0, agent_status: "idle" as const }],
+    layouts: [], agents: [], workspaces: [], tabs: [], protocol: 22, version: "fixture",
+  } as unknown as Awaited<ReturnType<typeof herdr.sessionSnapshot>>);
+  spyOn(Bun, "which").mockReturnValue("/fixture/herdr");
+  const attempts: pty.PtySessionOptions[] = [];
+  const RealPtySession = pty.PtySession;
+  await mock.module("../pty/session.ts", () => ({
+    PtySession: class {
+      readonly exited = Promise.withResolvers<void>().promise;
+      constructor(options: pty.PtySessionOptions) { attempts.push(options); }
+      kill() {}
+      pause() {}
+      resume() {}
+      resize() {}
+      winch() {}
+      write() { return true; }
+    },
+  }));
+  const frames: ServerMessage[] = [];
+  const client = {
+    data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN,
+    getBufferedAmount: () => 0, send(raw: string) { frames.push(JSON.parse(raw)); return raw.length; }, close() {},
+  };
+  const registry = createTerminalRegistry({
+    options: {}, clients: new Set([client]), stopped: () => false,
+    terminalAttach: async () => true, holdFor: 60_000, heldRetry: 60_000, retryFor: 0, relookupFor: 5_000,
+    holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end() {},
+  });
+  return {
+    frames,
+    async start(keepSize = false) {
+      await registry.terminalFrames.attach(client, { type: "attach", pane_id: "p", cols: 80, rows: 24, ...(keepSize && { keep_size: true }) });
+      const attach = attempts[0];
+      if (!attach) throw new Error("no attach was started");
+      return attach;
+    },
+    resize: () => registry.terminalFrames.resize(client, { type: "resize", pane_id: "p", cols: 91, rows: 27 }),
+    ready: () => frames.some((frame) => frame.type === "input-ready" && frame.ready !== false),
+    painted: () => frames.flatMap((frame) => frame.type === "pty-data" ? [frame.data] : []).join(""),
+    async [Symbol.asyncDispose]() {
+      registry.closeAttachment("p");
+      registry.conversations.stop();
+      await mock.module("../pty/session.ts", () => ({ PtySession: RealPtySession }));
+    },
+  };
+}
+
 const REFUSAL = "herdr: server shut down: terminal attach failed: terminal term_0 already has an attached client; retry with --takeover\r\n";
 for (const [name, reads, screen] of [
   ["an OSC cut across reads before the refusal", ["\x1b[?1049h", "\x1b]", `0;title\x07${REFUSAL}`], ""],
@@ -471,100 +490,26 @@ for (const [name, reads, screen] of [
   ["a refusal after the screen it released", ["\x1b[?1049h\x1b[2J\x1b[1;1Hpane text", `\r\n${REFUSAL}`], "pane text"],
 ] as const) {
   it(`never paints herdr's refusal: ${name}`, async () => {
-    mock.restore();
-    spyOn(herdr, "sessionSnapshot").mockResolvedValue({
-      panes: [{ pane_id: "p", terminal_id: "term_0", workspace_id: "w", tab_id: "t", cwd: "/fixture", focused: false, revision: 0, agent_status: "idle" as const }],
-      layouts: [], agents: [], workspaces: [], tabs: [], protocol: 22, version: "fixture",
-    } as unknown as Awaited<ReturnType<typeof herdr.sessionSnapshot>>);
-    spyOn(Bun, "which").mockReturnValue("/fixture/herdr");
-    const attempts: pty.PtySessionOptions[] = [];
-    const RealPtySession = pty.PtySession;
-    await mock.module("../pty/session.ts", () => ({
-      PtySession: class {
-        readonly exited = Promise.withResolvers<void>().promise;
-        constructor(options: pty.PtySessionOptions) { attempts.push(options); }
-        kill() {}
-        pause() {}
-        resume() {}
-        resize() {}
-        winch() {}
-        write() { return true; }
-      },
-    }));
-    const frames: ServerMessage[] = [];
-    const client = {
-      data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN,
-      getBufferedAmount: () => 0, send(raw: string) { frames.push(JSON.parse(raw)); return raw.length; }, close() {},
-    };
-    const registry = createTerminalRegistry({
-      options: {}, clients: new Set([client]), stopped: () => false,
-      terminalAttach: async () => true, holdFor: 60_000, heldRetry: 60_000, retryFor: 0, relookupFor: 5_000,
-      holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end() {},
-    });
-    try {
-      await registry.terminalFrames.attach(client, { type: "attach", pane_id: "p", cols: 80, rows: 24, keep_size: true });
-      const attach = attempts[0];
-      if (!attach) throw new Error("no attach was started");
-      for (const read of reads) attach.onData(read);
-      const painted = (): string => frames.flatMap((frame) => frame.type === "pty-data" ? [frame.data] : []).join("");
-      expect(painted().includes(screen)).toBe(true);
-      expect(frames.some((frame) => frame.type === "input-ready" && frame.ready !== false)).toBe(screen !== "");
-      attach.onExit(1);
-      expect(painted()).not.toContain("terminal attach failed");
-      expect(painted()).not.toContain("title");
-      expect(frames.filter((frame) => frame.type === "error").map((frame) => frame.type === "error" && frame.code)).toEqual(["attach_held"]);
-    } finally {
-      registry.closeAttachment("p");
-      registry.conversations.stop();
-      await mock.module("../pty/session.ts", () => ({ PtySession: RealPtySession }));
-    }
+    await using pane = await firstAttach();
+    const attach = await pane.start(true);
+    for (const read of reads) attach.onData(read);
+    if (screen === "") expect(pane.painted()).toBe("");
+    else expect(pane.painted()).toContain(screen);
+    expect(pane.ready()).toBe(screen !== "");
+    attach.onExit(1);
+    expect(pane.painted()).not.toContain("terminal attach failed");
+    expect(pane.painted()).not.toContain("title");
+    expect(pane.frames.flatMap((frame) => frame.type === "error" ? [frame.code] : [])).toEqual(["attach_held"]);
   });
 }
 
 for (const resized of [false, true]) {
-  it(`${resized ? "keeps the hold for an attach resized before its screen" : "settles an attach on its first screen"}`, async () => {
-    mock.restore();
-    spyOn(herdr, "sessionSnapshot").mockResolvedValue({
-      panes: [{ pane_id: "p", terminal_id: "term_0", workspace_id: "w", tab_id: "t", cwd: "/fixture", focused: false, revision: 0, agent_status: "idle" as const }],
-      layouts: [], agents: [], workspaces: [], tabs: [], protocol: 22, version: "fixture",
-    } as unknown as Awaited<ReturnType<typeof herdr.sessionSnapshot>>);
-    spyOn(Bun, "which").mockReturnValue("/fixture/herdr");
-    const attempts: pty.PtySessionOptions[] = [];
-    const RealPtySession = pty.PtySession;
-    await mock.module("../pty/session.ts", () => ({
-      PtySession: class {
-        readonly exited = Promise.withResolvers<void>().promise;
-        constructor(options: pty.PtySessionOptions) { attempts.push(options); }
-        kill() {}
-        pause() {}
-        resume() {}
-        resize() {}
-        winch() {}
-        write() { return true; }
-      },
-    }));
-    const frames: ServerMessage[] = [];
-    const client = {
-      data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN,
-      getBufferedAmount: () => 0, send(raw: string) { frames.push(JSON.parse(raw)); return raw.length; }, close() {},
-    };
-    const registry = createTerminalRegistry({
-      options: {}, clients: new Set([client]), stopped: () => false,
-      terminalAttach: async () => true, holdFor: 60_000, heldRetry: 60_000, retryFor: 0, relookupFor: 5_000,
-      holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end() {},
-    });
-    try {
-      await registry.terminalFrames.attach(client, { type: "attach", pane_id: "p", cols: 80, rows: 24 });
-      const attach = attempts[0];
-      if (!attach) throw new Error("no attach was started");
-      if (resized) await registry.terminalFrames.resize(client, { type: "resize", pane_id: "p", cols: 91, rows: 27 });
-      attach.onData("\x1b[?1049h\x1b[2J\x1b[1;1Hpane text");
-      expect(frames.some((frame) => frame.type === "input-ready" && frame.ready !== false)).toBe(!resized);
-    } finally {
-      registry.closeAttachment("p");
-      registry.conversations.stop();
-      await mock.module("../pty/session.ts", () => ({ PtySession: RealPtySession }));
-    }
+  it(resized ? "keeps the hold for an attach resized before its screen" : "settles an attach on its first screen", async () => {
+    await using pane = await firstAttach();
+    const attach = await pane.start();
+    if (resized) await pane.resize();
+    attach.onData("\x1b[?1049h\x1b[2J\x1b[1;1Hpane text");
+    expect(pane.ready()).toBe(!resized);
   });
 }
 
@@ -624,16 +569,32 @@ async function resizableAttach() {
     close() {},
   };
   jest.useFakeTimers();
+  const clients = new Set<Client>([client]);
   const registry = createTerminalRegistry({
-    options: {}, clients: new Set([client]), stopped: () => false,
+    options: {}, clients, stopped: () => false,
     terminalAttach: async () => true, holdFor: terminalProcess.ATTACH_HOLD_MS, heldRetry: 60_000, retryFor: 0, relookupFor: 5_000,
     holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end(_client, reason) { ended.push(reason); },
   });
   await registry.terminalFrames.attach(client, { type: "attach", pane_id: "p", cols: 80, rows: 24, flow_control: "ack" });
   const attach = attempts[0] ?? coreAttaches[0];
   if (!attach) throw new Error("no attach was started");
+  const viewer = () => {
+    const seen: ServerMessage[] = [];
+    const peer: Client = {
+      data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN, getBufferedAmount: () => 0,
+      send(raw: string) {
+        const frame = JSON.parse(raw) as ServerMessage;
+        seen.push(frame);
+        if (frame.type === "pty-data" && frame.flow) registry.terminalFrames["pty-ack"](peer, { type: "pty-ack", pane_id: "p", stream_id: frame.flow.stream_id, offset: frame.flow.offset });
+        return raw.length;
+      },
+      close() {},
+    };
+    clients.add(peer);
+    return { client: peer, frames: seen };
+  };
   return {
-    attach, pty: attempts[0], core: coreAttaches[0], ended, writes,
+    attach, pty: attempts[0], core: coreAttaches[0], ended, writes, registry, client, frames, viewer,
     ready: (): boolean => frames.some((frame) => frame.type === "input-ready" && frame.ready !== false),
     painted: (): string => frames.flatMap((frame) => frame.type === "pty-data" ? [frame.data] : []).join(""),
     sent: (): string[] => frames.flatMap((frame) => frame.type === "pty-data" ? [frame.data] : []),
@@ -932,6 +893,19 @@ it("a late hc viewer sees the whole screen before new output, without replaying 
   view.onData(Buffer.from("after detach"));
   expect(coreOutput(late.frames)).toEqual(fresh);
   expect(pane.close).toHaveBeenCalledTimes(1);
+});
+
+it("counts a viewer's automatic cursor report for output stamps but excludes it from draft changes", async () => {
+  using pane = corePane();
+  await pane.join();
+  const terminal = pane.registry.sight(pane.client, "p");
+  const before = inputLedger.mark("p");
+  const draft = inputLedger.inputMark("p");
+  terminal.write("\x1b[12;24R", true);
+  expect(inputLedger.mark("p")).toBeGreaterThan(before);
+  expect(inputLedger.inputMark("p")).toBe(draft);
+  terminal.write("\x1b[12;24R", false);
+  expect(inputLedger.inputMark("p")).toBeGreaterThan(draft);
 });
 
 it("queries the remaining hc viewer on focus without splitting its escape sequence or stamping a write", async () => {
@@ -1271,6 +1245,51 @@ it("stamps each chunk with the ledger's number at its PTY read, also one the bat
   expect(stamps(own)).toEqual([["older", { through: echo!.writes!.through, foreign: true, unknown: true }], ["k", { through: echo!.writes!.through + 1, foreign: true, unknown: true }]]);
 });
 
+it("keeps a herdr first paint tail held past another viewer's write at its read-time mark so the echo still reads as known foreign", async () => {
+  await using pane = await resizableAttach();
+  const before = inputLedger.mark("p");
+  // herdr's screen ends in \x1b[?25h; guard holds the trailing "h" for ATTACH_HOLD_MS while waiting for a possible "herdr: " refusal
+  pane.attach.onData(herdrScreen(80, 24, "ready>", true));
+  expect(pane.ready()).toBe(true);
+  const d = pane.viewer();
+  await pane.registry.terminalFrames.attach(d.client, { type: "attach", pane_id: "p", cols: 80, rows: 24, flow_control: "ack" });
+  const mark = coreOutput(d.frames).length;
+
+  expect(pane.registry.sight(pane.client, "p").write("a", false)).toBe(true);
+  // The refusal-guard timer flushes the held "h" from the first paint before the echo of "a" arrives.
+  jest.advanceTimersByTime(terminalProcess.ATTACH_HOLD_MS);
+  pane.attach.onData("<a>");
+
+  const after = coreOutput(d.frames).slice(mark);
+  expect(after.map((frame) => [frame.data, frame.paint ?? false, frame.writes])).toEqual([
+    ["h", true, { through: before, foreign: true, unknown: true }],
+    ["<a>", false, { through: before + 1, foreign: true }],
+  ]);
+});
+
+it("keeps a herdr-core first paint held in AttachBatch past another viewer's write at its read-time mark so the echo still reads as known foreign", async () => {
+  using pane = corePane();
+  await pane.join();
+  const d = pane.viewer();
+  await pane.join(d);
+  const before = inputLedger.mark("p");
+  // First paint chunk arrives while AttachBatch is still holding until PAINT_END / ATTACH_BATCH_MAX_MS.
+  pane.data("ready>");
+  const mark = coreOutput(d.frames).length;
+
+  expect(pane.registry.sight(pane.client, "p").write("a", false)).toBe(true);
+  // First paint flushes after the write, before the echo of "a" arrives.
+  jest.advanceTimersByTime(ATTACH_BATCH_MAX_MS);
+  pane.data("<a>");
+  jest.advanceTimersByTime(ATTACH_STREAM_COALESCE_MS);
+
+  const after = coreOutput(d.frames).slice(mark);
+  expect(after.map((frame) => [frame.data.endsWith("ready>") ? "paint" : frame.data, frame.paint ?? false, frame.writes])).toEqual([
+    ["paint", true, { through: before, foreign: true, unknown: true }],
+    ["<a>", false, { through: before + 1, foreign: true }],
+  ]);
+});
+
 it("compresses a stream only for a viewer that offered zstd, keeps echo-sized output plain, and counts the payload in its offsets", async () => {
   using pane = corePane();
   await pane.join(pane.client, TERMINAL_ZSTD);
@@ -1471,7 +1490,8 @@ for (const action of ["detach", "disconnect"] as const) {
     using pane = corePane();
     await pane.join();
     pane.data("held");
-    expect(jest.getTimerCount()).toBe(1);
+    // 1 held AttachBatch deadline timer + 1 coalesced CoreAttachSession FRAME_CREDIT timer.
+    expect(jest.getTimerCount()).toBe(2);
 
     if (action === "detach") pane.registry.terminalFrames.detach(pane.client, { type: "detach", pane_id: "p" });
     else pane.registry.detachClaimed(pane.client);
@@ -1802,6 +1822,86 @@ it("does not poll pane.read when a mirrored attach is abandoned before viewers j
     expect(reads).toBeGreaterThan(readsWhilePaused);
   } finally {
     snapshotGate.resolve();
+    registry.closeAttachments();
+    registry.conversations.stop();
+    jest.useRealTimers();
+  }
+});
+
+it("keeps an unscreened mirror viewer's first live frame at its read-time mark so a concurrent write's echo still reads as known foreign", async () => {
+  mock.restore();
+  jest.useFakeTimers();
+  const paneId = "m-unscreened";
+  let reads = 0;
+  const firstRead = Promise.withResolvers<void>();
+  spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({
+    workspaces: [],
+    tabs: [],
+    panes: [{ pane_id: paneId, workspace_id: "w1", tab_id: "t1", terminal_id: "term-m-unscreened", grid: { cols: 80, rows: 24 }, revision: 1 }],
+    agents: [],
+    layouts: [],
+  }) as unknown as Awaited<ReturnType<typeof herdr.sessionSnapshot>>);
+  spyOn(herdr, "paneRead").mockImplementation(async () => {
+    const step = ++reads;
+    if (step === 1) {
+      await firstRead.promise;
+      return { pane_id: paneId, workspace_id: "w1", tab_id: "t1", source: "visible", format: "ansi", text: "mirror-before", revision: step, truncated: false };
+    }
+    return { pane_id: paneId, workspace_id: "w1", tab_id: "t1", source: "visible", format: "ansi", text: "mirror-after-<a>", revision: step, truncated: false };
+  });
+
+  const makeClient = () => {
+    const frames: ServerMessage[] = [];
+    const client = {
+      data: connectionData({ deviceId: undefined, readOnly: false }),
+      readyState: WebSocket.OPEN,
+      getBufferedAmount: () => 0,
+      send: (raw: string) => { frames.push(JSON.parse(raw)); return raw.length; },
+      close() {},
+    };
+    return { client, frames };
+  };
+
+  const viewer = makeClient();
+  const other = makeClient();
+  const clients = new Set([viewer.client, other.client]);
+  const registry = createTerminalRegistry({
+    options: {}, clients, stopped: () => false, terminalAttach: async () => false,
+    holdFor: 0, heldRetry: 0, retryFor: 0, relookupFor: 0,
+    holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end() {},
+  });
+
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+
+  try {
+    const before = inputLedger.mark(paneId);
+    await registry.terminalFrames.attach(viewer.client, { type: "attach", pane_id: paneId, cols: 80, rows: 24, flow_control: "ack" });
+    await flush();
+    expect(reads).toBe(1);
+
+    // Another viewer writes while the unscreened viewer's first live read is still in flight.
+    inputLedger.record(paneId, typingOf(other.client.data.connectionId));
+    firstRead.resolve();
+    await flush();
+
+    // The next mirror read picks up the echo of that write.
+    jest.advanceTimersByTime(MIRROR_ACTIVE_MS);
+    await flush();
+    expect(reads).toBeGreaterThanOrEqual(2);
+
+    const output = coreOutput(viewer.frames);
+    expect(output.map((frame) => [
+      frame.data.includes("mirror-before") ? "before" : frame.data.includes("mirror-after-<a>") ? "after" : frame.data,
+      frame.replay ?? false,
+      frame.writes,
+    ])).toEqual([
+      ["before", true, { through: before, foreign: true, unknown: true }],
+      ["after", false, { through: before + 1, foreign: true }],
+    ]);
+  } finally {
+    firstRead.resolve();
     registry.closeAttachments();
     registry.conversations.stop();
     jest.useRealTimers();

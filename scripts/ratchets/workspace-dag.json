@@ -8,7 +8,6 @@
   ],
   "leaves": [
     "packages/crypto",
-    "packages/fap-link",
     "packages/ghostty-wasm"
   ],
   "appImports": {

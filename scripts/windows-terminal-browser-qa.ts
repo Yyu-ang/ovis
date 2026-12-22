@@ -32,7 +32,7 @@ try {
     let scrollWrites = 0;
     const requestStarts = new Map<Request, number>();
     await withBrowserPage(browser, {
-      viewport: { width: 1440, height: 1000 },
+      viewport: { width: 1440, height: 1200 },
       contextOptions: { hasTouch: true },
       settings: { terminalWheelSpeed: 1 },
       storage: { "ovis:mirror-wrap": JSON.stringify(false) },
@@ -64,6 +64,10 @@ try {
       // setViewportSize returns raced that follow, which may already have run (a slow resize on a VM).
       assert.equal(await host.evaluate((element) => element.scrollTop), 0, "the whole grid fits before resizing");
       await page.setViewportSize({ width: 390, height: 500 });
+      await waitUntil(async () => await host.evaluate((element) => {
+        const layer = element.querySelector<HTMLElement>(".ghostty-layer");
+        return layer !== null && Number.parseFloat(getComputedStyle(layer).fontSize) === 13;
+      }), "phone viewport applies compact 13px terminal default");
       await waitUntil(async () => await host.evaluate((element) => element.scrollWidth > element.clientWidth), "the native grid at its original width overflows a phone");
       await waitUntil(async () => await host.evaluate((element) => element.scrollTop > 100), "settled short mount follows the native prompt");
       const beforeWheelPan = await host.evaluate((element) => element.scrollTop);
@@ -74,7 +78,7 @@ try {
       await waitUntil(async () => (await text()).includes("> Q"), "new native output after wheel pan");
       assert.ok(await host.evaluate((element) => element.scrollTop) < beforeWheelPan - 30, "new output does not undo local wheel panning");
       console.log("PASS native Windows mirror preserves local wheel panning across output");
-      await page.setViewportSize({ width: 390, height: 1000 });
+      await page.setViewportSize({ width: 390, height: 1200 });
       await waitUntil(async () => await host.evaluate((element) => element.scrollHeight <= element.clientHeight + 1),
         "the phone-width grid fits vertically so the wheel reaches native history");
       await waitUntil(async () => (await text()).includes("P".repeat(100)), "long native prompt");

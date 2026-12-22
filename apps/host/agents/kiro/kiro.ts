@@ -5,6 +5,8 @@ import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { ConversationPart, ConversationTurn } from "../../../../packages/protocol/protocol.ts";
 import { ConversationUnavailable, paginateTurns, TRANSCRIPT_WINDOW_BYTES, type ConversationPage, type RecognizedConversation } from "../common/conversation-shared.ts";
 import { ompProcessMemory } from "../common/process-memory.ts";
+import { jobProcessesBelow } from "../../platform/foreground-job.ts";
+import { argvWords, childrenOf, statOf } from "../../platform/linux-process.ts";
 import { processStartedAt, processStartUpperBound } from "../../platform/process-start.ts";
 import { trimOutput } from "../common/tool-output.ts";
 
@@ -37,25 +39,42 @@ export function kiroSessionsDirectory(environ: readonly string[]): string | null
 
 const KIRO_TUI_NON_CHAT = new Set(["-h", "--help", "-V", "--version", "validate-theme", "theme", "powers", "login", "logout", "whoami", "mcp", "update", "settings", "agent", "profile", "diagnostic", "issue", "crew", "integrations", "help"]);
 
+/** The launcher's own options that start its chat (`kiro-cli --help`, 3.13.0), and those of them that take a value. */
+const KIRO_LAUNCH_FLAG_RE = /^(?:--(?:tui|legacy-ui|classic|v2|v3|resume|resume-picker|list|cloud|verbose|(?:agent|resume-id|repo)=.*)|-r|-v+)$/s;
+const KIRO_LAUNCH_VALUES = new Set(["--agent", "--resume-id", "--repo"]);
+
+/** `kiro-cli [options] [chat …]`: another command, or an option not known to start the chat, is not it. */
+function startsKiroChat(words: readonly string[]): boolean {
+  for (let at = 0; at < words.length; at += 1) {
+    const word = words[at]!;
+    if (word === "chat") return true;
+    if (KIRO_LAUNCH_VALUES.has(word) && at + 1 < words.length) at += 1;
+    else if (!KIRO_LAUNCH_FLAG_RE.test(word)) return false;
+  }
+  return true;
+}
+
 /**
  * Kiro CLI's chat TUI as herdr reports its foreground group: the `kiro-cli` launcher, the `kiro-cli-chat chat`
- * binary, or the bundled `bun … /kiro-cli/tui.js [chat …]` the binary starts. Another program is not one.
+ * binary, or the bundled `bun … /kiro-cli/tui.js [chat …]` the binary starts, which 3.13 keeps in
+ * `/kiro-cli/runtime/<version>/`. Another program is not one.
  */
 export function isKiroChatProcess(argv: readonly unknown[]): boolean {
   if (!argv.every((word) => typeof word === "string")) return false;
   const words = argv as readonly string[];
   const program = basename(words[0] ?? "");
-  if (program === "kiro-cli" && (words.length === 1 || words[1] === "chat")) return true;
+  if (program === "kiro-cli" && startsKiroChat(words.slice(1))) return true;
   if (program === "kiro-cli-chat" && words[1] === "chat") return true;
-  const tui = words.findIndex((word, index) => index > 0 && /\/kiro-cli\/tui\.js$/.test(word));
+  const tui = words.findIndex((word, index) => index > 0 && /\/kiro-cli\/(?:runtime\/[^/]+\/)?tui\.js$/.test(word));
   if (tui <= 0) return false;
   const next = words[tui + 1];
   return next === undefined || next === "chat"
     || (next.startsWith("-") && !words.slice(tui + 1).some((word) => KIRO_TUI_NON_CHAT.has(word)));
 }
 
+/** Kiro CLI's V2 engine child: `kiro-cli-chat acp`, or `kiro-cli acp …` from 3.13 on. */
 export function isKiroAcpProcess(argv: readonly string[]): boolean {
-  return basename(argv[0] ?? "") === "kiro-cli-chat" && argv[1] === "acp";
+  return /^kiro-cli(?:-chat)?$/.test(basename(argv[0] ?? "")) && argv[1] === "acp";
 }
 
 /** Kiro CLI V3's stdio ACP engine child (`node …/@kiro/agent/dist/server/acp-server.js --transport=stdio …`). */
@@ -67,26 +86,24 @@ export function isKiroV3AcpProcess(argv: readonly unknown[]): boolean {
     && words.includes("--transport=stdio");
 }
 
-async function children(pid: number): Promise<number[]> {
-  const found: number[] = [];
-  for (const task of await readdir(`/proc/${pid}/task`)) {
-    const text = await readFile(`/proc/${pid}/task/${task}/children`, "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return "";
-      throw error;
-    });
-    for (const word of text.split(" ")) if (/^\d+$/.test(word)) found.push(Number(word));
+const commandLine = async (pid: number): Promise<string[]> => argvWords(await readFile(`/proc/${pid}/cmdline`, "utf8"));
+
+/**
+ * The Kiro chat processes in front of a pane, each pinned by its start (stable on every read); null when one cannot be.
+ * herdr-core names the launcher alone: the TUI that holds the engine is below it, in the same job.
+ */
+async function kiroFronts(info: Processes | null | undefined): Promise<{ pid: number; start: number }[] | null> {
+  const chats = (listed: readonly { pid?: number; argv?: unknown }[]) => listed.filter((proc) => Array.isArray(proc.argv) && isKiroChatProcess(proc.argv));
+  const named = chats(info?.foreground_processes ?? []);
+  const [only] = named;
+  if (named.length === 1 && typeof only?.pid === "number" && basename((only.argv as string[])[0]!) === "kiro-cli") named.push(...chats(await jobProcessesBelow(only.pid) ?? []));
+  const fronts: { pid: number; start: number }[] = [];
+  for (const { pid } of named) {
+    const start = typeof pid === "number" ? processStartedAt(pid) : null;
+    if (start === null || !isKiroChatProcess(await commandLine(pid!))) return null;
+    fronts.push({ pid: pid!, start });
   }
-  return found;
-}
-
-async function commandLine(pid: number): Promise<string[]> {
-  const words = (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0");
-  if (words.at(-1) === "") words.pop();
-  return words;
-}
-
-async function parentOf(pid: number): Promise<number> {
-  return Number((await readFile(`/proc/${pid}/stat`, "utf8")).split(") ").pop()!.split(" ")[1]);
+  return fronts.length > 0 ? fronts : null;
 }
 
 /** A lock as Kiro wrote it, read from the opened entry itself: a link, a FIFO or a grown file is no lock. */
@@ -125,26 +142,19 @@ export async function authorizeKiroTranscript(path: string, sessions: string): P
 
 /**
  * The session a pane's Kiro TUI has open. Kiro writes `<id>.lock` = `{pid, started_at}` beside the session its
- * `kiro-cli-chat acp` process has open (a setsid child of the TUI, so herdr does not list it): written when a
+ * engine (isKiroAcpProcess) has open (a setsid child of the TUI, so herdr does not list it): written when a
  * session opens, moved on `/chat new` and `/chat <id>`, deleted on `/quit`. The pane binds the one lock naming
  * the acp child of its own foreground TUI, opened after that process started; nothing else (folder, recency)
  * picks a session. Linux only: it needs procfs.
  */
 export async function resolveKiroTranscript(info: Processes | null | undefined): Promise<KiroTranscript> {
   if (process.platform !== "linux") return unavailable();
-  const tui = (info?.foreground_processes ?? []).filter((proc) => Array.isArray(proc.argv) && isKiroChatProcess(proc.argv));
-  if (tui.length === 0 || tui.some((proc) => typeof proc.pid !== "number")) return unavailable();
   try {
-    // each process is pinned by its start (stable on every read) and checked again after the lock is read
-    const fronts: { pid: number; start: number }[] = [];
-    for (const proc of tui) {
-      const start = processStartedAt(proc.pid!);
-      if (start === null || !isKiroChatProcess(await commandLine(proc.pid!))) return unavailable();
-      fronts.push({ pid: proc.pid!, start });
-    }
+    const fronts = await kiroFronts(info);
+    if (fronts === null) return unavailable();
     const acp: { pid: number; parent: number; start: number; startedBy: number }[] = [];
     for (const front of fronts) {
-      for (const child of await children(front.pid)) {
+      for (const child of childrenOf(front.pid, "skip")) {
         const argv = await commandLine(child).catch(() => []);
         if (!isKiroAcpProcess(argv)) continue;
         const start = processStartedAt(child);
@@ -171,7 +181,7 @@ export async function resolveKiroTranscript(info: Processes | null | undefined):
     if (transcript === null || transcript.session !== id) return unavailable();
     // nothing changed while it was read: the same processes, and the lock not moved to another session
     const same = ours(await readLock(sessions, id))
-      && processStartedAt(server.pid) === server.start && isKiroAcpProcess(await commandLine(server.pid)) && await parentOf(server.pid) === server.parent
+      && processStartedAt(server.pid) === server.start && isKiroAcpProcess(await commandLine(server.pid)) && Number(statOf(server.pid)?.[1]) === server.parent
       && fronts.every((front) => processStartedAt(front.pid) === front.start);
     return same ? transcript : unavailable();
   } catch (error) {
@@ -258,18 +268,12 @@ async function readAuthorizedV3Tail(path: string, identity: string): Promise<str
  */
 export async function readKiroV3MessagesTail(info: Processes | null | undefined): Promise<{ path: string; identity: string; text: string } | null> {
   if (process.platform !== "linux") return null;
-  const tui = (info?.foreground_processes ?? []).filter((proc) => Array.isArray(proc.argv) && isKiroChatProcess(proc.argv));
-  if (tui.length === 0 || tui.some((proc) => typeof proc.pid !== "number")) return null;
   try {
-    const fronts: { pid: number; start: number }[] = [];
-    for (const proc of tui) {
-      const start = processStartedAt(proc.pid!);
-      if (start === null || !isKiroChatProcess(await commandLine(proc.pid!))) return null;
-      fronts.push({ pid: proc.pid!, start });
-    }
+    const fronts = await kiroFronts(info);
+    if (fronts === null) return null;
     const acp: { pid: number; parent: number; start: number; startedBy: number }[] = [];
     for (const front of fronts) {
-      for (const child of await children(front.pid)) {
+      for (const child of childrenOf(front.pid, "skip")) {
         const argv = await commandLine(child).catch(() => []);
         if (!isKiroV3AcpProcess(argv)) continue;
         const start = processStartedAt(child);
@@ -297,7 +301,7 @@ export async function readKiroV3MessagesTail(info: Processes | null | undefined)
     const text = await readAuthorizedV3Tail(messages.path, messages.identity);
     if (text === null) return null;
     const same = ours(await readV3Lease(leasesDir, id))
-      && processStartedAt(server.pid) === server.start && isKiroV3AcpProcess(await commandLine(server.pid)) && await parentOf(server.pid) === server.parent
+      && processStartedAt(server.pid) === server.start && isKiroV3AcpProcess(await commandLine(server.pid)) && Number(statOf(server.pid)?.[1]) === server.parent
       && fronts.every((front) => processStartedAt(front.pid) === front.start);
     return same ? { path: messages.path, identity: messages.identity, text } : null;
   } catch { return null; }

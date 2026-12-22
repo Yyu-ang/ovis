@@ -9,6 +9,15 @@ on:
       - 'crates/pty-sidecar/**'
       - 'scripts/pty-sidecar.ts'
       - 'apps/host/pty/**'
+      # the launcher, and what its test runs beside it: no other job runs that test on Windows before a merge
+      - 'crates/ovis-launcher/**'
+      - 'apps/host/platform/entries.ts'
+      - 'apps/host/platform/launcher-channel.ts'
+      - 'apps/host/platform/native-binary.ts'
+      - 'apps/host/platform/start-refusal.ts'
+      - 'apps/host/services/updates/launcher-bin.ts'
+      - 'apps/host/services/updates/launcher.test.ts'
+      - 'packages/protocol/hc-version.ts'
       - '.github/workflows/pty-sidecar.yml'
   workflow_call:
     inputs:
@@ -31,7 +40,7 @@ jobs:
           - { asset: linux-x64, os: ubuntu-24.04 }
           - { asset: linux-arm64, os: ubuntu-24.04-arm }
           - { asset: darwin-universal, os: macos-15 }
-    runs-on: ${{ fromJSON(matrix.os == 'macos-15' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_MAC_LABELS || toJSON(matrix.os)) }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,7 +51,7 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/setup-bun-home
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
           no-cache: true
       - name: Rust toolchain
         run: |
@@ -95,7 +104,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: hashFiles('crates/ovis-launcher/Cargo.toml') != ''
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
           no-cache: true
       - name: Ovis launcher unit tests
         if: hashFiles('crates/ovis-launcher/Cargo.toml') != ''
@@ -128,7 +137,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
           no-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

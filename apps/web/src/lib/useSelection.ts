@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
-import { isWindowPc, paneStorageId, type Machine } from "../../../../packages/protocol/machines.ts";
+import { paneStorageId, type Machine } from "../../../../packages/protocol/machines.ts";
 import { currentOtherPcs, otherPcServer } from "./relay/otherPcs.ts";
 import { fetchSession } from "./api.ts";
 import { fileFromLink, noteAfterSelection, resolveLink, type AppLink, type LinkNote } from "./deepLink.ts";
@@ -17,8 +17,8 @@ import { usePageVisible } from "./visibility.ts";
 import { startPaneTiming } from "./deviceTimings.ts";
 
 /**
- * How long, once the page shows, a PC the desktop window opened may stay out of the roster before its place is given
- * up: the window opens it again by itself (lib/account/desktopPcs.ts: its check, then the open, each well within this).
+ * Allow the device to restore its selected PC while its saved pairings and account directory load.
+ * OtherPcs opens the selected PC as soon as it becomes available.
  */
 export const WINDOW_PC_BACK_MS = 20_000;
 
@@ -37,7 +37,7 @@ export function useSelectedMachine({ initialLink, machines }: { initialLink: App
   });
   const selectedMachine = machines.find((m) => m.id === selectedMachineId);
   const snapshot = selectedMachine?.snapshot ?? null;
-  // the hosted app keeps the other PC whose pane is shown connected, from the sidebar and the Agents list alike
+  // this device keeps the other PC whose pane is shown connected, from the sidebar and the Agents list alike
   useEffect(() => { currentOtherPcs()?.setInUse(selectedMachineId); }, [selectedMachineId]);
   return { selectedMachineId, setSelectedMachineId, selectedMachine, snapshot };
 }
@@ -150,6 +150,9 @@ export function useSelectTarget({ selectedMachineId, setConnected, setConnectedB
     lastStoredSelection.current = { machineId, paneId };
     storeSelection(machineId, paneId);
   }, []);
+  // A link that names only a pane this PC does not have selects no pane: what is typed next would go to another one.
+  // State, not a ref: it is set with the selection it holds empty, so no render sees one without the other
+  const [missedLink, setMissedLink] = useState(false);
   const selectTarget = useCallback((machineId: string, paneId: string | null, view?: PaneView, keepNote = false, focusInput = true) => {
     const samePane = machineId === selectedMachineRef.current && paneId === selectedPaneRef.current;
     if (!samePane) startPaneTiming(keepNote || !focusInput || paneId === null ? null : paneStorageId(machineId, paneId));
@@ -161,6 +164,7 @@ export function useSelectTarget({ selectedMachineId, setConnected, setConnectedB
     // on the same PC keeps the connected socket, which never reports again: resetting here
     // left the header on "reconnecting" after every pane switch.
     if (machineId !== selectedMachineRef.current) { setConnected(false); setConnectedBefore(false); }
+    setMissedLink(false);
     setSelectedMachineId(machineId); setSelectedPaneId(paneId); setAutoSelected(!focusInput);
     if (focusInput) setDrawerOpen(false);
     setOutputStopped(false);
@@ -212,6 +216,7 @@ export function useSelectTarget({ selectedMachineId, setConnected, setConnectedB
   useEffect(() => {
     // An offline PC's cached roster cannot invalidate a selection.
     if (!snapshot || selectedMachine?.state !== "connected") return;
+    if (missedLink && selectedPaneId !== null) setMissedLink(false);
     const seen = lastSeen.current?.machine === selectedMachineId && lastSeen.current.pane === selectedPaneId ? lastSeen.current : null;
     const fallback = (current: typeof snapshot) => ((seen && paneAfterClose(seen.roster, current, seen.pane, seen.previous, (scope, id) => lastViewedPane(scope, selectedMachineId, id)))
       ?? current.panes.find((pane) => pane.pane_id === current.focused_pane_id)?.pane_id ?? current.panes[0]?.pane_id ?? null);
@@ -268,6 +273,7 @@ export function useSelectTarget({ selectedMachineId, setConnected, setConnectedB
           const { current, confirmed } = read;
           if (land(confirmed)) return;
           if (current.panes.some((pane) => pane.pane_id === selectedPaneId)) return;
+          if (linked.pane && !linked.workspace) { setMissedLink(true); setSelectedPaneId(null); return; }
           setSelectedPaneId(fallback(current));
           if (selectedPaneId !== null) setAutoSelected(true);
         });
@@ -275,7 +281,7 @@ export function useSelectTarget({ selectedMachineId, setConnected, setConnectedB
       }
     }
     if (snapshot.panes.some((pane) => pane.pane_id === selectedPaneId)) return;
-    if (selectedPaneId === null) { setSelectedPaneId(fallback(snapshot)); return; }
+    if (selectedPaneId === null) { if (!missedLink) setSelectedPaneId(fallback(snapshot)); return; }
     const moving = (): boolean => movingPanes.current.has(paneStorageId(selectedMachineId, selectedPaneId));
     if (moving()) return;
     // The combined roster is cached: a newly created pane can be selected before it
@@ -303,12 +309,12 @@ export function useSelectTarget({ selectedMachineId, setConnected, setConnectedB
       }
     }).catch(() => { /* a failed read is not evidence that the pane disappeared */ });
     return () => { cancelled = true; };
-  }, [snapshot, selectedPaneId, selectedMachineId, selectedMachine?.state, linkTick]);
+  }, [snapshot, selectedPaneId, selectedMachineId, selectedMachine?.state, linkTick, missedLink]);
   useEffect(() => {
     persistSelection(selectedMachineId, selectedPaneId);
     if (selectedPaneId !== null) rememberViewedPane("pc", selectedMachineId, selectedMachineId, selectedPaneId);
   }, [selectedMachineId, selectedPaneId, persistSelection]);
-  return { selectedMachineRef, selectTarget, selectTargetRef, picks, takesKeyboard };
+  return { selectedMachineRef, selectTarget, selectTargetRef, picks, takesKeyboard, noPane: missedLink && selectedPaneId === null };
 }
 
 export function useSelectPane({ pendingLink, pendingFile, setLinkLanded, selectionHint, selectedPaneId, setSelectedPaneId, setNotificationViewTarget, setTerminalPeek, setAutoSelected, setDrawerOpen, setHeaderNote, onPick }: {
@@ -462,10 +468,9 @@ export function useMachineGone({ machines, pendingLink, pendingFile, pendingCrea
     const machineId = linked ? linked.machine : selectedMachineRef.current;
     const since = linked ? linkSince.current : selectionSince.current;
     if (!machineGone(machines, rosterSeq.current, since, machineId)) { backBy.current = null; return; }
-    // The window's PCs leave after it has been away a while (desktopPcs.ts AWAY_KEEP_MS) and come back under the same
-    // id once it shows again: the place shown there (or a link's) waits for that, rather than moving to this PC. So does
-    // a PC the hosted app opens itself (relay/otherPcs.ts), listed once this device's pairings are read after a load.
-    if (isWindowPc(machineId) || otherPcServer(machineId) !== null) {
+    // A PC the app opens itself (relay/otherPcs.ts) is listed once pairings or the directory are read after a load
+    // or visibility return: wait briefly before moving selection back to this PC.
+    if (otherPcServer(machineId) !== null) {
       if (backBy.current?.machine !== machineId) backBy.current = { machine: machineId, at: null };
       if (!shown) return;
       backBy.current.at ??= Date.now() + WINDOW_PC_BACK_MS;

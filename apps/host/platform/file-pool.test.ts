@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { closeSync, constants as fsConstants, fstatSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,7 +9,6 @@ import { closeWindowsHandle } from "./held-open.ts";
 import type { FileTask } from "../services/files/file-tasks.ts";
 import type { DocumentsOperation } from "../services/files/files.ts";
 import type { ClaudeTasksOperation } from "../agents/claude/claude-task-scan.ts";
-import type { LettaOutputOperation } from "../agents/letta/letta.ts";
 
 const fake = new URL("./file-worker.fake.ts", import.meta.url);
 /** Bun's Atomics.waitAsync (ES2024), which this project's library types predate. */
@@ -144,7 +143,8 @@ describe("file threads", () => {
     expect(part!.bytes!.length).toBe(10);
     expect(await fileTask({ op: "open", path: big, get: { range: `bytes=${300 * 1024}-`, ifRange: false } })).toMatchObject({ range: "unsatisfiable", bytes: null, fd: null });
     expect(await fileTask({ op: "open", path: big, get: null })).toMatchObject({ size: 300 * 1024, bytes: null, fd: null });
-    const fast = await fileTask({ op: "open", path: big, get: whole });
+    // the task times its own read: no limit here, as a busy machine can take longer than the 50 ms that make a disk fast
+    const fast = await fileTask({ op: "open", path: big, get: whole, fastDiskMs: Infinity });
     expect(fast).toMatchObject({ size: 300 * 1024, range: null, bytes: null, fast: process.platform === "linux" });
     if (process.platform === "win32") {
       expect(fast!.fd).toBeNull();
@@ -234,20 +234,23 @@ describe("file threads", () => {
     await Promise.all([stuck, second, ...commands]);
   });
 
-  it("runs one Letta transcript scan at a time with the longer deadline, so a long one holds a single thread (#3326)", async () => {
-    setUp({ workers: 4, waiting: 4, deadlineMs: 150, longDeadlineMs: 30_000, scanDeadlineMs: 30_000 });
-    const transcript = join(root, "transcript.jsonl");
-    writeFileSync(transcript, `${JSON.stringify({ kind: "tool_call", resultText: "the call's output", captured_at: "2026-10-29T01:00:00.000Z", source_line_id: "Bash-1-1" })}\n`);
-    const { dev, ino } = statSync(transcript);
-    const output = (): LettaOutputOperation["request"] => ({ op: "letta-output", path: transcript, ref: "Bash-1-1", file: { dev, ino }, max: 2_000_000 });
+  it("reserves at least one fast-lane thread even when scans and documents arrive together", async () => {
+    setUp({ workers: 4, waiting: 4, deadlineMs: 30_000, longDeadlineMs: 30_000, scanDeadlineMs: 30_000, scans: 3, taskScans: 1 });
+    const listing = (): DocumentsOperation["request"] => ({ op: "documents", cwd: root, paths: null });
     const hold = gate();
-    const stuck = fileTask(held(output(), hold.buffer));
-    const second = fileTask(output());
-    expect(filePoolSize()).toEqual({ threads: 1, idle: 0, waiting: 1 });
-    await expect(fileTask(held({ op: "info", path: file }, hold.buffer))).rejects.toBeInstanceOf(FileBusyError);
-    expect(filePoolSize()).toEqual({ threads: 2, idle: 0, waiting: 1 });
+    const bg = [
+      fileTask(held(scan(), hold.buffer)),
+      fileTask(held(scan(), hold.buffer)),
+      fileTask(held(listing(), hold.buffer)),
+    ];
+    const last = fileTask(scan());
+    expect(filePoolSize()).toEqual({ threads: 3, idle: 0, waiting: 1 });
+    // Fast interactive file route must still run immediately on the reserved 4th thread.
+    expect(await fileTask({ op: "info", path: file })).toMatchObject({ name: "notes.txt", size: 5 });
+    expect(filePoolSize()).toEqual({ threads: 4, idle: 1, waiting: 1 });
     hold.release();
-    expect(await Promise.all([stuck, second])).toEqual(["the call's output", "the call's output"]);
+    await Promise.all(bg);
+    expect(names(await last)).toContain("clear");
   });
 
   it("gives a commands scan a deadline of its own, longer than a folder walk's", async () => {

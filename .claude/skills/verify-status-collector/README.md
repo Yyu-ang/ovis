@@ -12,6 +12,7 @@ These checks drive `startStatusCollector` itself, not a translation of its recon
 | COL-3: coverage | At quiescence exactly one live status connection covers precisely the listed IDs, or none when the list is empty. | A present pane can change unheard, or a stale subscription remains. |
 | COL-4: short-gap finish | A known-working pane finishes while no live stream covers it. If it stays finished and present, with no intervening unknown loss, `onStatus` must tell that finish. A baseline/resync alone does not count. | Status may look correct but the done alert never comes (#245). |
 | COL-5: silent recovery | After an established stream is lost, do not replay alerts during recovery; resync from a request made with the replacement stream already started. At quiescence a nonempty roster must no longer await that resync. Short gaps do not warrant resync. | Old work alerts as new, or a consumer never learns what changed during the outage. |
+| COL-6: closed panes | Once the lifecycle stream has delivered a pane close, no queued status or replay for that pane may reach the consumer. | A closed pane returns to the roster or alerts. |
 
 **Real:** `apps/host/herdr-host/collector.ts`, including its parsers, asynchronous reconciliation,
 subscriptions, timers and handlers' actual arguments. No server, socket or herdr process.
@@ -29,7 +30,9 @@ until then no status events are queued. `pane_not_found` is possible only for a 
 a vanished pane, before start. An established connection may instead be lost without an error
 frame. Local close never calls `onClose`; unread frames on a closed connection cannot be
 delivered. Each live stream has an independent FIFO; a change not covered by any subscription
-produces no later event. The structure connection starts before the first choice.
+produces no later event. The structure connection starts before the first choice. The fake
+checks that this connection also subscribes to focus and pane exits. Focus delivery and
+reconnection are exercised separately in the collector tests.
 
 **Independent evidence:** `observations.ts` reads neither `heard`, generation counters nor any
 other collector field. COL-1 honors `newer` on the callback just as a consumer must. COL-2
@@ -39,6 +42,8 @@ starting working status from the first non-superseded baseline, subsequent event
 resync; a later ordinary baseline cannot erase the alert obligation. A further status change
 supersedes an unread intermediate finish. A newly created pane with no prior reading does not
 owe an alert by this rule. COL-5 compares actual connection identities at request and response.
+COL-6 records delivered closes at the handler boundary. The collector unit tests also
+exercise ID reuse after an exit or close, including a new subscription to the same set of IDs.
 
 ## Search and bounds
 
@@ -73,6 +78,8 @@ first; `apps/host/herdr-host/collector.test.ts` covers that re-read), arbitrary 
 arbitrary sleep lengths, split registration/ACK, unbounded delays/faults, a failed snapshot,
 focus, move, exit, tracking, restarting herdr, connection loss on the lifecycle channel, or
 the downstream push policy. No assumption that a pending event arrives before replay settle.
+`formal/status-collector.tla.ts` drives the same collector through a move and a focus in a short gap
+(`bun run verify:tla status-collector`), under the assumption about order its header names.
 
 Each run's bounds are in `check.ts` `runs`: initial panes (`initial`), status changes (`changes`),
 whether a pane opens or closes (`structure`), status losses or refusals (`faults`) and backstop

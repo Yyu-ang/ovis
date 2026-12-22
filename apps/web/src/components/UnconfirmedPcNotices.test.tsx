@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { act, createElement } from "react";
-import { openPage, type Page } from "../lib/page.fixture.ts";
+import { actUntil, openPage, type Page } from "../lib/page.fixture.ts";
 import { FakeAccountService, PC_NEW_MS, WEB_REDIRECT } from "../../../../packages/mux/account-service-fake.ts";
 import { generateKeyPair } from "../../../../packages/mux/relay-e2ee.ts";
 import { deriveServerId } from "../../../../packages/crypto/relay-server-proof.ts";
@@ -393,6 +393,7 @@ it("PCR-1: with an account service from before, a removal from a sign-in older t
       await press("Remove from my account");
       expect(fake.pcs(ACCOUNT)).toHaveLength(1);
       await press("Sign in again");
+      await actUntil(() => fake.pcs(ACCOUNT).length === 0, "the PC is removed after the fresh sign-in");
       expect(fake.requests.filter((request) => request === `DELETE /v1/pcs/${PC}`)).toHaveLength(2);
       expect(fake.pcs(ACCOUNT)).toEqual([]);
     } finally {
@@ -522,7 +523,7 @@ it("PCR-1: with an account service from before, a removal from a sign-in older t
     await listedByDeviceCode();
     await mount();
     await press("Add");
-    expect(text()).toContain("This account has no two-step sign-in to add it here. Add it with the number on the PC's screen.");
+    expect(text()).toContain("This account has no two-step sign-in to add it here. Scan the QR code on the PC instead.");
     expect(buttons()).not.toContain("Sign in again");
     expect(buttons()).toContain("No");
     expect(fake.pcs(ACCOUNT).find((pc) => pc.server_id === PC)?.listed_by_device).toBe(true);

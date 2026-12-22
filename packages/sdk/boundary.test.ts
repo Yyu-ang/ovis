@@ -19,7 +19,7 @@ function readSource(file: string): string {
 }
 
 describe("@ovis/sdk boundaries", () => {
-  it("bundles the native client without FAP or a background agent runtime", async () => {
+  it("bundles the native client for the browser", async () => {
     const imports = new Set<string>();
     const build = await Bun.build({
       entrypoints: [join(SDK_DIR, "core.ts")],
@@ -33,16 +33,18 @@ describe("@ovis/sdk boundaries", () => {
     });
     expect(build.success).toBe(true);
     expect([...imports].some(path => path.endsWith("/sdk/sessions.ts"))).toBe(true);
-    expect([...imports].filter(path => /\/(fap-link\/|sdk\/(agents|fap[^/]*)\.ts$)/.test(path))).toEqual([]);
   });
 
-  it("declares zero external runtime dependencies", () => {
+  it("declares only approved external runtime dependencies", () => {
     const manifest = JSON.parse(readFileSync(join(SDK_DIR, "package.json"), "utf8")) as {
       dependencies?: Record<string, string>;
     };
     const deps = Object.entries(manifest.dependencies ?? {});
-    const external = deps.filter(([name, spec]) => !name.startsWith("@ovis/") || spec !== "workspace:*");
-    expect(external).toEqual([]);
+    const allowedExternal = new Set(["zod"]);
+    const unexpected = deps.filter(
+      ([name, spec]) => !(name.startsWith("@ovis/") && spec === "workspace:*") && !allowedExternal.has(name),
+    );
+    expect(unexpected).toEqual([]);
   });
 
   it("contains zero subprocess spawns or server listeners anywhere in packages/sdk", () => {

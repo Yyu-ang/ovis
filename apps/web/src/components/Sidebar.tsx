@@ -28,7 +28,8 @@ import { rosterPanes } from "../lib/dagPane.ts";
 import { useSidebarStatus } from "../lib/sidebarActivity.tsx";
 import { filterWorkspaceGroups, machineFilter } from "../lib/sidebarFilter.ts";
 import { useSidebarFilter } from "../lib/sidebarFilterContext.ts";
-import { showsWorkspaceTree, useSettings } from "../lib/settings.ts";
+import { showsWorkspaceTree } from "../lib/settings.ts";
+import { shallowEqual, useSettingsSelector } from "../lib/settingsSelectors.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { SHEET_QUERY } from "../lib/sheets.ts";
 import { useAnnouncedText } from "../lib/useAnnouncedText.ts";
@@ -52,16 +53,17 @@ import { optimisticRoster, useOptimisticSnapshot } from "../lib/optimisticRoster
 import { invalidateWorktreeListing, prefetchAgentKinds, prefetchWorktreeListing } from "../lib/dialogCache.ts";
 import { EMPTY_AGENTS, EMPTY_PANES, EMPTY_TABS, indexAgentsByWorkspace, indexPaneCountByTab, indexPanesByWorkspace, indexTabsByWorkspace } from "../lib/sidebarIndex.ts";
 import { cancelHoverPrefetch, immediatePanePrefetch, scheduleHoverPrefetch, warmPaneSwitch } from "../lib/hoverPrefetch.ts";
+import { badgeClasses } from "./ui/Badge.tsx";
 import { cn } from "./ui/cn.ts";
 import { indexPrsByWorkspace, useMachinePullRequests, useSidebarPullRequestsContext } from "../lib/useSidebarPullRequests.ts";
 import { WorkspacePrBadge } from "./WorkspacePrBadge.tsx";
 
-const FILTER_NOTE_CLASS = "sidebar-filter-note flex-none py-0 px-[var(--space-1)] [border:var(--hairline)_solid_var(--border-strong)] rounded-sm text-text-dim text-md font-[var(--fw-medium)] leading-[calc(var(--fs-md)+var(--space-1))] whitespace-nowrap";
+const FILTER_NOTE_CLASS = badgeClasses("sidebar-filter-note flex-none", { tone: "neutral", radius: "sm" });
 const PANE_META_CLASS = "sidebar-pane-meta absolute inset-y-0 right-0 inline-flex items-center justify-center flex-none w-[var(--space-6)] [&>.sidebar-status]:basis-full [&>.sidebar-status]:w-full";
 const INLINE_ERROR_CLASS = "sidebar-inline-error m-0 pt-[var(--space-1)] pr-[var(--space-2)] pb-[var(--space-2)] pl-[var(--side-box)] text-status-blocked text-xs [overflow-wrap:anywhere]";
-const PINNED_LABEL_CLASS = "sidebar-pinned-label relative z-[1] flex items-center justify-center mt-[var(--space-1)] mx-0 mb-[calc(var(--fs-meta)*var(--lh-tight)/-2)] text-text-dim text-meta font-[var(--fw-semibold)] tracking-[var(--tracking-caps)] leading-[var(--lh-tight)] uppercase pointer-events-none";
-const PINNED_LABEL_SPAN_CLASS = "inline-flex items-center gap-[var(--space-1)] px-[var(--space-2)] bg-nav [&_svg]:flex-none [&_svg]:w-[1em] [&_svg]:h-[1em]";
-const PINNED_LIST_CLASS = "sidebar-pinned pt-[var(--space-2)] px-[var(--space-1)] pb-[var(--space-1)] [border:var(--hairline)_solid_var(--border-hairline)] rounded-lg [&+ul]:mt-[var(--space-2)]";
+const PINNED_LABEL_CLASS = "sidebar-pinned-label flex items-center mt-[var(--space-1)] mx-0 mb-[var(--space-1)] px-[var(--space-2)] text-text-dim text-meta font-[var(--fw-semibold)] tracking-[var(--tracking-caps)] leading-[var(--lh-tight)] uppercase pointer-events-none";
+const PINNED_LABEL_SPAN_CLASS = "inline-flex items-center gap-[var(--space-1)] [&_svg]:flex-none [&_svg]:w-[1em] [&_svg]:h-[1em]";
+const PINNED_LIST_CLASS = "sidebar-pinned p-[var(--space-1)] rounded-lg bg-surface-well contrast-more:border contrast-more:border-border-contrast [&+ul]:mt-[var(--space-2)]";
 const WORKSPACE_LIST_CLASS = "workspace-list m-0 p-0 list-none";
 const FILTER_DIM_TEXT = "[.machine-group:not(.is-offline)_&]:text-text-dim";
 const FILTER_DIM_MARK = "[.machine-group:not(.is-offline)_&]:text-text-dim [.machine-group:not(.is-offline)_&_.agent-mark]:text-text-dim";
@@ -113,12 +115,17 @@ export interface SidebarProps {
 
 export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, selectedPaneId, actions, watching = false, agentOwnItems }: SidebarProps) {
   const t = useT();
-  const { settings } = useSettings();
-  const twoLine = settings.sidebarRows === "two";
+  const { twoLine, agentTree, backgroundApart, autoTabNames, sidebarContext } = useSettingsSelector(
+    (s) => ({
+      twoLine: s.sidebarRows === "two",
+      agentTree: showsWorkspaceTree(s),
+      backgroundApart: s.sidebarBackgroundWorkspaces,
+      autoTabNames: s.autoTabNames,
+      sidebarContext: s.sidebarContext,
+    }),
+    shallowEqual,
+  );
   const firstLines = useSyncExternalStore(subscribeTabLabels, shownTabLabels, shownTabLabels);
-  // Settings → Appearance → Agents under workspaces, and always with the sidebar switch's Workspaces: that list alone
-  // would show no agent at all, where Better Sidebar's Spaces tab lists what runs under each space
-  const agentTree = showsWorkspaceTree(settings);
   const machineId = useMachineId();
   const snapshot = useOptimisticSnapshot(machineId, rawSnapshot);
   const pressPane = useContext(PanePressContext);
@@ -146,7 +153,6 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
   }, [branches, machineId, reportBranches]);
   const [filterFolds, setFilterFolds] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const filtering = filtered !== null;
-  const backgroundApart = settings.sidebarBackgroundWorkspaces;
   const [backgroundCollapsed, setBackgroundCollapsed] = useState(() => storedBackgroundFolded(machineId));
   const [backgroundFilterFold, setBackgroundFilterFold] = useState<boolean | null>(null);
   useEffect(() => {
@@ -733,7 +739,7 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
     const singlePaneTab = (paneCountByTab.get(pane.tab_id) ?? 1) === 1;
     const ownTitle = pane.label?.trim() || agent?.title?.trim() || pane.title?.trim() || displayPaneTitle(pane);
     const hasLabel = Boolean(pane.label?.trim());
-    const learnedTitle = isAgent && !hasLabel && settings.autoTabNames ? learnedAgentTitle(pane, ownTitle, machineId, firstLines, entry.canonicalAgent) : null;
+    const learnedTitle = isAgent && !hasLabel && autoTabNames ? learnedAgentTitle(pane, ownTitle, machineId, firstLines, entry.canonicalAgent) : null;
     const hasOwnTitle = hasLabel || (isAgent && hasAgentConversationTitle(pane, ownTitle, machineId, entry.canonicalAgent));
     const tabDrivenTitle = isAgent && !hasLabel && distinctCustomTab !== null && (singlePaneTab || (!hasOwnTitle && learnedTitle === null)) ? distinctCustomTab : null;
     const title = tabDrivenTitle ?? learnedTitle ?? ownTitle;
@@ -772,7 +778,7 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
         <span className="workspace-agent-badges inline-flex flex-[0_1000_auto] items-center min-w-0 overflow-hidden">
           <BackgroundBadge count={online ? pane.background_tasks : 0} />
           <PlanBadge plan={online ? pane.plan : undefined} />
-          <ContextBadge context={online && settings.sidebarContext ? pane.context : undefined} />
+          <ContextBadge context={online && sidebarContext ? pane.context : undefined} />
         </span>
         <span className={PANE_META_CLASS}>{online && pane.restore_error ? <RestoreErrorBadge reason={pane.restore_error} /> : isAgent ? <StatusBadge compact status={online ? sidebarStatus(machineId, pane) : undefined} /> : null}</span>
       </button>
@@ -837,6 +843,7 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
     const draggingRow = dragWorkspaceId === workspace.workspace_id;
     const liftedRow = touchDrag?.source === workspace.workspace_id;
     const workspacePrs = prByWorkspace.get(workspace.workspace_id) ?? [];
+    const hasPrBadge = workspacePrs.length > 0 && !editingWorkspace && Boolean(prContext);
     return <li
       className={cn(
         "workspace workspace-group pane-item relative flex flex-col rounded-md transition-opacity duration-[var(--dur-fast)] ease-out motion-reduce:transition-none",
@@ -880,6 +887,12 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
         >{face}<span className="workspace-toggle-fold absolute inset-0 hidden items-center justify-center group-hover/wh:flex group-focus-visible/wt:flex [@media(hover:none)]:flex [@media(pointer:coarse)]:start-[calc(var(--touch-target)-var(--side-box))]" aria-hidden="true">{collapsed ? <Folder /> : <FolderOpen />}</span></button> : face}
         <RosterPanes machineId={machineId} panes={statusPanes}>{(live) => {
           const pane = store.pane(machineId, initialPane);
+          const groupStatus = online ? rollupStatus(live.map((candidate) => sidebarStatus(machineId, candidate))) : undefined;
+          const foldedChildDone = collapsed && live.some((candidate) => candidate.workspace_id !== workspace.workspace_id && sidebarStatus(machineId, candidate) === "done");
+          // A sibling's unread completion must not mask work in the pane named on this row.
+          // Keep blocked, failed, and folded child worktree finishes, as well as normal rollups for other rows.
+          const rowStatus = groupStatus === "done" && !foldedChildDone && sidebarStatus(machineId, pane) === "working"
+            ? "working" : groupStatus;
           // Two lines lead with the workspace's name, as herdr's sidebar does, and say under it what the pane it opens is on;
           // a shell's "~" (its home folder) names nothing, nor does the pane id a pane without a title falls back to
           const rawPaneTitle = displayPaneTitle(pane);
@@ -890,7 +903,7 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
           const activeCustomTab = activeTab ? customTabLabel(activeTab, activeTabPlace) : null;
           const activeSinglePaneTab = (paneCountByTab.get(pane.tab_id) ?? 1) === 1;
           const tabPaneOverride = paneEntry && !pane.label?.trim() && activeSinglePaneTab && activeCustomTab !== null && activeCustomTab !== workspace.label ? activeCustomTab : null;
-          const learnedPaneTitle = paneEntry && settings.autoTabNames
+          const learnedPaneTitle = paneEntry && autoTabNames
             ? learnedAgentTitle(pane, pane.title?.trim() || paneTitle(pane), machineId, firstLines, paneEntry.canonicalAgent)
             : null;
           const syncedPaneTitle = tabPaneOverride ?? learnedPaneTitle;
@@ -966,35 +979,22 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
           </span>}
           <span className={PANE_META_CLASS}>
             <span className="visually-hidden">{markName(pane)}</span>
-            {online && pane.restore_error ? <RestoreErrorBadge reason={pane.restore_error} /> : <StatusBadge compact status={online ? rollupStatus(live.map((candidate) => sidebarStatus(machineId, candidate))) : undefined} />}
+            {online && pane.restore_error ? <RestoreErrorBadge reason={pane.restore_error} /> : <StatusBadge compact status={rowStatus} />}
           </span>
         </div>;
         }}</RosterPanes>
-        {workspacePrs.length > 0 && !editingWorkspace && prContext && (
-          <WorkspacePrBadge
-            prs={workspacePrs}
-            twoLine={twoLine}
-            menuOpen={menuOpen}
-            onOpenPanel={(pr) => prContext.onOpenWorkspacePr({
-              machineId,
-              paneId: initialPane.pane_id,
-              workspaceTitle: rowTitle,
-              branch: workspacePrs[0]?.head_ref,
-              checkoutPath: workspace.worktree?.checkout_path ?? initialPane.cwd ?? "",
-              prs: workspacePrs,
-              initialPr: pr,
-            })}
-          />
-        )}
         <div className={cn(
           "workspace-actions items-center flex-none",
           editingWorkspace ? "hidden" : "flex",
-          !editingWorkspace && !twoLine && "[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:absolute [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:inset-y-0 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:right-[var(--space-6)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:w-[var(--space-6)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:[&_.sidebar-row-action]:w-full",
+          !editingWorkspace && !twoLine && (hasPrBadge
+            ? "[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:relative [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:z-[1] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:self-stretch [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:w-[var(--space-6)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:-ml-[var(--space-6)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:[&_.sidebar-row-action]:w-full"
+            : "[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:absolute [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:inset-y-0 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:right-[var(--space-6)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:w-[var(--space-6)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:[&_.sidebar-row-action]:w-full"),
           !editingWorkspace && (menuOpen
             ? cn("overflow-visible opacity-100 visible", twoLine ? "w-auto" : "w-auto [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:w-[var(--space-6)]")
             : cn(
                 "w-0 overflow-hidden opacity-0 invisible group-focus-within/wh:w-auto group-focus-within/wh:overflow-visible group-focus-within/wh:opacity-100 group-focus-within/wh:visible group-hover/wh:w-auto group-hover/wh:overflow-visible group-hover/wh:opacity-100 group-hover/wh:visible [@media(pointer:coarse)]:w-auto [@media(pointer:coarse)]:overflow-visible [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:visible",
                 !twoLine && "group-focus-within/wh:[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:w-[var(--space-6)] group-hover/wh:[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:w-[var(--space-6)]",
+                !twoLine && hasPrBadge && "[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:pointer-events-none group-focus-within/wh:[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:pointer-events-auto group-hover/wh:[@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:pointer-events-auto",
                 selected && "[@media(max-width:768px)]:w-auto [@media(max-width:768px)]:overflow-visible [@media(max-width:768px)]:opacity-100 [@media(max-width:768px)]:visible",
               )),
         )}>
@@ -1017,6 +1017,20 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
             <Ellipsis aria-hidden="true" />
           </button>
         </div>
+        {hasPrBadge && prContext && (
+          <WorkspacePrBadge
+            prs={workspacePrs}
+            onOpenPanel={(pr) => prContext.onOpenWorkspacePr({
+              machineId,
+              paneId: initialPane.pane_id,
+              workspaceTitle: rowTitle,
+              branch: workspacePrs[0]?.head_ref,
+              checkoutPath: workspace.worktree?.checkout_path ?? initialPane.cwd ?? "",
+              prs: workspacePrs,
+              initialPr: pr,
+            })}
+          />
+        )}
       </div>
       {inlineError?.workspaceId === workspace.workspace_id && <p className={INLINE_ERROR_CLASS} role="alert">{inlineError.message}{inlineError.detail !== null && <><br /><code>{inlineError.detail}</code></>}</p>}
       {/* the worktrees drawn under it go on from the same branch: the last agent is a tee, not an elbow */}
@@ -1062,9 +1076,9 @@ export const Sidebar = memo(function Sidebar({ snapshot: rawSnapshot, online, se
           </>}
           <ul className={WORKSPACE_LIST_CLASS}>{visibleParts.people.map(renderGroup)}</ul>
           {visibleParts.background.length > 0 && <>
-            <button type="button" className="workspace-background-toggle flex items-center w-full min-h-[var(--side-row)] mt-[var(--space-2)] mx-0 mb-0 p-0 border-0 rounded-md bg-transparent text-text-dim text-meta font-[var(--fw-semibold)] tracking-[var(--tracking-caps)] leading-[var(--lh-tight)] uppercase cursor-pointer hover:text-text" aria-expanded={!backgroundFolded} aria-controls={`${rosterId}-background`} onClick={toggleBackground}>
+            <button type="button" className="workspace-background-toggle flex items-center w-full min-h-[var(--side-row)] mt-[var(--space-2)] mx-0 mb-0 p-0 border-0 rounded-md bg-transparent text-text-dim text-meta font-[var(--fw-semibold)] leading-[var(--lh-tight)] cursor-pointer hover-fine:hover:text-text" aria-expanded={!backgroundFolded} aria-controls={`${rosterId}-background`} onClick={toggleBackground}>
               {backgroundFolded ? <ChevronRight className="workspace-background-caret flex-none w-[var(--space-4)] h-[var(--space-4)] mx-[calc((var(--side-box)-var(--space-4))/2)]" aria-hidden="true" /> : <ChevronDown className="workspace-background-caret flex-none w-[var(--space-4)] h-[var(--space-4)] mx-[calc((var(--side-box)-var(--space-4))/2)]" aria-hidden="true" />}
-              <span>{t("Background workspaces")}</span><span className="workspace-background-count w-[var(--side-box)] ml-auto tabular-nums text-center">{visibleParts.background.length}</span>
+              <span>{t("Background workspaces")}</span><span className="workspace-background-count w-[var(--side-box)] ml-auto font-normal text-text-dim tabular-nums text-center">{visibleParts.background.length}</span>
             </button>
             <ul className={cn(WORKSPACE_LIST_CLASS, "workspace-list-background")} id={`${rosterId}-background`} aria-label={t("Background workspaces")}>{visibleParts.shown.map(renderGroup)}</ul>
           </>}

@@ -11,6 +11,7 @@ import { handleSessionHistoryRequest } from "../routes/session-history-routes.ts
 import { AgentController } from "../core/agent-controller.ts";
 import { HistoryChanged } from "../agents/common/conversation-shared.ts";
 import { codexDisplayPage, loadedCodexView, readCodexHistoryView } from "./codex-history-view.ts";
+import { codexSidebarVisible } from "../agents/codex/codex-display-screen.ts";
 import { codexDisplayProcess, codexDisplayRollout } from "../agents/codex/codex-display.ts";
 import * as runtime from "../runtime/capabilities.ts";
 import { resumeReport } from "../agents/resume-report.ts";
@@ -48,7 +49,7 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
   let restore: () => void;
   let changed: boolean;
   let foreground: number;
-  let lockState: () => Promise<void>;
+  let daemon: (command: "state" | "listen" | "close") => Promise<void>;
   const agents = () => new AgentController({ codexHome: home } as never, { captureLifetime: () => () => true } as never);
   const file = (id: string) => join(home, "sessions", "2026", "12", "15", `rollout-2026-12-15T01-00-00-${id}.jsonl`);
   const turn = (message: string) => [
@@ -82,15 +83,24 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
         "python3",
         "-c",
         [
-          "import sys,fcntl,os",
+          "import sys,fcntl,os,socket",
           "locks=[open(f,'a') for f in sys.argv[1:]]",
           "for f in locks: fcntl.flock(f,fcntl.LOCK_EX)",
           "print('ready',flush=True)",
-          "input()",
-          "db = open(os.path.join(os.environ['CODEX_HOME'], 'state_5.sqlite'))",
-          "fcntl.lockf(db, fcntl.LOCK_SH, 510, 1073741826)",
-          "print('ready',flush=True)",
-          "sys.stdin.read()",
+          "home = os.environ['CODEX_HOME']",
+          "db = open(os.path.join(home, 'state_5.sqlite'))",
+          "path = os.path.join(home, 'app-server-control', 'app-server-control.sock')",
+          "for command in sys.stdin:",
+          "  if command.strip() == 'state':",
+          "    fcntl.lockf(db, fcntl.LOCK_SH, 510, 1073741826)",
+          "  elif command.strip() == 'listen':",
+          "    fcntl.lockf(db, fcntl.LOCK_UN, 510, 1073741826)",
+          "    if os.path.exists(path): os.unlink(path)",
+          "    listener = socket.socket(socket.AF_UNIX)",
+          "    listener.bind(path)",
+          "    listener.listen()",
+          "  else: listener.close()",
+          "  print('ready',flush=True)",
         ].join("\n"),
         ...[main, side].map(id => join(home, "thread-writer-locks", id + ".lock")),
       ],
@@ -99,8 +109,8 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     child = running;
     const reader = running.stdout.getReader();
     expect((await reader.read()).done).toBe(false);
-    lockState = async () => {
-      await running.stdin.write("state\n");
+    daemon = async command => {
+      await running.stdin.write(command + "\n");
       await running.stdin.flush();
       expect((await reader.read()).done).toBe(false);
     };
@@ -173,28 +183,26 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     for (const id of peers) insert.run(id, file(id));
     const peerLocks = peers.map(id => [id, writer] as const);
     // Fix the order so the chosen thread can be last, or the last peer can contradict an earlier match.
-    const held = spyOn(locks, "heldThreadIds").mockResolvedValue(new Map([...peerLocks, [main, writer]]));
+    using held = spyOn(locks, "heldThreadIds").mockResolvedValue(new Map([...peerLocks, [main, writer]]));
     let shown = main;
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: footer(shown), truncated: false }) as never);
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: footer(shown), truncated: false }) as never);
     const display = () => codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
     const config = join(home, "config.toml");
-    try {
-      const expected = await readCodexHistoryView("t1", main, {}, home);
-      expect(expected?.turns).toHaveLength(2);
-      writeFileSync(config, '[tui]\nstatus_line = ["thread-id"]');
-      expect((await display())?.history_id).toBe(expected!.history_id);
-      writeFileSync(config, '[tui]\nstatus_line_provider = {server="ovis", tool="ovis_statusline"}');
-      shown = codexStatusMarker(main)!;
-      expect((await display())?.history_id).toBe(expected!.history_id);
-      shown = codexStatusMarker(main, Date.now() - 10_000)!;
-      expect(await display()).toBeNull();
-      held.mockResolvedValue(new Map([[main, writer], ...peerLocks]));
-      writeFileSync(config, '[tui]\nstatus_line = ["thread-id"]');
-      shown = main;
-      expect((await display())?.history_id).toBe(expected!.history_id);
-      db.query("UPDATE threads SET title = ? WHERE id = ?").run(main, peers.at(-1)!);
-      expect(await display()).toBeNull();
-    } finally { read.mockRestore(); held.mockRestore(); }
+    const expected = await readCodexHistoryView("t1", main, {}, home);
+    expect(expected?.turns).toHaveLength(2);
+    writeFileSync(config, '[tui]\nstatus_line = ["thread-id"]');
+    expect((await display())?.history_id).toBe(expected!.history_id);
+    writeFileSync(config, '[tui]\nstatus_line_provider = {server="ovis", tool="ovis_statusline"}');
+    shown = codexStatusMarker(main)!;
+    expect((await display())?.history_id).toBe(expected!.history_id);
+    shown = codexStatusMarker(main, Date.now() - 10_000)!;
+    expect(await display()).toBeNull();
+    held.mockResolvedValue(new Map([[main, writer], ...peerLocks]));
+    writeFileSync(config, '[tui]\nstatus_line = ["thread-id"]');
+    shown = main;
+    expect((await display())?.history_id).toBe(expected!.history_id);
+    db.query("UPDATE threads SET title = ? WHERE id = ?").run(main, peers.at(-1)!);
+    expect(await display()).toBeNull();
   });
 
   function hiddenTui() {
@@ -233,8 +241,10 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       expect(await display()).toBeNull();
       writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
       expect(await display()).toBeNull();
-      await lockState();
+      await daemon("state");
       expect(await display()).toMatchObject({ screen: true, turns: [{ role: "user" }, { role: "assistant" }] });
+      read.mockResolvedValueOnce({ text: footer(main.slice(0, 24) + "…"), truncated: false } as never);
+      expect(await display(), "a cut ID also needs the daemon's control socket").toBeNull();
       expect(await codexDisplayProcess(pane, home)).toBeNull();
       expect(await codexDisplayProcess(pane, home, { threadId: side, hint: null })).toBeNull();
       expect((await readCodexHistoryView("t1", main, {}, home))?.turns).toHaveLength(2);
@@ -273,16 +283,14 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
         fs.renameSync(path + ".old", path);
       }
       const original = pages.transcriptPage;
-      const page = spyOn(pages, "transcriptPage").mockImplementationOnce((...args) => {
+      using page = spyOn(pages, "transcriptPage").mockImplementationOnce((...args) => {
         const answer = original(...args);
         fs.renameSync(lock, lock + ".old");
         writeFileSync(lock, "");
         return answer;
       });
-      try {
-        expect(await display()).toBeNull();
-        expect(page).toHaveBeenCalledTimes(1);
-      } finally { page.mockRestore(); }
+      expect(await display()).toBeNull();
+      expect(page).toHaveBeenCalledTimes(1);
     } finally {
       read.mockRestore();
       tui.kill();
@@ -314,7 +322,7 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     };
     try {
       expect((await reader.read()).done).toBe(false);
-      await lockState();
+      await daemon("state");
       const before = await display();
       expect(before?.turns).toHaveLength(2);
       read.mockResolvedValueOnce(screen).mockImplementationOnce(async () => {
@@ -365,38 +373,186 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     }
   });
 
+  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("keeps the named thread when its daemon drops the state lock but still owns the control listener", async () => {
+    mkdirSync(join(home, "app-server-control"));
+    const socket = join(home, "app-server-control", "app-server-control.sock");
+    writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
+    db.exec("ALTER TABLE threads ADD COLUMN cwd TEXT; ALTER TABLE threads ADD COLUMN name TEXT");
+    db.query("UPDATE threads SET cwd = ?, name = 'Fix bug' WHERE id = ?").run(home, main);
+    const base = await herdr.sessionSnapshot();
+    const pane = { ...base.panes[0]!, foreground_cwd: home, terminal_title: "Fix bug | Codex" };
+    const snapshot = spyOn(herdr, "sessionSnapshot").mockResolvedValue({ ...base, panes: [pane] });
+    const screen = { text: footer(main), truncated: false } as never;
+    const read = spyOn(herdr, "paneRead").mockResolvedValue(screen);
+    const display = (current = pane) => codexDisplayPage(current, {}, home, herdr.herdrSocketPath());
+    const { tui } = hiddenTui();
+    try {
+      expect((await tui.stdout.getReader().read()).done).toBe(false);
+      await daemon("state");
+      const before = await display();
+      expect(before?.turns).toHaveLength(2);
+      await daemon("listen");
+      const listFiles = fs.readdirSync;
+      const withClosedFd = spyOn(fs, "readdirSync").mockImplementation(new Proxy(listFiles, {
+        apply(target, receiver, args) {
+          const names = Reflect.apply(target, receiver, args);
+          return args[0] === `/proc/${child.pid}/fd` ? ["9999", ...names] : names;
+        },
+      }));
+      try {
+        expect((await display())?.history_id).toBe(before!.history_id);
+      } finally { withClosedFd.mockRestore(); }
+      db.exec("BEGIN; SELECT * FROM threads");
+      expect((await display())?.history_id).toBe(before!.history_id);
+      expect((await readCodexHistoryView("t1", main, {}, home))?.turns).toHaveLength(2);
+      expect(await readCodexHistoryView("t1", side, {}, home)).toBeNull();
+      expect(await codexDisplayProcess(pane, home)).toBeNull();
+      expect(await display({ ...pane, terminal_title: "Someone else | Codex" })).toBeNull();
+      expect(await display({ ...pane, foreground_cwd: "/other" })).toBeNull();
+      db.exec("ROLLBACK");
+      const whole = recorded("codex-status-cut-id-0.179.0", { [recordedMain]: main });
+      // the recorded turn is not in this suite's transcript, so only the rows from the editor on fit it
+      const cut = whole.slice(whole.indexOf("› Ask Codex"));
+      read.mockResolvedValue({ text: whole, truncated: false } as never);
+      expect(await display(), "a finished turn the transcript does not have").toBeNull();
+      read.mockResolvedValue({ text: cut, truncated: false } as never);
+      expect((await display())?.turns).toHaveLength(2);
+      expect(await display({ ...pane, terminal_title: "Someone else | Codex" })).toBeNull();
+      expect(await display({ ...pane, terminal_title: `Fix bug | ${side}` })).toBeNull();
+      expect(await display({ ...pane, foreground_cwd: "/other" })).toBeNull();
+      read.mockResolvedValue({ text: cut.replace(main.slice(0, 24), side.slice(0, 24)), truncated: false } as never);
+      expect(await display(), "the start of a thread with another name").toBeNull();
+      read.mockResolvedValue(screen);
+      const working = { ...pane, terminal_title: "⠧ Fix bug | Codex" };
+      expect((await display(working))?.history_id).toBe(before!.history_id);
+      expect(await display({ ...working, agent_status: "idle" })).toBeNull();
+      for (const prefix of ["⠧  ", "⠧", "⣿ ", "⠧ Other "]) {
+        expect(await display({ ...pane, terminal_title: prefix + pane.terminal_title })).toBeNull();
+      }
+      db.query("UPDATE threads SET cwd = ?, name = 'Fix bug' WHERE id = ?").run(home, side);
+      expect(await display(working)).toBeNull();
+      expect(await display()).toBeNull();
+      db.query("UPDATE threads SET name = '⠧ Fix bug' WHERE id = ?").run(side);
+      expect(await display(working)).toBeNull();
+      db.query("UPDATE threads SET name = 'Other' WHERE id = ?").run(side);
+      read.mockResolvedValueOnce(screen).mockImplementationOnce(async () => {
+        await daemon("listen");
+        return screen;
+      });
+      expect(await display()).toBeNull();
+      expect((await display())?.history_id).toBe(before!.history_id);
+      await daemon("close");
+      expect(await display()).toBeNull();
+      fs.unlinkSync(socket);
+      const peer = Bun.listen({ unix: socket, socket: { data() {} } });
+      try {
+        expect(await display()).toBeNull();
+        await daemon("listen");
+        expect(await display()).toBeNull();
+      } finally { peer.stop(true); }
+    } finally {
+      snapshot.mockRestore();
+      read.mockRestore();
+      tui.kill();
+      await tui.exited;
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("checks the foreground writer lock for display when Codex hides its descriptors", async () => {
     writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
     const pane = (await herdr.sessionSnapshot()).panes[0]!;
-    const read = spyOn(herdr, "paneRead").mockResolvedValue({ text: footer(main), truncated: false } as never);
+    using _read = spyOn(herdr, "paneRead").mockResolvedValue({ text: footer(main), truncated: false } as never);
     const listFiles = fs.readdirSync;
-    const list = spyOn(fs, "readdirSync").mockImplementation(new Proxy(listFiles, {
+    using _list = spyOn(fs, "readdirSync").mockImplementation(new Proxy(listFiles, {
       apply(target, receiver, args) {
         if (args[0] === `/proc/${child.pid}/fd`) throw Object.assign(new Error("hidden descriptors"), { code: "EACCES" });
         return Reflect.apply(target, receiver, args);
       },
     }));
-    try {
-      expect(await locks.heldThreadIds(home)).toBeNull();
-      expect((await codexDisplayPage(pane, {}, home, herdr.herdrSocketPath()))?.turns).toHaveLength(2);
-      expect((await readCodexHistoryView("t1", main, {}, home))?.turns).toHaveLength(2);
-      expect(await loadedCodexView(home, main, process.pid)).toBeNull();
-      expect(await locks.heldThreadIds(home)).toBeNull();
-      const lock = join(home, "thread-writer-locks", main + ".lock");
-      const ino = fs.statSync(lock, { bigint: true }).ino;
-      const readFile = fs.readFileSync;
-      const table = spyOn(fs, "readFileSync").mockImplementation(new Proxy(readFile, {
-        apply(target, receiver, args) {
-          if (args[0] === "/proc/locks") return `1: FLOCK ADVISORY WRITE ${child.pid} 00:00:${ino} 0 EOF\n`;
-          return Reflect.apply(target, receiver, args);
-        },
-      }));
-      try { expect(await loadedCodexView(home, main, child.pid)).toBeNull(); }
-      finally { table.mockRestore(); }
-      fs.renameSync(lock, lock + ".old");
-      writeFileSync(lock, "");
-      expect(await codexDisplayPage(pane, {}, home, herdr.herdrSocketPath())).toBeNull();
-    } finally { list.mockRestore(); read.mockRestore(); }
+    expect(await locks.heldThreadIds(home)).toBeNull();
+    expect((await codexDisplayPage(pane, {}, home, herdr.herdrSocketPath()))?.turns).toHaveLength(2);
+    expect((await readCodexHistoryView("t1", main, {}, home))?.turns).toHaveLength(2);
+    expect(await loadedCodexView(home, main, process.pid)).toBeNull();
+    expect(await locks.heldThreadIds(home)).toBeNull();
+    const lock = join(home, "thread-writer-locks", main + ".lock");
+    const ino = fs.statSync(lock, { bigint: true }).ino;
+    const readFile = fs.readFileSync;
+    const table = spyOn(fs, "readFileSync").mockImplementation(new Proxy(readFile, {
+      apply(target, receiver, args) {
+        if (args[0] === "/proc/locks") return `1: FLOCK ADVISORY WRITE ${child.pid} 00:00:${ino} 0 EOF\n`;
+        return Reflect.apply(target, receiver, args);
+      },
+    }));
+    try { expect(await loadedCodexView(home, main, child.pid)).toBeNull(); }
+    finally { table.mockRestore(); }
+    fs.renameSync(lock, lock + ".old");
+    writeFileSync(lock, "");
+    expect(await codexDisplayPage(pane, {}, home, herdr.herdrSocketPath())).toBeNull();
+  });
+
+  describe("a page read while Codex appends to its rollout (#6973)", () => {
+    const shown = (id: string) => footer(`gpt-5.4 default · ${id} · Context 90% left`);
+    const appended = (message = "more") => fs.appendFileSync(file(main), JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message } }) + "\n");
+    // a read looks at the pane before and after reading the rollout; one read again after an append looks twice more
+    async function reading(onLook: (look: number, text: { value: string }) => void) {
+      writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
+      const pane = (await herdr.sessionSnapshot()).panes[0]!;
+      let looks = 0;
+      const text = { value: shown(main) };
+      const read = spyOn(herdr, "paneRead").mockImplementation(async () => { looks += 1; onLook(looks, text); return { text: text.value, truncated: false } as never; });
+      try {
+        return await codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
+      } finally { read.mockRestore(); }
+    }
+    const said = (answer: Awaited<ReturnType<typeof reading>>) => JSON.stringify(answer?.turns ?? []);
+
+    it("reads the page once more when Codex appended while it was read, and shows that read", async () => {
+      const answer = await reading((look) => { if (look === 2) appended("appended meanwhile"); });
+      expect(answer?.history_id).toBeDefined();
+      expect(said(answer)).toContain("appended meanwhile");
+    });
+
+    it("refuses a rollout deleted and written again, cut, or written over as it grows", async () => {
+      const replaced = () => { const text = fs.readFileSync(file(main), "utf8"); fs.rmSync(file(main)); writeFileSync(file(main), text + "\n"); };
+      expect(await reading((look) => { if (look === 2) replaced(); }), "deleted and written again").toBeNull();
+      writeFileSync(file(main), rootText());
+      expect(await reading((look) => { if (look === 2) fs.truncateSync(file(main), 40); }), "cut").toBeNull();
+      writeFileSync(file(main), rootText());
+      const inode = fs.statSync(file(main)).ino;
+      expect(await reading((look) => { if (look === 2) writeFileSync(file(main), lines(main, ["parent changed", "and more"])); }), "written over as it grows").toBeNull();
+      expect(fs.statSync(file(main)).ino).toBe(inode);
+    });
+
+    it("refuses the read again when the file was replaced before it, or moved again through it", async () => {
+      const swapped = () => { const next = `${file(main)}.next`; writeFileSync(next, fs.readFileSync(file(main), "utf8")); fs.renameSync(next, file(main)); };
+      expect(await reading((look) => { if (look === 2) appended(); if (look === 3) swapped(); }), "replaced before the second read").toBeNull();
+      writeFileSync(file(main), rootText());
+      expect(await reading((look) => { if (look === 2) appended(); if (look === 4) appended("again"); }), "grown again through the second read").toBeNull();
+      writeFileSync(file(main), rootText());
+      expect(await reading((look) => {
+        if (look === 2) appended();
+        if (look === 4) writeFileSync(file(main), lines(main, ["parent changed", "and more", "and more again"]));
+      }), "written over through the second read").toBeNull();
+    });
+
+    it("refuses the read again when the latest editor contradicts the page", async () => {
+      const exact = footer(main).replace("• A long answer with its beginning off screen.", "› parent only\n\n• answer\n\n  Worked for 1s");
+      const tokens = () => fs.appendFileSync(file(main), JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: null } }) + "\n");
+      expect(await reading((look, text) => { if (look === 1) text.value = exact; if (look === 2) tokens(); }), "the exchange on screen matches").not.toBeNull();
+      writeFileSync(file(main), rootText());
+      expect(await reading((look, text) => {
+        if (look === 1) text.value = exact;
+        if (look === 2) tokens();
+        if (look === 4) text.value = exact.replace("• answer", "• different answer");
+      }), "a different answer on screen during the second read").toBeNull();
+    });
+
+    it("refuses the read again once the pane shows another thread", async () => {
+      const other = "01a278c8-bbbb-7000-8000-000000000001";
+      expect(await reading((look, text) => { if (look === 2) appended(); if (look === 3) text.value = shown(other); }), "before it").toBeNull();
+      writeFileSync(file(main), rootText());
+      expect(await reading((look, text) => { if (look === 2) appended(); if (look === 4) text.value = shown(other); }), "through it").toBeNull();
+    });
   });
 
   it("keeps the same Codex history through typing, backspace, shortcuts help and slash commands", async () => {
@@ -409,39 +565,35 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     const help = idle.replace("← for agents · ? for shortcuts", "? / esc close");
     const slash = draft.replace("› a", "› /model         choose what model and reasoning effort to use\n\n› /");
     let screen = idle;
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
     const display = () => codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
-    try {
-      const expected = (await readCodexHistoryView("t1", main, {}, home))!.history_id;
-      for (screen of [
-        idle, draft, draft.replace("› a", "›   explain this"), idle, help, slash, draft + warning,
-        draft.replace(status, `GPT-6.3-Astra high · ${main} · ~/dev · 대화 기록 · Context 2% used · Weekly 80% left · 3K used`),
-      ]) expect((await display())?.history_id, screen).toBe(expected);
-      for (screen of [
-        draft.replace(status, main), draft.replace(status, "Quoted · " + main), draft.replace(main, "project · " + main),
-        idle.replace("Ask Codex to do anything", "a"), draft + "\n\n› b\n\n  gpt-5.4 default · /tmp/project",
-        draft.replace(main, main.slice(0, 30) + "…"), draft.replace(main, main + " · " + side),
-        draft.replace("› a", "› " + main).replace(status, "gpt-5.4 default · /tmp/project"),
-        draft.replace("› a", "›   "), draft.replace("› a", "› a │› Ask a follow-up question"), draft.replace("› a", "› a\n  second line"),
-        draft + "\n  Press enter to confirm", draft + "\n  ? / esc close", draft + "\n\n› b",
-        draft + warning.replace("f2 to view", "esc to cancel"),
-        help.replace("esc close", "esc close or enter to confirm"),
-      ]) expect(await display(), screen).toBeNull();
-    } finally { read.mockRestore(); }
+    const expected = (await readCodexHistoryView("t1", main, {}, home))!.history_id;
+    for (screen of [
+      idle, draft, draft.replace("› a", "›   explain this"), idle, help, slash, draft + warning,
+      draft.replace(status, `GPT-6.3-Astra high · ${main} · ~/dev · 대화 기록 · Context 2% used · Weekly 80% left · 3K used`),
+    ]) expect((await display())?.history_id, screen).toBe(expected);
+    for (screen of [
+      draft.replace(status, main), draft.replace(status, "Quoted · " + main), draft.replace(main, "project · " + main),
+      idle.replace("Ask Codex to do anything", "a"), draft + "\n\n› b\n\n  gpt-5.4 default · /tmp/project",
+      draft.replace(main, main.slice(0, 30) + "…"), draft.replace(main, main + " · " + side),
+      draft.replace("› a", "› " + main).replace(status, "gpt-5.4 default · /tmp/project"),
+      draft.replace("› a", "›   "), draft.replace("› a", "› a │› Ask a follow-up question"), draft.replace("› a", "› a\n  second line"),
+      draft + "\n  Press enter to confirm", draft + "\n  ? / esc close", draft + "\n\n› b",
+      draft + warning.replace("f2 to view", "esc to cancel"),
+      help.replace("esc close", "esc close or enter to confirm"),
+    ]) expect(await display(), screen).toBeNull();
   });
 
   it("reads a wrapped Codex status ID when the first lines of the answer have scrolled away", async () => {
     writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
     const pane = (await herdr.sessionSnapshot()).panes[0]!;
     const screen = footer("gpt-5.4 default · /tmp/ovis-hc-\n  project · " + main.slice(0, 14) + "\n  " + main.slice(14) + " · Context 100% left");
-    const read = spyOn(herdr, "paneRead").mockResolvedValue({ text: screen, truncated: false } as never);
-    try {
-      const result = await codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
-      expect(result?.history_id).toBe((await readCodexHistoryView("t1", main, {}, home))!.history_id);
-      expect(result?.screen).toBe(true);
-      expect(read).toHaveBeenCalledTimes(2);
-      expect(await codexDisplayRollout(pane, { pid: child.pid, time: Math.floor(Date.now() / 1000), threadId: side }, home)).toBeNull();
-    } finally { read.mockRestore(); }
+    using read = spyOn(herdr, "paneRead").mockResolvedValue({ text: screen, truncated: false } as never);
+    const result = await codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
+    expect(result?.history_id).toBe((await readCodexHistoryView("t1", main, {}, home))!.history_id);
+    expect(result?.screen).toBe(true);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(await codexDisplayRollout(pane, { pid: child.pid, time: Math.floor(Date.now() / 1000), threadId: side }, home)).toBeNull();
   });
 
   it("accepts draft status wraps only where the live Codex grid breaks the line", async () => {
@@ -450,31 +602,29 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     const first = `\n› a\n\n  gpt-5.4 default · ${main} · /tmp/ovis-project-123456/lab/project · local fixture`;
     const wrapped = first + "\n  question · Context 0% used · 63 used";
     let screen = wrapped;
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
     const display = (cols: number) => codexDisplayRollout({ ...pane, grid: { cols, rows: 44 } }, null, home);
-    try {
-      expect((await display(119))?.path).toBe(file(main));
-      expect(await display(200)).toBeNull();
-      for (const keys of [
-        "left/right group · enter edit shortcut · * custom · - unbound · esc close",
-        "Browsing transcript · ↑↓/jk scroll · ←→/hl prompts · ^t details · ↵ rewind · esc back",
-      ]) {
-        screen = first + "\n  " + keys;
-        expect(await display(119), screen).toBeNull();
-      }
-      for (const extra of [
-        "Press enter to confirm", "Press enter to confirm · esc to cancel", "← for agents · ? for shortcuts",
-        "? / esc close", "Session status", "⚠ 1 warning · f2 to view", "deadbeef",
-      ]) {
-        screen = first + "\n  " + extra;
-        expect(await display(112), screen).toBeNull();
-      }
-      screen = `\n› a\n\n  gpt-5.4 default · ${main.slice(0, 14)}\n  ${main.slice(14)} · /tmp/ovis-\n  project-123456/lab/project · local…`
-        + "\n             ⚠ 1 warning · f2 to view";
-      expect((await display(38))?.path).toBe(file(main));
-      screen = screen.replace(main.slice(14), "74d2-88…");
-      expect(await display(38)).toBeNull();
-    } finally { read.mockRestore(); }
+    expect((await display(119))?.path).toBe(file(main));
+    expect(await display(200)).toBeNull();
+    for (const keys of [
+      "left/right group · enter edit shortcut · * custom · - unbound · esc close",
+      "Browsing transcript · ↑↓/jk scroll · ←→/hl prompts · ^t details · ↵ rewind · esc back",
+    ]) {
+      screen = first + "\n  " + keys;
+      expect(await display(119), screen).toBeNull();
+    }
+    for (const extra of [
+      "Press enter to confirm", "Press enter to confirm · esc to cancel", "← for agents · ? for shortcuts",
+      "? / esc close", "Session status", "⚠ 1 warning · f2 to view", "deadbeef",
+    ]) {
+      screen = first + "\n  " + extra;
+      expect(await display(112), screen).toBeNull();
+    }
+    screen = `\n› a\n\n  gpt-5.4 default · ${main.slice(0, 14)}\n  ${main.slice(14)} · /tmp/ovis-\n  project-123456/lab/project · local…`
+      + "\n             ⚠ 1 warning · f2 to view";
+    expect((await display(38))?.path).toBe(file(main));
+    screen = screen.replace(main.slice(14), "74d2-88…");
+    expect(await display(38)).toBeNull();
   });
 
   it("reads only the focused Codex status ID and discards a side page if focus switches mid-read", async () => {
@@ -485,88 +635,289 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       "                 │", "  " + main + " │  " + side + " · Agent",
       "                 │  Side from main thread · ^/ to switch · ^c to archive",
     ];
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: columns.join("\n"), truncated: false }) as never);
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: columns.join("\n"), truncated: false }) as never);
     const display = () => codexDisplayPage(pane, { prompts: 1 }, home, herdr.herdrSocketPath());
+    const chosen = await display();
+    expect(JSON.stringify(chosen?.turns ?? [])).toContain("side latest");
+    expect(JSON.stringify(chosen?.turns ?? [])).not.toContain("parent only");
+    const original = pages.transcriptPage;
+    const page = spyOn(pages, "transcriptPage").mockImplementationOnce((...args) => {
+      const answer = original(...args);
+      columns[2] = "› Ask Codex to do anything │›";
+      columns[5] = "  ← for agents · ? for shortcuts · ^/ for side │";
+      return answer;
+    });
+    try { expect(await display()).toBeNull(); } finally { page.mockRestore(); }
+    expect(JSON.stringify((await display())?.turns)).toContain("parent only");
+    columns[4] = "  " + main + " │  " + main;
+    expect(await display()).toBeNull();
+  });
+
+  /** A recorded Codex screen with this suite's threads in place of the recorded ones, wherever Codex wrapped their IDs. */
+  function recorded(name: string, threads: Record<string, string>): string {
+    const screen = fs.readFileSync(new URL(`../fixtures/${name}.txt`, import.meta.url), "utf8");
+    const groups = Object.entries(threads).flatMap(([from, to]) => from.split("-").map((group, at) => [group, to.split("-")[at]!] as const));
+    return groups.reduce((text, [from, to]) => text.replaceAll(from, to), screen);
+  }
+  const recordedMain = "01a29bfa-78f5-7862-a8a4-ccd124114580";
+  const split179 = (name: string) => recorded(name, { [recordedMain]: main, "01a29bfd-4c84-7163-a4f0-9b2d1a07e8b5": side });
+  const split171 = (name: string) => recorded(name, { "01a29c02-ae53-7831-b776-4d181446ea95": main, "01a29c02-dfbe-74a0-85db-849c77942193": side });
+  const cutSplit = () => recorded("codex-btw-side-cut-id-0.179.0", { [recordedMain]: main, "01a29c03-f103-7680-aff5-3b0a38050202": side });
+
+  /** What Chat's display lookup makes of a screen, with the thread ID set to show in Codex's status line. */
+  async function displayOf(status = "thread-id") {
+    writeFileSync(join(home, "config.toml"), `[tui]\nstatus_line = ["model-with-reasoning", "current-dir", "thread-name", "${status}"]`);
+    const pane = (await herdr.sessionSnapshot()).panes[0]!;
+    let shown = "";
+    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: shown, truncated: false }) as never);
+    return {
+      of: async (screen: string, more: Partial<typeof pane> = {}) => { shown = screen; return (await codexDisplayRollout({ ...pane, ...more }, null, home))?.path ?? null; },
+      [Symbol.dispose]: () => read.mockRestore(),
+    };
+  }
+
+  it("follows the focused column of the /btw split recorded from Codex 0.179 and 0.171", async () => {
+    using display = await displayOf();
+    expect(await display.of(split179("codex-btw-side-0.179.0"))).toBe(file(side));
+    expect(await display.of(split179("codex-btw-main-0.179.0"))).toBe(file(main));
+    expect(await display.of(split171("codex-btw-side-0.171.0"))).toBe(file(side));
+    expect(await display.of(split171("codex-btw-main-0.171.0"))).toBe(file(main));
+  });
+
+  it("refuses a /btw split whose focus, threads or layout it cannot tell", async () => {
+    using display = await displayOf();
+    const screen = split179("codex-btw-side-0.179.0"), onMain = split179("codex-btw-main-0.179.0");
+    const swapped = recorded("codex-btw-side-0.179.0", { [recordedMain]: side, "01a29bfd-4c84-7163-a4f0-9b2d1a07e8b5": main });
+    const agent = recorded("codex-btw-side-0.179.0", { [recordedMain]: main, "01a29bfd-4c84-7163-a4f0-9b2d1a07e8b5": unavailable });
+    for (const [why, changed] of Object.entries({
+      "a draft in the focused column": split179("codex-btw-side-draft-0.179.0"),
+      "both columns look focused": screen.replace(/^› +│/m, row => "› Ask Codex to do anything".padEnd(row.length - 1) + "│"),
+      "no column looks focused": screen.replace("› Ask a follow-up question", "›"),
+      "a draft in the other column": screen.replace(/^› {8}/m, "› a draft"),
+      "the hints under the other column": screen.replace("│  ← for agents · ? for shortcuts", "│").replace(/ +│$/, row => "  ← for agents · ? for shortcuts".padEnd(row.length - 1) + "│"),
+      "a question in place of the hints": screen.replace("← for agents · ? for shortcuts", "Press enter to confirm or esc to cancel"),
+      "no tabs over the side column": screen.replace("│ Side chat  ×                     +  ›", "│"),
+      "only its first rows": screen.split("\n").slice(0, 4).join("\n"),
+      "a table in the conversation": screen.replace("• ok  ", "• a │ b"),
+      "the side thread on the left": swapped,
+      "a thread on the right that is not this one's side chat": agent,
+      "one thread in both columns": recorded("codex-btw-side-0.179.0", { [recordedMain]: main, "01a29bfd-4c84-7163-a4f0-9b2d1a07e8b5": main }),
+      "a draft in the focused main column": onMain.replace("› Ask Codex to do anything", "› Ask Codex to do something"),
+    })) {
+      expect([screen, onMain], why).not.toContain(changed);
+      expect(await display.of(changed), why).toBeNull();
+    }
+    using named = await displayOf("project");
+    expect(await named.of(screen)).toBeNull();
+  });
+
+  it("sees a side column by its tabs once a draft has replaced its placeholder", () => {
+    const drafted = split179("codex-btw-side-draft-0.179.0"), single = recorded("codex-status-cut-id-0.179.0", {});
+    expect(codexSidebarVisible(drafted)).toBe(true);
+    expect(codexSidebarVisible(single)).toBe(false);
+    expect(codexSidebarVisible(drafted + single), "a split quoted above the editor").toBe(false);
+  });
+
+  it("takes a cut thread ID only as the start of one thread this very process holds", async () => {
+    using display = await displayOf();
+    const single = recorded("codex-status-cut-id-0.179.0", { [recordedMain]: main });
+    expect(single).toContain(main.slice(0, 24) + "…");
+    expect(cutSplit()).toContain(side.slice(0, 24) + "…");
+    expect(await display.of(single)).toBe(file(main));
+    expect(await display.of(cutSplit())).toBe(file(side));
+
+    const held = (await locks.heldThreadIds(home, child.pid))!;
+    const twin = main.slice(0, 24) + "000000000000";
+    using holders = spyOn(locks, "heldThreadIds").mockResolvedValue(new Map([...held, [twin, held.get(main)!]]));
+    expect(await display.of(single), "two threads start with it").toBeNull();
+    holders.mockResolvedValue(new Map([...held, [twin, { ...held.get(main)!, pid: child.pid + 1 }]]));
+    expect(await display.of(single), "another process holds a second one").toBeNull();
+    holders.mockResolvedValue(new Map([[side, held.get(side)!]]));
+    expect(await display.of(single), "no held thread starts with it").toBeNull();
+    holders.mockResolvedValue(new Map([...held, [main, { ...held.get(main)!, pid: child.pid + 1 }]]));
+    expect(await display.of(single), "only another process holds it").toBeNull();
+    expect(await display.of(single.replace("a8a4-…", "").replace(main.slice(0, 24) + "…", main)), "a whole ID needs no such proof").toBe(file(main));
+    holders.mockResolvedValue(new Map([...held, [side, { ...held.get(side)!, pid: child.pid + 1 }]]));
+    expect(await display.of(cutSplit()), "another process holds the side chat").toBeNull();
+  });
+
+  it.skipIf(process.platform !== "linux")("takes a cut thread ID from this home's verified daemon only", async () => {
+    mkdirSync(join(home, "app-server-control"));
+    const socket = join(home, "app-server-control", "app-server-control.sock");
+    const tui = Bun.spawn(["python3", "-c", "print('ready', flush=True); input()"], { env: { ...process.env, CODEX_HOME: home }, stdin: "pipe", stdout: "pipe" });
     try {
-      const chosen = await display();
-      expect(JSON.stringify(chosen?.turns ?? [])).toContain("side latest");
-      expect(JSON.stringify(chosen?.turns ?? [])).not.toContain("parent only");
-      const original = pages.transcriptPage;
-      const page = spyOn(pages, "transcriptPage").mockImplementationOnce((...args) => {
-        const answer = original(...args);
-        columns[2] = "› Ask Codex to do anything │›";
-        columns[5] = "  ← for agents · ? for shortcuts · ^/ for side │";
-        return answer;
-      });
-      try { expect(await display()).toBeNull(); } finally { page.mockRestore(); }
-      expect(JSON.stringify((await display())?.turns)).toContain("parent only");
-      columns[4] = "  " + main + " │  " + main;
-      expect(await display()).toBeNull();
-    } finally { read.mockRestore(); }
+      expect((await tui.stdout.getReader().read()).done).toBe(false);
+      foreground = tui.pid;
+      using display = await displayOf();
+      const single = recorded("codex-status-cut-id-0.179.0", { [recordedMain]: main });
+      const cut = main.slice(0, 24) + "…";
+      const whole = single.replace(cut, main);
+      expect(await display.of(whole), "a whole ID needs no daemon").toBe(file(main));
+      expect(await display.of(single), "a holder without the control socket").toBeNull();
+      const peer = Bun.listen({ unix: socket, socket: { data() {} } });
+      expect(await display.of(single), "a holder beside another process's control socket").toBeNull();
+      peer.stop(true);
+
+      await daemon("listen");
+      expect(await display.of(single)).toBe(file(main));
+      expect(await display.of(cutSplit())).toBe(file(side));
+      expect(await display.of(single.replace(cut, main.slice(0, 18) + "…"))).toBe(file(main));
+      expect(await display.of(single.replace(cut, main.slice(0, 17) + "…")), "17 characters").toBeNull();
+      expect(await display.of(single.replace(cut, unavailable.slice(0, 24) + "…")), "a thread it does not hold").toBeNull();
+
+      const twin = main.slice(0, 24) + "000000000000";
+      const add = db.query("INSERT INTO threads VALUES (?, ?, ?, 'user', NULL, ?)");
+      for (const [source, archived] of [["vscode", 0], ["exec", 0], ["cli", 1]] as const) {
+        add.run(twin.toUpperCase(), file(twin), source, archived);
+        expect(await display.of(single), `another stored thread starts with it: ${source} ${archived}`).toBeNull();
+        expect(await display.of(whole)).toBe(file(main));
+        db.query("DELETE FROM threads WHERE id = ?").run(twin.toUpperCase());
+      }
+      writeFileSync(file(twin), lines(twin, ["not in the store's table"]));
+      expect(await display.of(single), "a second transcript starts with it").toBeNull();
+      rmSync(file(twin));
+      const sideTwin = side.slice(0, 24) + "000000000000";
+      add.run(sideTwin, file(sideTwin), "vscode", 0);
+      expect(await display.of(cutSplit()), "another stored thread starts with the side chat's").toBeNull();
+      db.query("DELETE FROM threads WHERE id = ?").run(sideTwin);
+
+      const held = (await locks.heldThreadIds(home, tui.pid))!;
+      const holders = spyOn(locks, "heldThreadIds").mockResolvedValue(new Map([...held, [twin, held.get(main)!]]));
+      try {
+        expect(await display.of(single), "it holds two that start with it").toBeNull();
+        holders.mockResolvedValue(new Map([...held, [main, { ...held.get(main)!, pid: process.pid }]]));
+        expect(await display.of(single), "a holder that is not the daemon").toBeNull();
+        holders.mockResolvedValue(new Map([...held, [main, { ...held.get(main)!, unverified: true as const }]]));
+        expect(await display.of(single), "a holder it cannot read").toBeNull();
+      } finally { holders.mockRestore(); }
+
+      const argv = spyOn(herdr, "paneProcessInfo").mockResolvedValue({ foreground_processes: [{ pid: tui.pid, argv: ["codex", "--remote", "unix://" + socket] }] } as never);
+      try { expect(await display.of(single), "a remote server").toBeNull(); }
+      finally { argv.mockImplementation(async () => ({ foreground_processes: [{ pid: foreground, argv: ["codex", "--yolo"] }] } as never)); }
+      expect(await codexDisplayRollout((await herdr.sessionSnapshot()).panes[0]!, null, join(home, "other")), "another home").toBeNull();
+
+      expect(await display.of(single)).toBe(file(main));
+      const lock = join(home, "thread-writer-locks", main + ".lock");
+      fs.renameSync(lock, lock + ".old");
+      writeFileSync(lock, "");
+      expect(await display.of(single), "a stale lock").toBeNull();
+      rmSync(lock);
+      fs.renameSync(lock + ".old", lock);
+      expect(await display.of(single)).toBe(file(main));
+
+      const page = async (screens: (() => Promise<string>)[]) => {
+        const read = spyOn(herdr, "paneRead");
+        for (const screen of screens) read.mockImplementationOnce(async () => ({ text: await screen(), truncated: false }) as never);
+        return codexDisplayPage((await herdr.sessionSnapshot()).panes[0]!, {}, home, herdr.herdrSocketPath());
+      };
+      const status = single.slice(single.indexOf("› Ask Codex"));
+      expect((await page([async () => status, async () => status]))?.turns).toHaveLength(2);
+      expect(await page([async () => status, async () => { await daemon("listen"); return status; }]), "the daemon's socket changed meanwhile").toBeNull();
+      await daemon("close");
+      expect(await display.of(single), "a socket nobody listens on").toBeNull();
+      expect(await display.of(whole)).toBe(file(main));
+    } finally {
+      tui.kill();
+      await tui.exited;
+    }
+  });
+
+  it("refuses a cut thread ID that is too short, not at the end, or may be a name or folder", async () => {
+    using display = await displayOf();
+    const single = recorded("codex-status-cut-id-0.179.0", { [recordedMain]: main });
+    const cut = main.slice(0, 24) + "…";
+    // up to its third group an ID is only the time it was made, which threads made together share
+    expect(await display.of(recorded("codex-status-cut-id-short-0.179.0", { [recordedMain]: main }))).toBeNull();
+    for (const length of [9, 13, 14, 17]) expect(await display.of(single.replace(cut, main.slice(0, length) + "…")), `${length}`).toBeNull();
+    for (const length of [18, 19, 35, 36]) expect(await display.of(single.replace(cut, main.slice(0, length) + "…")), `${length}`).toBe(file(main));
+    for (const other of [
+      main.slice(0, 24), main.slice(0, 24) + "...", "x" + cut, main.slice(0, 24) + "g…", `${cut} · Main`, `${cut} · ${side}`, `${main} · ${cut}`,
+    ]) expect(await display.of(single.replace(cut, other)), other).toBeNull();
+    expect(await display.of(single.replace("Ask Codex to do anything", "a draft")), "a draft").toBeNull();
+    expect(await display.of(single, { cwd: join(home, main) }), "its folder").toBeNull();
+    db.exec("ALTER TABLE threads ADD COLUMN title TEXT");
+    db.query("UPDATE threads SET title = ? WHERE id = ?").run("About " + main, side);
+    expect(await display.of(single), "another thread's title").toBeNull();
+    db.query("UPDATE threads SET title = NULL WHERE id = ?").run(side);
+    expect(await display.of(single)).toBe(file(main));
+    db.query("UPDATE threads SET agent_role = 'worker' WHERE id = ?").run(main);
+    expect(await display.of(single), "a subagent").toBeNull();
+  });
+
+  it("matches the focused column of a recorded /btw split by its text when the status line shows no ID", async () => {
+    const said = (question: string, answer: string) => [
+      { type: "event_msg", payload: { type: "item_completed", turn_id: question, item: { type: "UserMessage", content: [{ type: "text", text: question }] } } },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: question, last_agent_message: answer } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n";
+    const parent = rootText() + said("What is six times seven?", "ok");
+    writeFileSync(file(main), parent);
+    const head = lines(side, [], { ...sideHead(), history_base: { thread_id: main, end_byte_offset: Buffer.byteLength(parent), end_ordinal_exclusive: 6 } });
+    writeFileSync(file(side), head + said("What is nine times nine?", "ok"));
+    using display = await displayOf("project");
+    const idle = { agent_status: "idle" as const };
+    const onSide = recorded("codex-btw-side-no-id-0.179.0", {}), onMain = recorded("codex-btw-main-no-id-0.179.0", {});
+    expect(await display.of(onSide, idle)).toBe(file(side));
+    expect(await display.of(onMain, idle)).toBe(file(main));
+    expect(await display.of(onSide.replace("nine times nine?", "nine times five?"), idle)).toBeNull();
+    expect(await display.of(onMain.replace("six times seven?", "six times eight?"), idle)).toBeNull();
   });
 
   it("uses only a current MCP marker and rechecks the marker inside the selected editor", async () => {
     const pane = (await herdr.sessionSnapshot()).panes[0]!;
     writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line_provider = {server="ovis", tool="ovis_statusline"}');
     let shown = codexStatusMarker(main)!;
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: footer(shown), truncated: false }) as never);
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: footer(shown), truncated: false }) as never);
     const display = () => codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
-    try {
-      expect((await display())?.turns).toHaveLength(2);
-      shown = codexStatusMarker(main, Date.now() - 10_000)!;
-      expect(await display()).toBeNull();
-      shown = codexStatusMarker(unavailable)!;
-      expect(await display()).toBeNull();
-      shown = main;
-      expect(await display()).toBeNull();
-    } finally { read.mockRestore(); }
+    expect((await display())?.turns).toHaveLength(2);
+    shown = codexStatusMarker(main, Date.now() - 10_000)!;
+    expect(await display()).toBeNull();
+    shown = codexStatusMarker(unavailable)!;
+    expect(await display()).toBeNull();
+    shown = main;
+    expect(await display()).toBeNull();
   });
 
   it("refuses ambiguous, stale or unconfigured status rows", async () => {
     const pane = (await herdr.sessionSnapshot()).panes[0]!;
     let screen = footer(main);
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
     const display = () => codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
-    try {
-      expect(await display()).toBeNull();
-      writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-name"]');
-      expect(await display()).toBeNull();
-      writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
-      expect((await display())?.turns).toHaveLength(2);
-      for (screen of [
-        footer(side), footer(unavailable), footer(main + " · " + main), footer(main + " · " + unavailable.slice(0, 25) + "…"),
-        footer(main + " · " + side), footer(main.slice(0, 30)), footer("Project " + main),
-        footer(main).replace("Ask Codex to do anything", "a draft"), footer(main).replace("anything\n\n", "anything\n"),
-        footer(main) + "\nSession status", footer(main) + "\n\n› Ask Codex to do anything\n\n  gpt-5.4 default · /tmp/work",
-        footer(main).replace("← for agents · ? for shortcuts", "Press enter to confirm or esc to cancel"),
-      ]) expect(await display(), screen).toBeNull();
-      screen = footer(main);
-      expect(await codexDisplayPage({ ...pane, cwd: join(home, main) }, {}, home, herdr.herdrSocketPath())).toBeNull();
-      expect(await codexDisplayPage({ ...pane, agent_session: { source: "herdr:codex", agent: "codex", kind: "id", value: side } }, {}, home, herdr.herdrSocketPath())).toBeNull();
-      db.exec("ALTER TABLE threads ADD COLUMN title TEXT");
-      db.query("UPDATE threads SET title = ? WHERE id = ?").run(main, side);
-      expect(await display()).toBeNull();
-    } finally { read.mockRestore(); }
+    expect(await display()).toBeNull();
+    writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-name"]');
+    expect(await display()).toBeNull();
+    writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
+    expect((await display())?.turns).toHaveLength(2);
+    for (screen of [
+      footer(side), footer(unavailable), footer(main + " · " + main), footer(main + " · " + unavailable.slice(0, 25) + "…"),
+      footer(main + " · " + side), footer(main.slice(0, 30)), footer("Project " + main),
+      footer(main).replace("Ask Codex to do anything", "a draft"), footer(main).replace("anything\n\n", "anything\n"),
+      footer(main) + "\nSession status", footer(main) + "\n\n› Ask Codex to do anything\n\n  gpt-5.4 default · /tmp/work",
+      footer(main).replace("← for agents · ? for shortcuts", "Press enter to confirm or esc to cancel"),
+    ]) expect(await display(), screen).toBeNull();
+    screen = footer(main);
+    expect(await codexDisplayPage({ ...pane, cwd: join(home, main) }, {}, home, herdr.herdrSocketPath())).toBeNull();
+    expect(await codexDisplayPage({ ...pane, agent_session: { source: "herdr:codex", agent: "codex", kind: "id", value: side } }, {}, home, herdr.herdrSocketPath())).toBeNull();
+    db.exec("ALTER TABLE threads ADD COLUMN title TEXT");
+    db.query("UPDATE threads SET title = ? WHERE id = ?").run(main, side);
+    expect(await display()).toBeNull();
   });
 
   it("ignores quoted side-chat UI above a real status row and vetoes a contradictory visible exchange", async () => {
     writeFileSync(join(home, "config.toml"), '[tui]\nstatus_line = ["thread-id"]');
     const pane = (await herdr.sessionSnapshot()).panes[0]!;
     let screen = footer(main).replace("A long answer with its beginning off screen.", "Example │ Ask a follow-up question");
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: screen, truncated: false }) as never);
     const display = () => codexDisplayPage(pane, {}, home, herdr.herdrSocketPath());
-    try {
-      expect((await display())?.turns).toHaveLength(2);
-      const exact = footer(main).replace("• A long answer with its beginning off screen.", "› parent only\n\n• answer\n\n  Worked for 1s");
-      screen = exact;
-      expect((await display())?.turns).toHaveLength(2);
-      for (screen of [exact.replace("parent only", "different question"), exact.replace("• answer", "• different answer")]) {
-        expect(await display()).toBeNull();
-      }
-      screen = exact;
-      const session = { source: "herdr:codex", agent: "codex", kind: "path", value: join(home, "other", "rollout-2026-12-15T01-00-00-" + main + ".jsonl") };
-      expect(await codexDisplayPage({ ...pane, agent_session: session }, {}, home, herdr.herdrSocketPath())).toBeNull();
-    } finally { read.mockRestore(); }
+    expect((await display())?.turns).toHaveLength(2);
+    const exact = footer(main).replace("• A long answer with its beginning off screen.", "› parent only\n\n• answer\n\n  Worked for 1s");
+    screen = exact;
+    expect((await display())?.turns).toHaveLength(2);
+    for (screen of [exact.replace("parent only", "different question"), exact.replace("• answer", "• different answer")]) {
+      expect(await display()).toBeNull();
+    }
+    screen = exact;
+    const session = { source: "herdr:codex", agent: "codex", kind: "path", value: join(home, "other", "rollout-2026-12-15T01-00-00-" + main + ".jsonl") };
+    expect(await codexDisplayPage({ ...pane, agent_session: session }, {}, home, herdr.herdrSocketPath())).toBeNull();
   });
 
   it("follows the focused editor on /side and refuses an unverified selection", async () => {
@@ -588,29 +939,27 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     ];
     const base = await herdr.sessionSnapshot();
     const current = { ...base.panes[0]!, agent_status: "idle" as const };
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockResolvedValue({ ...base, panes: [current] });
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: columns.join("\n"), truncated: false }) as never);
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockResolvedValue({ ...base, panes: [current] });
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: columns.join("\n"), truncated: false }) as never);
     const hint = { pid: child.pid, time: Math.floor(Date.now() / 1000), threadId: main };
-    try {
-      expect(await codexDisplayRollout(current, hint, home)).toMatchObject({ path: file(side), side });
-      const result = await codexDisplayPage(current, {}, home, herdr.herdrSocketPath());
-      expect(result?.turns).toHaveLength(2);
-      expect(JSON.stringify(result?.turns)).toContain("side first");
-      expect(JSON.stringify(result?.turns)).not.toContain("parent only");
-      columns[6] = "› Ask Codex to do anything │› Ask a follow-up question";
-      expect(await codexDisplayRollout(current, hint, home)).toBeNull();
-      columns[6] = "› Ask Codex to do anything │›";
-      columns[9] = "  ← for agents · ? for shortcuts · ^/ for side │";
-      expect(await codexDisplayRollout(current, hint, home)).toMatchObject({ path: file(main) });
-      const working = (text: string) => [
-        { type: "event_msg", payload: { type: "task_started", turn_id: "new" } },
-        { type: "event_msg", payload: { type: "item_completed", turn_id: "new", item: { type: "UserMessage", content: [{ type: "text", text }] } } },
-      ].map(row => JSON.stringify(row)).join("\n") + "\n";
-      writeFileSync(file(side), sideRows + complete("side first", "answer") + working("different question"));
-      expect(await codexDisplayRollout(current, hint, home)).toMatchObject({ path: file(main) });
-      writeFileSync(file(side), sideRows + complete("side first", "answer") + working("parent only"));
-      expect(await codexDisplayRollout(current, hint, home)).toBeNull();
-    } finally { read.mockRestore(); snapshot.mockRestore(); }
+    expect(await codexDisplayRollout(current, hint, home)).toMatchObject({ path: file(side), side });
+    const result = await codexDisplayPage(current, {}, home, herdr.herdrSocketPath());
+    expect(result?.turns).toHaveLength(2);
+    expect(JSON.stringify(result?.turns)).toContain("side first");
+    expect(JSON.stringify(result?.turns)).not.toContain("parent only");
+    columns[6] = "› Ask Codex to do anything │› Ask a follow-up question";
+    expect(await codexDisplayRollout(current, hint, home)).toBeNull();
+    columns[6] = "› Ask Codex to do anything │›";
+    columns[9] = "  ← for agents · ? for shortcuts · ^/ for side │";
+    expect(await codexDisplayRollout(current, hint, home)).toMatchObject({ path: file(main) });
+    const working = (text: string) => [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "new" } },
+      { type: "event_msg", payload: { type: "item_completed", turn_id: "new", item: { type: "UserMessage", content: [{ type: "text", text }] } } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n";
+    writeFileSync(file(side), sideRows + complete("side first", "answer") + working("different question"));
+    expect(await codexDisplayRollout(current, hint, home)).toMatchObject({ path: file(main) });
+    writeFileSync(file(side), sideRows + complete("side first", "answer") + working("parent only"));
+    expect(await codexDisplayRollout(current, hint, home)).toBeNull();
   });
 
   it("shows only the side conversation across pages and cannot page back into inherited parent turns", async () => {
@@ -634,17 +983,13 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
 
   it("does not release a chosen page if the terminal was replaced while reading", async () => {
     const read = pages.transcriptPage;
-    const page = spyOn(pages, "transcriptPage").mockImplementationOnce((...args) => {
+    using page = spyOn(pages, "transcriptPage").mockImplementationOnce((...args) => {
       const result = read(...args);
       changed = true;
       return result;
     });
-    try {
-      expect(await readCodexHistoryView("t1", main, {}, home)).toBeNull();
-      expect(page).toHaveBeenCalledTimes(1);
-    } finally {
-      page.mockRestore();
-    }
+    expect(await readCodexHistoryView("t1", main, {}, home)).toBeNull();
+    expect(page).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a side child with no proven parent, subagents, archived or foreign paths", async () => {

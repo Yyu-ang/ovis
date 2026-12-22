@@ -14,12 +14,14 @@
  * process and session in front when it is queued, and what herdr says of that agent at each event of the
  * pane after, so another session or process of the same kind gets none.
  */
+import { isAgentAtRest } from "../../../packages/protocol/agent-status.ts";
 import { type CodexServers } from "../approvals/codex-servers.ts";
 import { closeMention } from "../agents/common/command-driver.ts";
 import { agySelection } from "../panes/agy-selection.ts";
 import { agyVisit } from "../agents/agy/agy-store.ts";
 import { AGENT_PICKER_MESSAGE, CLAUDE_DIALOG_POLL_MS, CLAUDE_DIALOG_WAIT_MS, claudeDialogClosed, type createSubmitText, maskedPrompt, modelSwitchText, OMP_REPORT_POLL_MS, OMP_STARTUP_MS, ompStartingUntil, pendingFault, pendingIdentity, pendingText } from "./composer.ts";
 import { type Client, connectionOf, send } from "./connections.ts";
+import { isHermesInstalledLauncher } from "../../../packages/hc/agent-identity.ts";
 import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import { queuePane } from "./native-queue.ts";
 import { ATTACH_HELD_MESSAGE } from "./terminal-process.ts";
@@ -27,16 +29,17 @@ import type { AttachmentView, TerminalSighting } from "./terminals.ts";
 import type { AgentStatus, ClientMessage, HerdrPane, PendingMessage, PendingRemoval, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import type { Writer } from "../terminal/input-ledger.ts";
 import { typingGuards } from "../terminal/input-guard.ts";
-import { claudeGeneration, foregroundChoice, localClaude } from "../agents/claude/claude-selection.ts";
+import { claudeGeneration, foregroundChoice, localClaude, unlessOvertaken } from "../agents/claude/claude-selection.ts";
 import { claudeForegroundSession, isClaudeProcess } from "../agents/claude/claude-sessions.ts";
 import { HerdrError, type HerdrFailureView, paneGet, paneProcessInfo, paneRead, type ProcessInfo } from "../herdr/client.ts";
+import { withCheck } from "../herdr/channel.ts";
 import { claudeHeldIsGrey, isClaudeHeld } from "../agents/claude/claude-input.ts";
 import { codexQuestionsCollapsed, parseInteractivePrompt, waitingKindOf } from "../panes/prompt-read.ts";
 import { heldCandidate } from "../panes/command-sends.ts";
 import { agentPickerWaits, registry } from "../dialogs/registry.ts";
 import { claudeAskPending } from "../dialogs/claude.ts";
 import { codexOwnScreenOpen } from "../dialogs/codex.ts";
-import { PendingInputs, samePendingIdentity, sameProcessBirth, type FirstMessageAsk, type PendingIdentity, type PendingRecord } from "../panes/pending-input.ts";
+import { PendingInputs, samePendingIdentity, type FirstMessageAsk, type PendingIdentity, type PendingRecord } from "../panes/pending-input.ts";
 import { processStartedAtAsync } from "../platform/process-start.ts";
 import { agentProcessInFront } from "../panes/agent-process.ts";
 import { agentProcesses } from "../panes/transcript-paths.ts";
@@ -49,12 +52,17 @@ import { isPiProcess, piTranscriptPath, processArgv } from "../agents/pi/pi.ts";
 import { PendingRequestBook } from "../panes/pending-requests.ts";
 import { captureCodexDelivery, CodexDeliveries, type CodexDeliveryAnchor } from "../agents/codex/codex-delivery.ts";
 import { rememberCodexConsumed } from "../agents/codex/codex-consumed.ts";
+import { AgyDeliveries } from "../agents/agy/agy-delivery.ts";
 import { codexOpenRollout, paneCodexHomePlaced } from "../agents/codex/codex.ts";
 import type { OmoStatus } from "../agents/common/line-status.ts";
 import { heldOmoProcess, omoForegroundSession, type OmoForegroundSession } from "../agents/omo/omo.ts";
-import { AGENT_NOT_READY, CodexOwnScreenRefusal, createPendingTextDispatch, type PendingContextRead, TARGET_CHANGED } from "./pending-dispatch.ts";
+import { AGENT_NOT_READY, CodexOwnScreenRefusal, createPendingTextDispatch, type PendingContextRead, TARGET_CHANGED, targetChanged } from "./pending-dispatch.ts";
 import { createPendingFrames } from "./pending-frames.ts";
+import { paneSize } from "./paste-watch.ts";
+import { hasVerifiedOmoPin, omoRequiresLivePin, omoSwitchedFrom, omoUnpinned, otherReaderBeside, ownsOmoPin } from "./omo-target.ts";
 import type { DeviceStore } from "../services/access/devices.ts";
+import { boxOnScreen } from "../dialogs/own-box.ts";
+import { capabilities } from "../runtime/capabilities.ts";
 import { captureSubmittedTarget, createTargetWriter, isKnownShellForeground, type TargetWriterOptions, windowsShellIdle } from "./target-guard.ts";
 
 export type Frame<T extends ClientMessage["type"]> = Extract<ClientMessage, { type: T }>;
@@ -62,11 +70,15 @@ export type Frame<T extends ClientMessage["type"]> = Extract<ClientMessage, { ty
 type DeliveryChecks = {
   current: (() => boolean) | undefined;
   cols: () => number | undefined;
+  /** The pane's size as this host set it, whoever views it (PasteWatch). */
+  size: () => string | undefined;
   windows?: boolean | undefined;
   receiptKey: string | undefined;
 };
 export type BrowserLease = DeliveryChecks & { sighting: TerminalSighting; authority: object; accepted?: true };
-export type PendingLease = BrowserLease | (DeliveryChecks & { row: PendingItem; source: Client });
+/** Of a message sent at once: it goes on when its page leaves the pane, so only its sender has to stay allowed. */
+type SenderLease = DeliveryChecks & { sender: Client };
+export type PendingLease = BrowserLease | SenderLease | (DeliveryChecks & { row: PendingItem; source: Client });
 export type FirstMessageOwner = { readonly firstMessages: true };
 export const FIRST_MESSAGE_OWNER: FirstMessageOwner = { firstMessages: true };
 export type PendingOwner = Client | FirstMessageOwner;
@@ -77,7 +89,7 @@ const PANE_GONE = "pane_not_found";
 const isClient = (owner: PendingOwner): owner is Client => owner !== FIRST_MESSAGE_OWNER;
 /** a first message's lease is the delivering connection's, taken at each attempt: none is kept on the record */
 export type PendingItem = PendingRecord<PendingOwner, PendingLease | null>;
-export type SubmitReply = { ok: boolean; pending?: PendingMessage; sending_at?: string; code?: string; message?: string; refusal?: { draft: string | null; box: string | null; identity: PendingIdentity };
+export type SubmitReply = { ok: boolean; pending?: PendingMessage; sending_at?: string; code?: string; message?: string; /** the code-owned name of the check that refused (log only; never sent) */ check?: string; refusal?: { draft: string | null; box: string | null; identity: PendingIdentity };
   unannounced?: true; keepTurnGate?: true };
 /**
  * A picker of the agent's own that has the input of an agent no reader knows (registry agentPickerWaits: Devin's or
@@ -126,6 +138,7 @@ const GRANT_LOST = { code: "pending_lease_lost", message: "The sender no longer 
 function runsAgentProgram(entry: { name?: string | null; argv0?: string | null; argv?: readonly string[] | null }, agent: string | null): boolean {
   if (agent === null) return false;
   if (agentProcesses([entry], agent).length > 0) return true;
+  if (agent === "hermes" && isHermesInstalledLauncher(entry.argv ?? [])) return true;
   if (isShellAgentKind(agent) && SHELL_AGENTS[agent]!(entry.argv ?? [])) return true;
   // Claude's native build titles itself `Claude`, or by its version on macOS (claude-sessions.ts)
   if (agent === "claude") return isClaudeProcess({ name: entry.name ?? undefined, argv0: entry.argv0 ?? undefined, argv: entry.argv ?? undefined });
@@ -139,6 +152,8 @@ function runsOtherProgram(entry: { name?: string | null; argv0?: string | null; 
 }
 const agentRuns = (identity: PendingIdentity, recognized: boolean): boolean => identity.agent !== null && identity.processPid !== null && recognized;
 export const PI_SESSION_UNKNOWN = { code: "input_not_ready", message: "Pi's session could not be confirmed; review the saved message before sending it" };
+/** PI_SESSION_UNKNOWN where the send's lookup found no pi extension for the pane's one Pi (pi.ts onNoExtension): the page shows these words */
+const PI_EXTENSION_MISSING = { code: "input_not_ready", message: "The web UI's pi extension does not answer for this Pi, so its session could not be confirmed. Install it on the PC that runs Pi and restart Pi (https://github.com/ovis-sh/ovis/blob/main/docs/guide.md#supported-agents), then review the saved message before sending it" };
 /** why a message that waited for a starting omp is held: its paste would follow what was typed into omp's input box meanwhile, and its Enter send both */
 const TYPED_WHILE_WAITING = { code: "typed_while_waiting", message: "Something was typed in this terminal while omp was starting. Check its input line there, then send this message" };
 const FIRST_MESSAGE_RECEIPTS = 8;
@@ -281,6 +296,16 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       }
     }).catch(() => { /* A later native invalidation retries; no failed read confirms input. */ });
   }
+  const agyTyped = new AgyDeliveries<PendingItem>();
+  /** Agy's ledger shows the input of a Send now its steering window left unconfirmed (#6898): that row alone is settled. */
+  async function reconcileAgyDeliveries(paneId: string): Promise<void> {
+    if (!agyTyped.has(paneId)) return;
+    // only a row still held for its receipt, uncertain, in this pane: a discarded or settled one's receipt claims nothing
+    const held = (item: PendingItem): boolean => pending.get(item.owner, paneId, item.message.id) === item && item.message.state === "uncertain";
+    await serialize(paneId, async () => {
+      for (const item of await agyTyped.reconcile(paneId, held)) pending.confirmRecorded(item, () => true);
+    }).catch(() => { /* A failed read confirms nothing; the next ledger change reads again. */ });
+  }
 
   const piTyped = new Map<string, PiTypedReceipt[]>();
   // Presentation only, bound to both the authenticated device and an opaque browser
@@ -380,12 +405,13 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       if (!confirmed) await submitted.target;
       if (identity.agent === null && (!isKnownShellForeground(processes, identity.processPid)
         || !await windowsShellIdle(identity.processPid, processes))) {
-        throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+        throw targetChanged("shell-not-idle");
       }
       submitted.watchNonPi(identity);
       return undefined;
     }
-    return pinPiTarget(identity, await submitted.looked) ? undefined : PI_SESSION_UNKNOWN;
+    const looked = await submitted.looked;
+    return pinPiTarget(identity, looked) ? undefined : looked.noExtension ? PI_EXTENSION_MISSING : PI_SESSION_UNKNOWN;
   }
   const recordPiTyped = (owner: Client, paneId: string, requestId: number, text: string, identity: PendingIdentity, anchor: PiDeliveryAnchor | null | undefined,
     reservation?: PiReceiptReservation<Client> | null, template = false, receiptKey?: string): void => {
@@ -502,7 +528,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     let authority = authorities.get(paneId);
     if (!authority) { authority = {}; authorities.set(paneId, authority); }
     const lease = { sighting, authority, current: captureLifetime?.(), receiptKey: resumeKey(owner, paneId),
-      cols: () => sighting.facts().cols, windows: sighting.windows };
+      cols: () => sighting.facts().cols, size: () => paneSize(attachments.get(paneId)), windows: sighting.windows };
     authorizePending(owner, paneId, lease);
     return lease;
   }
@@ -549,6 +575,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     // transcript confirmation and makes the saved receipt dismissible.
     failPi(paneId, piTyped.get(paneId) ?? []);
     codexTyped.invalidate(paneId);
+    agyTyped.invalidate(paneId);
     if (fault.code === "pane_not_found") {
       for (const message of pending.list(FIRST_MESSAGE_OWNER, paneId)) {
         const item = pending.get(FIRST_MESSAGE_OWNER, paneId, message.id);
@@ -612,6 +639,10 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       if (attachments.get(paneId)?.held) throw new HerdrError("attach_held", ATTACH_HELD_MESSAGE);
       return;
     }
+    if ("sender" in lease) {
+      if (attachments.get(paneId)?.held) throw new HerdrError("attach_held", ATTACH_HELD_MESSAGE);
+      return;
+    }
     if (!clients.has(owner) || connectionOf(owner).closing) throw new HerdrError("disconnected", "The pending message's connection closed");
     authorizeAttachment(owner, paneId, lease);
   }
@@ -620,10 +651,15 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     const info = await paneProcessInfo(paneId);
     if (agent !== "pi" && info?.foreground_processes?.some(entry => runsAgentProgram(entry, "pi")
       || (!entry.argv?.length && typeof entry.pid === "number" && isPiProcess(processArgv(entry.pid) ?? [])))) {
-      throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+      throw targetChanged("pi-in-front");
     }
     return info;
   }
+  const omoUnpinnedFault = (id: PendingIdentity): typeof TARGET_CHANGED | undefined => omoUnpinned(id) ? TARGET_CHANGED : undefined;
+  /** what OmO's holder lookup needs of a pane not read in this check: its cwd as the tracker knows it */
+  const omoPaneOf = (paneId: string): HerdrPane => ({ pane_id: paneId, cwd: omo.sessionOf(paneId)?.cwd ?? null } as HerdrPane);
+  const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName,
+    currentIdentity, runsOtherProgram });
   /**
    * Its process is the agent's in front of the pane, as a command outcome picks it (agentProcessInFront): `bound`
    * (the process a message was bound to, or its launch reported) while it is among those in front, else the
@@ -631,17 +667,9 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
    * and stays listed before it is not taken for it. Its birth is read without holding the event loop (no `ps` on
    * it on macOS); the foreground is then read again, and a process no longer in front by then is not the one that
    * runs now: the reads are made again from what is, so a replacement that came meanwhile is never checked against
-   * the old process's birth.
+   * the old process's birth. `pinned`: a message whose Pi pin takes this snapshot's report as herdr answers it, before
+   * any check below can refuse the send.
    */
-  const omoRequiresLivePin = (agent: string | null | undefined): boolean =>
-    agent === "omo" && process.platform !== "win32";
-  const hasVerifiedOmoPin = (id: PendingIdentity): boolean =>
-    id.omoSessionHeld === true && id.omoSession != null;
-  const omoUnpinnedFault = (id: PendingIdentity): typeof TARGET_CHANGED | undefined =>
-    omoRequiresLivePin(id.agent) && !hasVerifiedOmoPin(id) ? TARGET_CHANGED : undefined;
-  const { learn, holdChangedLaunch, learnLaunched, bindLaunched } = createLaunchBinding({ launchBound, launchedNames, launchBoundIn, holdFor, processName,
-    currentIdentity, runsOtherProgram, omoRequiresLivePin, hasVerifiedOmoPin });
-  /** `pinned`: a message whose Pi pin takes this snapshot's report as herdr answers it, before any check below can refuse the send */
   async function currentIdentity(paneId: string, bound: number | null = null, kind: string | null = null, pinned?: PendingIdentity): Promise<{ pane: HerdrPane; identity: PendingIdentity; shellPid: number | null; processes: ProcessInfo | undefined;
     /** the process, as the last read shows it, is the agent's own program (runsAgentProgram); a holder record alone is no proof */
     recognized: boolean;
@@ -654,8 +682,8 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     base.reportRead = snapshotRead(pane.agent_session ?? null, asked);
     if (pinned) piSnapshotHolds(pinned, base);
     if (base.agent === "agy") {
-      const selection = await agySelection(paneId);
-      if (!selection) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+      const selection = await agySelection(paneId, pinned?.agyPasted);
+      if (!selection) throw targetChanged("agy-selection-missing");
       base.agySelection = selection;
       base.agyVisit = agyVisit(paneId);
     }
@@ -680,7 +708,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
         else if (firstOmo.state !== "held" || omoLive.state !== "held" || firstOmo.sessionId !== omoLive.sessionId) omoChanged = true;
       }
       const processBirth = pid === null ? null : await processStartedAtAsync(pid);
-      const choice = localClaude(base.agent) ? await foregroundChoice(paneId, info ?? null) : null;
+      const choice = localClaude(base.agent) ? await unlessOvertaken((again) => foregroundChoice(paneId, again ? undefined : info ?? null)) : null;
       const claudeSession = localClaude(base.agent) ? choice?.value ?? null
         : base.agent === "claude" ? await claudeForegroundSession(info?.foreground_processes ?? []) : null;
       const after = await readForeground(paneId, base.agent ?? kind);
@@ -695,7 +723,11 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
         // only positive evidence of the agent's own program counts: a session holder record outlives an exec at its PID,
         // so an argv-silent OmO known by that record alone is refused (fail closed)
         const recognized = (settled && choice !== null) || (entry !== undefined && runsAgentProgram(entry, base.agent)
-          && (process.platform !== "win32" || entry.pid !== after?.shell_pid));
+          && (process.platform !== "win32" || entry.pid !== after?.shell_pid
+            // herdr-core names a terminal's own program in front only where it is no shell, and an agent whose own box
+            // every write looks for (own-box.ts) cannot be mistaken for what it opened. Herdr 1 says no such thing of its
+            // panes' own program (#7306)
+            || (capabilities().foreground === "leader" && !after?.other_machine && boxOnScreen(base.agent) !== undefined)));
         const liveOmoHeld = !omoChanged && settled && omoLive?.state === "held" && omoLive.pid === processPid && omoLive.started !== null && omoLive.started === processBirth;
         // On the send path, OmO session ownership comes from the live foreground process (terminal.get), never the
         // display tracker's cached terminal.list discovery. Windows has no OS start time to verify holder records.
@@ -718,14 +750,11 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     if (!omoRequiresLivePin(pinned.agent)) return true;
     if (!hasVerifiedOmoPin(pinned)) return false;
     const pid = pinned.processPid ?? null;
-    const omoPane = pane ?? ({ pane_id: paneId, cwd: omo.sessionOf(paneId)?.cwd ?? null } as HerdrPane);
+    const omoPane = pane ?? omoPaneOf(paneId);
     const foreground = (await readForeground(paneId, pinned.agent))?.foreground_processes ?? [];
     if (pid !== null && !foreground.some((entry) => entry.pid === pid)) return false;
     const live = await omoForegroundSession(omoPane, foreground, undefined, pid);
-    return live.state === "held" && live.sessionId === pinned.omoSession
-      && (pid === null || live.pid === pid)
-      && live.started !== null
-      && (pinned.processBirth == null || sameProcessBirth(pinned.processBirth, live.started));
+    return ownsOmoPin(live, pinned, pid) && live.state === "held" && !otherReaderBeside(live.pid, foreground);
   }
   /** Check the foreground again after the awaits. Herdr cannot compare and send in the same call. */
   async function stillInFront(paneId: string, current: number | null | undefined, pinned: PendingIdentity | null = null, agentOnly = false, pane?: HerdrPane): Promise<void> {
@@ -738,10 +767,10 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
         // A foreground PID can now run a shell or another program (#511). OpenCode can switch sessions at the same PID.
         const now = await currentIdentity(paneId, pid ?? null, null, pinned ?? undefined);
         livePane = now.pane;
-        if (pinned && piSnapshotHolds(pinned, now.identity)) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+        if (pinned && piSnapshotHolds(pinned, now.identity)) throw targetChanged("pi-snapshot-lost");
         if (pinned && needsMatch && (pid == null || now.identity.processPid !== pid || !now.recognized
           || !samePendingIdentity(pinned, now.identity) || (pinned.session !== null && now.identity.session === null))) {
-          throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+          throw targetChanged("identity-changed");
         }
         if (pid == null || now.identity.processPid !== pid || !agentRuns(now.identity, now.recognized)) throw new HerdrError(AGENT_NOT_READY.code, AGENT_NOT_READY.message);
         return now.processes?.foreground_processes ?? [];
@@ -752,7 +781,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       const matches = pinned?.agent === null
         ? isKnownShellForeground(info, pid) && (process.platform !== "win32" || !info?.other_machine)
         : pid == null || foreground.some((entry) => entry.pid === pid);
-      if (!matches) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+      if (!matches) throw targetChanged("foreground-process-changed");
       return foreground;
     };
     // /clear and /resume switch Claude's session in the same process, so its PID in front says nothing of the
@@ -764,38 +793,33 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     if (pid == null && session === null && !checkOmo && !agentOnly && !needsMatch) return;
     let foreground = await inFront();
     if (session !== null) {
-      const live = localClaude(pinned?.agent) ? (await foregroundChoice(paneId))?.value : await claudeForegroundSession(foreground);
-      if (live !== session) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+      const live = localClaude(pinned?.agent) ? (await unlessOvertaken(() => foregroundChoice(paneId)))?.value : await claudeForegroundSession(foreground);
+      if (live !== session) throw targetChanged("claude-foreground-stamp");
       foreground = await inFront();
     }
     if (checkOmo) {
-      if (!hasVerifiedOmoPin(pinned)) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
-      const omoPane = livePane ?? ({ pane_id: paneId, cwd: omo.sessionOf(paneId)?.cwd ?? null } as HerdrPane);
-      const ownsPinned = async (procs: NonNullable<ProcessInfo["foreground_processes"]>): Promise<boolean> => {
-        const live = await omoForegroundSession(omoPane, procs, undefined, pid ?? null);
-        return live.state === "held" && live.sessionId === pinned.omoSession
-          && (pid == null || live.pid === pid)
-          && live.started !== null
-          && (pinned.processBirth == null || sameProcessBirth(pinned.processBirth, live.started));
-      };
+      if (!hasVerifiedOmoPin(pinned)) throw targetChanged("omo-pin-unverified");
+      const omoPane = livePane ?? omoPaneOf(paneId);
+      const ownsPinned = async (procs: NonNullable<ProcessInfo["foreground_processes"]>): Promise<boolean> =>
+        ownsOmoPin(await omoForegroundSession(omoPane, procs, undefined, pid ?? null), pinned, pid);
       if (!(await ownsPinned(foreground))) {
         foreground = await inFront();
-        if (!(await ownsPinned(foreground))) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+        if (!(await ownsPinned(foreground))) throw targetChanged("omo-pin-not-owned-recheck");
       }
       foreground = await inFront();
-      if (!(await ownsPinned(foreground))) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+      if (!(await ownsPinned(foreground))) throw targetChanged("omo-pin-not-owned");
     }
     await sameStart(pinned);
     if (openCodeTarget !== undefined) {
       const shown = await paneGet(paneId);
-      if (sessionBinding(shown, options.currentLifetime?.()) !== openCodeTarget) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+      if (sessionBinding(shown, options.currentLifetime?.()) !== openCodeTarget) throw targetChanged("opencode-session-changed");
     }
   }
   /** Refuse a reused PID or a previously known start time that can no longer be read. */
   async function sameStart(pinned: PendingIdentity | null): Promise<void> {
     if (pinned?.processPid == null || pinned.processBirth == null) return;
     const birth = await processStartedAtAsync(pinned.processPid);
-    if (!samePendingIdentity(pinned, { ...pinned, processBirth: birth })) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+    if (!samePendingIdentity(pinned, { ...pinned, processBirth: birth })) throw targetChanged("process-birth-changed");
   }
   /**
    * The screen once more, right before a write: a masked prompt that came up while the other checks were
@@ -806,7 +830,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
    */
   async function noMaskedPrompt(paneId: string, cols: number | undefined, pinned: PendingIdentity | null, pane?: HerdrPane): Promise<string> {
     const pi = pinned?.piSession;
-    if (pinned?.agent === "pi" && !pi) throw new HerdrError(PI_SESSION_UNKNOWN.code, PI_SESSION_UNKNOWN.message);
+    if (pinned?.agent === "pi" && !pi) throw withCheck(new HerdrError(PI_SESSION_UNKNOWN.code, PI_SESSION_UNKNOWN.message), "pi-session-unpinned");
     if (pinned !== null && pi !== undefined) {
       checkPiTarget(pinned, await piTarget(paneId, pinned));
       await stillInFront(paneId, pinned.processPid, pinned, false, pane);
@@ -822,8 +846,8 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       await stillInFront(paneId, pinned.processPid, pinned, false, pane);
       return screen;
     }
-    if (pinned?.agySelection !== undefined && pinned.agySelection !== await agySelection(paneId)) {
-      throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+    if (pinned?.agySelection !== undefined && pinned.agySelection !== await agySelection(paneId, pinned.agyPasted)) {
+      throw targetChanged("agy-selection-changed");
     }
     await sameStart(pinned);
     // /tree can leave and return to the same leaf during either read without changing the PID.
@@ -849,8 +873,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     const displayedOmo = current.agent === "omo" ? omo.sessionOf(paneId)?.sessionId ?? null : null;
     const arrivalOmo = submittedOmoDisplayed !== undefined ? submittedOmoDisplayed : displayedOmo;
     if (identity === undefined && current.agent === "omo"
-      && ((omoRequiresLivePin(current.agent) && displayedOmo !== null && current.omoSession !== displayedOmo)
-        || (arrivalOmo !== null && current.omoSession !== arrivalOmo))) {
+      && ((omoRequiresLivePin(current.agent) && omoSwitchedFrom(displayedOmo, current)) || omoSwitchedFrom(arrivalOmo, current))) {
       current = { ...current, omoSession: null, omoSessionHeld: undefined };
     }
     const lost = unknown();
@@ -861,7 +884,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     // a read of herdr's report too, kept before any rule refuses it: a Pi pin judges it, an unpinned Pi message keeps it for the pin a Send now makes
     const reportLost = identity !== undefined && piSnapshotHolds(identity, current);
     if (identity && (reportLost || !samePendingIdentity(identity, current) || lost || lostSession || omoMismatch || (identity.requireProgram && !recognized))) {
-      throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+      throw targetChanged("pending-identity-changed");
     }
     if (identity) {
       identity.session ??= current.session;
@@ -898,10 +921,10 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
         || (waits && prompt !== null && waitingKindOf(prompt) !== undefined && !registry.waits(current.agent ?? "", screen)));
     if (own !== null && !waitingCard) throw own;
     if (current.agent && pane.agent_status !== "blocked" && !waitingCard && agentPickerWaits(current.agent, screen)) throw agentPickerRefusal();
-    if (current.agent && ((!waitingCard && (waits || registry.waits(current.agent, screen))) || (pane.agent_status === "blocked" && !collapsed))) {
+    if (current.agent && ((!waitingCard && (waits || registry.waits(current.agent, screen, isAgentAtRest(pane.agent_status)))) || (pane.agent_status === "blocked" && !collapsed))) {
       throw new HerdrError("agent_blocked", "The agent is waiting for an answer in the terminal");
     }
-    if (current.agent && !["working", "idle", "done"].includes(pane.agent_status) && !collapsed && !waitingCard) {
+    if (current.agent && pane.agent_status !== "working" && !isAgentAtRest(pane.agent_status) && !collapsed && !waitingCard) {
       throw new HerdrError("agent_not_ready", "The agent's current input state is not known");
     }
     await stillInFront(paneId, current.processPid, identity ?? null, agentOnly, pane);
@@ -914,7 +937,6 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
   const messageWriter: MessageWriter = (source, owner, paneId, identity, targetOptions) =>
     createTargetWriter(source, owner.data.connectionId, paneId, identity, {
       currentLifetime: options.currentLifetime,
-      omoRequiresLivePin,
       omoSessionOf: (id) => omo.sessionOf(id),
       verifyLiveOmoOwner,
       stillInFront,
@@ -928,7 +950,8 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
       const lease = item.lease ?? pendingLease(by, item.paneId);
       reply = await dispatchPendingText(by, item.paneId, item.message.text, lease, item.identity,
         automatic, arrivedAt, (working, restarting, readMark) => pending.committing(item, working, restarting, readMark), interruptWorkingCodex, item.message.request_id, item.message.agent_only === true, false,
-        { withdrawn: () => withdrawn.has(item), waiting: (waits) => pending.sendingWaitsFor(item, waits ? "omp_starting" : undefined), started: (task) => pendingFrames.tasks.dispatched(item.message.id, task) }, item);
+        { withdrawn: () => withdrawn.has(item), waiting: (waits) => pending.sendingWaitsFor(item, waits ? "omp_starting" : undefined), started: (task) => pendingFrames.tasks.dispatched(item.message.id, task),
+          agyReceipt: (anchor, text) => agyTyped.track(item.paneId, anchor, text, item) }, item);
     } catch (error) {
       reply = { ok: false, ...pendingFault(error, options.herdrFailure) };
     }
@@ -954,6 +977,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     // by one, a later one would be typed ahead of it if the screen closed between two tries.
     if (automatic && reply.unannounced === true && fault !== undefined) pending.holdPane(item.paneId, fault);
     void reconcileCodexDeliveries(item.paneId);
+    void reconcileAgyDeliveries(item.paneId);
     return result;
   }
   function drainPending(paneId: string): void {
@@ -1227,11 +1251,11 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     const { lease, paneId, message } = item;
     if (stopped || !lease || pending.resending(message.id)) return false;
     if ("row" in lease) return grants.has(message.id);
-    if (!lease.accepted || !canMonitorAccess(client)) return false;
+    if ("sender" in lease || !lease.accepted || !canMonitorAccess(client)) return false;
     try { authorizeAttachment(client, paneId, lease); } catch { return false; }
     // A native terminal can resize the pane after the browser disconnects.
     const grant: PendingLease = { row: item, source: client, current: lease.current, receiptKey: lease.receiptKey,
-      cols: () => undefined };
+      cols: () => undefined, size: lease.size };
     item.lease = grant;
     item.identity.requireProgram = true;
     const release = watchGrant(client, () => {
@@ -1391,6 +1415,7 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
     drainPending(paneId);
     if (piTyped.has(paneId)) void reconcilePiDeliveries(paneId);
     void reconcileCodexDeliveries(paneId);
+    void reconcileAgyDeliveries(paneId);
   }
   function replayPendingOutcome(owner: Client, paneId: string, id: string): boolean {
     const outcome = pending.outcome(owner, paneId, id) ?? pending.outcome(FIRST_MESSAGE_OWNER, paneId, id);
@@ -1402,5 +1427,5 @@ export function createPendingDelivery({ options, clients, devices, attachments, 
   const captureTarget = (paneId: string, typed: boolean, withPi = !typed) => captureSubmittedTarget(paneId, typed, (id) => omo.sessionOf(id), withPi);
   const pendingFrames = createPendingFrames({ messageWriter, captureTarget, options, clients, attachments, serialize, laneBusy, authorizeSocket, submitText, queueHeld, cardWaiting, SUBMIT_DEADLINE_MS, commands, PI_RESUME_LIMIT, pending, hasGrant: id => grants.has(id), elapsed, resumeKey, PI_RESUME_MS, completed, submitting, requestBook, requestFingerprint, pendingLease, pendingContext, pinPiSession, omoUnpinnedFault, typedWhileOmpStarted, dispatchPendingText, authorizePending, replayPendingOutcome, draftConfirmations, drainPending, askFirstMessage, pendingRequests, ompWaits, ompStarts, linesTyped, currentIdentity, behindCodexTurn, pushResumed, prunePi, withdrawn, piTyped, discardPiReceipt, bindLaunched, dispatchPending, takenWithPane, FIRST_MESSAGE_OWNER, isClient, agentRuns, TYPED_WHILE_WAITING, LAUNCH_GONE });
 
-  return { pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, resumeQueued, closeConnection, stopPending, reconcilePiDeliveries, reconcileCodexDeliveries };
+  return { pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, resumeQueued, closeConnection, stopPending, reconcilePiDeliveries, reconcileCodexDeliveries, reconcileAgyDeliveries };
 }

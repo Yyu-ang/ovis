@@ -20,6 +20,7 @@ import { connectionData, type Client } from "../core/connections.ts";
 import { createPendingDelivery } from "../core/pending.ts";
 import * as processStart from "../platform/process-start.ts";
 import * as commandSends from "../panes/command-sends.ts";
+import { onConversationDelta, type ConversationDeltaMessage } from "../agents/common/conversation-delta.ts";
 import { ConversationMonitor } from "../panes/conversation-monitor.ts";
 import { paneConversation } from "../panes/conversation.ts";
 import { parsePrompt } from "../dialogs/live.ts";
@@ -142,9 +143,9 @@ describe("the command a card shows", () => {
       .toEqual({ command: "ls -la", description: "Do you approve running ls -la in the workspace with escalated permissions?\nin /home/user/work", dialog: "command" });
   });
 
-  // the same approval recorded from each later Codex measured, on its own server (read-only sandbox, on-request): 0.172.0's
-  // and 0.173.0's from a turn in its TUI, 0.177.3's from a second client's own turn/start before its TUI started
-  it.each(["0.172.0", "0.173.0", "0.174.0", "0.177.3"])("comes the same way from Codex %s's request, and answers it the same way", (version) => {
+  // Each server used a read-only sandbox. On 0.178.0 a prompt rule for touch triggered the approval
+  // during a second client's turn beside the TUI. Earlier recordings used on-request approvals.
+  it.each(["0.172.0", "0.173.0", "0.174.0", "0.177.3", "0.178.0"])("comes the same way from Codex %s's request, and answers it the same way", (version) => {
     const recorded = JSON.parse(readFileSync(join(import.meta.dir, "..", "fixtures", `codex-app-server-approval-${version}.json`), "utf8")) as typeof RECORDED;
     expect(codexCard(recorded.method, recorded.params)).toEqual({ command: "touch ovis-probe.txt", description: `${String(recorded.params["reason"])}\nin /home/user/work`, dialog: "command" });
     expect(codexAnswer(recorded.method, recorded.params, "allow")).toEqual({ decision: "accept" });
@@ -204,11 +205,13 @@ describe("which launches run on their own server", () => {
     expect(supportsCodexServer("0.175.0")).toBe(true);
     expect(supportsCodexServer("0.176.1")).toBe(true);
     expect(supportsCodexServer("0.177.3")).toBe(true);
+    expect(supportsCodexServer("0.178.0")).toBe(true);
+    expect(supportsCodexServer("0.179.0")).toBe(true);
     expect(supportsCodexServer("0.168.9")).toBe(false);
-    expect(supportsCodexServer("0.178.0")).toBe(false);
+    expect(supportsCodexServer("0.179.1")).toBe(false);
     // read as the server's initialize names it: a suffix neither lets a version through nor keeps one out
-    expect(supportsCodexServer("0.178.0+vendor")).toBe(false);
-    expect(supportsCodexServer("0.179.0-alpha.6")).toBe(false);
+    expect(supportsCodexServer("0.179.1+vendor")).toBe(false);
+    expect(supportsCodexServer("0.180.0-alpha.6")).toBe(false);
     expect(supportsCodexServer("0.177.0-alpha.5")).toBe(true);
     expect(serverArgs(["--sandbox", "read-only", "--ask-for-approval", "on-request", "--model", "gpt-6", "-c", "model_reasoning_effort=high", "--", "hi -c x"]))
       .toEqual({ server: ["-c", "model_reasoning_effort=high"], tui: ["--sandbox", "read-only", "--ask-for-approval", "on-request", "--model", "gpt-6", "-c", "model_reasoning_effort=high", "--", "hi -c x"] });
@@ -225,12 +228,13 @@ describe("which launches run on their own server", () => {
     const warned = spyOn(console, "warn").mockImplementation(() => {});
     cleanups.push(() => { warned.mockRestore(); });
     // versions no other run of this process has launched: the log names each once per process
-    const older = `0.168.${randomInt(1_000, 1_000_000)}`, newer = `0.178.${randomInt(1_000, 1_000_000)}`;
+    const older = `0.168.${randomInt(1_000, 1_000_000)}`, newer = `0.179.${randomInt(1_000, 1_000_000)}`;
     expect(servers.launch("w1:p1", ["--model", "m"], older)).toBeNull();
     expect(servers.launch("w1:p1", ["--model", "m"], newer)).toBeNull();
     expect(servers.launch("w1:p1", ["--model", "m"], `${newer}-alpha.1`)).toBeNull();
     expect(warned.mock.calls.map(([line]) => String(line).match(/Codex (\S+) is outside/)?.[1])).toEqual([older, newer]);
     expect(servers.launch("w1:p1", ["--model", "m"], "0.174.0")).not.toBeNull();
+    expect(servers.launch("w1:p1", ["--model", "m"], "0.179.0")).not.toBeNull();
     expect(servers.launch("w1:p1", ["resume", "x"], "0.171.0")).toBeNull();
     expect(servers.launch("w1:p1", ["--model", "m"], null)).toBeNull();
     const program = servers.launch("w1:p1", ["--model", "m"], "0.171.0")!;
@@ -345,12 +349,12 @@ if (args[0] === "app-server" && process.env.STUB_NO_SOCKET !== "1") {
     return { bin, log };
   }
 
-  async function run(dir: string, env: Record<string, string> = {}) {
+  async function run(dir: string, env: Record<string, string> = {}, viewer?: readonly string[]) {
     const { bin, log } = stubCodex(dir);
     const folder = join(dir, "run");
     mkdirSync(folder, { mode: 0o700 });
     const program = join(folder, "launch");
-    writeFileSync(program, launcherScript(folder, ["-c", "a=1"], ["--model", "m", "-c", "a=1", "--", "it's ok"], ["--model", "m", "-c", "a=1", "--", "it's ok"]), { mode: 0o700 });
+    writeFileSync(program, launcherScript(folder, ["-c", "a=1"], ["--model", "m", "-c", "a=1", "--", "it's ok"], ["--model", "m", "-c", "a=1", "--", "it's ok"], viewer), { mode: 0o700 });
     // a session of its own, as a pane's shell gives it its own terminal: its job control must not take the test runner's
     const launcher = Bun.spawn([program], { env: { PATH: `${bin}:/usr/bin:/bin`, ...env }, stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
     return { folder, log, exited: await launcher.exited };
@@ -366,6 +370,24 @@ if (args[0] === "app-server" && process.env.STUB_NO_SOCKET !== "1") {
       ["app-server", "-c", "a=1", "--listen", `unix://${folder}/codex.sock`],
       ["--remote", `unix://${folder}/codex.sock`, "--model", "m", "-c", "a=1", "--", "it's ok"],
     ]);
+    expect(existsSync(folder)).toBe(false);
+  });
+
+  it("removes the folder though its viewer still writes there once it is told to stop", async () => {
+    const dir = root();
+    const viewer = join(dir, "viewer.ts");
+    writeFileSync(viewer, `import { mkdirSync, writeFileSync } from "node:fs";
+const folder = process.argv[2]!;
+process.on("SIGTERM", () => {
+  // each write lands while rm empties the folder, so its rmdir finds one more
+  try { for (let at = 0, end = Date.now() + 200; Date.now() < end; at++) mkdirSync(folder + "/late-" + at); } catch {}
+  process.exit(0);
+});
+setInterval(() => {}, 1000);
+writeFileSync(folder + "/viewing", "");
+`);
+    const { folder, exited } = await run(dir, {}, [process.execPath, "--no-env-file", viewer]);
+    expect(exited).toBe(0);
     expect(existsSync(folder)).toBe(false);
   });
 
@@ -514,6 +536,32 @@ describe("Ovis on the pane's Codex server", () => {
     expect(await codex.next((message) => message["id"] === RECORDED.id && "result" in message)).toEqual({ id: RECORDED.id, result: { decision: "accept" } });
   });
 
+  it("requires a fresh answer for a Codex 0.179.0 retry outside the sandbox, even for the same command item", async () => {
+    const { first, retry, firstScreen, retryScreen } = JSON.parse(readFileSync(join(import.meta.dir, "..", "fixtures", "codex-app-server-retry-0.179.0.json"), "utf8")) as
+      { first: typeof RECORDED; retry: typeof RECORDED; firstScreen: string; retryScreen: string };
+    const { hub, codex, held } = launched("0.179.0");
+    await running(codex, String(first.params["threadId"]));
+    const show = async (request: typeof RECORDED, screen: string) => {
+      const waiting = held();
+      codex.send(request);
+      await waiting;
+      const parsed = parsePrompt("codex", screen);
+      expect(parsed?.responder).toBe("codex-approval");
+      expect(parsed?.approvalCommand).toBe("touch ovis-probe.txt");
+      const dialog = { command: parsed!.approvalCommand!, kind: "command" };
+      return { dialog, card: hub.shown("w1:p1", dialog)! };
+    };
+    const initial = await show(first, firstScreen);
+    expect(hub.answer("w1:p1", initial.dialog, initial.card.id, "allow")).toBe(true);
+    expect(await codex.next((message) => message["id"] === first.id && "result" in message)).toEqual({ id: first.id, result: { decision: "accept" } });
+    codex.send({ method: "serverRequest/resolved", params: { threadId: first.params["threadId"], requestId: first.id } });
+    const again = await show(retry, retryScreen);
+    expect(again.card.description).toContain("retry without sandbox?");
+    expect(hub.answer("w1:p1", again.dialog, initial.card.id, "allow")).toBe(false);
+    expect(hub.answer("w1:p1", again.dialog, again.card.id, "deny")).toBe(true);
+    expect(await codex.next((message) => message["id"] === retry.id && "result" in message)).toEqual({ id: retry.id, result: { decision: "cancel" } });
+  });
+
   it("answers No as the TUI's No, which stops the turn", async () => {
     const { hub, codex, held } = launched();
     await running(codex);
@@ -587,6 +635,36 @@ describe("Ovis on the pane's Codex server", () => {
     codex.send({ method: "thread/status/changed", params: { threadId: id, status: { type: "active", activeFlags: [] } } });
     await codex.next((message) => message["method"] === "thread/resume" && (message["params"] as Message)["threadId"] === id);
   }
+
+  it("keeps late fragments and completions out of the current Chat reply", async () => {
+    const { codex } = launched("0.179.0");
+    await running(codex);
+    await read(codex);
+    const frames: ConversationDeltaMessage[] = [];
+    cleanups.push(onConversationDelta(frame => { if (frame.pane_id === "w1:p1") frames.push(frame); }));
+    const turn = (method: string, id: string) => codex.send({ method, params: { threadId: "t1", turn: { id, status: "completed" } } });
+    const delta = (method: string, turnId: string, delta: string) => codex.send({ method, params: { threadId: "t1", turnId, itemId: turnId, delta } });
+    turn("turn/started", "first");
+    turn("turn/completed", "first");
+    delta("item/agentMessage/delta", "first", "late text");
+    delta("item/reasoning/textDelta", "first", "late thought");
+    turn("turn/started", "second");
+    delta("item/agentMessage/delta", "second", "new");
+    delta("item/agentMessage/delta", "earlier", "out of order");
+    turn("turn/completed", "first");
+    codex.send({ method: "thread/status/changed", params: { threadId: "t1", status: { type: "idle" } } });
+    turn("turn/completed", "earlier");
+    await read(codex);
+    const whileRunning = servedTurnEnd("w1:p1");
+    delta("item/reasoning/summaryTextDelta", "first", "late summary");
+    delta("item/agentMessage/delta", "second", " reply");
+    turn("turn/completed", "second");
+    await read(codex);
+    expect(frames.map(frame => frame.delta).join("")).toBe("new reply");
+    expect(frames.filter(frame => frame.final)).toHaveLength(2);
+    expect(whileRunning).toBe("running");
+    expect(servedTurnEnd("w1:p1")).toBe("answered");
+  });
 
   it("does not advertise a writable target for a legacy TUI whose loaded threads are ambiguous", async () => {
     const { servers, program, codex } = launched("0.177.3", ["first", "second"]);
@@ -689,6 +767,48 @@ describe("Ovis on the pane's Codex server", () => {
       if (enabled === undefined) delete process.env["OVIS_CODEX_SHELL"];
       else process.env["OVIS_CODEX_SHELL"] = enabled;
     }
+  });
+
+  it("keeps the selected parent conversation when a child sends it a message", async () => {
+    const { servers, program, codex } = launched("0.179.0", ["main", "child"], {
+      main: { thread: { id: "main", path: "main.jsonl", status: { type: "active" } } },
+      child: { thread: { id: "child", path: "child.jsonl", parentThreadId: "main" } },
+    });
+    const dir = dirname(program);
+    const viewer = createViewerSelection(dir);
+    const argv = ["codex", "--remote", `unix://${dir}/view.sock`];
+    viewer.request(JSON.stringify({ method: "thread/start", id: 1, params: { threadSource: "user" } }));
+    viewer.response(JSON.stringify({ id: 1, result: { thread: { id: "main" } } }));
+    servers.foreground("w1:p1", 123, argv);
+    await request(codex, "thread/resume");
+    const selected = servedSelection("w1:p1");
+    expect(selected?.threadId).toBe("main");
+    const conversation = [{ threadId: "main", path: "main.jsonl", running: true }];
+    expect(await servers.conversations("w1:p1", argv)).toEqual(conversation);
+    codex.send({ method: "turn/started", params: { threadId: "main", turn: { id: "turn" } } });
+    codex.send({ method: "item/started", params: { threadId: "main",
+      item: { type: "subAgentActivity", kind: "started", agentThreadId: "child", agentPath: "/root/child" } } });
+    codex.resumeWith("child", { id: "child", parentThreadId: "main", ephemeral: false });
+    codex.send({ method: "thread/status/changed", params: { threadId: "child", status: { type: "active" } } });
+    await codex.next(message => message["method"] === "thread/resume" && (message["params"] as Message)["threadId"] === "child");
+    await read(codex);
+    expect(servedSelection("w1:p1")).toEqual(selected);
+    const frames: ConversationDeltaMessage[] = [];
+    cleanups.push(onConversationDelta(frame => { if (frame.pane_id === "w1:p1") frames.push(frame); }));
+    codex.send({ method: "item/started", params: { threadId: "child",
+      item: { type: "subAgentActivity", kind: "interacted", agentThreadId: "main", agentPath: "/root" } } });
+    codex.send({ method: "item/agentMessage/delta", params: { threadId: "child", turnId: "sub", delta: "private" } });
+    codex.send({ method: "item/agentMessage/delta", params: { threadId: "main", turnId: "turn", delta: "reply" } });
+    await read(codex);
+    expect(await servers.conversations("w1:p1", argv)).toEqual(conversation);
+    expect(servedSelection("w1:p1")).toEqual(selected);
+    codex.send({ method: "turn/completed", params: { threadId: "main", turn: { id: "turn", status: "completed" } } });
+    await read(codex);
+    expect(frames.map(frame => frame.delta).join("")).toBe("reply");
+    expect(servedTurnEnd("w1:p1")).toBe("answered");
+    viewer.request(JSON.stringify({ method: "thread/resume", id: 2, params: { threadId: "other" } }));
+    expect(servedSelection("w1:p1")).toBeNull();
+    expect(await servers.conversations("w1:p1", argv)).toBe("unknown");
   });
 
   it("reads only the viewer-selected rollout and revokes its target before a pending resume returns", async () => {
@@ -814,21 +934,17 @@ describe("Ovis on the pane's Codex server", () => {
   it("can observe an existing shell without a launch watch and limits repeated retries to foreground checks", async () => {
     const { codex, servers, foreground, drop } = await droppedShellObserver({ watchLaunch: () => { throw new Error("watch failed"); } });
     const now = Date.now();
-    const clock = spyOn(Date, "now").mockReturnValue(now);
-    try {
-      foreground();
-      await request(codex, "thread/resume");
-      await drop();
-      foreground();
-      expect(servers.connection("shell")).toBeNull();
-      clock.mockReturnValue(now + 5_000);
-      expect(servers.connection("shell")).toBeNull();
-      foreground();
-      await request(codex, "thread/resume");
-      expect(foreground()?.value).toBe("one");
-    } finally {
-      clock.mockRestore();
-    }
+    using clock = spyOn(Date, "now").mockReturnValue(now);
+    foreground();
+    await request(codex, "thread/resume");
+    await drop();
+    foreground();
+    expect(servers.connection("shell")).toBeNull();
+    clock.mockReturnValue(now + 5_000);
+    expect(servers.connection("shell")).toBeNull();
+    foreground();
+    await request(codex, "thread/resume");
+    expect(foreground()?.value).toBe("one");
   });
 
   it("ignores a late approval for another conversation", async () => {
@@ -1541,7 +1657,7 @@ describe("Ovis on the pane's Codex server", () => {
     }
     const ends = (turn: string, status = "completed", threadId = THREAD) => ({ method: "turn/completed", params: { threadId, turn: { id: turn, status, error: null } } });
 
-    it.each(["0.171.0", "0.177.3"])("starts it as Codex %s took it from a second client, and takes the turn it answers as sent", async (version) => {
+    it.each(["0.171.0", "0.177.3", "0.178.0", "0.179.0"])("starts it as Codex %s took it from a second client, and takes the turn it answers as sent", async (version) => {
       const recorded = turnStartOf(version);
       const codex = await atRest([recorded.request.threadId], version);
       const sent = servedTurn("w1:p1", recorded.request.threadId, recorded.request.input[0]!.text, recorded.request.clientUserMessageId, () => true);
@@ -2401,21 +2517,19 @@ describe("Ovis on the pane's Codex server", () => {
     await running(codex);
     idle(codex);
     await read(codex);
-    const pane = spyOn(herdr, "paneGet").mockResolvedValue({ pane_id: "w1:p1", terminal_id: "term-1", agent: "codex", agent_status: "idle" } as HerdrPane);
-    try {
-      const control = (await paneControl("w1:p1", (_id, run) => run()))!;
-      const choices = control.read();
-      const first = await request(codex, "model/list");
-      codex.send({ id: first["id"], result: MODELS });
-      expect((await choices)?.models.map(model => model.id)).toContain("gpt-5.5");
-      const changing = control.change({ model: "gpt-5.5" });
-      const again = await codex.next(message => message["method"] === "model/list" && message["id"] !== first["id"]);
-      codex.send({ id: again["id"], result: { ...MODELS, data: MODELS.data.slice(0, 1) } });
-      const refusal = await changing.catch((error: unknown) => error);
-      expect(refusal).toMatchObject({ message: "That choice is not one the agent offers now." });
-      expect(codex.received.filter(message => message["method"] === "thread/settings/update")).toEqual([]);
-      expect((await control.read())?.models.map(model => model.id)).toEqual(["gpt-6.2-sol"]);
-    } finally { pane.mockRestore(); }
+    using _pane = spyOn(herdr, "paneGet").mockResolvedValue({ pane_id: "w1:p1", terminal_id: "term-1", agent: "codex", agent_status: "idle" } as HerdrPane);
+    const control = (await paneControl("w1:p1", (_id, run) => run()))!;
+    const choices = control.read();
+    const first = await request(codex, "model/list");
+    codex.send({ id: first["id"], result: MODELS });
+    expect((await choices)?.models.map(model => model.id)).toContain("gpt-5.5");
+    const changing = control.change({ model: "gpt-5.5" });
+    const again = await codex.next(message => message["method"] === "model/list" && message["id"] !== first["id"]);
+    codex.send({ id: again["id"], result: { ...MODELS, data: MODELS.data.slice(0, 1) } });
+    const refusal = await changing.catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ message: "That choice is not one the agent offers now." });
+    expect(codex.received.filter(message => message["method"] === "thread/settings/update")).toEqual([]);
+    expect((await control.read())?.models.map(model => model.id)).toEqual(["gpt-6.2-sol"]);
   });
 
   it("sets a model for the thread's next turns as /model does, and answers with the settings Codex reads back", async () => {
@@ -2567,23 +2681,21 @@ describe("Ovis on the pane's Codex server", () => {
     await running(codex);
     idle(codex);
     await read(codex);
-    const pane = spyOn(herdr, "paneGet").mockResolvedValue({ pane_id: "w1:p1", terminal_id: "term-1", agent: "codex", agent_status: "idle" } as HerdrPane);
-    try {
-      const control = (await paneControl("w1:p1", (_paneId, task) => task()))!;
-      const before = inputLedger.mark("w1:p1");
-      const changing = control.change({ effort: "high" });
-      const update = await request(codex, "thread/settings/update");
-      expect(inputLedger.mark("w1:p1")).toBe(before + 1);
-      codex.send({ id: update["id"], result: {} });
-      await changing;
-      expect(inputLedger.mark("w1:p1")).toBe(before + 1);
-    } finally { pane.mockRestore(); }
+    using _pane = spyOn(herdr, "paneGet").mockResolvedValue({ pane_id: "w1:p1", terminal_id: "term-1", agent: "codex", agent_status: "idle" } as HerdrPane);
+    const control = (await paneControl("w1:p1", (_paneId, task) => task()))!;
+    const before = inputLedger.mark("w1:p1");
+    const changing = control.change({ effort: "high" });
+    const update = await request(codex, "thread/settings/update");
+    expect(inputLedger.mark("w1:p1")).toBe(before + 1);
+    codex.send({ id: update["id"], result: {} });
+    await changing;
+    expect(inputLedger.mark("w1:p1")).toBe(before + 1);
   });
 
   it("leaves a server of a version not measured to the TUI and the screen", async () => {
     const warned = spyOn(console, "warn").mockImplementation(() => {});
     cleanups.push(() => { warned.mockRestore(); });
-    const version = `0.178.${randomInt(1_000, 1_000_000)}`;
+    const version = `0.179.${randomInt(1_000, 1_000_000)}`;
     const { hub, codex } = launched(version);
     await codex.connected;
     await codex.closed;

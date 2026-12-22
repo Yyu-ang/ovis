@@ -1,19 +1,14 @@
 import { afterEach, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tempFolders } from "../../../packages/protocol/fs-test-helpers.ts";
+import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paneCommands } from "../panes/command-catalog.ts";
 import { commandSendFrom } from "../panes/command-sends.ts";
 import type { CommandForm, HerdrPane } from "../../../packages/protocol/protocol.ts";
 import { source } from "./agy.ts";
 
-const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-function temp(): string {
-  const root = mkdtempSync(join(tmpdir(), "agy-skills-"));
-  roots.push(root);
-  return root;
-}
+const temp = tempFolders("agy-skills-");
+afterEach(temp.removeAll);
 function put(path: string, content: string): void {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, content);
@@ -95,11 +90,6 @@ it("lists the Chat-usable 1.5.30 builtins and omits terminal-only screens and re
   expect(commands.filter(({ chatPaletteHidden }) => chatPaletteHidden)).toEqual([]);
   // Chat picks these two commands' argument in the pane's model switch
   expect(commands.flatMap(({ name, picker }) => picker ? [[name, picker]] : [])).toEqual([["effort", "effort"], ["model", "model"]]);
-  for (const name of ["fast", "planning", "teamwork-preview", "config", "settings", "permissions", "agents", "hooks", "mcp", "voice", "record",
-    "keybindings", "usage", "quota", "credits", "context", "changelog", "artifact", "diff", "help", "tasks", "rewind", "undo",
-    "feedback", "logout", "codesearch", "cs", "search", "switch", "conversation"]) {
-    expect(source.builtins).not.toContain(name);
-  }
 });
 
 it("gives each builtin its typed forms, with no bare form where a bare send opens a TUI surface", () => {

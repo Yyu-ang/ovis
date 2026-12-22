@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { withTempDir } from "../../packages/protocol/fs-test-helpers.ts";
 import type { HerdrPane, SlashCommand } from "../../packages/protocol/protocol.ts";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { definitionOf, DIMENSIONS, METRICS, metricIds, meetsTarget, type Dimension, type DimensionRecord, type Pair } from "./definition.ts";
 import recorded from "./baseline.json";
@@ -167,20 +167,15 @@ describe("a run's result", () => {
     expect(parseDimension("building...\nError: no browser\n")).toBeNull();
   });
 
-  it("knows a folder by another name, so a screenshot baseline cannot be the run's own folder through a link", () => {
-    const root = mkdtempSync(join(tmpdir(), "ovis-bench-test-"));
-    try {
-      const shots = join(root, "out", "shots");
-      mkdirSync(shots, { recursive: true });
-      symlinkSync(shots, join(root, "earlier"));
-      expect(sameFolder(join(root, "earlier"), shots)).toBe(true);
-      expect(sameFolder(join(root, "out", "..", "out", "shots"), shots)).toBe(true);
-      expect(sameFolder(join(root, "out"), shots)).toBe(false);
-      expect(sameFolder(join(root, "not-made-yet"), shots)).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  it("knows a folder by another name, so a screenshot baseline cannot be the run's own folder through a link", () => withTempDir("ovis-bench-test-", (root) => {
+    const shots = join(root, "out", "shots");
+    mkdirSync(shots, { recursive: true });
+    symlinkSync(shots, join(root, "earlier"));
+    expect(sameFolder(join(root, "earlier"), shots)).toBe(true);
+    expect(sameFolder(join(root, "out", "..", "out", "shots"), shots)).toBe(true);
+    expect(sameFolder(join(root, "out"), shots)).toBe(false);
+    expect(sameFolder(join(root, "not-made-yet"), shots)).toBe(false);
+  }));
 });
 
 describe("a pair", () => {
@@ -194,7 +189,7 @@ describe("a pair", () => {
     expect(steadyPair(12, 30)).toBe(false);
     expect(steadyPair(1, 4)).toBe(true);
     expect(steadyPair(1, 5)).toBe(false);
-    expect(steadyPair(null, 40)).toBe(true);
+    expect(steadyPair(null, 40)).toBe(false);
   });
 
   it("counts only steady pairs, and names the worst of them", () => {
@@ -208,6 +203,15 @@ describe("a pair", () => {
     expect(stable({ ...entry, paired: pairedNoise([pair(100, 103), pair(200, 196)]) }, "ms")).toBe(true);
     expect(stable({ ...entry, paired: pairedNoise([pair(100, 115)]) }, "ms")).toBe(false);
     expect(stable({ ...entry, spreadPercent: 2, paired: pairedNoise([pair(100, 101, [5, 40])]) }, "ms")).toBe(false);
+  });
+
+  it("does not hide a change from zero or certify a lone pair", () => {
+    const entry = { spreadPercent: 0, spreadAbsolute: 0 };
+    const gate = (...pairs: Pair[]) => stable({ ...entry, paired: pairedNoise(pairs) }, "ms");
+    expect(gate(pair(100, 100))).toBe(false);
+    expect(gate(pair(0, 0), pair(100, 101))).toBe(true);
+    expect(gate(pair(0, 4), pair(100, 101))).toBe(false);
+    expect(gate(pair(100, 100), pair(100, 101, [null, null]))).toBe(false);
   });
 
   it("is shown beside its metric, and one whose load changed is said not to count", () => {
@@ -248,6 +252,38 @@ describe("a baseline", () => {
     const later = { ...run(41, 0), commit: { ...run(41, 0).commit, sha: "f".repeat(40) } };
     expect(() => baselineOf([run(40, 0), elsewhere], "2026-12-14")).toThrow(/more than one commit or machine/);
     expect(() => baselineOf([run(40, 0), later], "2026-12-14")).toThrow(/more than one commit or machine/);
+  });
+
+  it("refuses a lone run, a failed dimension with partial numbers and changes in coverage", () => {
+    const a = run(40, 0);
+    const compare = (speed: DimensionRecord) => baselineOf([a, { ...a, dimensions: { ...a.dimensions, speed } }], "2026-12-14");
+    expect(() => baselineOf([a], "2026-12-14")).toThrow(/two runs/);
+    expect(() => compare({ ...a.dimensions.speed, status: "error" })).toThrow(/incomplete/);
+    expect(() => compare({ status: "ok", metrics: {} })).toThrow(/coverage/);
+    expect(() => compare({ status: "ok", metrics: { "speed.typing_echo.dom": single(40) } })).toThrow(/sample count/);
+  });
+
+  it("keeps different runtimes, sample plans and A/B comparisons out of a noise baseline", () => {
+    const a = run(40, 0);
+    const baseline = (b: BenchResult) => baselineOf([a, b], "2026-12-14");
+    expect(() => baseline({ ...a, machine: { ...a.machine, bun: "1.5.0" } })).toThrow(/machine/);
+    expect(() => baseline({ ...a, machine: { ...a.machine, os: "darwin" } })).toThrow(/machine/);
+    expect(() => baseline({ ...a, options: { ...a.options, runs: 10 } })).toThrow(/settings/);
+    const paired = { ...a, options: { ...a.options, base: "/other" } };
+    expect(() => baselineOf([paired, paired], "2026-12-14")).toThrow(/same revision/);
+  });
+
+  it("accepts two verified repeats and refuses missing pairs and invalid timings", () => {
+    const a = run(40, 0);
+    const id = "speed.typing_echo.dom";
+    const measured = a.dimensions.speed.metrics![id]!;
+    const pair: Pair = { base: measured, candidate: measured, difference: 0, percent: 0, steady: true, busy: { base: 1, candidate: 1 } };
+    const paired = (speed: DimensionRecord) => ({ ...a, options: { ...a.options, base: "/copy" }, sameRevision: true, dimensions: { ...a.dimensions, speed } });
+    const repeat = paired({ ...a.dimensions.speed, paired: { [id]: pair } });
+    expect(baselineOf([repeat, repeat], "2026-12-14").metrics[id]?.gate).toBe("stable");
+    expect(() => baselineOf([repeat, paired(a.dimensions.speed)], "2026-12-14")).toThrow(/incomplete pairs/);
+    const invalid = paired({ ...repeat.dimensions.speed, metrics: { [id]: { ...measured, median: NaN } } });
+    expect(() => baselineOf([repeat, invalid], "2026-12-14")).toThrow(/invalid summary/);
   });
 
   it("is recorded from at least five runs, for metrics the definition holds, each with its gate mark", () => {

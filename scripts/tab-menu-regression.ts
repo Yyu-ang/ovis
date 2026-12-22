@@ -485,6 +485,9 @@ async function checkDesktop(browser: Browser, origin: string, first: string, sec
     assert.equal(await frame(page, second).locator(".xterm").evaluate((node, old) => node === old, secondTerm), true, "splitting keeps the second terminal mounted");
 
     const vertical = page.locator('.pane-divider[aria-orientation="vertical"]');
+    // The split receipt can attach the terminal before the layout confirms its divider paths.
+    // Drag only after both paths are reported and the moving panes have reached their edges.
+    await page.locator('.pane-canvas:not([data-pane-motion]) .pane-divider[aria-orientation="horizontal"]').waitFor();
     assert.equal(await page.getByRole("separator", { name: "Resize split", exact: true }).count(), 2);
     const beforeRatio = (await layout(tabId)).splits.find((split) => /_root$/.test(split.id))!.ratio;
     const grip = await rect(vertical, "the root divider");
@@ -708,7 +711,8 @@ async function checkTouchTablet(browser: Browser, origin: string, first: string,
     await menu.waitFor({ state: "detached" });
     const lower = (await paneSplit(second, "down", false)).pane_id;
     try {
-      await screen(page, lower).waitFor();
+      // the terminal shows while its pane still slides open: a button measured then has moved on by the tap
+      await page.locator(`.pane-canvas:not([data-pane-motion]) > ${frameSelector(lower)} .xterm-screen`).waitFor();
       for (const pane of [first, second, lower]) {
         for (const button of await frame(page, pane).locator(".pane-frame-head button").all()) {
           const covered = await button.evaluate((node) => {

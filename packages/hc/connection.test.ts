@@ -8,6 +8,24 @@ import { spawnHcConnect } from "../../apps/host/herdr-core/hc-connect.ts";
 import { HcConnection, HcError, HcReplyError } from "./connection.ts";
 import { FakeHcCore } from "./core.fake.ts";
 
+it("checks the running version on each handshake before writing a queued command", async () => {
+  const modern = new FakeHcCore();
+  const old = new FakeHcCore({ version: "0.1.22" });
+  let target = modern;
+  const hc = new HcConnection(() => target.transport());
+  try {
+    await hc.call("terminal.list", {});
+    hc.close();
+    target = old;
+    await expect(hc.call("terminal.run", { argv: ["sh"] })).rejects.toMatchObject({
+      kind: "bad_hello", message: expect.stringContaining("herdr-core 0.1.23 or newer"),
+    });
+    expect(old.log.filter((entry) => entry.what === "call" && entry.method !== "hello")).toEqual([]);
+    target = modern;
+    expect((await hc.call("terminal.list", {})).terminals).toEqual([]);
+  } finally { hc.close(); }
+});
+
 const dir = mkdtempSync(join(tmpdir(), "ovis-hc-connect-env-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -88,6 +106,26 @@ it("times the hello and the calls from when the transport is ready, so a core st
   } finally {
     hc.close();
   }
+});
+
+it("a short call that runs out before hc answered hello ends itself, not the line and what else waits on it", async () => {
+  const core = new FakeHcCore();
+  const terminal = core.spawn({ argv: ["cat"] }).address;
+  const { promise: slow, resolve: answer } = Promise.withResolvers<void>();
+  let connections = 0;
+  const ends: string[] = [];
+  const hc = new HcConnection(() => {
+    connections++;
+    const line = core.transport();
+    return { ...line, write: (bytes: Uint8Array) => void slow.then(() => line.write(bytes)) };
+  }, { onEnd: (kind) => ends.push(kind) });
+  try {
+    const attached = hc.open("terminal.attach", { terminal, cols: 80, rows: 24 }, { onData() {}, onClose() {} });
+    await expect(hc.call("server.status", {}, 20)).rejects.toMatchObject({ kind: "timeout" });
+    answer();
+    expect((await attached).result.terminal.address).toBe(terminal);
+    expect({ connections, ends, asked: core.calls().map((call) => call.method) }).toEqual({ connections: 1, ends: [], asked: ["hello", "terminal.attach"] });
+  } finally { answer(); hc.close(); }
 });
 
 it("a timeout while confirming a write leaves the healthy hc line open and sends no key", async () => {
@@ -191,4 +229,32 @@ it("never confirms a closed channel's typing through a new channel on the same t
     expect(await third.confirmInput?.()).toBe(true);
     expect(await second.confirmInput?.()).toBe(false);
   } finally { hc.close(); }
+});
+
+it("keeps nothing of a stream whose own end crossed the viewer's close, nor of one answered after its call ran out", async () => {
+  const core = new FakeHcCore();
+  const { promise: slow, resolve: answer } = Promise.withResolvers<void>();
+  let late = false;
+  const hc = new HcConnection(() => {
+    const line = core.transport();
+    return { ...line, write: (bytes: Uint8Array) => {
+      if (late) void slow.then(() => line.write(bytes)); else line.write(bytes);
+      late = false;
+    } };
+  });
+  const attach = (timeoutMs?: number) => hc.open("terminal.attach", { terminal: core.spawn({ argv: ["cat"] }).address, cols: 80, rows: 24 }, { onData() {}, onClose() {} }, timeoutMs);
+  try {
+    const { result, channel } = await attach();
+    core.program(result.terminal.address).exit(0);
+    await channel.close();
+    late = true;
+    const refused = expect(attach(50)).rejects.toMatchObject({ kind: "timeout" });
+    await hc.call("terminal.list", {});
+    await refused;
+    answer();
+    await hc.call("terminal.list", {});
+    await hc.call("terminal.list", {});
+    const { early, abandoned } = (hc as unknown as { line: { early: Map<number, unknown>; abandoned: Set<number> } }).line;
+    expect({ early: [...early.keys()], abandoned: [...abandoned], viewers: core.viewers().length }).toEqual({ early: [], abandoned: [], viewers: 0 });
+  } finally { answer(); hc.close(); }
 });

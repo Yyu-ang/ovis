@@ -22,6 +22,8 @@ import { sessionBinding } from "../../../packages/protocol/live-session.ts";
 import { PendingInputs } from "../panes/pending-input.ts";
 import * as processStart from "../platform/process-start.ts";
 import { connectionData } from "./connections.ts";
+import { holdingCore, PAINTS } from "./holding-core.fake.ts";
+import { serialLane } from "./pending.fake.ts";
 import { createPendingDelivery } from "./pending.ts";
 import { useStatusFixtures, claude, handlers, originalCollector } from "./status.fake.ts";
 
@@ -57,8 +59,7 @@ function pane(argv: string[] = ["codex"], options: Record<string, unknown> = {})
   });
   const frames: { type: string; removed?: unknown[] }[] = [];
   const page = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value)); queueMicrotask(() => on.frame?.()); return 1; } };
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T,>(_pane: string, run: () => T | Promise<T>): Promise<T> => { const next = tail.catch(() => {}).then(run); tail = next; return next; };
+  const { serialize, settled } = serialLane();
   const delivery = createPendingDelivery({
     options: { submitDelayMs: 0, currentLifetime: () => "runtime", ...options }, clients: new Set<unknown>([page]), attachments: new Map(), serialize, lastTyped: new Map(),
     sight: () => ({ facts: () => ({ attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true,
@@ -68,12 +69,6 @@ function pane(argv: string[] = ["codex"], options: Record<string, unknown> = {})
     clientSnapshot: async () => ({ panes: [{ pane_id: "p", terminal_id: "p", workspace_id: "w", tab_id: "t", agent: "codex", agent_status: now.status, agent_session: now.session, focused: false, revision: 0 }] }),
     omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 45_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
   } as unknown as Parameters<typeof createPendingDelivery>[0]);
-  const settled = async () => {
-    for (let turn = 0; turn < 20; turn++) {
-      for (let before: unknown; before !== tail;) { before = tail; await tail.catch(() => {}); }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-  };
   page.data.attached.set("p", { keepSize: false });
   /** what status.ts does with a status event of herdr's: pending.status, then drainPending */
   const event = (status: "working" | "idle"): void => { delivery.pending.status("p", status); delivery.drainPending("p"); };
@@ -389,6 +384,61 @@ describe("the queue's turn gate (#4118)", () => {
     await d.settled();
     // once fixed: ["paste:X", "Enter"], with Y queued until X's own turn is seen
     expect(d.typed).toEqual(["paste:X", "Enter", "paste:Y", "Enter"]);
+  });
+
+  // hc holds a key sent by name until nobody has typed for 3 s, our own paste included, and the attach a key goes on at
+  // once takes time as well. Codex can have moved on by then: Escape is "No" on an approval, and ends a turn.
+  const APPROVAL = "Would you like to run the following command?\n\n  $ npm test\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n";
+  it.each([
+    ["kitty's keys", PAINTS.kitty, '"\\u001b[27u" on the paste'], ["no keyboard mode", PAINTS.legacy, '"\\u001b" on the paste'],
+    ["Windows", PAINTS.conpty, '"\\u001b" on the paste'],
+  ])("Send now on herdr-core presses Codex's Escape right after the last look at its queued message (%s)", async (_, paint, escape) => {
+    const d = pane();
+    d.event("working");
+    await d.queue("X");
+    using core = holdingCore(join(root, "codex"), { paint, held: () => { d.now.screen = APPROVAL; },
+      reached: (key) => { d.now.screen = key === '"\\r"' ? steeringPanel("X") : ""; } });
+    await d.sendNow("X");
+    await d.settled();
+    expect(core.input).toEqual(['"\\r" on the paste', escape]);
+    expect(d.rows()).toEqual(["X uncertain"]);
+  });
+
+  it.each([
+    ["asks for an approval", APPROVAL],
+    ["has taken the message into a new turn", "› X\n\n• Working (1s • esc to interrupt)\n› Ask Codex to do anything\n  gpt-6.1 default · /workspace\n"],
+    ["asks for a password", "[sudo] password for user:"],
+  ])("Send now on herdr-core presses no Escape once Codex %s while the key's attach opens", async (_, screen) => {
+    const d = pane();
+    d.event("working");
+    await d.queue("X");
+    using core = holdingCore(join(root, "codex"), {
+      reached: (key) => { d.now.screen = key === '"\\r"' ? steeringPanel("X") : ""; },
+      painted: () => { if (core.input.length === 1) d.now.screen = screen; } });
+    await d.sendNow("X");
+    await d.settled();
+    expect(core.input).toEqual(['"\\r" on the paste']);
+    expect(d.rows()).toEqual(["X uncertain"]);
+    expect(d.frames.findLast((frame) => frame.type === "pending-result")).toMatchObject({ ok: false, code: "submit_changed" });
+  });
+
+  it("Send now on herdr-core presses no Escape, and lets go of the pane, when the last look at Codex is never answered", async () => {
+    const d = pane();
+    d.event("working");
+    await d.queue("X");
+    const limits: (number | undefined)[] = [];
+    using core = holdingCore(join(root, "codex"), {
+      reached: (key) => { d.now.screen = key === '"\\r"' ? steeringPanel("X") : ""; },
+      // as the client does: a read ends at its own limit
+      painted: () => { if (core.input.length === 1) spyOn(herdr, "paneRead").mockImplementation((options) => {
+        limits.push(options.timeoutMs);
+        return Promise.reject(new herdr.HerdrError("timeout", "herdr pane.read timed out"));
+      }); } });
+    await d.sendNow("X");
+    await d.settled();
+    expect(core.input).toEqual(['"\\r" on the paste']);
+    expect(limits).toEqual([2_000]);
+    expect(d.rows()).toEqual(["X uncertain"]);
   });
 
   it("C: a second Send now during a Codex restart keeps waiting for the restarted turn to start", async () => {
@@ -941,7 +991,7 @@ describe("a collector snapshot is judged by when it was asked", () => {
     return { clock, pending, x, y };
   };
 
-  it("takes no second pass of a snapshot over a reading taken after it", () => {
+  it.each([2, 3])("ignores a replay of the snapshot at 2 after a new reading at %d", (observedAt) => {
     const { clock, pending, x } = setup();
     pending.status("p", "idle");
     expect(pending.claim(x, true)).toBe(true);
@@ -951,8 +1001,8 @@ describe("a collector snapshot is judged by when it was asked", () => {
     // a reconcile asked after the Enter reads the pane at rest, before X's turn starts
     clock.now = 2;
     pending.baseline("p", "idle", 2);
-    // a later read sees X's turn at work; then the collector replays that older snapshot
-    clock.now = 3;
+    // The reading is newer even if the clock still shows the same millisecond.
+    clock.now = observedAt;
     pending.observe("p", "working", pending.mark("p"));
     pending.baseline("p", "idle", 2);
     expect(pending.next("p")).toBeNull();
@@ -987,24 +1037,6 @@ describe("a collector snapshot is judged by when it was asked", () => {
     pending.baseline("p", "idle", 5);
     expect(pending.next("p")).toBeNull();
   });
-});
-
-it("takes no second pass of a snapshot over a read in the same millisecond", () => {
-  let clock = 0;
-  const pending = new PendingInputs<string, null>(() => {}, () => clock, 10);
-  const identity = { agent: "codex", terminalId: "p", session: null };
-  const x = pending.enqueue("a", "p", 1, "X", null, identity);
-  pending.enqueue("a", "p", 2, "Y", null, identity);
-  pending.status("p", "idle");
-  expect(pending.claim(x, true)).toBe(true);
-  clock = 1;
-  pending.committing(x);
-  pending.settle(x);
-  clock = 2;
-  pending.baseline("p", "idle", 2);
-  pending.observe("p", "working", pending.mark("p"));
-  pending.baseline("p", "idle", 2);
-  expect(pending.next("p")).toBeNull();
 });
 
 it("takes no tracker's remembered working from a reconcile that reads no status as the start of the queue's turn", () => {
@@ -1089,8 +1121,7 @@ it("treats an uncertain row as waiting so a queued submit is refused instead of 
   });
   spyOn(herdr, "paneSendKeys").mockImplementation(async (_pane, keys, _socket, guard) => { refused(guard); typed.push(keys.join(",")); });
   const page = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (raw: string) => { sentFrames.push(JSON.parse(raw)); return 1; } };
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T,>(_pane: string, run: () => T | Promise<T>): Promise<T> => { const next = tail.catch(() => {}).then(run); tail = next; return next; };
+  const { serialize } = serialLane();
   const delivery = createPendingDelivery({
     options: { submitDelayMs: 0 },
     clients: new Set<unknown>([page]), attachments: new Map(), serialize, lastTyped: new Map(),

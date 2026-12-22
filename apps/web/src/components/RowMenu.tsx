@@ -7,12 +7,13 @@ import "./RowMenu.css";
 
 import { useT } from "../lib/i18n.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
-import { safeAreaInsets } from "../lib/safeArea.ts";
 import { SHEET_QUERY, useSheetSwipe } from "../lib/sheets.ts";
 import { BACK_QUERY, useSheetHistory } from "../lib/sheetHistory.ts";
 import { typeAheadFocused } from "../lib/typeAhead.ts";
+import { useCloseWhenAnchorHidden } from "./anchorHidden.ts";
 import { cn } from "./ui/cn.ts";
-import { MENU_ITEM_HINT_CLS, MENU_ITEM_MAIN_CLS, menuItemClasses, menuSurfaceClasses } from "./ui/menuClasses.ts";
+import { MENU_ITEM_HINT_CLS, MENU_ITEM_MAIN_CLS, MENU_SEPARATOR_CLS, menuItemClasses, menuSurfaceClasses } from "./ui/menuClasses.ts";
+import { safeCollisionPadding, useViewportBoundary } from "./ui/useViewportBoundary.ts";
 
 export interface RowMenuItem {
   id: string;
@@ -49,7 +50,6 @@ interface Props {
   choice?: boolean;
 }
 
-const EDGE = 8;
 const POPOVER_ITEMS = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
 const SHEET_ITEMS = '.row-sheet-item, .row-sheet-aside, .row-sheet-cancel';
 const CHOSEN = '.row-sheet-item[aria-checked="true"]';
@@ -62,27 +62,6 @@ const anchors = new WeakMap<Element, HTMLElement>();
 export function rowMenuAnchor(node: Element): HTMLElement | null {
   const surface = node.closest(".row-menu, .row-sheet");
   return surface === null ? null : anchors.get(surface) ?? null;
-}
-
-function isAnchorHidden(anchor: HTMLElement, clips: readonly { readonly parent: HTMLElement; readonly x: boolean; readonly y: boolean }[]): boolean {
-  if (!anchor.isConnected) return true;
-  const rect = anchor.getBoundingClientRect();
-  let left = Math.max(0, rect.left), right = Math.min(window.innerWidth, rect.right);
-  let top = Math.max(0, rect.top), bottom = Math.min(window.innerHeight, rect.bottom);
-  for (const { parent, x, y } of clips) {
-    const bounds = parent.getBoundingClientRect();
-    if (x) {
-      const edge = bounds.left + parent.clientLeft;
-      left = Math.max(left, edge);
-      right = Math.min(right, edge + parent.clientWidth);
-    }
-    if (y) {
-      const edge = bounds.top + parent.clientTop;
-      top = Math.max(top, edge);
-      bottom = Math.min(bottom, edge + parent.clientHeight);
-    }
-  }
-  return left >= right || top >= bottom;
 }
 
 export function RowMenu({ anchor, point, restoreFocusTo, title, subtitle, alert, detail, header, items, align = "end", onClose, variant, choice = false }: Props) {
@@ -98,12 +77,7 @@ export function RowMenu({ anchor, point, restoreFocusTo, title, subtitle, alert,
     closed.current = true;
     onCloseRef.current();
   }, []);
-  const [viewport, setViewport] = useState(() => ({ x: 0, y: 0, width: window.innerWidth, height: window.innerHeight }));
-  useEffect(() => {
-    const sync = (): void => setViewport({ x: 0, y: 0, width: window.innerWidth, height: window.innerHeight });
-    window.addEventListener("resize", sync);
-    return () => window.removeEventListener("resize", sync);
-  }, []);
+  const viewport = useViewportBoundary();
   // a sheet's head scrolls past its share of the screen (RowMenu.css). While it does, a keyboard has to reach the
   // rest of its words: it is a named region and a stop of Tab, and its other keys scroll it
   const head = useRef<HTMLDivElement>(null);
@@ -135,27 +109,7 @@ export function RowMenu({ anchor, point, restoreFocusTo, title, subtitle, alert,
     if (node !== null) anchors.set(node, anchor);
   }, [anchor]);
 
-  // Close a desktop popover when its anchor detaches or scrolls outside a clipping ancestor.
-  useLayoutEffect(() => {
-    if (sheet) return;
-    if (!anchor.isConnected) { closeOnce(); return; }
-    const origin = anchor.getBoundingClientRect();
-    const hasGeometry = origin.width > 0 || origin.height > 0 || origin.left !== 0 || origin.top !== 0;
-    const clips: { readonly parent: HTMLElement; readonly x: boolean; readonly y: boolean }[] = [];
-    for (let parent = anchor.parentElement; parent && parent !== document.documentElement; parent = parent.parentElement) {
-      const { overflowX, overflowY } = getComputedStyle(parent);
-      const x = overflowX !== "visible";
-      const y = overflowY !== "visible";
-      if (x || y) clips.push({ parent, x, y });
-    }
-    let frame = 0;
-    const watch = (): void => {
-      if (!anchor.isConnected || (hasGeometry && isAnchorHidden(anchor, clips))) { closeOnce(); return; }
-      frame = window.requestAnimationFrame(watch);
-    };
-    frame = window.requestAnimationFrame(watch);
-    return () => window.cancelAnimationFrame(frame);
-  }, [anchor, closeOnce, sheet]);
+  useCloseWhenAnchorHidden(anchor, closeOnce, !sheet);
 
   // Intercept Escape at window capture so window-level Escape shortcuts (e.g. sidebar selection clear) stay behind the menu.
   useEffect(() => {
@@ -350,8 +304,7 @@ export function RowMenu({ anchor, point, restoreFocusTo, title, subtitle, alert,
     );
   }
 
-  const safe = safeAreaInsets();
-  const collisionPadding = { top: safe.top + EDGE, right: safe.right + EDGE, bottom: safe.bottom + EDGE, left: safe.left + EDGE };
+  const collisionPadding = safeCollisionPadding();
   const chosenValue = choice ? items.find((item) => item.checked)?.id ?? "" : undefined;
 
   const renderDesktopItem = (item: RowMenuItem): ReactNode => {
@@ -359,7 +312,7 @@ export function RowMenu({ anchor, point, restoreFocusTo, title, subtitle, alert,
       cn(
         "focus-visible:bg-hover focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[calc(var(--ring-offset)*-1)]",
         item.danger && "is-danger",
-        item.disabled && "is-disabled cursor-default hover:bg-transparent hover:text-text-dim",
+        item.disabled && "is-disabled cursor-default hover-fine:hover:bg-transparent hover-fine:hover:text-text-dim",
         item.current ? "bg-hover font-[var(--fw-selected)] text-text-strong forced-colors:[border-inline-start-width:calc(2*var(--hairline))]" : item.disabled ? "bg-transparent text-text-dim [&_svg]:text-text-dim" : item.danger ? "bg-transparent text-status-blocked [&_svg]:text-current" : "bg-transparent text-text focus-visible:text-text-strong",
       ),
       { bg: "custom", color: "custom", hover: !item.disabled },
@@ -391,7 +344,7 @@ export function RowMenu({ anchor, point, restoreFocusTo, title, subtitle, alert,
         : <Menu.Item {...shared}>{body}</Menu.Item>;
     return (
       <Fragment key={item.id}>
-        {item.divider && <Menu.Separator className="row-menu-divider my-1 h-[var(--hairline)] bg-border" />}
+        {item.divider && <Menu.Separator className={cn("row-menu-divider", MENU_SEPARATOR_CLS)} />}
         {control}
         {item.aside && (
           <Menu.Item
@@ -467,7 +420,7 @@ export function RowMenu({ anchor, point, restoreFocusTo, title, subtitle, alert,
             }}
           >
             {/* the reason describes the menu: a screen reader inside a menu reads its items, and nothing that stands between them */}
-            {(header || alert) && <div className="row-menu-header mb-1 border-b border-border p-2" role="presentation">{header}{alert && <span id={alertId} className="row-menu-alert">{alert}</span>}</div>}
+            {(header || alert) && <div className="row-menu-header mb-1 border-b border-border-hairline p-2" role="presentation">{header}{alert && <span id={alertId} className="row-menu-alert">{alert}</span>}</div>}
             {choice ? <Menu.RadioGroup value={chosenValue}>{items.map(renderDesktopItem)}</Menu.RadioGroup> : items.map(renderDesktopItem)}
           </Menu.Popup>
         </Menu.Positioner>

@@ -320,6 +320,24 @@ await withComposerFitDemo(async ({ browser, url, withCard }) => {
           await page.mouse.up();
         });
         console.log("PASS pressing Send or Stop keeps focus in the message box");
+
+        for (const query of ["$del", "/cle"]) await withCard(browser, 1440, { agent: "codex", status: "idle", model: "gpt-5.6" }, async (page) => {
+          const box = page.getByRole("textbox", { name: "Message", exact: true });
+          await box.fill(query);
+          await page.getByRole("option").first().waitFor();
+          const picked = query === "$del" ? "$delegate " : "/clear ";
+          await page.keyboard.down("Enter");
+          assert.equal(await box.inputValue(), picked);
+          // A second keydown without a keyup is the browser’s auto-repeat.
+          await page.keyboard.down("Enter");
+          await page.keyboard.up("Enter");
+          await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+          assert.equal(await page.evaluate(() => (window as unknown as { fitSubmitCount?: number }).fitSubmitCount ?? 0), 0);
+          assert.equal(await box.inputValue(), picked);
+          await box.press("Enter");
+          await page.waitForFunction(() => (window as unknown as { fitSubmitCount?: number }).fitSubmitCount === 1, undefined, { timeout: 5_000 });
+        });
+        console.log("PASS holding Enter to pick a skill or command waits for a fresh Enter to send");
       }
 
       // With focus kept, the tap does not end a composition (Gboard composes every word, a Korean
@@ -346,6 +364,22 @@ await withComposerFitDemo(async ({ browser, url, withCard }) => {
           await cdp.detach();
         });
         console.log("PASS Send tapped mid-composition finishes the word and sends");
+
+        await withCard(browser, 390, { agent: "codex", status: "idle", model: "gpt-5.6" }, async (page) => {
+          const box = page.getByRole("textbox", { name: "Message", exact: true });
+          await box.tap();
+          await box.fill("$");
+          const cdp = await page.context().newCDPSession(page);
+          await cdp.send("Input.imeSetComposition", { text: "del", selectionStart: 3, selectionEnd: 3 });
+          await page.getByRole("option").filter({ hasText: "$delegate" }).tap();
+          assert.equal(await box.inputValue(), "$delegate ");
+          assert.equal(await box.evaluate((node) => node === document.activeElement), true, "picking a skill keeps focus");
+          await page.getByRole("button", { name: "Send message", exact: true }).tap();
+          await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".composer-text")?.value === "", undefined, { timeout: 5_000 });
+          await page.getByText("$delegate", { exact: true }).waitFor({ timeout: 5_000 });
+          await cdp.detach();
+        });
+        console.log("PASS picking a skill while composing its name lets the first tap send it");
       }
 
       // A keyboard that does not commit inside the tap leaves it waiting for the word. A drop inside
@@ -397,5 +431,34 @@ await withComposerFitDemo(async ({ browser, url, withCard }) => {
           await cdp.detach();
         });
         console.log("PASS a drop while Send waits for the word withdraws it; the reconnect sends nothing");
+
+        for (const width of [390, 1440]) await withCard(browser, width, { agent: "codex", status: "idle", model: "gpt-5.6" }, async (page) => {
+          const box = page.getByRole("textbox", { name: "Message", exact: true });
+          const send = page.getByRole("button", { name: "Send message", exact: true });
+          type Fixture = { fitHoldSend: boolean; fitReply: (ok: boolean) => void; fitSubmitCount: number };
+          const press = () => width === 390 ? send.tap() : send.click();
+          await page.evaluate(() => { (window as unknown as Fixture).fitHoldSend = true; });
+          await box.fill("first ");
+          await press();
+          await page.waitForFunction(() => typeof (window as unknown as Fixture).fitReply === "function");
+          const cdp = await page.context().newCDPSession(page);
+          const compose = (text: string) => cdp.send("Input.imeSetComposition", { text, selectionStart: 1, selectionEnd: 1 });
+          // Tap Send on the open syllable, or finish forming it across the receipt on desktop.
+          await compose(width === 390 ? "다" : "ㄷ");
+          await page.evaluate(() => {
+            const fixture = window as unknown as Fixture;
+            fixture.fitHoldSend = false;
+            fixture.fitReply(true);
+          });
+          await page.waitForFunction(() => !document.querySelector(".composer-send")?.hasAttribute("aria-busy"));
+          if (width === 1440) await compose("다");
+          await press();
+          await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".composer-text")?.value === "", undefined, { timeout: 5_000 });
+          await page.getByText("다", { exact: true }).waitFor({ timeout: 5_000 });
+          assert.equal(await page.evaluate(() => (window as unknown as Fixture).fitSubmitCount), 2);
+          assert.equal(await box.evaluate((node) => node === document.activeElement), true);
+          await cdp.detach();
+        });
+        console.log("PASS a receipt during the next Korean syllable preserves it and sends only the new draft");
       }
 });

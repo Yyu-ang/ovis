@@ -156,6 +156,117 @@ async function withFailingCard(prompt: InteractivePrompt, run: (card: { sent: Pr
   }
 }
 
+describe("an answer refused after its text was typed into the agent (answer_typed)", () => {
+  const prompt: InteractivePrompt = { id: "async", agent: "codex", kind: "question", title: "Question", question: "Any note?", body: null,
+    options: [{ label: "Type something", description: null }], multi_select: false, custom_option_index: 0 };
+  const shortWords = "The answer could not be confirmed as sent.";
+  const typedWords = "The answer could not be confirmed as sent. A draft may be left in Codex's input: check it before you send anything next.";
+  const changedWords = "The question on screen changed; check it and answer again.";
+  const refusal = (answerTyped: boolean, status = 409, code = "prompt_changed") => new ApiError("/api/pane/prompt/answer", status, "changed", code, null, false, answerTyped);
+  const sendTyped = async (root: () => HTMLElement) => {
+    await page.type(page.one<HTMLInputElement>("input"), "my own words");
+    const send = [...root().querySelectorAll("button")].filter((node) => node.textContent?.trim() === "Send");
+    expect(send).toHaveLength(1);
+    await act(async () => { send[0]!.click(); });
+  };
+
+  for (const answerTyped of [true, false]) it(`says so and tells the pane ${answerTyped ? "once typed" : "never before typing"}, sending nothing more`, async () => {
+    const told: number[] = [];
+    let kept = "";
+    await withFailingCard(prompt, async ({ sent, root, settle, update }) => {
+      await update({ onAnswerMayRemain: () => told.push(1), onTextChange: (text) => { kept = text; } });
+      await sendTyped(root);
+      await settle(refusal(answerTyped));
+      expect(sent).toHaveLength(1);
+      expect(told).toHaveLength(answerTyped ? 1 : 0);
+      expect(kept).toBe("my own words");
+      // the pane's notice says what to check: the card says only that the answer is unconfirmed, the long words once
+      const text = root().textContent ?? "";
+      expect(text.includes(shortWords)).toBe(answerTyped);
+      expect(text.includes(typedWords)).toBe(false);
+      expect(text.includes(changedWords)).toBe(!answerTyped);
+    });
+  });
+
+  it("keeps the whole warning on a card that has no notice to show it", async () => {
+    await withFailingCard(prompt, async ({ root, settle }) => {
+      await sendTyped(root);
+      await settle(refusal(true));
+      expect(root().textContent).toContain(typedWords);
+    });
+  });
+
+  it("reads answer_typed only on a 409 prompt_changed: a 400 invalid_answer carrying it warns of nothing typed", async () => {
+    const told: number[] = [];
+    await withFailingCard(prompt, async ({ root, settle, update }) => {
+      await update({ onAnswerMayRemain: () => told.push(1) });
+      await sendTyped(root);
+      await settle(refusal(true, 400, "invalid_answer"));
+      expect(told).toEqual([]);
+      expect(root().textContent).toContain(changedWords);
+      expect(root().textContent).not.toContain(shortWords);
+    });
+  });
+
+  it("tells the pane the answer was sent from, though the card was given another one before the refusal came", async () => {
+    const sentFrom: string[] = [];
+    await withFailingCard(prompt, async ({ root, settle, update }) => {
+      await update({ onAnswerMayRemain: () => sentFrom.push("m1:p1") });
+      await page.type(page.one<HTMLInputElement>("input"), "my own words");
+      await act(async () => { [...root().querySelectorAll("button")].find((node) => node.textContent?.trim() === "Send")!.click(); });
+      await update({ onAnswerMayRemain: () => sentFrom.push("m2:p1") });
+      await settle(refusal(true));
+      expect(sentFrom).toEqual(["m1:p1"]);
+    });
+  });
+});
+
+describe("a Codex queued question's answer of several lines", () => {
+  const queued: InteractivePrompt = { id: "queued", agent: "codex", kind: "question", title: "Question", question: "Which tone?", body: null,
+    options: [{ label: "warm", description: null }, { label: "cool", description: null }], multi_select: false, custom_option_index: 2, queued: "open" };
+  const key = (field: HTMLElement, { keyCode, key, shiftKey = false, isComposing = false }: { key: string; shiftKey?: boolean; isComposing?: boolean; keyCode?: number }) => act(async () => {
+    const event = new page.window.KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, shiftKey, isComposing });
+    if (keyCode !== undefined) Object.defineProperty(event, "keyCode", { value: keyCode });
+    field.dispatchEvent(event as unknown as Event);
+  });
+
+  it("keeps a line break typed with Shift+Enter or pasted, sends on Enter alone, and never on an IME's Enter", async () => {
+    await withFailingCard(queued, async ({ sent, root }) => {
+      const field = root().querySelector<HTMLTextAreaElement>(".prompt-card-custom textarea");
+      expect(field).not.toBeNull();
+      await page.type(field!, "line one\nline two");
+      await key(field!, { key: "Enter", shiftKey: true });
+      await key(field!, { key: "Enter", isComposing: true });
+      await key(field!, { key: "Enter", keyCode: 229 });
+      expect(sent).toEqual([]);
+      await key(field!, { key: "Enter" });
+      expect(sent).toEqual([{ pane_id: "w1D:p1", prompt_id: "queued", custom_text: "line one\nline two" }]);
+    });
+  });
+
+  it("leaves every other card's answer one line", async () => {
+    const { queued: _, ...dialog } = queued;
+    const claude: InteractivePrompt = { ...dialog, id: "claude", agent: "claude" };
+    const codexDialog: InteractivePrompt = { ...dialog, id: "codex-dialog" };
+    for (const prompt of [claude, codexDialog]) await withFailingCard(prompt, async ({ root }) => {
+      expect(root().querySelector(".prompt-card-custom textarea"), prompt.id).toBeNull();
+      expect(root().querySelector(".prompt-card-custom input"), prompt.id).not.toBeNull();
+    });
+  });
+
+  it("says an answer it cannot take as written is to be changed or answered in the terminal, not that the question changed", async () => {
+    await withFailingCard(queued, async ({ root, settle }) => {
+      const field = root().querySelector<HTMLTextAreaElement>(".prompt-card-custom textarea")!;
+      await page.type(field, "x");
+      await key(field, { key: "Enter" });
+      await settle(new ApiError("/api/pane/prompt/answer", 400, "A line of the answer is wider than Codex's field", "invalid_answer"));
+      expect(root().textContent).toContain("This answer cannot be sent from here as written. Change it, or answer in the terminal.");
+      expect(root().textContent).toContain("A line of the answer is wider than Codex's field");
+      expect(root().textContent).not.toContain("The question on screen changed");
+    });
+  });
+});
+
 describe("a failed answer's Retry never sends a selection the user has since changed", () => {
   const buttonWith = (root: HTMLElement, className: string) => root.querySelectorAll<HTMLButtonElement>(`button.${className}`);
   const checkboxes = (root: HTMLElement) => root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');

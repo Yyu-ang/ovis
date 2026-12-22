@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { withTempDir } from "../../../packages/protocol/fs-test-helpers.ts";
 import * as darwinProcess from "../platform/darwin-process.ts";
 import { Database } from "bun:sqlite";
 import { appendFileSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -21,7 +22,7 @@ import * as filePool from "../platform/file-pool.ts";
 import { agyStoreFromLocks } from "../agents/agy/agy-store.ts";
 import * as agyStore from "../agents/agy/agy-store.ts";
 import * as herdr from "../herdr/client.ts";
-import { forgetHistoryChains } from "../agents/codex/codex.ts";
+import * as codexHistory from "../agents/codex/codex.ts";
 import { DevinHistoryChanged } from "../agents/devin/devin.ts";
 import * as devinSession from "../agents/devin/devin-session.ts";
 import * as omo from "../agents/omo/omo.ts";
@@ -34,7 +35,7 @@ import * as served from "../runtime/capabilities.ts";
 import { HERDR, HERDR_CORE } from "../runtime/capabilities.ts";
 import { claudeProjectDir } from "../agents/claude/claude-store.ts";
 import { launchedAgents } from "./launched-agents.ts";
-import { agyStopScreen, ConversationReadPending, ConversationUnavailable, devinSessionForPane, HistoryChanged, isDevinProcess, isOmoProcess, paneConversation, parseClaudeTranscript, unwrapPastes, toolOutput, transcriptToolOutput, TRANSCRIPT_WINDOW_BYTES } from "./conversation.ts";
+import { agyStopScreen, ConversationReadPending, ConversationUnavailable, devinSessionForPane, HistoryChanged, isDevinProcess, paneConversation, parseClaudeTranscript, unwrapPastes, toolOutput, transcriptToolOutput, TRANSCRIPT_WINDOW_BYTES } from "./conversation.ts";
 import { forgetPaneTranscriptState, forgetTranscriptState } from "./transcript-state.ts";
 import { claudePanePid, claudePaneSession } from "../agents/claude/transcript-claude.ts";
 import { ompSessionStore, paneProcessRoots, paneRunsOmo, paneTranscript, stoppedAgentJob } from "./transcript-paths.ts";
@@ -212,146 +213,103 @@ describe("omo skill roots", () => {
   it("finds the bundled plugin from a Windows canonical launcher path", async () => {
     const canonical = win32.join("C:\\Users\\demo", "node_modules", "omo-ai", "dist", "cli.js");
     const directory = fs.statSync(import.meta.dir);
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
       process_info: { foreground_processes: [{ pid: -1, argv: ["node", "/install/omo-ai/dist/cli.js"] }] },
     });
-    const realpath = spyOn(fs, "realpathSync").mockReturnValue(canonical);
-    const stat = spyOn(fs, "statSync").mockReturnValue(directory);
-    try {
-      const roots = await paneProcessRoots("omo-windows-fixture", "pi");
-      expect(roots.omo?.pluginDir).toBe(win32.join(win32.dirname(win32.dirname(canonical)), "plugin"));
-    } finally {
-      stat.mockRestore();
-      realpath.mockRestore();
-      rpc.mockRestore();
-    }
+    using _realpath = spyOn(fs, "realpathSync").mockReturnValue(canonical);
+    using _stat = spyOn(fs, "statSync").mockReturnValue(directory);
+    const roots = await paneProcessRoots("omo-windows-fixture", "pi");
+    expect(roots.omo?.pluginDir).toBe(win32.join(win32.dirname(win32.dirname(canonical)), "plugin"));
   });
 
   it("keeps the agent directory already resolved by process identity when cwd is missing", async () => {
     const agentDir = import.meta.dir;
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
       process_info: { foreground_processes: [{ pid: -1, argv: ["omo"] }] },
     });
-    const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue({ agentDir, heldIds: [], custom: false, held: false });
-    try {
-      expect((await paneProcessRoots("omo-cwd-fixture", "omo")).omo?.agentDir).toBe(agentDir);
-    } finally {
-      identity.mockRestore();
-      rpc.mockRestore();
-    }
+    using _identity = spyOn(omo, "omoProcessIdentity").mockReturnValue({ agentDir, heldIds: [], custom: false, held: false });
+    expect((await paneProcessRoots("omo-cwd-fixture", "omo")).omo?.agentDir).toBe(agentDir);
   });
 });
 
 describe("pane process roots", () => {
   it("binds an omo pane to the omo process holding a session, not an omo-looking one listed before it", async () => {
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
       process_info: { foreground_processes: [
         { pid: 301, argv: ["/install/omo-ai/node_modules/claude-sdk/cli.js"], cwd: "/repo" },
         { pid: 302, argv: ["omo"], cwd: "/repo" },
       ] },
     });
-    const identity = spyOn(omo, "omoProcessIdentity").mockImplementation((process) =>
+    using identity = spyOn(omo, "omoProcessIdentity").mockImplementation((process) =>
       ({ agentDir: "/fixture-agent", heldIds: process.pid === 302 ? ["sess-1"] : [], custom: false, held: process.pid === 302 }));
-    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(null);
-    try {
-      const roots = await paneProcessRoots("omo-held-fixture", "claude");
-      expect(roots.pid).toBe(302);
-      expect(roots.omo?.held).toBeTrue();
-      identity.mockImplementation(() => ({ agentDir: "/fixture-agent", heldIds: [], custom: false, held: false }));
-      expect(await paneProcessRoots("omo-held-fixture", "claude")).toMatchObject({ pid: 301, omo: { held: false } });
-    } finally {
-      environ.mockRestore();
-      identity.mockRestore();
-      rpc.mockRestore();
-    }
+    using _environ = spyOn(processEnv, "processEnviron").mockReturnValue(null);
+    const roots = await paneProcessRoots("omo-held-fixture", "claude");
+    expect(roots.pid).toBe(302);
+    expect(roots.omo?.held).toBeTrue();
+    identity.mockImplementation(() => ({ agentDir: "/fixture-agent", heldIds: [], custom: false, held: false }));
+    expect(await paneProcessRoots("omo-held-fixture", "claude")).toMatchObject({ pid: 301, omo: { held: false } });
   });
 
-  for (const agent of ["claude", "codex", "omp", "gjc", "pi", "opencode", "devin", "grok", "hermes", "agy", "letta"]) {
+  for (const agent of ["claude", "codex", "omp", "gjc", "pi", "opencode", "devin", "grok", "hermes", "agy"]) {
     it(`reads ${agent}'s environment from its foreground executable`, async () => {
-      const rpc = spyOn(herdr, "paneProcessInfo").mockResolvedValue({
+      using rpc = spyOn(herdr, "paneProcessInfo").mockResolvedValue({
         pane_id: "process-fixture",
         foreground_processes: [
           { pid: 101, name: "sh", argv: ["sh", "-c", agent], cwd: "/shell" },
           { pid: 102, name: agent, argv: [`C:\\tools\\${agent}.exe`], cwd: "/agent" },
         ],
       });
-      const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-      const environ = spyOn(processEnv, "processEnviron").mockReturnValue(["AGENT_HOME=/fixture"]);
-      try {
-        expect(await paneProcessRoots("process-fixture", agent)).toMatchObject({
-          omo: null, environ: ["AGENT_HOME=/fixture"], pid: 102, cwd: "/agent",
-        });
-        expect(rpc).toHaveBeenCalledTimes(1);
-        expect(rpc).toHaveBeenCalledWith("process-fixture");
-        expect(environ).toHaveBeenCalledWith(102);
-      } finally {
-        environ.mockRestore();
-        identity.mockRestore();
-        rpc.mockRestore();
-      }
+      using _identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
+      using environ = spyOn(processEnv, "processEnviron").mockReturnValue(["AGENT_HOME=/fixture"]);
+      expect(await paneProcessRoots("process-fixture", agent)).toMatchObject({
+        omo: null, environ: ["AGENT_HOME=/fixture"], pid: 102, cwd: "/agent",
+      });
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(rpc).toHaveBeenCalledWith("process-fixture");
+      expect(environ).toHaveBeenCalledWith(102);
     });
   }
 
   it("reads the environment of the bundled pi gentle-shell runs under node (#4198)", async () => {
     const recorded = JSON.parse(readFileSync(join(import.meta.dir, "../fixtures/herdr-0.9.5-gentle-shell-pane.json"), "utf8"));
     const front = recorded["pane.process_info"].process_info.foreground_processes[0];
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue(recorded["pane.process_info"]);
-    const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(["PI_CODING_AGENT_DIR=/home/user/.gentle-shell/agent"]);
-    try {
-      expect(await paneProcessRoots("gentle-shell-fixture", "pi")).toMatchObject({
-        omo: null, environ: ["PI_CODING_AGENT_DIR=/home/user/.gentle-shell/agent"], pid: front.pid, cwd: front.cwd,
-      });
-    } finally {
-      environ.mockRestore();
-      identity.mockRestore();
-      rpc.mockRestore();
-    }
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue(recorded["pane.process_info"]);
+    using _identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
+    using _environ = spyOn(processEnv, "processEnviron").mockReturnValue(["PI_CODING_AGENT_DIR=/home/user/.gentle-shell/agent"]);
+    expect(await paneProcessRoots("gentle-shell-fixture", "pi")).toMatchObject({
+      omo: null, environ: ["PI_CODING_AGENT_DIR=/home/user/.gentle-shell/agent"], pid: front.pid, cwd: front.cwd,
+    });
   });
 
   it("matches a runtime launcher but never an agent name in unrelated arguments", async () => {
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
       process_info: { foreground_processes: [
         { pid: 101, argv: ["echo", "codex"] },
         { pid: 102, argv: ["node", "/tools/codex.js"], cwd: "/repo" },
       ] },
     });
-    const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(null);
-    try {
-      expect((await paneProcessRoots("runtime-fixture", "codex")).pid).toBe(102);
-      expect(await paneProcessRoots("runtime-fixture", "claude")).toMatchObject({ omo: null, environ: null, pid: null, cwd: null });
-    } finally {
-      environ.mockRestore();
-      identity.mockRestore();
-      rpc.mockRestore();
-    }
+    using _identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
+    using _environ = spyOn(processEnv, "processEnviron").mockReturnValue(null);
+    expect((await paneProcessRoots("runtime-fixture", "codex")).pid).toBe(102);
+    expect(await paneProcessRoots("runtime-fixture", "claude")).toMatchObject({ omo: null, environ: null, pid: null, cwd: null });
   });
 
   it("reads an npm Codex's roots from its native child, not the node launcher listed before it", async () => {
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({
       process_info: { foreground_processes: [
         { pid: 201, argv: ["node", "/tools/bin/codex"], cwd: "/launcher" },
         { pid: 202, argv: ["/tools/vendor/x86_64-unknown-linux-musl/bin/codex"], cwd: "/native" },
       ] },
     });
-    const identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
-    const environ = spyOn(processEnv, "processEnviron").mockReturnValue(["CODEX_HOME=/fixture"]);
-    try {
-      expect(await paneProcessRoots("launcher-fixture", "codex")).toMatchObject({ pid: 202, cwd: "/native", environ: ["CODEX_HOME=/fixture"] });
-      expect(environ).toHaveBeenCalledWith(202);
-    } finally {
-      environ.mockRestore();
-      identity.mockRestore();
-      rpc.mockRestore();
-    }
+    using _identity = spyOn(omo, "omoProcessIdentity").mockReturnValue(null);
+    using environ = spyOn(processEnv, "processEnviron").mockReturnValue(["CODEX_HOME=/fixture"]);
+    expect(await paneProcessRoots("launcher-fixture", "codex")).toMatchObject({ pid: 202, cwd: "/native", environ: ["CODEX_HOME=/fixture"] });
+    expect(environ).toHaveBeenCalledWith(202);
   });
 
   it("returns no process roots when the process probe fails", async () => {
-    const rpc = spyOn(herdr, "herdrRpc").mockRejectedValue(new Error("fixture unavailable"));
-    try {
-      expect(await paneProcessRoots("missing-fixture", "pi")).toEqual({ omo: null, environ: null, pid: null, cwd: null });
-    } finally { rpc.mockRestore(); }
+    using _rpc = spyOn(herdr, "herdrRpc").mockRejectedValue(new Error("fixture unavailable"));
+    expect(await paneProcessRoots("missing-fixture", "pi")).toEqual({ omo: null, environ: null, pid: null, cwd: null });
   });
 });
 
@@ -534,12 +492,10 @@ describe("Devin pane identity", () => {
       mockedProcesses = [{ argv: ["/usr/local/bin/devin", "--resume=one"] }];
       expect((await paneConversation(pane.pane_id, undefined, {}, dbPath)).turns).toEqual(answer.turns);
       let snapshots = 0;
-      const snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({
+      using _snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({
         panes: [snapshots++ === 0 ? pane : { ...pane, agent_session: { agent: "devin", kind: "id", value: "two" } }],
       } as SessionSnapshot));
-      try {
-        await expect(paneConversation(pane.pane_id, undefined, {}, dbPath)).rejects.toThrow(ConversationUnavailable);
-      } finally { snapshot.mockRestore(); }
+      await expect(paneConversation(pane.pane_id, undefined, {}, dbPath)).rejects.toThrow(ConversationUnavailable);
     } finally {
       mockedPanes = [];
       mockedProcesses = [];
@@ -679,7 +635,7 @@ describe("parseClaudeTranscript", () => {
       { kind: "skill", skill: { name: "probe-skill", evidence: "invocation", status: "requested" } },
     ]);
   });
-  it("builds user and merged assistant turns with folded tool results", () => {
+  it("keeps thinking and tool output in order while omitting the /help echo", () => {
     const turns = parseClaudeTranscript(lines);
     expect(turns).toEqual([
       { role: "user", ts: "2026-09-19T08:00:00.000Z", parts: [{ kind: "text", text: "리팩터링 시작해줘" }] },
@@ -696,38 +652,38 @@ describe("parseClaudeTranscript", () => {
     const prompt = JSON.stringify({ type: "user", message: { role: "user", content: "plan it" } });
     const use = (id: string, input: object = { todos: [] }) => JSON.stringify({ type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id, name: "TodoWrite", input }] } });
     const result = (id: string, content: unknown, isError?: boolean) => JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, ...(isError === undefined ? {} : { is_error: isError }) }] } });
-    const tools = (text: string) => parseClaudeTranscript(text).flatMap((turn) => turn.parts).filter((part) => part.kind === "tool");
+    const tools = (...entries: string[]) => parseClaudeTranscript([prompt, ...entries].join("\n"))
+      .flatMap((turn) => turn.parts).filter((part) => part.kind === "tool");
 
-    it("pending call has native id and pending state", () => {
-      expect(tools([prompt, use("toolu_a")].join("\n"))).toMatchObject([{ call_id: "toolu_a", state: "pending", output: "" }]);
-    });
-
-    it("empty successful result is ok", () => {
-      const [part] = tools([prompt, use("toolu_a"), result("toolu_a", "")].join("\n"));
-      expect(part).toMatchObject({ call_id: "toolu_a", state: "ok", output: "" });
-      expect(part?.kind === "tool" && part.error).toBeFalsy();
-    });
-
-    it("explicit failed result is error", () => {
-      expect(tools([prompt, use("toolu_a"), result("toolu_a", "", true)].join("\n"))).toMatchObject([{ call_id: "toolu_a", state: "error", error: true }]);
-      expect(tools([prompt, use("toolu_b"), result("toolu_b", "Error: exit code 1", false)].join("\n"))).toMatchObject([{ call_id: "toolu_b", state: "ok" }]);
-    });
-
-    it("repeated identical calls retain distinct ids", () => {
-      const parts = tools([prompt, use("toolu_a"), result("toolu_a", "same"), use("toolu_b"), result("toolu_b", "same")].join("\n"));
-      expect(parts.map((part) => part.kind === "tool" && [part.call_id, part.state, part.input, part.output])).toEqual([
-        ["toolu_a", "ok", parts[1]?.kind === "tool" ? parts[1].input : "", "same"],
-        ["toolu_b", "ok", parts[0]?.kind === "tool" ? parts[0].input : "", "same"],
+    it("matches pending calls to results by id, including an empty success and an explicit denial", () => {
+      const calls = [use("toolu_a"), use("toolu_b")];
+      expect(tools(...calls)).toMatchObject([
+        { call_id: "toolu_a", state: "pending", output: "" },
+        { call_id: "toolu_b", state: "pending", output: "" },
       ]);
+      const answered = tools(...calls, result("toolu_b", "denied", true), result("toolu_a", ""));
+      expect(answered).toMatchObject([
+        { call_id: "toolu_a", state: "ok", output: "" },
+        { call_id: "toolu_b", state: "error", error: true, output: "denied" },
+      ]);
+      expect(answered[0]?.error).toBeFalsy();
     });
 
-    it("append and full poll replacement preserve call id and update or omit state", () => {
-      const first = [prompt, use("toolu_a"), use("toolu_b")];
-      expect(tools(first.join("\n")).map((part) => part.kind === "tool" && [part.call_id, part.state])).toEqual([["toolu_a", "pending"], ["toolu_b", "pending"]]);
-      const second = [...first, result("toolu_a", ""), result("toolu_b", "denied", true)];
-      expect(tools(second.join("\n")).map((part) => part.kind === "tool" && [part.call_id, part.state])).toEqual([["toolu_a", "ok"], ["toolu_b", "error"]]);
-      const long = tools([prompt, use("toolu_c"), result("toolu_c", "x".repeat(5000))].join("\n"))[0];
-      expect(long).toMatchObject({ call_id: "toolu_c", state: "ok", output_ref: "toolu_c", output_size: 5000 });
+    it("takes the error flag over the wording and keeps identical calls distinct", () => {
+      const parts = tools(use("a"), result("a", "", true), use("b"), result("b", "Error: exit code 1", false),
+        use("c"), result("c", "same"), use("d"), result("d", "same"));
+      expect(parts).toMatchObject([
+        { call_id: "a", state: "error", error: true },
+        { call_id: "b", state: "ok", output: "Error: exit code 1" },
+        { call_id: "c", state: "ok", output: "same" },
+        { call_id: "d", state: "ok", output: "same" },
+      ]);
+      for (const part of parts.slice(2)) expect(JSON.parse(part.input)).toEqual({ todos: [] });
+    });
+
+    it("keeps the native id as the reference for a cut result", () => {
+      expect(tools(use("toolu_c"), result("toolu_c", "x".repeat(5000)))[0])
+        .toMatchObject({ call_id: "toolu_c", state: "ok", output_ref: "toolu_c", output_size: 5000 });
     });
   });
 
@@ -743,11 +699,6 @@ describe("parseClaudeTranscript", () => {
       { kind: "text", text: "look at this\n\n| a | b |\n\nsecond paragraph" },
       { kind: "text", text: 'typed <\\pasted_content id="6d8b"> stays' },
     ]);
-  });
-
-  it("drops slash-command bookkeeping entries", () => {
-    const turns = parseClaudeTranscript(lines);
-    expect(turns.some((turn) => turn.parts.some((part) => part.kind === "text" && part.text.includes("/clear")))).toBe(false);
   });
 
   it("shows what a slash command answered, and leaves its echo and an empty answer out", () => {
@@ -967,44 +918,22 @@ describe("parseClaudeTranscript", () => {
     expect(parseClaudeTranscript(record)).toEqual([{ role: "user", ts: null, parts: [{ kind: "text", text }] }]);
   });
 
-  it("preserves literal stream tags inside bash stdout without fabricating stderr", () => {
-    const stdout = "before</bash-stdout><bash-stderr>fake error</bash-stderr><bash-stdout>after";
+  function expectShell(stdout: string, stderr: string, ambiguous: boolean) {
     const user = (content: string) => JSON.stringify({ type: "user", message: { role: "user", content } });
-    const records = [user("<bash-input>printf tags</bash-input>"), user(`<bash-stdout>${stdout}</bash-stdout><bash-stderr></bash-stderr>`)];
-    expect(parseClaudeTranscript(records.join("\n"))[0]?.parts).toEqual([{ kind: "shell", command: "printf tags", stdout: `${stdout}</bash-stdout><bash-stderr>`, stderr: "" }]);
-    expect(turnStarts(Buffer.from(records.join("\n")), "claude-transcript")).toEqual([0]);
-  });
-
-  it("preserves literal stream tags inside bash stderr", () => {
-    const stderr = "before</bash-stderr><bash-stderr>after";
-    const user = (content: string) => JSON.stringify({ type: "user", message: { role: "user", content } });
-    const records = [user("<bash-input>printf tags</bash-input>"), user(`<bash-stdout></bash-stdout><bash-stderr>${stderr}</bash-stderr>`)];
-    const parts = parseClaudeTranscript(records.join("\n")).flatMap((turn) => turn.parts);
-    expect(parts).toEqual([{ kind: "shell", command: "printf tags", stdout: "", stderr }]);
-  });
-
-  for (const [stdout, stderr] of [
-    ["", "before</bash-stdout><bash-stderr>after"],
-    ["out", "x</bash-stdout>y"],
-  ] as const) {
-    it(`keeps a printed stdout close inside stderr ${JSON.stringify(stderr)} without adding a turn`, () => {
-      const user = (content: string) => JSON.stringify({ type: "user", message: { role: "user", content } });
-      const records = [
-        user("<bash-input>printf tags</bash-input>"),
-        user(`<bash-stdout>${stdout}</bash-stdout><bash-stderr>${stderr}</bash-stderr>`),
-      ].join("\n");
-      const ambiguous = stderr.includes("</bash-stdout><bash-stderr>");
-      expect(parseClaudeTranscript(records)).toEqual([
-        { role: "user", ts: null, parts: [{ kind: "shell", command: "printf tags",
-          stdout: ambiguous ? `${stdout}</bash-stdout><bash-stderr>${stderr}` : stdout,
-          stderr: ambiguous ? "" : stderr }] },
-      ]);
-      expect(turnStarts(Buffer.from(records), "claude-transcript")).toEqual([0]);
-    });
+    const records = [user("<bash-input>printf tags</bash-input>"), user(`<bash-stdout>${stdout}</bash-stdout><bash-stderr>${stderr}</bash-stderr>`)].join("\n");
+    // With more than one possible separator, preserve the whole body and label no part of it as stderr.
+    const streams = ambiguous ? { stdout: `${stdout}</bash-stdout><bash-stderr>${stderr}`, stderr: "" } : { stdout, stderr };
+    expect(parseClaudeTranscript(records), records).toEqual([
+      { role: "user", ts: null, parts: [{ kind: "shell", command: "printf tags", ...streams }] },
+    ]);
+    expect(turnStarts(Buffer.from(records), "claude-transcript"), records).toEqual([0]);
   }
 
-  for (const { name, stdout, stderr, ambiguous } of [
-    { name: "N1", stdout: "a</bash-stdout><bash-stderr>b", stderr: "", ambiguous: true },
+  it.each([
+    { name: "nested stdout and stderr", stdout: "before</bash-stdout><bash-stderr>fake error</bash-stderr><bash-stdout>after", stderr: "", ambiguous: true },
+    { name: "repeated stderr", stdout: "", stderr: "before</bash-stderr><bash-stderr>after", ambiguous: false },
+    { name: "separator inside stderr", stdout: "", stderr: "before</bash-stdout><bash-stderr>after", ambiguous: true },
+    { name: "stdout close inside stderr", stdout: "out", stderr: "x</bash-stdout>y", ambiguous: false },
     { name: "N2", stdout: 'user("<bash-stdout>Hello</bash-stdout><bash-stderr></bash-stderr>", 1)', stderr: "", ambiguous: true },
     {
       name: "N3",
@@ -1016,61 +945,21 @@ describe("parseClaudeTranscript", () => {
     { name: "N6", stdout: "", stderr: "x</bash-stderr><bash-stdout>y", ambiguous: false },
     { name: "N7", stdout: "o", stderr: "a</bash-stderr><bash-stdout>b</bash-stdout><bash-stderr>c", ambiguous: true },
     { name: "H", stdout: "ok", stderr: "x</bash-stdout><bash-stderr>y", ambiguous: true },
-    { name: "Codex R1", stdout: "before</bash-stdout><bash-stderr>after", stderr: "", ambiguous: true },
+    { name: "separator inside stdout", stdout: "before</bash-stdout><bash-stderr>after", stderr: "", ambiguous: true },
     { name: "Codex R2", stdout: "", stderr: "before</bash-stderr><bash-stdout>middle</bash-stdout><bash-stderr>after", ambiguous: true },
     { name: "empty-candidate collision", stdout: "x", stderr: "y</bash-stdout><bash-stderr>", ambiguous: true },
     { name: "ambiguous trailing whitespace", stdout: "x</bash-stdout>\n<bash-stderr>y", stderr: "z \n", ambiguous: true },
-  ]) {
-    it(`keeps deterministic bash output ${name} intact in one shell turn`, () => {
-      const user = (content: string) => JSON.stringify({ type: "user", message: { role: "user", content } });
-      const records = [
-        user("<bash-input>printf tags</bash-input>"),
-        user(`<bash-stdout>${stdout}</bash-stdout><bash-stderr>${stderr}</bash-stderr>`),
-      ].join("\n");
-      const expectedStdout = ambiguous ? `${stdout}</bash-stdout><bash-stderr>${stderr}` : stdout;
-      const expectedStderr = ambiguous ? "" : stderr;
-      expect(parseClaudeTranscript(records)).toEqual([
-        { role: "user", ts: null, parts: [{ kind: "shell", command: "printf tags", stdout: expectedStdout, stderr: expectedStderr }] },
-      ]);
-      expect(turnStarts(Buffer.from(records), "claude-transcript")).toEqual([0]);
-    });
-  }
+  ])("keeps bash output intact in one shell turn: $name", ({ stdout, stderr, ambiguous }) => {
+    expectShell(stdout, stderr, ambiguous);
+  });
 
-  it("never fabricates stderr or loses payload characters across seeded bash tag pairs", () => {
-    const pieces = ["<bash-stdout>", "</bash-stdout>", "<bash-stderr>", "</bash-stderr>", "one", "two"];
-    const user = (content: string) => JSON.stringify({ type: "user", message: { role: "user", content } });
-    for (const seed of [0x2176, 0xc0de]) {
-      let state = seed;
-      const next = () => {
-        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-        return state;
-      };
-      const payload = () => {
-        const count = next() % 9;
-        let text = "";
-        for (let i = 0; i < count; i++) text += pieces[next() % pieces.length];
-        return text;
-      };
-      for (let i = 0; i < 512; i++) {
-        const stdout = payload(), stderr = payload();
-        const records = [
-          user("<bash-input>printf tags</bash-input>"),
-          user(`<bash-stdout>${stdout}</bash-stdout><bash-stderr>${stderr}</bash-stderr>`),
-        ].join("\n");
-        const turns = parseClaudeTranscript(records);
-        expect(turns).toHaveLength(1);
-        const shell = turns[0]?.parts[0];
-        if (shell?.kind !== "shell") throw new Error("Expected one shell card");
-        expect(shell.stderr === "" || shell.stderr === stderr).toBe(true);
-        const shown = `${shell.stdout ?? ""}${shell.stderr ?? ""}`;
-        let at = 0;
-        for (const character of stdout + stderr) {
-          const found = shown.indexOf(character, at);
-          expect(found).toBeGreaterThanOrEqual(at);
-          at = found + 1;
-        }
-        expect(turnStarts(Buffer.from(records), "claude-transcript")).toEqual([0]);
-      }
+  it("keeps literal bash tags on either side and never invents stderr for ambiguous pairs", () => {
+    const literals = ["", "one", "한글 👋", "<bash-stdout>", "</bash-stdout>", "<bash-stderr>", "</bash-stderr>",
+      "one</bash-stderr><bash-stdout>two", "<bash-stdout>".repeat(8)];
+    const separators = ["</bash-stdout><bash-stderr>", "one</bash-stdout> \n<bash-stderr>two", "</bash-stdout><bash-stderr>".repeat(3)];
+    const payloads = [...literals, ...separators];
+    for (const stdout of payloads) for (const stderr of payloads) {
+      expectShell(stdout, stderr, separators.includes(stdout) || separators.includes(stderr));
     }
   });
 
@@ -1103,6 +992,8 @@ describe("parseClaudeTranscript", () => {
     expect(notices([local("<local-command-stdout>done \u001b]8;;https://example.test/?token=hidden</local-command-stdout>")])).toEqual(["done"]);
     // ESC ( B is one sequence: no stray B
     expect(notices([local("<local-command-stdout>\u001b(Bplain\u001b[m text</local-command-stdout>")])).toEqual(["plain text"]);
+    // a DCS string goes whole, payload and all
+    expect(notices([local("<local-command-stdout>\u001bP1$r0m\u001b\\dcs \u001b]8;;https://example.com\u0007text\u001b]8;;\u0007</local-command-stdout>")])).toEqual(["dcs text"]);
     expect(notices([local("<local-command-stdout>out</local-command-stdout>\n<local-command-stderr>err</local-command-stderr>")])).toEqual(["out\nerr"]);
     expect(notices([local("<local-command-stdout>Use </local-command-stdout> in this example.</local-command-stdout>")])).toEqual(["Use </local-command-stdout> in this example."]);
     expect(notices([local("<local-command-stdout>a </local-command-stdout> b</local-command-stdout>\n<local-command-stderr>err</local-command-stderr>")])).toEqual(["a </local-command-stdout> b\nerr"]);
@@ -1155,11 +1046,6 @@ describe("parseClaudeTranscript", () => {
       // unterminated opener, or from every closing tag, quadruples it.
       expect(work(local(40_000, unit)) / work(local(20_000, unit))).toBeLessThan(2.5);
     }
-  });
-
-  it("keeps thinking blocks in transcript order", () => {
-    const assistant = parseClaudeTranscript(lines)[1];
-    expect(assistant?.parts.map((part) => part.kind)).toEqual(["text", "tool", "thinking", "text"]);
   });
 
   it("reads thinking that Claude Code displays as updates as narration in the work", () => {
@@ -1654,7 +1540,7 @@ const ompLines = [
 ].join("\n");
 
 describe("parseOmpTranscript", () => {
-  it("builds user and merged assistant turns with folded tool results", () => {
+  it("folds tool results, preserves both thinking formats and skips headers and image-only turns", () => {
     const turns = parseOmpTranscript(ompLines);
     expect(turns).toEqual([
       { role: "user", ts: "2026-09-20T08:39:00.000Z", parts: [{ kind: "text", text: "주소좀 줘봐" }] },
@@ -1665,18 +1551,8 @@ describe("parseOmpTranscript", () => {
         { kind: "text", text: "http://100.123.228.51:7317" },
       ] },
     ]);
-  });
-
-  it("keeps thinking parts while ignoring title/session headers", () => {
-    const rendered = JSON.stringify(parseOmpTranscript(ompLines));
-    expect(rendered).toContain("\"kind\":\"thinking\",\"text\":\"internal reasoning stays private\"");
-    expect(rendered).toContain("\"kind\":\"thinking\",\"text\":\"alternate thinking field\"");
-    expect(rendered).not.toContain("프로젝트 불편사항 패치");
-  });
-
-  it("skips an image-only user part instead of an empty turn", () => {
-    const turns = parseOmpTranscript(ompLines);
-    expect(turns.filter((turn) => turn.role === "user")).toHaveLength(1);
+    expect(JSON.stringify(turns)).not.toContain("프로젝트 불편사항 패치");
+    expect(parseOmpTranscript(`${ompLines}\n{"type":"mess`)).toEqual(turns);
   });
 
   it("falls back to the first interesting argument when a toolCall has no intent", () => {
@@ -1687,10 +1563,6 @@ describe("parseOmpTranscript", () => {
     ].join("\n");
     const tool = parseOmpTranscript(noIntent)[0]?.parts[0];
     expect(tool && tool.kind === "tool" ? tool.summary : "").toBe("/tmp/x");
-  });
-
-  it("survives a torn tail line while omp is mid-append", () => {
-    expect(parseOmpTranscript(`${ompLines}\n{"type":"mess`).length).toBe(2);
   });
 
   it("trims a huge tool result and caps the turn list", () => {
@@ -1709,22 +1581,6 @@ describe("parseOmpTranscript", () => {
       JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: `m${i}` }] } }),
     ).join("\n");
     expect(parseOmpTranscript(many).length).toBe(MAX_TURNS);
-  });
-});
-
-describe("omo transcript resolution", () => {
-  it("recognizes omo from a pane's foreground processes, not from herdr's label", () => {
-    // argv exactly as herdr's pane.process_info reported them for an omo pane
-    expect(isOmoProcess(["node", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"])).toBeTrue();
-    expect(isOmoProcess(["bun", "/home/u/lib/node_modules/omo-ai/bin/omo.js"])).toBeTrue();
-    expect(isOmoProcess(["bun", "/home/u/lib/node_modules/omo-ai/node_modules/@code-yeongyu/senpi/dist/bundle/cli.js", "--extension", "/home/u/lib/node_modules/omo-ai/plugin"])).toBeTrue();
-    expect(isOmoProcess(["/home/u/lib/node_modules/omo-ai/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude", "--output-format", "stream-json"])).toBeTrue();
-
-    expect(isOmoProcess(["/home/u/.local/bin/claude"])).toBeFalse();
-    expect(isOmoProcess(["omp"])).toBeFalse();
-    expect(isOmoProcess(["node", "/home/u/omo-tools/watch.js"])).toBeFalse();
-    expect(isOmoProcess(["printf", "%s\\n", "/home/u/.local/bin:/home/u/lib/node_modules/omo-ai/node_modules/.bin:/usr/bin"])).toBeFalse();
-    expect(isOmoProcess(["printf", "%s\\n", "/usr/bin:/home/u/.nvm/versions/node/v24.18.0/bin/omo"])).toBeFalse();
   });
 });
 
@@ -1926,18 +1782,24 @@ describe("gjc sessions", () => {
   it("ends a turn at an answer that stopped, so a hidden wake-up's work does not fold that answer away", () => {
     // omo 5.x: a monitor notification (display:false) wakes the agent after its final answer
     const assistant = (ts: string, stopReason: string, content: unknown[]) => JSON.stringify({ type: "message", timestamp: ts, message: { role: "assistant", content, stopReason } });
+    const wake = JSON.stringify({ type: "custom_message", customType: "senpi-monitor:notification", display: false, timestamp: "2026-10-05T22:14:54.500Z", content: "<system-reminder>READY</system-reminder>" });
     const text = [
       JSON.stringify({ type: "message", timestamp: "2026-10-05T22:09:00.000Z", message: { role: "user", content: [{ type: "text", text: "review #368" }] } }),
       assistant("2026-10-05T22:09:15.000Z", "toolUse", [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } }]),
       JSON.stringify({ type: "message", timestamp: "2026-10-05T22:09:16.000Z", message: { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "ok" }] } }),
       assistant("2026-10-05T22:14:54.000Z", "stop", [{ type: "thinking", thinking: "done" }, { type: "text", text: "The full review." }]),
-      JSON.stringify({ type: "custom_message", customType: "senpi-monitor:notification", display: false, timestamp: "2026-10-05T22:14:54.500Z", content: "<system-reminder>READY</system-reminder>" }),
+      wake,
       assistant("2026-10-05T22:14:58.000Z", "stop", [{ type: "thinking", thinking: "nothing new" }, { type: "text", text: "Nothing new to do." }]),
     ].join("\n");
     const turns = parseOmpTranscript(text);
     expect(turns.map((turn) => turn.role)).toEqual(["user", "assistant", "assistant"]);
     expect(turns[1]!.parts.at(-1)).toEqual({ kind: "text", text: "The full review.", phase: "final_answer" });
     expect(turns[2]).toEqual({ role: "assistant", ts: "2026-10-05T22:14:58.000Z", end_ts: "2026-10-05T22:14:58.000Z", parts: [{ kind: "thinking", text: "nothing new" }, { kind: "text", text: "Nothing new to do.", phase: "final_answer" }] });
+    const more = Array.from({ length: 6 }, (_, n) => `follow-up ${n}`);
+    const sequence = more.flatMap((reply, i) => [wake, assistant(`2026-10-05T22:15:0${i}.000Z`, "stop", [{ type: "text", text: reply }])]);
+    const resumed = parseOmpTranscript([text, ...sequence, wake].join("\n"));
+    expect(resumed.slice(0, turns.length)).toEqual(turns);
+    expect(resumed.slice(turns.length).map(turn => turn.parts)).toEqual(more.map(text => [{ kind: "text", text, phase: "final_answer" }]));
   });
 
   it("says which kind of notice the runtime delivered, and nothing where the runtime named none", () => {
@@ -2070,6 +1932,32 @@ describe("transcript pages", () => {
   ].map((entry) => JSON.stringify(entry)).join("\n");
   const texts = (turns: { parts: { kind: string; text?: string; output?: string }[] }[]) =>
     turns.map((turn) => turn.parts.map((part) => part.kind === "tool" ? `[${part.output}]` : part.text).join(" "));
+
+  it("keeps only the suffix after the last OMP context reset, on a live page and a cold read", () => {
+    const path = join(temp(), "reset.jsonl");
+    const reset = JSON.stringify({ type: "custom", customType: "context_clear" });
+    const row = (content: string) => JSON.stringify({ type: "message", message: { role: "user", content } });
+    const shown = () => texts(transcriptPage("omp-transcript", path).turns);
+    writeFileSync(path, [row("first"), reset, row("second"), ""].join("\n"));
+    expect(shown()).toEqual(["second"]);
+    appendFileSync(path, [reset, row("한글"), row("tail"), ""].join("\n"));
+    expect(shown()).toEqual(["한글", "tail"]);
+    forgetTranscriptState();
+    expect(shown()).toEqual(["한글", "tail"]);
+  });
+
+  it("uses the last omp settings between the metadata head and the visible page (#279)", () => {
+    const path = join(temp(), "omp.jsonl");
+    writeFileSync(path, [
+      { type: "model_change", modelId: "before" }, { type: "thinking_level_change", thinkingLevel: "high" },
+      { type: "padding", text: "x".repeat(95_000) },
+      { type: "model_change", modelId: "after" }, { type: "thinking_level_change", thinkingLevel: "xhigh" },
+      ...Array.from({ length: 155 }, (_, i) => ({ type: "message", message: { role: "user", content: [{ type: "text", text: `turn ${i}` }] } })),
+    ].map(record => JSON.stringify(record)).join("\n") + "\n");
+    const page = transcriptPage("omp-transcript", path);
+    expect(typeof page.cursor).toBe("string");
+    expect(page.metadata).toEqual({ model: "after", reasoning_effort: "xhigh" });
+  });
 
   it("shows another session's message as its own notice turn, so the work it starts is not appended to the answer before it", () => {
     const path = join(temp(), "peer.jsonl");
@@ -2568,106 +2456,7 @@ describe("transcript pages", () => {
     expect(texts(older.turns).slice(0, 3)).toEqual(["prompt 0", "[out 0] answer 0", "run the long job"]);
   });
 
-  it("refuses a cursor once the rollouts before the live file change, instead of pointing at other turns", () => {
-    const home = join(temp(), "codex");
-    const thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
-    const task = (n: number) => [
-      { type: "event_msg", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "task_started" } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `prompt ${n}` }] } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:01.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `answer ${n}` }] } },
-    ].map((entry) => JSON.stringify(entry)).join("\n");
-    const meta = (extra = {}) => JSON.stringify({ type: "session_meta", payload: { source: "cli", thread_source: "user", ...extra } });
-    mkdirSync(join(home, "sessions", "2026", "09", "15"), { recursive: true });
-    mkdirSync(join(home, "sessions", "2026", "09", "23"), { recursive: true });
-    const kept = `${meta()}\n${Array.from({ length: 20 }, (_, n) => task(n)).join("\n")}\n`;
-    const segment = join(home, "sessions", "2026", "09", "23", `rollout-2026-09-23T10-46-43-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`);
-    writeFileSync(segment, `${meta({ history_base: { thread_id: thread, end_ordinal_exclusive: kept.split("\n").length - 1, end_byte_offset: Buffer.byteLength(kept) } })}\n${Array.from({ length: 60 }, (_, n) => task(20 + n)).join("\n")}\n`);
-    forgetHistoryChains();
-    const newest = transcriptPage("codex-transcript", segment, {}, home);
-    const older = transcriptPage("codex-transcript", segment, { before: newest.cursor! }, home);
-    expect(texts(older.turns)[0]).toBe("prompt 20");
-    writeFileSync(join(home, "sessions", "2026", "09", "15", `rollout-2026-09-15T12-58-12-${thread}.jsonl`), kept);
-    forgetHistoryChains();
-    expect(() => transcriptPage("codex-transcript", segment, { before: newest.cursor! }, home)).toThrow(HistoryChanged);
-    expect(() => transcriptPage("codex-transcript", segment, { from: newest.cursor! }, home)).toThrow(HistoryChanged);
-    const again = transcriptPage("codex-transcript", segment, {}, home);
-    const all = [...transcriptPage("codex-transcript", segment, { before: again.cursor! }, home).turns, ...again.turns];
-    expect(texts(all)[0]).toBe("prompt 0");
-  });
-
-  it("looks a remembered chain up again once a rollout in it is archived, instead of failing every read", () => {
-    const home = join(temp(), "codex");
-    const thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
-    const task = (n: number) => [
-      { type: "event_msg", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "task_started" } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `prompt ${n}` }] } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:01.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `answer ${n}` }] } },
-    ].map((entry) => JSON.stringify(entry)).join("\n");
-    const meta = (extra = {}) => JSON.stringify({ type: "session_meta", payload: { source: "cli", thread_source: "user", ...extra } });
-    mkdirSync(join(home, "sessions", "2026", "09", "15"), { recursive: true });
-    mkdirSync(join(home, "sessions", "2026", "09", "23"), { recursive: true });
-    mkdirSync(join(home, "archived_sessions"), { recursive: true });
-    const kept = `${meta()}\n${Array.from({ length: 80 }, (_, n) => task(n)).join("\n")}\n`;
-    const parent = join(home, "sessions", "2026", "09", "15", `rollout-2026-09-15T12-58-12-${thread}.jsonl`);
-    writeFileSync(parent, kept);
-    const segment = join(home, "sessions", "2026", "09", "23", `rollout-2026-09-23T10-46-43-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`);
-    writeFileSync(segment, `${meta({ history_base: { thread_id: thread, end_ordinal_exclusive: kept.split("\n").length - 1, end_byte_offset: Buffer.byteLength(kept) } })}\n${Array.from({ length: 3 }, (_, n) => task(80 + n)).join("\n")}\n`);
-    forgetHistoryChains();
-    const before = transcriptPage("codex-transcript", segment, {}, home);
-    expect(texts(before.turns)[0]).toBe("prompt 33");
-    expect(before.cursor).not.toBeNull();
-    renameSync(parent, join(home, "archived_sessions", `rollout-2026-09-15T12-58-12-${thread}.jsonl`));
-    const after = transcriptPage("codex-transcript", segment, {}, home);
-    expect(texts(after.turns)).toEqual(["prompt 80", "answer 80", "prompt 81", "answer 81", "prompt 82", "answer 82"]);
-    expect(() => transcriptPage("codex-transcript", segment, { before: before.cursor! }, home)).toThrow(HistoryChanged);
-  });
-
-  it("answers nothing from another rollout that a folder swap puts at a parent rollout's path around its opens", () => {
-    const home = join(temp(), "codex");
-    const thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
-    const task = (n: number, said = "prompt ") => [
-      { type: "event_msg", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "task_started" } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `${said}${n}` }] } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:01.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `answer ${n}` }] } },
-    ].map((entry) => JSON.stringify(entry)).join("\n");
-    const meta = (extra = {}) => JSON.stringify({ type: "session_meta", payload: { source: "cli", thread_source: "user", ...extra } });
-    const day = join(home, "sessions", "2026", "09", "15");
-    const elsewhere = join(temp(), "15");
-    mkdirSync(day, { recursive: true });
-    mkdirSync(elsewhere);
-    mkdirSync(join(home, "sessions", "2026", "09", "23"), { recursive: true });
-    const name = `rollout-2026-09-15T12-58-12-${thread}.jsonl`;
-    const kept = `${meta()}\n${Array.from({ length: 80 }, (_, n) => task(n)).join("\n")}\n`;
-    writeFileSync(join(day, name), kept);
-    writeFileSync(join(elsewhere, name), `${meta()}\n${Array.from({ length: 80 }, (_, n) => task(n, "FOREIGN")).join("\n")}\n`);
-    const segment = join(home, "sessions", "2026", "09", "23", `rollout-2026-09-23T10-46-43-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`);
-    writeFileSync(segment, `${meta({ history_base: { thread_id: thread, end_ordinal_exclusive: kept.split("\n").length - 1, end_byte_offset: Buffer.byteLength(kept) } })}\n${Array.from({ length: 3 }, (_, n) => task(80 + n)).join("\n")}\n`);
-    forgetHistoryChains();
-    const parent = join(day, name);
-    const away = join(temp(), "away");
-    let swaps = 0;
-    const { openSync } = fs;
-    const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
-      if (args[0] !== parent) return openSync(...args);
-      swaps++;
-      renameSync(day, away);
-      renameSync(elsewhere, day);
-      try { return openSync(...args); }
-      finally {
-        renameSync(day, elsewhere);
-        renameSync(away, day);
-      }
-    }) as typeof fs.openSync);
-    let answer: unknown;
-    try { answer = transcriptPage("codex-transcript", segment, {}, home); }
-    catch (error) { answer = error; }
-    finally { opens.mockRestore(); }
-    expect(swaps).toBeGreaterThan(0);
-    expect(JSON.stringify(answer)).not.toContain("FOREIGN");
-    expect(answer).toBeInstanceOf(ConversationReadPending);
-  });
-
-  const codexChain = () => {
+  function codexChain({ previous = 80, current = 3, missing = false } = {}) {
     const home = join(temp(), "codex");
     const thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
     const task = (n: number, said = "prompt ") => [
@@ -2680,44 +2469,77 @@ describe("transcript pages", () => {
     mkdirSync(day, { recursive: true });
     mkdirSync(join(home, "sessions", "2026", "09", "23"), { recursive: true });
     const parent = join(day, `rollout-2026-09-15T12-58-12-${thread}.jsonl`);
-    const kept = `${meta()}\n${Array.from({ length: 80 }, (_, n) => task(n)).join("\n")}\n`;
-    writeFileSync(parent, kept);
+    const kept = `${meta()}\n${Array.from({ length: previous }, (_, n) => task(n)).join("\n")}\n`;
+    if (!missing) writeFileSync(parent, kept);
     const live = join(home, "sessions", "2026", "09", "23", `rollout-2026-09-23T10-46-43-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`);
-    writeFileSync(live, `${meta({ history_base: { thread_id: thread, end_ordinal_exclusive: kept.split("\n").length - 1, end_byte_offset: Buffer.byteLength(kept) } })}\n${Array.from({ length: 3 }, (_, n) => task(80 + n)).join("\n")}\n`);
-    const foreign = `${meta()}\n${Array.from({ length: 80 }, (_, n) => task(n, "FOREIGN")).join("\n")}\n`;
-    forgetHistoryChains();
-    return { home, thread, day, parent, live, foreign, task };
-  };
+    writeFileSync(live, `${meta({ history_base: { thread_id: thread, end_ordinal_exclusive: kept.split("\n").length - 1, end_byte_offset: Buffer.byteLength(kept) } })}\n${Array.from({ length: current }, (_, n) => task(previous + n)).join("\n")}\n`);
+    codexHistory.forgetHistoryChains();
+    return { home, thread, day, parent, live, kept, task, meta };
+  }
 
-  it("never resolves a Codex chain to another conversation's rollout because a folder swap hid the parent around its open", () => {
-    const { home, thread, day, parent, live, foreign } = codexChain();
-    mkdirSync(join(home, "sessions", "2026", "09", "14"));
-    writeFileSync(join(home, "sessions", "2026", "09", "14", `rollout-2026-09-14T12-58-12-${thread}.jsonl`), foreign);
-    const elsewhere = join(temp(), "15");
-    const away = join(temp(), "away");
-    mkdirSync(elsewhere);
-    writeFileSync(join(elsewhere, basename(parent)), "not a rollout\n");
-    let swaps = 0;
-    const { openSync } = fs;
-    const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
-      if (args[0] !== parent) return openSync(...args);
-      swaps++;
-      renameSync(day, away);
-      renameSync(elsewhere, day);
-      try { return openSync(...args); }
-      finally {
-        renameSync(day, elsewhere);
-        renameSync(away, day);
-      }
-    }) as typeof fs.openSync);
-    let answer: unknown;
-    try { answer = transcriptPage("codex-transcript", live, {}, home); }
-    catch (error) { answer = error; }
-    finally { opens.mockRestore(); }
-    expect(swaps).toBeGreaterThan(0);
-    expect(JSON.stringify(answer)).not.toContain("FOREIGN");
-    expect(answer).toBeInstanceOf(ConversationReadPending);
+  it("refuses a cursor once the rollouts before the live file change, instead of pointing at other turns", () => {
+    const { home, parent, live, kept } = codexChain({ previous: 20, current: 60, missing: true });
+    const newest = transcriptPage("codex-transcript", live, {}, home);
+    const older = transcriptPage("codex-transcript", live, { before: newest.cursor! }, home);
+    expect(texts(older.turns)[0]).toBe("prompt 20");
+    writeFileSync(parent, kept);
+    codexHistory.forgetHistoryChains();
+    expect(() => transcriptPage("codex-transcript", live, { before: newest.cursor! }, home)).toThrow(HistoryChanged);
+    expect(() => transcriptPage("codex-transcript", live, { from: newest.cursor! }, home)).toThrow(HistoryChanged);
+    const again = transcriptPage("codex-transcript", live, {}, home);
+    const all = [...transcriptPage("codex-transcript", live, { before: again.cursor! }, home).turns, ...again.turns];
+    expect(texts(all)[0]).toBe("prompt 0");
   });
+
+  it("looks a remembered chain up again once a rollout in it is archived, instead of failing every read", () => {
+    const { home, parent, live } = codexChain();
+    mkdirSync(join(home, "archived_sessions"), { recursive: true });
+    const before = transcriptPage("codex-transcript", live, {}, home);
+    expect(texts(before.turns)[0]).toBe("prompt 33");
+    expect(before.cursor).not.toBeNull();
+    renameSync(parent, join(home, "archived_sessions", basename(parent)));
+    const after = transcriptPage("codex-transcript", live, {}, home);
+    expect(texts(after.turns)).toEqual(["prompt 80", "answer 80", "prompt 81", "answer 81", "prompt 82", "answer 82"]);
+    expect(() => transcriptPage("codex-transcript", live, { before: before.cursor! }, home)).toThrow(HistoryChanged);
+  });
+
+  for (const swap of ["another conversation", "an invalid parent"] as const) {
+    it(`refuses to read a Codex chain when a folder swap exposes ${swap} during the parent open`, () => {
+      const { home, thread, day, parent, live, task, meta } = codexChain();
+      const foreign = `${meta()}\n${Array.from({ length: 80 }, (_, n) => task(n, "FOREIGN")).join("\n")}\n`;
+      const elsewhere = join(temp(), "15");
+      const away = join(temp(), "away");
+      mkdirSync(elsewhere);
+      if (swap === "another conversation") {
+        writeFileSync(join(elsewhere, basename(parent)), foreign);
+      } else {
+        // A second candidate would match if the swapped-out parent were treated as absent.
+        mkdirSync(join(home, "sessions", "2026", "09", "14"));
+        writeFileSync(join(home, "sessions", "2026", "09", "14", `rollout-2026-09-14T12-58-12-${thread}.jsonl`), foreign);
+        writeFileSync(join(elsewhere, basename(parent)), "not a rollout\n");
+      }
+      let swaps = 0;
+      const { openSync } = fs;
+      const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) => {
+        if (args[0] !== parent) return openSync(...args);
+        swaps++;
+        renameSync(day, away);
+        renameSync(elsewhere, day);
+        try { return openSync(...args); }
+        finally {
+          renameSync(day, elsewhere);
+          renameSync(away, day);
+        }
+      }) as typeof fs.openSync);
+      let answer: unknown;
+      try { answer = transcriptPage("codex-transcript", live, {}, home); }
+      catch (error) { answer = error; }
+      finally { opens.mockRestore(); }
+      expect(swaps).toBeGreaterThan(0);
+      expect(JSON.stringify(answer)).not.toContain("FOREIGN");
+      expect(answer).toBeInstanceOf(ConversationReadPending);
+    });
+  }
 
   it("reads no replacement of a Codex parent rollout its remembered chain was resolved without", () => {
     const { home, parent, live, task } = codexChain();
@@ -2733,25 +2555,12 @@ describe("transcript pages", () => {
   });
 
   it("pages across the rollouts a backtracked Codex conversation continues", () => {
-    const home = join(temp(), "codex");
-    const thread = "01a0a337-19e8-7712-92f5-aa0883392afd";
-    const task = (n: number) => [
-      { type: "event_msg", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "task_started" } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:00.000Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `prompt ${n}` }] } },
-      { type: "response_item", timestamp: "2026-09-23T00:00:01.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `answer ${n}` }] } },
-    ].map((entry) => JSON.stringify(entry)).join("\n");
-    const meta = (extra = {}) => JSON.stringify({ type: "session_meta", payload: { source: "cli", thread_source: "user", ...extra } });
-    mkdirSync(join(home, "sessions", "2026", "09", "15"), { recursive: true });
-    mkdirSync(join(home, "sessions", "2026", "09", "23"), { recursive: true });
-    const kept = `${meta()}\n${Array.from({ length: 60 }, (_, n) => task(n)).join("\n")}\n`;
-    const keptLines = kept.split("\n").length - 1;
-    writeFileSync(join(home, "sessions", "2026", "09", "15", `rollout-2026-09-15T12-58-12-${thread}.jsonl`), `${kept}${task(999)}\n`);
-    const segment = join(home, "sessions", "2026", "09", "23", `rollout-2026-09-23T10-46-43-${thread}_01a0cbf1-9b0e-7383-a345-80974b279c68.jsonl`);
-    writeFileSync(segment, `${meta({ history_base: { thread_id: thread, end_ordinal_exclusive: keptLines, end_byte_offset: Buffer.byteLength(kept) } })}\n${Array.from({ length: 10 }, (_, n) => task(60 + n)).join("\n")}\n`);
+    const { home, parent, live, task } = codexChain({ previous: 60, current: 10 });
+    appendFileSync(parent, `${task(999)}\n`); // discarded when Codex backtracked
 
-    const newest = transcriptPage("codex-transcript", segment, {}, home);
+    const newest = transcriptPage("codex-transcript", live, {}, home);
     expect(texts(newest.turns)[0]).toBe("prompt 20");
-    const older = transcriptPage("codex-transcript", segment, { before: newest.cursor! }, home);
+    const older = transcriptPage("codex-transcript", live, { before: newest.cursor! }, home);
     expect(older.cursor).toBeNull();
     const all = texts([...older.turns, ...newest.turns]);
     expect(all).toEqual(Array.from({ length: 70 }, (_, n) => [`prompt ${n}`, `answer ${n}`]).flat());
@@ -2856,26 +2665,23 @@ describe("images and compactions in a Claude transcript", () => {
 });
 
 describe("transcriptImageAsync", () => {
-  it("decodes the image a ref names, and nothing else", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-image-"));
-    try {
-      const path = join(dir, "session.jsonl");
-      const uuid = "11111111-2222-3333-4444-555555555555";
-      const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-      writeFileSync(path, [
-        { type: "user", uuid: "99999999-2222-3333-4444-555555555555", message: { content: [{ type: "text", text: "x" }] } },
-        { type: "user", uuid, message: { content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: png.toString("base64") } }, { type: "text", text: "what?" }, { type: "image", source: { type: "base64", media_type: "image/svg+xml", data: "PHN2Zz4=" } }] } },
-      ].map((entry) => JSON.stringify(entry)).join("\n"));
-      const image = await transcriptImageAsync(path, `${uuid}:0`);
-      expect(image?.mediaType).toBe("image/png");
-      expect(Buffer.from(image!.bytes).equals(png)).toBe(true);
-      expect(await transcriptImageAsync(path, `${uuid}:1`)).toBeNull();
-      expect(await transcriptImageAsync(path, `${uuid}:2`)).toBeNull();
-      expect(await transcriptImageAsync(path, "99999999-2222-3333-4444-555555555555:0")).toBeNull();
-      expect(await transcriptImageAsync(path, "../../etc/passwd:0")).toBeNull();
-      expect(await transcriptImageAsync(join(dir, "missing.jsonl"), `${uuid}:0`)).toBeNull();
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+  it("decodes the image a ref names, and nothing else", () => withTempDir("herdr-image-", async (dir) => {
+    const path = join(dir, "session.jsonl");
+    const uuid = "11111111-2222-3333-4444-555555555555";
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    writeFileSync(path, [
+      { type: "user", uuid: "99999999-2222-3333-4444-555555555555", message: { content: [{ type: "text", text: "x" }] } },
+      { type: "user", uuid, message: { content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: png.toString("base64") } }, { type: "text", text: "what?" }, { type: "image", source: { type: "base64", media_type: "image/svg+xml", data: "PHN2Zz4=" } }] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n"));
+    const image = await transcriptImageAsync(path, `${uuid}:0`);
+    expect(image?.mediaType).toBe("image/png");
+    expect(Buffer.from(image!.bytes).equals(png)).toBe(true);
+    expect(await transcriptImageAsync(path, `${uuid}:1`)).toBeNull();
+    expect(await transcriptImageAsync(path, `${uuid}:2`)).toBeNull();
+    expect(await transcriptImageAsync(path, "99999999-2222-3333-4444-555555555555:0")).toBeNull();
+    expect(await transcriptImageAsync(path, "../../etc/passwd:0")).toBeNull();
+    expect(await transcriptImageAsync(join(dir, "missing.jsonl"), `${uuid}:0`)).toBeNull();
+  }));
 
   it("decodes a tool's picture by its place in the result, and only a picture the page would name", async () => {
     const dir = mkdtempSync(join(tmpdir(), "herdr-image-"));
@@ -3105,113 +2911,96 @@ describe("transcriptImageAsync", () => {
 });
 
 describe("a cut tool output and the whole of it", () => {
-  it("keeps the call id of an output cut for the page, and finds the whole one by it", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-output-"));
-    try {
-      const long = "x".repeat(9_000);
-      const claude = [
-        { type: "assistant", timestamp: "2026-09-27T00:00:00Z", message: { content: [{ type: "tool_use", id: "toolu_long", name: "Bash", input: { command: "big" } }, { type: "tool_use", id: "toolu_short", name: "Bash", input: { command: "small" } }] } },
-        { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_long", content: long }, { type: "tool_result", tool_use_id: "toolu_short", content: "ok" }] } },
-      ].map((entry) => JSON.stringify(entry)).join("\n");
-      const tools = parseClaudeTranscript(claude).flatMap((turn) => turn.parts).filter((part) => part.kind === "tool");
-      expect(tools.map((tool) => [tool.output_ref, tool.output_size])).toEqual([["toolu_long", 9_000], [undefined, undefined]]);
-      expect(tools[0]!.output.length).toBeLessThan(4_100);
-      const path = join(dir, "claude.jsonl");
-      writeFileSync(path, claude);
-      expect(transcriptToolOutput("claude-transcript", path, "toolu_long")).toBe(long);
-      expect(transcriptToolOutput("claude-transcript", path, "toolu_none")).toBeNull();
-      expect(transcriptToolOutput("claude-transcript", path, "../etc")).toBeNull();
-      const omp = join(dir, "omp.jsonl");
-      writeFileSync(omp, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: long }] } }));
-      expect(transcriptToolOutput("omp-transcript", omp, "call_1")).toBe(long);
-      expect(transcriptToolOutput("omo-transcript", omp, "call_1")).toBe(long);
-      appendFileSync(omp, `\n${JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_2", content: [{ type: "text", text: "x".repeat(17 * 1024 * 1024) }] } })}\n`);
-      expect(transcriptToolOutput("omo-transcript", omp, "call_2")).toBeNull();
-      const codex = join(dir, "codex.jsonl");
-      writeFileSync(codex, JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "call_x", output: long } }));
-      expect(transcriptToolOutput("codex-transcript", codex, "call_x")).toBe(long);
-      const kimi = join(dir, "kimi.jsonl");
-      writeFileSync(kimi, [
-        { type: "context.append_loop_event", event: { type: "tool.call", toolCallId: "tool_long", name: "Bash", args: { command: "big" } } },
-        { type: "context.append_loop_event", event: { type: "tool.result", toolCallId: "tool_long", result: { output: long } } },
-      ].map((entry) => JSON.stringify(entry)).join("\n"));
-      expect(transcriptToolOutput("kimi-transcript", kimi, "tool_long")).toBe(long);
-      expect(transcriptToolOutput("kimi-transcript", kimi, "tool_none")).toBeNull();
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+  it("keeps the call id of an output cut for the page, and finds the whole one by it", () => withTempDir("herdr-output-", (dir) => {
+    const long = "x".repeat(9_000);
+    const claude = [
+      { type: "assistant", timestamp: "2026-09-27T00:00:00Z", message: { content: [{ type: "tool_use", id: "toolu_long", name: "Bash", input: { command: "big" } }, { type: "tool_use", id: "toolu_short", name: "Bash", input: { command: "small" } }] } },
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_long", content: long }, { type: "tool_result", tool_use_id: "toolu_short", content: "ok" }] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n");
+    const tools = parseClaudeTranscript(claude).flatMap((turn) => turn.parts).filter((part) => part.kind === "tool");
+    expect(tools.map((tool) => [tool.output_ref, tool.output_size])).toEqual([["toolu_long", 9_000], [undefined, undefined]]);
+    expect(tools[0]!.output.length).toBeLessThan(4_100);
+    const path = join(dir, "claude.jsonl");
+    writeFileSync(path, claude);
+    expect(transcriptToolOutput("claude-transcript", path, "toolu_long")).toBe(long);
+    expect(transcriptToolOutput("claude-transcript", path, "toolu_none")).toBeNull();
+    expect(transcriptToolOutput("claude-transcript", path, "../etc")).toBeNull();
+    const omp = join(dir, "omp.jsonl");
+    writeFileSync(omp, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: long }] } }));
+    expect(transcriptToolOutput("omp-transcript", omp, "call_1")).toBe(long);
+    expect(transcriptToolOutput("omo-transcript", omp, "call_1")).toBe(long);
+    appendFileSync(omp, `\n${JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_2", content: [{ type: "text", text: "x".repeat(17 * 1024 * 1024) }] } })}\n`);
+    expect(transcriptToolOutput("omo-transcript", omp, "call_2")).toBeNull();
+    const codex = join(dir, "codex.jsonl");
+    writeFileSync(codex, JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "call_x", output: long } }));
+    expect(transcriptToolOutput("codex-transcript", codex, "call_x")).toBe(long);
+    const kimi = join(dir, "kimi.jsonl");
+    writeFileSync(kimi, [
+      { type: "context.append_loop_event", event: { type: "tool.call", toolCallId: "tool_long", name: "Bash", args: { command: "big" } } },
+      { type: "context.append_loop_event", event: { type: "tool.result", toolCallId: "tool_long", result: { output: long } } },
+    ].map((entry) => JSON.stringify(entry)).join("\n"));
+    expect(transcriptToolOutput("kimi-transcript", kimi, "tool_long")).toBe(long);
+    expect(transcriptToolOutput("kimi-transcript", kimi, "tool_none")).toBeNull();
+  }));
 
-  it("returns the exact OMO output budget across decoded chunks and content blocks", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-omo-output-"));
+  it("returns the exact OMO output budget across decoded chunks and content blocks", () => withTempDir("herdr-omo-output-", (dir) => {
     const path = join(dir, "session.jsonl");
     const record = (id: string, content: { type: string; text: string }[]) =>
       JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: id, content } }) + "\n";
-    try {
-      writeFileSync(path, record("single", [{ type: "text", text: "x".repeat(3_000_000) }]));
-      expect(transcriptToolOutput("omo-transcript", path, "single")).toBe(`${"x".repeat(2_000_000)}\n… trimmed`);
-      const first = "한\\\n".repeat(300_000);
-      const second = "z".repeat(1_500_000);
-      const whole = first + second;
-      writeFileSync(path, record("large", [{ type: "text", text: first }, { type: "text", text: second }]));
-      expect(transcriptToolOutput("omo-transcript", path, "large")).toBe(`${whole.slice(0, 2_000_000)}\n… trimmed`);
-      writeFileSync(path, record("exact", [{ type: "text", text: "x".repeat(2_000_000) }]));
-      expect(transcriptToolOutput("omo-transcript", path, "exact")).toBe("x".repeat(2_000_000));
-      writeFileSync(path, record("over", [{ type: "text", text: "x".repeat(2_000_001) }]));
-      expect(transcriptToolOutput("omo-transcript", path, "over")).toBe(`${"x".repeat(2_000_000)}\n… trimmed`);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+    writeFileSync(path, record("single", [{ type: "text", text: "x".repeat(3_000_000) }]));
+    expect(transcriptToolOutput("omo-transcript", path, "single")).toBe(`${"x".repeat(2_000_000)}\n… trimmed`);
+    const first = "한\\\n".repeat(300_000);
+    const second = "z".repeat(1_500_000);
+    const whole = first + second;
+    writeFileSync(path, record("large", [{ type: "text", text: first }, { type: "text", text: second }]));
+    expect(transcriptToolOutput("omo-transcript", path, "large")).toBe(`${whole.slice(0, 2_000_000)}\n… trimmed`);
+    writeFileSync(path, record("exact", [{ type: "text", text: "x".repeat(2_000_000) }]));
+    expect(transcriptToolOutput("omo-transcript", path, "exact")).toBe("x".repeat(2_000_000));
+    writeFileSync(path, record("over", [{ type: "text", text: "x".repeat(2_000_001) }]));
+    expect(transcriptToolOutput("omo-transcript", path, "over")).toBe(`${"x".repeat(2_000_000)}\n… trimmed`);
+  }));
 
-  it("ignores records outside the OMO tail and resets output on context clear", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-omo-tail-"));
+  it("ignores records outside the OMO tail and resets output on context clear", () => withTempDir("herdr-omo-tail-", (dir) => {
     const path = join(dir, "session.jsonl");
     const record = (id: string, text: string) => JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: id, content: [{ type: "text", text }] } }) + "\n";
-    try {
-      writeFileSync(path, record("old", "old output") + record("huge", "x".repeat(17 * 1024 * 1024)) + record("recent", "recent output"));
-      expect(transcriptToolOutput("omo-transcript", path, "old")).toBeNull();
-      expect(transcriptToolOutput("omo-transcript", path, "huge")).toBeNull();
-      expect(transcriptToolOutput("omo-transcript", path, "recent")).toBe("recent output");
-      appendFileSync(path, JSON.stringify({ type: "custom", customType: "context_clear" }) + "\n");
-      expect(transcriptToolOutput("omo-transcript", path, "recent")).toBeNull();
-      appendFileSync(path, record("recent", "after clear"));
-      expect(transcriptToolOutput("omo-transcript", path, "recent")).toBe("after clear");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+    writeFileSync(path, record("old", "old output") + record("huge", "x".repeat(17 * 1024 * 1024)) + record("recent", "recent output"));
+    expect(transcriptToolOutput("omo-transcript", path, "old")).toBeNull();
+    expect(transcriptToolOutput("omo-transcript", path, "huge")).toBeNull();
+    expect(transcriptToolOutput("omo-transcript", path, "recent")).toBe("recent output");
+    appendFileSync(path, JSON.stringify({ type: "custom", customType: "context_clear" }) + "\n");
+    expect(transcriptToolOutput("omo-transcript", path, "recent")).toBeNull();
+    appendFileSync(path, record("recent", "after clear"));
+    expect(transcriptToolOutput("omo-transcript", path, "recent")).toBe("after clear");
+  }));
 
-  it("reads a whole OMO record that starts exactly where the tail window does", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-omo-edge-"));
+  it("reads a whole OMO record that starts exactly where the tail window does", () => withTempDir("herdr-omo-edge-", (dir) => {
     const path = join(dir, "session.jsonl");
     const record = JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "edge", content: [{ type: "text", text: "at the edge" }] } }) + "\n";
-    try {
-      writeFileSync(path, "x".repeat(64 * 1024 - 1) + "\n" + record);
-      fs.truncateSync(path, TRANSCRIPT_WINDOW_BYTES + 64 * 1024 - 1);
-      appendFileSync(path, "\n");
-      expect(transcriptToolOutput("omo-transcript", path, "edge")).toBe("at the edge");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+    writeFileSync(path, "x".repeat(64 * 1024 - 1) + "\n" + record);
+    fs.truncateSync(path, TRANSCRIPT_WINDOW_BYTES + 64 * 1024 - 1);
+    appendFileSync(path, "\n");
+    expect(transcriptToolOutput("omo-transcript", path, "edge")).toBe("at the edge");
+  }));
 
-  it("bounds total OMO output reads to the transcript tail", () => {
-    const dir = mkdtempSync(join(tmpdir(), "herdr-omo-io-"));
+  it("bounds total OMO output reads to the transcript tail", () => withTempDir("herdr-omo-io-", (dir) => {
     const path = join(dir, "session.jsonl");
     const record = (id: string, text: string) => JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: id, content: [{ type: "text", text }] } }) + "\n";
-    try {
-      writeFileSync(path, record("old", "outside"));
-      fs.truncateSync(path, 128 * 1024 * 1024);
-      appendFileSync(path, "\n" + record("recent", "inside"));
-      const original = fs.readSync;
-      let bytes = 0;
-      const reads = spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
-        const got = original(...args); bytes += got; return got;
-      }) as typeof fs.readSync);
-      try {
-        expect(transcriptToolOutput("omo-transcript", path, "recent")).toBe("inside");
-        expect(bytes).toBeGreaterThan(0);
-        expect(bytes).toBeLessThanOrEqual(2 * TRANSCRIPT_WINDOW_BYTES + 1024);
-        bytes = 0;
-        expect(transcriptToolOutput("omo-transcript", path, "old")).toBeNull();
-        expect(bytes).toBeGreaterThan(0);
-        expect(bytes).toBeLessThanOrEqual(2 * TRANSCRIPT_WINDOW_BYTES + 1024);
-      } finally { reads.mockRestore(); }
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+    writeFileSync(path, record("old", "outside"));
+    fs.truncateSync(path, 128 * 1024 * 1024);
+    appendFileSync(path, "\n" + record("recent", "inside"));
+    const original = fs.readSync;
+    let bytes = 0;
+    using _reads = spyOn(fs, "readSync").mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+      const got = original(...args); bytes += got; return got;
+    }) as typeof fs.readSync);
+    expect(transcriptToolOutput("omo-transcript", path, "recent")).toBe("inside");
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThanOrEqual(2 * TRANSCRIPT_WINDOW_BYTES + 1024);
+    bytes = 0;
+    expect(transcriptToolOutput("omo-transcript", path, "old")).toBeNull();
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThanOrEqual(2 * TRANSCRIPT_WINDOW_BYTES + 1024);
+  }));
 });
 
 
@@ -3227,42 +3016,47 @@ it("preserves literal paste lookalikes, partial wrappers and mismatched ids", ()
   expect(unwrapPastes('before\n<pasted_content id="a_1">\r\nfirst\r\n</pasted_content id="a_1">\nafter')).toBe("before\nfirst\nafter");
 });
 
-it("incrementally reads one growing Codex task across split UTF-8, partial records and a rewrite", () => {
-  const root = mkdtempSync(join(tmpdir(), "herdr-codex-growing-"));
-  try {
-    const path = join(root, "live.jsonl");
-    const cold = join(root, "cold.jsonl");
-    const records = [
-      { type: "event_msg", payload: { type: "task_started" } },
-      { type: "event_msg", timestamp: "2026-09-27T00:00:00Z", payload: { type: "user_message", message: "한글 👋" } },
-      { type: "turn_context", payload: { model: "model-a", effort: "high" } },
-      ...Array.from({ length: 30 }, (_, n) => [
-        { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: `c${n}`, arguments: '{"cmd":"ls"}' } },
-        { type: "response_item", payload: { type: "function_call_output", call_id: `c${n}`, output: "x".repeat(5000) } },
-      ]).flat(),
-      { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "끝났어요" }] } },
-    ];
-    const whole = Buffer.from(records.map((entry) => JSON.stringify(entry)).join("\n"));
-    writeFileSync(path, "");
-    for (let at = 0, step = 1; at < whole.length; step = (step * 13) % 571 + 1) {
-      const next = whole.subarray(at, at + step * 7);
-      appendFileSync(path, next); at += next.length;
-      writeFileSync(cold, whole.subarray(0, at));
-      const live = transcriptPage("codex-transcript", path);
-      const reference = transcriptPage("codex-transcript", cold);
-      expect(live.turns).toEqual(reference.turns);
-      expect(live.metadata).toEqual(reference.metadata);
-    }
-    const original = transcriptPage("codex-transcript", path);
-    writeFileSync(path, whole.toString("utf8").replace("model-a", "model-b"));
-    // Some filesystems coalesce immediate writes into one timestamp tick.
-    utimesSync(path, new Date(), new Date(Date.now() + 1000));
-    expect(transcriptPage("codex-transcript", path).metadata.model).toBe("model-b");
-    expect(original.metadata.model).toBe("model-a");
-    writeFileSync(path, records.slice(0, 2).map((entry) => JSON.stringify(entry)).join("\n"));
-    expect(transcriptPage("codex-transcript", path).turns).toHaveLength(1);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+it("incrementally reads one growing Codex task across split UTF-8, partial records and a rewrite", () => withTempDir("herdr-codex-growing-", (root) => {
+  const path = join(root, "live.jsonl");
+  const records = [
+    { type: "event_msg", payload: { type: "task_started" } },
+    { type: "event_msg", timestamp: "2026-09-27T00:00:00Z", payload: { type: "user_message", message: "한글 👋" } },
+    { type: "turn_context", payload: { model: "model-a", effort: "high" } },
+    ...Array.from({ length: 30 }, (_, n) => [
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: `c${n}`, arguments: '{"cmd":"ls"}' } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: `c${n}`, output: "x".repeat(5000) } },
+    ]).flat(),
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "끝났어요" }] } },
+  ];
+  const whole = Buffer.from(records.map((entry) => JSON.stringify(entry)).join("\n"));
+  writeFileSync(path, "");
+  // Split inside both UTF-8 widths, at a record boundary and in an oversized tool result.
+  const newline = whole.indexOf(10);
+  const emoji = whole.indexOf("👋");
+  const output = whole.indexOf("x".repeat(100));
+  let at = 0;
+  for (const end of [7, newline, newline + 1, whole.indexOf("한") + 1, emoji + 1, emoji + 2, emoji + 3,
+    output, output + 4096, output + 5000, 64 * 1024, whole.indexOf("끝") + 2, whole.length]) {
+    expect(end).toBeGreaterThan(at);
+    appendFileSync(path, whole.subarray(at, end));
+    at = end;
+    // A second growing file can reuse exactly the same incremental parser as the first.
+    const cold = join(root, `cold-${end}.jsonl`);
+    writeFileSync(cold, whole.subarray(0, end));
+    const live = transcriptPage("codex-transcript", path);
+    const reference = transcriptPage("codex-transcript", cold);
+    expect(live.turns).toEqual(reference.turns);
+    expect(live.metadata).toEqual(reference.metadata);
+  }
+  const original = transcriptPage("codex-transcript", path);
+  writeFileSync(path, whole.toString("utf8").replace("model-a", "model-b"));
+  // Some filesystems coalesce immediate writes into one timestamp tick.
+  utimesSync(path, new Date(), new Date(Date.now() + 1000));
+  expect(transcriptPage("codex-transcript", path).metadata.model).toBe("model-b");
+  expect(original.metadata.model).toBe("model-a");
+  writeFileSync(path, records.slice(0, 2).map((entry) => JSON.stringify(entry)).join("\n"));
+  expect(transcriptPage("codex-transcript", path).turns).toHaveLength(1);
+}));
 
 it("keeps a transcript's history_id across a touch that leaves its bytes alone", () => {
   // Claude Code sets its open session's times about hourly without writing a byte: not a rewrite.
@@ -3274,6 +3068,7 @@ it("keeps a transcript's history_id across a touch that leaves its bytes alone",
     const touch = (seconds: number) => utimesSync(path, new Date(), new Date(Date.now() + seconds * 1000));
     writeFileSync(path, prompt(0, "alpha") + prompt(1, "bravo"));
     const base = id();
+    expect(typeof base).toBe("string");
     touch(1);
     expect(id()).toBe(base);
     appendFileSync(path, prompt(2, "charlie"));
@@ -3416,44 +3211,24 @@ describe("a page read that settles its transcript's revision off the event loop"
     expect((await paneConversation(pane.pane_id, undefined, { since: newer.cursor! })).history_id).toBe(base.history_id);
   });
 
-  it("records nothing for a pane closed while its transcript settled", async () => {
+  it.each([0, 200])("records nothing for a pane closed mid-read, even after %i more closures", async (count) => {
     const stat = holdFirstStat();
     const read = paneConversation(pane.pane_id);
     await stat.holding;
     forgetPaneTranscriptState(pane.pane_id);
+    for (let other = 0; other < count; other++) forgetPaneTranscriptState(`cmd-closed-${other}`);
     stat.release();
     await expect(read).rejects.toMatchObject({ name: "ConversationUnavailable", message: "no_session_id" });
   });
 
-  it("records nothing for a pane closed while its transcript settled, however many panes close after it", async () => {
-    const stat = holdFirstStat();
-    const read = paneConversation(pane.pane_id);
-    await stat.holding;
-    forgetPaneTranscriptState(pane.pane_id);
-    for (let other = 0; other < 200; other++) forgetPaneTranscriptState(`cmd-closed-${other}`);
-    stat.release();
-    await expect(read).rejects.toMatchObject({ name: "ConversationUnavailable", message: "no_session_id" });
-  });
-
-  it("answers nothing from a pane bound to another transcript while its transcript settled", async () => {
+  it.each(["observed", "unobserved"])("refuses a pane rebound while its transcript settled (%s)", async (change) => {
     const other = join(root, "other.jsonl");
     writeFileSync(other, JSON.stringify({ type: "session", id: "cmd-other", version: 3 }) + "\n" + message("o1", null, "elsewhere"));
     const stat = holdFirstStat();
     const read = paneConversation(pane.pane_id);
     await stat.holding;
     restores.push(spyOn(cmd, "cmdTranscriptPath").mockResolvedValue({ path: other }));
-    expect((await paneTranscript(pane.pane_id)).path).toBe(other);
-    stat.release();
-    await expect(read).rejects.toMatchObject({ name: "ConversationUnavailable", message: "no_session_id" });
-  });
-
-  it("answers nothing from a pane rebound while its transcript settled, though nothing in Ovis looked at the pane meanwhile", async () => {
-    const other = join(root, "other.jsonl");
-    writeFileSync(other, JSON.stringify({ type: "session", id: "cmd-other", version: 3 }) + "\n" + message("o1", null, "elsewhere"));
-    const stat = holdFirstStat();
-    const read = paneConversation(pane.pane_id);
-    await stat.holding;
-    restores.push(spyOn(cmd, "cmdTranscriptPath").mockResolvedValue({ path: other }));
+    if (change === "observed") expect((await paneTranscript(pane.pane_id)).path).toBe(other);
     stat.release();
     await expect(read).rejects.toMatchObject({ name: "ConversationUnavailable", message: "no_session_id" });
   });
@@ -3492,57 +3267,7 @@ describe("a page read that settles its transcript's revision off the event loop"
     expect(parses).toHaveBeenCalledTimes(1);
   });
 
-  it("never answers the old history for a transcript rewritten in place and grown that keeps growing through every settle", async () => {
-    const base = await paneConversation(pane.pane_id);
-    writeFileSync(path, JSON.stringify({ type: "session", id: "cmd-settle", version: 3 }) + "\n" + message("u1", null, "HELLO, rewritten"));
-    const { open } = fsp;
-    let writes = 0;
-    restores.push(
-      spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
-        const handle = await open(...args);
-        if (args[0] !== path) return handle;
-        const stat = handle.stat.bind(handle);
-        let stats = 0;
-        handle.stat = (async (...rest: Parameters<typeof stat>) => {
-          const taken = await stat(...rest);
-          if (++stats === 2) { writes++; appendFileSync(path, message(`w${writes}`, writes === 1 ? "u1" : `w${writes - 1}`, "more")); }
-          return taken;
-        }) as typeof handle.stat;
-        return handle;
-      }) as typeof fsp.open),
-    );
-    const answer = await paneConversation(pane.pane_id).catch((error: unknown) => error);
-    expect(writes).toBe(3);
-    expect(answer).toBeInstanceOf(ConversationReadPending);
-    for (const spy of restores.splice(3)) spy.mockRestore();
-    expect((await paneConversation(pane.pane_id)).history_id).not.toBe(base.history_id);
-  });
-
-  it("answers a transcript written to through every settle of two polls on the second, under another history", async () => {
-    const base = await paneConversation(pane.pane_id);
-    const { open } = fsp;
-    let writes = 0;
-    restores.push(
-      spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
-        const handle = await open(...args);
-        if (args[0] !== path) return handle;
-        const stat = handle.stat.bind(handle);
-        let stats = 0;
-        handle.stat = (async (...rest: Parameters<typeof stat>) => {
-          const taken = await stat(...rest);
-          if (++stats === 2) { writes++; appendFileSync(path, message(`w${writes}`, writes === 1 ? "u1" : `w${writes - 1}`, "more")); }
-          return taken;
-        }) as typeof handle.stat;
-        return handle;
-      }) as typeof fsp.open),
-    );
-    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationReadPending);
-    expect((await paneConversation(pane.pane_id)).history_id).not.toBe(base.history_id);
-    expect(writes).toBe(6);
-  });
-
-  it("answers a transcript written to through every settle under one history after its first pending poll, and sees a rewrite once writes stop", async () => {
-    const base = await paneConversation(pane.pane_id);
+  function growOnEverySettle() {
     const { open } = fsp;
     let writing = true;
     let writes = 0;
@@ -3560,19 +3285,29 @@ describe("a page read that settles its transcript's revision off the event loop"
         return handle;
       }) as typeof fsp.open),
     );
-    const polls: (string | "pending")[] = [];
-    for (let poll = 0; poll < 5; poll++) {
-      try { polls.push((await paneConversation(pane.pane_id)).history_id); }
-      catch (error) { if (!(error instanceof ConversationReadPending)) throw error; polls.push("pending"); }
-    }
-    expect(writes).toBe(15);
-    const answered = polls.findIndex((poll) => poll !== "pending");
-    expect(answered).toBeGreaterThanOrEqual(0);
-    expect(answered).toBeLessThanOrEqual(1);
-    const history = polls[answered] ?? "";
+    return { writes: () => writes, stop: () => { writing = false; } };
+  }
+
+  it("never answers the old history for a transcript rewritten in place and grown that keeps growing through every settle", async () => {
+    const base = await paneConversation(pane.pane_id);
+    writeFileSync(path, JSON.stringify({ type: "session", id: "cmd-settle", version: 3 }) + "\n" + message("u1", null, "HELLO, rewritten"));
+    const growth = growOnEverySettle();
+    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationReadPending);
+    expect(growth.writes()).toBe(3);
+    growth.stop();
+    expect((await paneConversation(pane.pane_id)).history_id).not.toBe(base.history_id);
+  });
+
+  it("returns a new, stable history from the second poll of a growing transcript and detects a later rewrite", async () => {
+    const base = await paneConversation(pane.pane_id);
+    const growth = growOnEverySettle();
+    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationReadPending);
+    const history = (await paneConversation(pane.pane_id)).history_id;
     expect(history).not.toBe(base.history_id);
-    expect(polls.slice(answered)).toEqual(polls.slice(answered).map(() => history));
-    writing = false;
+    expect(growth.writes()).toBe(6);
+    for (let poll = 2; poll < 5; poll++) expect((await paneConversation(pane.pane_id)).history_id).toBe(history);
+    expect(growth.writes()).toBe(15);
+    growth.stop();
     expect((await paneConversation(pane.pane_id)).history_id).toBe(history);
     writeFileSync(path, JSON.stringify({ type: "session", id: "cmd-settle", version: 3 }) + "\n" + message("u1", null, "HELLO, rewritten") + "x".repeat(4096) + "\n");
     expect((await paneConversation(pane.pane_id)).history_id).not.toBe(history);
@@ -3631,34 +3366,6 @@ describe("a page read that settles its transcript's revision off the event loop"
     expect(read).not.toContain(foreign);
     expect(answer.history_id).toBe(base.history_id);
     expect(JSON.stringify(answer.turns)).not.toContain("secret");
-  });
-
-  it("answers nothing from another agent's transcript that a folder swap puts at the path between the settle and the page read", async () => {
-    const project = join(root, "project");
-    const elsewhere = join(root, "elsewhere");
-    mkdirSync(project);
-    mkdirSync(elsewhere);
-    path = join(project, "session.jsonl");
-    writeFileSync(path, JSON.stringify({ type: "session", id: "cmd-settle", version: 3 }) + "\n" + message("u1", null, "hello"));
-    writeFileSync(join(elsewhere, "session.jsonl"), JSON.stringify({ type: "session", id: "cmd-foreign", version: 3 }) + "\n" + message("f1", null, "another agent's secret"));
-    restores.push(spyOn(cmd, "cmdTranscriptPath").mockResolvedValue({ path }));
-    await paneConversation(pane.pane_id);
-    let swaps = 0;
-    const { open } = fsp;
-    restores.push(spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
-      const handle = await open(...args);
-      if (args[0] !== path) return handle;
-      const close = handle.close.bind(handle);
-      handle.close = (async () => {
-        await close();
-        if (swaps++ > 0) return;
-        renameSync(project, join(root, "away"));
-        renameSync(elsewhere, project);
-      }) as typeof handle.close;
-      return handle;
-    }) as typeof fsp.open));
-    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationReadPending);
-    expect(swaps).toBe(1);
   });
 
   it("answers nothing from another agent's transcript that a folder swap puts at the path only while the page read opens it", async () => {
@@ -3753,11 +3460,18 @@ describe("a page read that settles its transcript's revision off the event loop"
     expect(counts.swaps).toBeGreaterThan(0);
   });
 
-  it("answers a pending read, not the new file, when the agent replaces its transcript by atomic rename between the settle and the page read", async () => {
+  it.each(["rewritten", "foreign", "swapped folder"])("holds a settled transcript replaced before the page read (%s)", async (replacement) => {
     const project = join(root, "project");
     mkdirSync(project);
     path = join(project, "session.jsonl");
+    const elsewhere = join(root, "elsewhere");
+    const foreign = join(project, "other-session.jsonl");
     writeFileSync(path, JSON.stringify({ type: "session", id: "cmd-settle", version: 3 }) + "\n" + message("u1", null, "hello"));
+    if (replacement === "swapped folder") {
+      mkdirSync(elsewhere);
+      writeFileSync(join(elsewhere, "session.jsonl"), JSON.stringify({ type: "session", id: "cmd-foreign", version: 3 }) + "\n" + message("f1", null, "another agent's secret"));
+    }
+    if (replacement === "foreign") writeFileSync(foreign, JSON.stringify({ type: "session", id: "cmd-foreign", version: 3 }) + "\n" + message("f1", null, "another session's secret"));
     restores.push(spyOn(cmd, "cmdTranscriptPath").mockResolvedValue({ path }));
     await paneConversation(pane.pane_id);
     let renames = 0;
@@ -3769,35 +3483,14 @@ describe("a page read that settles its transcript's revision off the event loop"
       handle.close = (async () => {
         await close();
         if (renames++ > 0) return;
+        if (replacement === "swapped folder") {
+          renameSync(project, join(root, "away"));
+          return renameSync(elsewhere, project);
+        }
+        if (replacement === "foreign") return renameSync(foreign, path);
         const next = join(project, "session.jsonl.tmp");
         writeFileSync(next, JSON.stringify({ type: "session", id: "cmd-settle", version: 3 }) + "\n" + message("u1", null, "hello") + message("u2", "u1", "rewritten"));
         renameSync(next, path);
-      }) as typeof handle.close;
-      return handle;
-    }) as typeof fsp.open));
-    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationReadPending);
-    expect(renames).toBe(1);
-  });
-
-  it("never answers another session's transcript renamed over the pane's own in its folder between the settle and the page read", async () => {
-    const project = join(root, "project");
-    mkdirSync(project);
-    path = join(project, "session.jsonl");
-    const foreign = join(project, "other-session.jsonl");
-    writeFileSync(path, JSON.stringify({ type: "session", id: "cmd-settle", version: 3 }) + "\n" + message("u1", null, "hello"));
-    writeFileSync(foreign, JSON.stringify({ type: "session", id: "cmd-foreign", version: 3 }) + "\n" + message("f1", null, "another session's secret"));
-    restores.push(spyOn(cmd, "cmdTranscriptPath").mockResolvedValue({ path }));
-    await paneConversation(pane.pane_id);
-    let renames = 0;
-    const { open } = fsp;
-    restores.push(spyOn(fsp, "open").mockImplementation((async (...args: Parameters<typeof fsp.open>) => {
-      const handle = await open(...args);
-      if (args[0] !== path) return handle;
-      const close = handle.close.bind(handle);
-      handle.close = (async () => {
-        await close();
-        if (renames++ > 0) return;
-        renameSync(foreign, path);
       }) as typeof handle.close;
       return handle;
     }) as typeof fsp.open));
@@ -3833,16 +3526,25 @@ describe("a page read that settles its transcript's revision off the event loop"
     expect(answer.history_id).toBe(base.history_id);
   });
 
-  it("answers no tool output for an OmO pane closed while its transcript settled", async () => {
-    const omoPane = { pane_id: "omo-settle", agent: "pi", agent_status: "idle", cwd: root } as HerdrPane;
-    const whole = "x".repeat(9_000);
-    writeFileSync(path, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: whole }] } }) + "\n");
+  function omoResult(toolCallId: string, text: string) {
+    return JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId, content: [{ type: "text", text }] } }) + "\n";
+  }
+
+  async function setupOmoOutput(paneId: string, text: string) {
+    const omoPane = { pane_id: paneId, agent: "pi", agent_status: "idle", cwd: root } as HerdrPane;
+    writeFileSync(path, omoResult("call_1", text));
+    const session = spyOn(omo, "omoSessionForPane").mockResolvedValue({ path, pending: null });
     restores.push(
       spyOn(herdr, "sessionSnapshot").mockResolvedValue({ panes: [omoPane], agents: [omoPane] } as unknown as SessionSnapshot),
       spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [{ argv: ["node", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"] }] } } as never),
-      spyOn(omo, "omoSessionForPane").mockResolvedValue({ path, pending: null }),
+      session,
     );
-    expect(await toolOutput(omoPane.pane_id, "call_1")).toBe(whole);
+    expect(await toolOutput(paneId, "call_1")).toBe(text);
+    return { omoPane, session };
+  }
+
+  it("answers no tool output for an OmO pane closed while its transcript settled", async () => {
+    const { omoPane } = await setupOmoOutput("omo-settle", "x".repeat(9_000));
     const stat = holdFirstStat();
     const output = toolOutput(omoPane.pane_id, "call_1");
     await stat.holding;
@@ -3851,57 +3553,23 @@ describe("a page read that settles its transcript's revision off the event loop"
     expect(await output).toBeNull();
   });
 
-  it("answers no tool output for an OmO pane seen bound to another session while its transcript settled", async () => {
-    const omoPane = { pane_id: "omo-rebound", agent: "pi", agent_status: "idle", cwd: root } as HerdrPane;
+  it.each(["observed", "unobserved"])("withholds tool output when an OmO pane is rebound mid-read (%s)", async (change) => {
+    const { omoPane, session } = await setupOmoOutput(change === "observed" ? "omo-rebound" : "omo-unseen", "old session");
     const other = join(root, "other.jsonl");
-    writeFileSync(path, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "old session" }] } }) + "\n");
-    writeFileSync(other, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_2", content: [{ type: "text", text: "new session" }] } }) + "\n");
-    restores.push(
-      spyOn(herdr, "sessionSnapshot").mockResolvedValue({ panes: [omoPane], agents: [omoPane] } as unknown as SessionSnapshot),
-      spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [{ argv: ["node", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"] }] } } as never),
-      spyOn(omo, "omoSessionForPane").mockResolvedValue({ path, pending: null }),
-    );
-    expect(await toolOutput(omoPane.pane_id, "call_1")).toBe("old session");
+    writeFileSync(other, omoResult("call_2", "new session"));
     const stat = holdFirstStat();
     const output = toolOutput(omoPane.pane_id, "call_1");
     await stat.holding;
-    restores.push(spyOn(omo, "omoSessionForPane").mockResolvedValue({ path: other, pending: null }));
-    expect((await paneTranscript(omoPane.pane_id)).path).toBe(other);
-    stat.release();
-    expect(await output).toBeNull();
-  });
-
-  it("answers no tool output for an OmO pane rebound while its transcript settled, though nothing in Ovis looked at the pane meanwhile", async () => {
-    const omoPane = { pane_id: "omo-unseen", agent: "pi", agent_status: "idle", cwd: root } as HerdrPane;
-    const other = join(root, "other.jsonl");
-    writeFileSync(path, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "old session" }] } }) + "\n");
-    writeFileSync(other, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_2", content: [{ type: "text", text: "new session" }] } }) + "\n");
-    restores.push(
-      spyOn(herdr, "sessionSnapshot").mockResolvedValue({ panes: [omoPane], agents: [omoPane] } as unknown as SessionSnapshot),
-      spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [{ argv: ["node", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"] }] } } as never),
-      spyOn(omo, "omoSessionForPane").mockResolvedValue({ path, pending: null }),
-    );
-    expect(await toolOutput(omoPane.pane_id, "call_1")).toBe("old session");
-    const stat = holdFirstStat();
-    const output = toolOutput(omoPane.pane_id, "call_1");
-    await stat.holding;
-    restores.push(spyOn(omo, "omoSessionForPane").mockResolvedValue({ path: other, pending: null }));
+    session.mockResolvedValue({ path: other, pending: null });
+    if (change === "observed") expect((await paneTranscript(omoPane.pane_id)).path).toBe(other);
     stat.release();
     expect(await output).toBeNull();
   });
 
   it("answers no tool output for an OmO pane another read saw bound to another session while it was resolved for the last time", async () => {
-    const omoPane = { pane_id: "omo-last", agent: "pi", agent_status: "idle", cwd: root } as HerdrPane;
+    const { omoPane, session } = await setupOmoOutput("omo-last", "old session");
     const other = join(root, "other.jsonl");
-    writeFileSync(path, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "old session" }] } }) + "\n");
-    writeFileSync(other, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_2", content: [{ type: "text", text: "new session" }] } }) + "\n");
-    const session = spyOn(omo, "omoSessionForPane").mockResolvedValue({ path, pending: null });
-    restores.push(
-      spyOn(herdr, "sessionSnapshot").mockResolvedValue({ panes: [omoPane], agents: [omoPane] } as unknown as SessionSnapshot),
-      spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [{ argv: ["node", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"] }] } } as never),
-      session,
-    );
-    expect(await toolOutput(omoPane.pane_id, "call_1")).toBe("old session");
+    writeFileSync(other, omoResult("call_2", "new session"));
     const last = Promise.withResolvers<{ path: string; pending: null }>();
     let resolving!: () => void;
     const began = new Promise<void>((resolve) => { resolving = resolve; });
@@ -3917,18 +3585,11 @@ describe("a page read that settles its transcript's revision off the event loop"
   });
 
   it("answers no tool output, not an error, for an OmO transcript replaced by rename while it settled", async () => {
-    const omoPane = { pane_id: "omo-replaced", agent: "pi", agent_status: "idle", cwd: root } as HerdrPane;
-    writeFileSync(path, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "old file" }] } }) + "\n");
-    restores.push(
-      spyOn(herdr, "sessionSnapshot").mockResolvedValue({ panes: [omoPane], agents: [omoPane] } as unknown as SessionSnapshot),
-      spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [{ argv: ["node", "/home/u/.nvm/versions/node/v24.18.0/bin/omo"] }] } } as never),
-      spyOn(omo, "omoSessionForPane").mockResolvedValue({ path, pending: null }),
-    );
-    expect(await toolOutput(omoPane.pane_id, "call_1")).toBe("old file");
+    const { omoPane } = await setupOmoOutput("omo-replaced", "old file");
     const stat = holdFirstStat();
     const output = toolOutput(omoPane.pane_id, "call_1");
     await stat.holding;
-    writeFileSync(`${path}.next`, JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "new file" }] } }) + "\n");
+    writeFileSync(`${path}.next`, omoResult("call_1", "new file"));
     renameSync(`${path}.next`, path);
     stat.release();
     expect(await output).toBeNull();
@@ -4033,36 +3694,38 @@ it("lets the event loop run while a page read digests a touched transcript", asy
   }
 });
 
-it("expands inherited Codex tool output without exposing output discarded by a backtrack", () => {
-  const home = mkdtempSync(join(tmpdir(), "herdr-tool-history-"));
-  try {
-    const directory = join(home, "sessions", "2026", "09", "30");
-    mkdirSync(directory, { recursive: true });
-    const thread = "11111111-1111-4111-8111-111111111111";
-    const parent = join(directory, `rollout-2026-09-30T01-00-00-${thread}.jsonl`);
-    const leaf = join(directory, `rollout-2026-09-30T01-00-01-${thread}_1.jsonl`);
-    const line = (type: string, payload: unknown) => JSON.stringify({ type, payload }) + "\n";
-    const meta = (extra = {}) => line("session_meta", { id: thread, source: "cli", thread_source: "user", ...extra });
-    const long = "inherited output ".repeat(1000);
-    const kept = meta()
-      + line("event_msg", { type: "user_message", message: "earlier request" })
-      + line("response_item", { type: "function_call", name: "exec_command", call_id: "kept", arguments: "{}" })
-      + line("response_item", { type: "function_call_output", call_id: "kept", output: long });
-    writeFileSync(parent, kept + line("response_item", { type: "function_call_output", call_id: "discarded", output: "discarded output" }));
-    writeFileSync(leaf, meta({ history_base: { thread_id: thread, end_ordinal_exclusive: 4, end_byte_offset: Buffer.byteLength(kept) } })
-      + line("response_item", { type: "function_call_output", call_id: "current", output: "current output" }));
-    const page = transcriptPage("codex-transcript", leaf, {}, home);
-    expect(page.turns.flatMap((turn) => turn.parts).some((part) => part.kind === "tool" && part.output_ref === "kept")).toBe(true);
-    expect(transcriptToolOutput("codex-transcript", leaf, "kept", home)).toBe(long);
-    expect(transcriptToolOutput("codex-transcript", leaf, "current", home)).toBe("current output");
-    expect(transcriptToolOutput("codex-transcript", leaf, "discarded", home)).toBeNull();
-    // an inherited rollout that can no longer be read costs its own output, not the leaf's
-    // (a directory in its place fails to read even for root, unlike a mode change)
-    rmSync(parent);
-    mkdirSync(parent);
-    expect(transcriptToolOutput("codex-transcript", leaf, "current", home)).toBe("current output");
-  } finally { rmSync(home, { recursive: true, force: true }); }
-});
+it("expands inherited Codex tool output without exposing output discarded by a backtrack", () => withTempDir("herdr-tool-history-", (home) => {
+  const directory = join(home, "sessions", "2026", "09", "30");
+  mkdirSync(directory, { recursive: true });
+  const thread = "11111111-1111-4111-8111-111111111111";
+  const parent = join(directory, `rollout-2026-09-30T01-00-00-${thread}.jsonl`);
+  const leaf = join(directory, `rollout-2026-09-30T01-00-01-${thread}_1.jsonl`);
+  const line = (type: string, payload: unknown) => JSON.stringify({ type, payload }) + "\n";
+  const meta = (extra = {}) => line("session_meta", { id: thread, source: "cli", thread_source: "user", ...extra });
+  const long = "inherited output ".repeat(1000);
+  const kept = meta()
+    + line("event_msg", { type: "user_message", message: "earlier request" })
+    + line("response_item", { type: "function_call", name: "exec_command", call_id: "kept", arguments: "{}" })
+    + line("response_item", { type: "function_call_output", call_id: "kept", output: long });
+  writeFileSync(parent, kept + line("response_item", { type: "function_call_output", call_id: "discarded", output: "discarded output" }));
+  writeFileSync(leaf, meta({ history_base: { thread_id: thread, end_ordinal_exclusive: 4, end_byte_offset: Buffer.byteLength(kept) } })
+    + line("response_item", { type: "function_call_output", call_id: "current", output: "current output" }));
+  const page = transcriptPage("codex-transcript", leaf, {}, home);
+  expect(page.turns.flatMap((turn) => turn.parts).some((part) => part.kind === "tool" && part.output_ref === "kept")).toBe(true);
+  expect(transcriptToolOutput("codex-transcript", leaf, "kept", home)).toBe(long);
+  expect(transcriptToolOutput("codex-transcript", leaf, "current", home)).toBe("current output");
+  expect(transcriptToolOutput("codex-transcript", leaf, "discarded", home)).toBeNull();
+  // Archive the parent between resolution and reading. Removing it earlier lets discovery skip the read entirely.
+  const segments = codexHistory.codexHistorySegments;
+  using history = spyOn(codexHistory, "codexHistorySegments").mockImplementationOnce((...args) => {
+    const resolved = segments(...args);
+    renameSync(parent, join(home, "archived.jsonl"));
+    return resolved;
+  });
+  expect(transcriptToolOutput("codex-transcript", leaf, "current", home)).toBe("current output");
+  expect(history.mock.calls).toHaveLength(1);
+  expect(transcriptToolOutput("codex-transcript", leaf, "kept", home)).toBeNull();
+}));
 
 describe("Agy native ledger through shared paging", () => {
   let root: string, path: string, db: Database;
@@ -4390,11 +4053,9 @@ describe("Agy native ledger through shared paging", () => {
     add(0, "USER_INPUT", "one"); add(1, "GENERIC", "x".repeat(5000));
     const tool = (await page()).turns.flatMap((turn) => turn.parts).find((part) => part.kind === "tool");
     if (tool?.kind !== "tool") throw new Error("missing tool");
-    const spy = spyOn(filePool, "fileTask").mockRejectedValue(new filePool.FileBusyError("every file thread is busy"));
-    try {
-      expect(await page().catch((error: unknown) => error)).toBeInstanceOf(filePool.FileBusyError);
-      expect(await agyToolOutput(path, tool.output_ref!).catch((error: unknown) => error)).toBeInstanceOf(filePool.FileBusyError);
-    } finally { spy.mockRestore(); }
+    using _spy = spyOn(filePool, "fileTask").mockRejectedValue(new filePool.FileBusyError("every file thread is busy"));
+    expect(await page().catch((error: unknown) => error)).toBeInstanceOf(filePool.FileBusyError);
+    expect(await agyToolOutput(path, tool.output_ref!).catch((error: unknown) => error)).toBeInstanceOf(filePool.FileBusyError);
   });
   it("rejects a page whose ledger is cut while its catalog is read again", async () => {
     add(0, "USER_INPUT", "one");
@@ -4459,76 +4120,68 @@ describe("Agy native ledger through shared paging", () => {
   it("falls back when the transcript path cannot be inspected", async () => {
     const loop = join(root, "loop"); symlinkSync(loop, loop);
     const pane = { pane_id: "agy-pane", cwd: root, agent: "agy" } as HerdrPane;
-    const store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session: "test", path: loop, pid: 2, started: "test" });
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } } as never);
-    try {
-      await expect(paneTranscript(pane.pane_id, undefined, { panes: [pane] } as SessionSnapshot)).rejects.toMatchObject({
-        name: "ConversationUnavailable", message: "transcript_missing",
-      });
-    } finally { store.mockRestore(); rpc.mockRestore(); }
+    using _store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session: "test", path: loop, pid: 2, started: "test" });
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } } as never);
+    await expect(paneTranscript(pane.pane_id, undefined, { panes: [pane] } as SessionSnapshot)).rejects.toMatchObject({
+      name: "ConversationUnavailable", message: "transcript_missing",
+    });
   });
   it("keeps the unwritten greeting while Agy works on its first turn before flushing the JSONL ledger", async () => {
     const session = "00000000-0000-4000-8000-000000000001";
     rmSync(path);
     const pane = { pane_id: "agy-first-turn", cwd: root, agent: "agy", agent_status: "working" } as HerdrPane;
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
-    const store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } } as never);
-    try {
-      const greeting = await paneConversation(pane.pane_id);
-      expect(greeting).toMatchObject({ source: "agy-transcript", turns: [], history_id: `unwritten:${session}` });
-      db.query("INSERT INTO steps(idx) VALUES (0)").run();
-      expect(await paneConversation(pane.pane_id, undefined, { history_id: greeting.history_id })).toMatchObject({ source: "agy-transcript", turns: [], history_id: `unwritten:${session}` });
-      writeFileSync(path, row(0, "USER_INPUT", "first prompt"));
-      const written = await paneConversation(pane.pane_id);
-      expect(written.turns).toHaveLength(1);
-      rmSync(path);
-      expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
-      forgetTranscriptState();
-      db.query("INSERT INTO steps(idx) VALUES (1)").run();
-      expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
-      forgetTranscriptState();
-      db.exec("DELETE FROM steps");
-      db.query("INSERT INTO steps(idx) VALUES (500)").run();
-      expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
-    } finally { snapshot.mockRestore(); store.mockRestore(); rpc.mockRestore(); }
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
+    using _store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } } as never);
+    const greeting = await paneConversation(pane.pane_id);
+    expect(greeting).toMatchObject({ source: "agy-transcript", turns: [], history_id: `unwritten:${session}` });
+    db.query("INSERT INTO steps(idx) VALUES (0)").run();
+    expect(await paneConversation(pane.pane_id, undefined, { history_id: greeting.history_id })).toMatchObject({ source: "agy-transcript", turns: [], history_id: `unwritten:${session}` });
+    writeFileSync(path, row(0, "USER_INPUT", "first prompt"));
+    const written = await paneConversation(pane.pane_id);
+    expect(written.turns).toHaveLength(1);
+    rmSync(path);
+    expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
+    forgetTranscriptState();
+    db.query("INSERT INTO steps(idx) VALUES (1)").run();
+    expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
+    forgetTranscriptState();
+    db.exec("DELETE FROM steps");
+    db.query("INSERT INTO steps(idx) VALUES (500)").run();
+    expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
   });
   it("does not greet on a cold Agy read with only catalog step zero and no ledger", async () => {
     rmSync(path);
     db.query("INSERT INTO steps(idx) VALUES (0)").run();
     const pane = { pane_id: "agy-cold", cwd: root, agent: "agy", agent_status: "working" } as HerdrPane;
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockResolvedValue({
       panes: [pane], agents: [], layouts: [], tabs: [], workspaces: [], protocol: 1, version: "test",
     });
-    const store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session: "test", path, pid: 2, started: "test" });
-    const rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } } as never);
-    try {
-      await expect(paneConversation(pane.pane_id)).rejects.toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
-    } finally { snapshot.mockRestore(); store.mockRestore(); rpc.mockRestore(); }
+    using _store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session: "test", path, pid: 2, started: "test" });
+    using _rpc = spyOn(herdr, "herdrRpc").mockResolvedValue({ process_info: { foreground_processes: [] } } as never);
+    await expect(paneConversation(pane.pane_id)).rejects.toMatchObject({ name: "ConversationUnavailable", message: "transcript_missing" });
   });
 
   it("records nothing for a pane forgotten while its status row was read", async () => {
     const session = "00000000-0000-4000-8000-000000000001";
     add(0, "USER_INPUT", "one");
     const pane = { pane_id: "agy-forgotten", cwd: root, agent: "agy", agent_status: "idle" } as HerdrPane;
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
-    const store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
-    const rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
+    using _store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
+    using _rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
       ? { pane: { ...pane, scroll: { offset_from_bottom: 0, max_offset_from_bottom: 10, viewport_rows: 40 } } }
       : { process_info: { foreground_processes: [] } }) as never);
     let forget = true;
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => {
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => {
       if (forget) forgetPaneTranscriptState(pane.pane_id);
       return { text: " ? for shortcuts   Gemini 3.8 Flash \u00b7 high\n" } as never;
     });
-    try {
-      expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "no_session_id" });
-      // the refused read left no mark that this session was written: agy starting it afresh greets
-      forget = false;
-      db.exec("DELETE FROM steps");
-      rmSync(path);
-      expect(await paneConversation(pane.pane_id)).toMatchObject({ history_id: `unwritten:${session}`, turns: [] });
-    } finally { snapshot.mockRestore(); store.mockRestore(); rpc.mockRestore(); read.mockRestore(); }
+    expect(await paneConversation(pane.pane_id).catch((error: unknown) => error)).toMatchObject({ name: "ConversationUnavailable", message: "no_session_id" });
+    // the refused read left no mark that this session was written: agy starting it afresh greets
+    forget = false;
+    db.exec("DELETE FROM steps");
+    rmSync(path);
+    expect(await paneConversation(pane.pane_id)).toMatchObject({ history_id: `unwritten:${session}`, turns: [] });
   });
   it("names no model on an unwritten conversation's greeting, whose screen may already show another conversation", async () => {
     const session = "00000000-0000-4000-8000-000000000001";
@@ -4558,23 +4211,21 @@ describe("Agy native ledger through shared paging", () => {
     const pane = { pane_id: "agy-model", cwd: root, agent: "agy", agent_status: "idle" } as HerdrPane;
     const footer = " ? for shortcuts   Gemini 3.8 Flash · high\n";
     let offset = 0;
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
-    const store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
-    const rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
+    using _store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
+    using _rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
       ? { pane: { ...pane, scroll: { offset_from_bottom: offset, max_offset_from_bottom: 10, viewport_rows: 40 } } }
       : { process_info: { foreground_processes: [] } }) as never);
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: footer }) as never);
-    try {
-      const shown = await paneConversation(pane.pane_id);
-      expect(shown.turns).toHaveLength(1);
-      expect(shown.metadata).toMatchObject({ model: "Gemini 3.8 Flash", reasoning_effort: "high" });
-      expect(shown.screen).toBe(true);
-      offset = 4;
-      const scrolled = await paneConversation(pane.pane_id);
-      expect(scrolled.screen).toBe(true);
-      expect(scrolled.metadata?.model ?? null).toBeNull();
-      expect(scrolled.metadata?.reasoning_effort ?? null).toBeNull();
-    } finally { snapshot.mockRestore(); store.mockRestore(); rpc.mockRestore(); read.mockRestore(); }
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: footer }) as never);
+    const shown = await paneConversation(pane.pane_id);
+    expect(shown.turns).toHaveLength(1);
+    expect(shown.metadata).toMatchObject({ model: "Gemini 3.8 Flash", reasoning_effort: "high" });
+    expect(shown.screen).toBe(true);
+    offset = 4;
+    const scrolled = await paneConversation(pane.pane_id);
+    expect(scrolled.screen).toBe(true);
+    expect(scrolled.metadata?.model ?? null).toBeNull();
+    expect(scrolled.metadata?.reasoning_effort ?? null).toBeNull();
   });
   it("falls back to the agy transcript model when scroll info is absent (herdr-core) and lets the live status row override it", async () => {
     const session = "00000000-0000-4000-8000-000000000002";
@@ -4582,19 +4233,17 @@ describe("Agy native ledger through shared paging", () => {
     add(1, "PLANNER_RESPONSE", "Hi", { model: "gemini-4-neon-medium" });
     const pane = { pane_id: "agy-model-fallback", cwd: root, agent: "agy", agent_status: "idle" } as HerdrPane;
     let hasScroll = false;
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
-    const store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
-    const rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
+    using _store = spyOn(agyStore, "resolveAgyStore").mockResolvedValue({ root, session, path, pid: 2, started: "test" });
+    using _rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
       ? { pane: hasScroll ? { ...pane, scroll: { offset_from_bottom: 0, max_offset_from_bottom: 10, viewport_rows: 40 } } : pane }
       : { process_info: { foreground_processes: [] } }) as never);
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: " ? for shortcuts   Gemini 3.8 Flash · high\n" }) as never);
-    try {
-      const noScroll = await paneConversation(pane.pane_id);
-      expect(noScroll.metadata).toMatchObject({ model: "Gemini 4 Neon", reasoning_effort: "medium" });
-      hasScroll = true;
-      const live = await paneConversation(pane.pane_id);
-      expect(live.metadata).toMatchObject({ model: "Gemini 3.8 Flash", reasoning_effort: "high" });
-    } finally { snapshot.mockRestore(); store.mockRestore(); rpc.mockRestore(); read.mockRestore(); }
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: " ? for shortcuts   Gemini 3.8 Flash · high\n" }) as never);
+    const noScroll = await paneConversation(pane.pane_id);
+    expect(noScroll.metadata).toMatchObject({ model: "Gemini 4 Neon", reasoning_effort: "medium" });
+    hasScroll = true;
+    const live = await paneConversation(pane.pane_id);
+    expect(live.metadata).toMatchObject({ model: "Gemini 3.8 Flash", reasoning_effort: "high" });
   });
   it("refuses a conversation whose pane was forgotten or rebound while its status row was read", async () => {
     const session = "00000000-0000-4000-8000-000000000001";
@@ -4752,38 +4401,36 @@ describe("Agy native ledger through shared paging", () => {
     let currentScreen = screen;
     let argv = ["agy"];
     let scrolledUp = 0;
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
-    const rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
+    using _rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
       ? { pane: { ...pane, scroll: { offset_from_bottom: scrolledUp, max_offset_from_bottom: 10, viewport_rows: 40 } } }
       : { process_info: { pane_id: pane.pane_id, foreground_processes: [{ pid: process.pid, name: "agy", argv }] } }) as never);
     let afterFirstRead: string | null = null;
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => {
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => {
       const text = currentScreen;
       if (afterFirstRead !== null) currentScreen = afterFirstRead;
       return { text } as never;
     });
-    try {
-      const greeting = await paneConversation(pane.pane_id);
-      expect(greeting).toMatchObject({
-        source: "agy-transcript", turns: [], cursor: null, screen: true,
-        metadata: { model: "Gemini 3.8 Flash", reasoning_effort: "high" },
-      });
-      expect(greeting.history_id).toStartWith(`unwritten:agy:${pane.pane_id}:${process.pid}:`);
-      // the model comes from the frame proven to be the unused start screen, not a later one that
-      // may already show another conversation
-      afterFirstRead = screen.replace(" >", " > hello\n\n \u2726 Hi there\n\n \u2500\u2500\u2500\u2500\n >").replace("Gemini 3.8 Flash \u00b7 high", "Gemini 4 Hydrogen \u00b7 medium");
-      expect((await paneConversation(pane.pane_id)).metadata).toMatchObject({ model: "Gemini 3.8 Flash", reasoning_effort: "high" });
-      afterFirstRead = null;
-      currentScreen = screen;
-      argv = ["agy", "--continue"];
-      await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
-      argv = ["agy"];
-      scrolledUp = 2;
-      await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
-      scrolledUp = 0;
-      currentScreen = screen.replace(" >", " > hello\n\n ✦ Hi there\n\n ────────────────────────────────────────\n >");
-      await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
-    } finally { snapshot.mockRestore(); rpc.mockRestore(); read.mockRestore(); }
+    const greeting = await paneConversation(pane.pane_id);
+    expect(greeting).toMatchObject({
+      source: "agy-transcript", turns: [], cursor: null, screen: true,
+      metadata: { model: "Gemini 3.8 Flash", reasoning_effort: "high" },
+    });
+    expect(greeting.history_id).toStartWith(`unwritten:agy:${pane.pane_id}:${process.pid}:`);
+    // the model comes from the frame proven to be the unused start screen, not a later one that
+    // may already show another conversation
+    afterFirstRead = screen.replace(" >", " > hello\n\n \u2726 Hi there\n\n \u2500\u2500\u2500\u2500\n >").replace("Gemini 3.8 Flash \u00b7 high", "Gemini 4 Hydrogen \u00b7 medium");
+    expect((await paneConversation(pane.pane_id)).metadata).toMatchObject({ model: "Gemini 3.8 Flash", reasoning_effort: "high" });
+    afterFirstRead = null;
+    currentScreen = screen;
+    argv = ["agy", "--continue"];
+    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
+    argv = ["agy"];
+    scrolledUp = 2;
+    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
+    scrolledUp = 0;
+    currentScreen = screen.replace(" >", " > hello\n\n ✦ Hi there\n\n ────────────────────────────────────────\n >");
+    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
   });
   it.skipIf(process.platform === "win32")("greets an Agy on herdr-core, whose pane tells no scroll, by its live start screen", async () => {
     const screen = [
@@ -4801,25 +4448,23 @@ describe("Agy native ledger through shared paging", () => {
     const pane = { pane_id: "agy-greet-core", cwd: root, foreground_cwd: root, agent: "agy", agent_status: "idle" } as HerdrPane;
     let currentScreen = screen;
     let core = true;
-    const serving = spyOn(served, "capabilities").mockImplementation(() => (core ? HERDR_CORE : HERDR) as never);
-    const snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
+    using _serving = spyOn(served, "capabilities").mockImplementation(() => (core ? HERDR_CORE : HERDR) as never);
+    using _snapshot = spyOn(herdr, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane], agents: [] }) as unknown as SessionSnapshot);
     // herdr-core's pane carries no scroll: its terminal has no scrolled view of its own
-    const rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
+    using _rpc = spyOn(herdr, "herdrRpc").mockImplementation(async (method: string) => (method === "pane.get"
       ? { pane: { ...pane } }
       : { process_info: { pane_id: pane.pane_id, foreground_processes: [{ pid: process.pid, name: "agy", argv: ["agy"] }] } }) as never);
-    const read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: currentScreen }) as never);
-    try {
-      const greeting = await paneConversation(pane.pane_id);
-      // Agy 1.5.31 names its model only in the banner: its status row at rest tells none to read
-      expect(greeting).toMatchObject({ source: "agy-transcript", turns: [], cursor: null, screen: true });
-      expect(greeting.history_id).toStartWith(`unwritten:agy:${pane.pane_id}:${process.pid}:`);
-      // a herdr pane that tells no scroll proves nothing of its viewport, and a live screen that is no start screen none
-      core = false;
-      await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
-      core = true;
-      currentScreen = screen.replace(" > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", " > hello\n\n ✦ Hi there\n\n ────────────────────────────────────────\n >");
-      await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
-    } finally { serving.mockRestore(); snapshot.mockRestore(); rpc.mockRestore(); read.mockRestore(); }
+    using _read = spyOn(herdr, "paneRead").mockImplementation(async () => ({ text: currentScreen }) as never);
+    const greeting = await paneConversation(pane.pane_id);
+    // Agy 1.5.31 names its model only in the banner: its status row at rest tells none to read
+    expect(greeting).toMatchObject({ source: "agy-transcript", turns: [], cursor: null, screen: true });
+    expect(greeting.history_id).toStartWith(`unwritten:agy:${pane.pane_id}:${process.pid}:`);
+    // a herdr pane that tells no scroll proves nothing of its viewport, and a live screen that is no start screen none
+    core = false;
+    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
+    core = true;
+    currentScreen = screen.replace(" > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", " > hello\n\n ✦ Hi there\n\n ────────────────────────────────────────\n >");
+    await expect(paneConversation(pane.pane_id)).rejects.toBeInstanceOf(ConversationUnavailable);
   });
 });
 
@@ -5519,44 +5164,41 @@ it("reads a Claude pane's process start from the kernel on macOS, with no ps for
   }
 });
 
-it("serves no Claude tool output from another transcript that a folder swap puts at the path around the lookup's open", () => {
-  const root = mkdtempSync(join(tmpdir(), "claude-output-swap-"));
-  try {
-    const folder = join(root, "project");
-    const elsewhere = join(root, "elsewhere");
-    const away = join(root, "away");
-    mkdirSync(folder);
-    mkdirSync(elsewhere);
-    const path = join(folder, "session.jsonl");
-    const transcript = (result: string) => [
-      { type: "assistant", uuid: "a1", parentUuid: null, message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: {} }] } },
-      { type: "user", uuid: "u1", parentUuid: "a1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: result }] } },
-    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-    writeFileSync(path, transcript("the pane's own output"));
-    writeFileSync(join(elsewhere, "session.jsonl"), transcript("FOREIGN SECRET OUTPUT"));
-    expect(transcriptToolOutput("claude-transcript", path, "toolu_1")).toBe("the pane's own output");
-    let swaps = 0;
-    const swapped = <T>(read: () => T): T => {
-      swaps++;
-      renameSync(folder, away);
-      renameSync(elsewhere, folder);
-      try { return read(); }
-      finally {
-        renameSync(folder, elsewhere);
-        renameSync(away, folder);
-      }
-    };
-    const { openSync, readFileSync } = fs;
-    const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) =>
-      args[0] === path ? swapped(() => openSync(...args)) : openSync(...args)) as typeof fs.openSync);
-    const reads = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) =>
-      args[0] === path ? swapped(() => readFileSync(...args)) : readFileSync(...args)) as typeof fs.readFileSync);
-    let answered: string | null;
-    try { answered = transcriptToolOutput("claude-transcript", path, "toolu_1"); } finally { opens.mockRestore(); reads.mockRestore(); }
-    expect(swaps).toBeGreaterThan(0);
-    expect(answered).toBeNull();
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+it("serves no Claude tool output from another transcript that a folder swap puts at the path around the lookup's open", () => withTempDir("claude-output-swap-", (root) => {
+  const folder = join(root, "project");
+  const elsewhere = join(root, "elsewhere");
+  const away = join(root, "away");
+  mkdirSync(folder);
+  mkdirSync(elsewhere);
+  const path = join(folder, "session.jsonl");
+  const transcript = (result: string) => [
+    { type: "assistant", uuid: "a1", parentUuid: null, message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: {} }] } },
+    { type: "user", uuid: "u1", parentUuid: "a1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: result }] } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  writeFileSync(path, transcript("the pane's own output"));
+  writeFileSync(join(elsewhere, "session.jsonl"), transcript("FOREIGN SECRET OUTPUT"));
+  expect(transcriptToolOutput("claude-transcript", path, "toolu_1")).toBe("the pane's own output");
+  let swaps = 0;
+  const swapped = <T>(read: () => T): T => {
+    swaps++;
+    renameSync(folder, away);
+    renameSync(elsewhere, folder);
+    try { return read(); }
+    finally {
+      renameSync(folder, elsewhere);
+      renameSync(away, folder);
+    }
+  };
+  const { openSync, readFileSync } = fs;
+  const opens = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof fs.openSync>) =>
+    args[0] === path ? swapped(() => openSync(...args)) : openSync(...args)) as typeof fs.openSync);
+  const reads = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) =>
+    args[0] === path ? swapped(() => readFileSync(...args)) : readFileSync(...args)) as typeof fs.readFileSync);
+  let answered: string | null;
+  try { answered = transcriptToolOutput("claude-transcript", path, "toolu_1"); } finally { opens.mockRestore(); reads.mockRestore(); }
+  expect(swaps).toBeGreaterThan(0);
+  expect(answered).toBeNull();
+}));
 
 describe("the screen an Agy stop is read on", () => {
   it("reads the bottom viewport where it was read, a herdr-core pane's live screen only where no scroll is told, else nothing", () => {

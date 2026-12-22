@@ -12,6 +12,7 @@ import type { RelayDevice, RelayDeviceStore } from "../../../../../packages/mux/
 import { exportPublicKey, generateKeyPair, openDaemonCarrier } from "../../../../../packages/mux/relay-e2ee.ts";
 import type { Transport as CarrierTransport } from "../../../../../packages/mux/relay-e2ee.ts";
 import { MUX_FLIGHT, type WsStream } from "../../../../../packages/mux/relay-mux-engine.ts";
+import { RESUME_WINDOW_MS } from "../../../../../packages/mux/relay-resume.ts";
 import { E2EE_RESUME } from "../../../../../packages/mux/relay-mux.ts";
 import type { RelayOffer } from "../../../../../packages/mux/relay-offer.ts";
 import { ResumeTable } from "../../../../host/relay/resume.ts";
@@ -29,8 +30,7 @@ import { arrayBufferToBase64, base64ToArrayBuffer } from "../../../../../package
 import { directSocketFactory, type DirectBridge, type DirectEvent, type DirectFrame } from "./directSocket.ts";
 import { HerdrSocket, markTyped } from "../ws.ts";
 import { RESUME_ANSWER_MS } from "../../../../../packages/mux/relay-resume.ts";
-import { GLOBAL_RELAY, SEOUL_RELAY } from "../../../../../packages/protocol/relay-regions.ts";
-import { LATE_INPUT_MS, RelayTransport, RETRY_FIRST_MS } from "./transport.ts";
+import { DIRECT_HEAD_START_MS, LATE_INPUT_MS, RelayTransport, RETRY_FIRST_MS } from "./transport.ts";
 
 const DIRECT = "ws://192.168.1.20:7444";
 const DIRECT_TWO = "ws://192.168.1.21:7444";
@@ -273,17 +273,19 @@ class FakePlugin implements DirectBridge {
 }
 
 /**
- * `headStart`: no relay winner is cached, so a race gives the direct lanes their head start. `wall`: the transport's
+ * `wall`: the transport's
  * sleep detector runs on the test clock, and `sleep(ms)` moves the wall clock alone, as a sleep the monotonic clock did
  * not count. `routed`: the socket reaches this PC through the shell's routed transport, as the page's own PC or as a
  * second PC the page routes to. `suite`: 2 has the PC accept the hybrid suite 2 as well, as a PC with suite 2 on does.
  */
-async function setup({ direct = false, carriers = [DIRECT], plugin = false, headStart = false, wall = false, routed, suite = 1, keysReceipt = true, relay = "wss://relay.ovis.example" }: {
-  direct?: boolean; carriers?: readonly string[]; plugin?: boolean; headStart?: boolean; wall?: boolean; routed?: "own" | "second"; suite?: 1 | 2;
+async function setup({ direct = false, carriers = [DIRECT], plugin = false, wall = false, routed, suite = 1, keysReceipt = true, relay = "wss://relay.ovis.example", windowMs }: {
+  direct?: boolean; carriers?: readonly string[]; plugin?: boolean; wall?: boolean; routed?: "own" | "second"; suite?: 1 | 2;
   /** the offer's relay: Ovis's regional one is raced against the global one it falls back to */
   relay?: string;
   /** the PC's bridge answers named keys with an input-result; false, an older one, whose keys a pong confirms */
   keysReceipt?: boolean;
+  /** optional override for WELCOME's resume_window_ms */
+  windowMs?: number;
 } = {}) {
   const fixture = relayFixture();
   cleanup.push(() => fixture.close());
@@ -302,19 +304,35 @@ async function setup({ direct = false, carriers = [DIRECT], plugin = false, head
   clock.setTimeout = (callback, ms) => { const cancel = arm(callback, ms); queueMicrotask(signal); return cancel; };
   let slept = 0;
   const events: ResumeEvent[] = [];
-  const table = new ResumeTable({ clock, observe: (event) => { events.push(event); signal(); } });
+  const table = new ResumeTable({ clock, ...(windowMs === undefined ? {} : { windowMs }), observe: (event) => { events.push(event); signal(); } });
 
-  /** The PC's pane, as its terminal bridge answers this app: what reached it, its attaches, and the pings it answers. */
-  const pane = { received: [] as string[], roles: [] as string[], attaches: 0, holdPongs: false, heldPongs: [] as { stream: WsStream; id: number }[], holdReceipts: false };
+  /**
+   * The PC's pane, as its terminal bridge answers this app: what reached it, its attaches, and the pings it answers.
+   * `controls`: each frame that changes what the PC holds for a pane (`type pane_id`), in the order it came; `grids`, the
+   * grid each resize and watch asked for (`type pane_id colsxrows`); `sizing`, each frame that decides whether this page
+   * sizes a pane and at what grid, in order: an attach drives it at its grid unless it keeps the size, a resize drives
+   * it, a release-size or a detach lets it go.
+   */
+  const pane = { received: [] as string[], roles: [] as string[], attaches: 0, controls: [] as string[], grids: [] as string[], sizing: [] as string[], holdPongs: false, heldPongs: [] as { stream: WsStream; id: number }[], holdReceipts: false };
   const http: string[] = [];
   let slow: () => void = () => {};
   const slowAnswered = new Promise<void>((resolve) => { slow = resolve; });
   const reply = (stream: WsStream, message: unknown): void => { if (stream.live) stream.send(JSON.stringify(message)); };
   const bridge = (stream: WsStream): void => {
+    const attached = new Set<string>();
     stream.onMessage = (raw) => {
-      const message = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)) as { type: string; id?: number; pane_id?: string; text?: string };
-      if (message.type === "attach") { pane.attaches++; reply(stream, { type: "input-ready", pane_id: message.pane_id, ready: true }); }
-      else if (message.type === "role") pane.roles.push((message as unknown as { mode: string }).mode);
+      const message = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)) as { type: string; id?: number; pane_id?: string; text?: string; enabled?: boolean; cols?: number; rows?: number; keep_size?: boolean };
+      if (["attach", "detach", "conversation-watch", "resize", "release-size", "watch", "unwatch"].includes(message.type)) pane.controls.push(`${message.type} ${message.pane_id}`);
+      if (message.type === "resize" || message.type === "watch") pane.grids.push(`${message.type} ${message.pane_id} ${message.cols}x${message.rows}`);
+      if (["attach", "detach", "resize", "release-size"].includes(message.type)) {
+        pane.sizing.push(`${message.type} ${message.pane_id}${message.cols === undefined ? "" : ` ${message.cols}x${message.rows}`}${message.keep_size === true ? " keep_size" : ""}`);
+      }
+      if (message.type === "attach") { pane.attaches++; attached.add(message.pane_id!); reply(stream, { type: "input-ready", pane_id: message.pane_id, ready: true }); }
+      else if (message.type === "detach") attached.delete(message.pane_id!);
+      // as the PC's own bridge (core/terminals.ts): Chat's interest needs the pane attached on this stream
+      else if (message.type === "conversation-watch" && message.enabled === true && !attached.has(message.pane_id!)) {
+        reply(stream, { type: "error", code: "not_attached", message: "conversation interest requires an attached pane", pane_id: message.pane_id });
+      } else if (message.type === "role") pane.roles.push((message as unknown as { mode: string }).mode);
       else if (message.type === "ping" && pane.holdPongs) pane.heldPongs.push({ stream, id: message.id! });
       else if (message.type === "ping") reply(stream, { type: "pong", id: message.id });
       else if (message.type === "input") {
@@ -332,7 +350,7 @@ async function setup({ direct = false, carriers = [DIRECT], plugin = false, head
       signal();
     };
     stream.accept();
-    reply(stream, { type: "features", features: ["ping", "input-receipt", ...keysReceipt ? ["keys-receipt"] : [], "input-ready", "submit", "pending-input", "secret-input"], connection: "c1" });
+    reply(stream, { type: "features", features: ["ping", "input-receipt", ...keysReceipt ? ["keys-receipt"] : [], "input-ready", "submit", "pending-input", "secret-input", "conversation-watch", "watch"], connection: "c1" });
   };
   const dispatch = (async (request: Request): Promise<Response> => {
     const path = new URL(request.url).pathname;
@@ -380,8 +398,6 @@ async function setup({ direct = false, carriers = [DIRECT], plugin = false, head
   const directSocket = plugin ? directSocketFactory(app) : (url: string) => tapFor("direct", url).phone;
   const transport = new RelayTransport(offer, {
     store, clock, socket: (url) => tapFor("relay", url).phone, ...direct ? { directSocket } : {},
-    // the relay lane starts at once: no head start for a direct one
-    relayWinners: headStart ? new Set() : new Set([offer.server_id]),
     ...wall ? { wakeClock: clock, now: () => clock.now() + slept } : {},
   });
   cleanup.push(() => transport.close());
@@ -636,15 +652,18 @@ describe("E-02 through the web's RelayTransport", () => {
 
     it("Answered relay (Astra cifix 1): a relay that said it has nobody for the PC, took the request and closed while a direct lane was pending says pc, never relay", async () => {
       const h = await setup({ direct: true });
-      h.plans.direct.push({ assigned: "manual" });
+      let direct: Tap | undefined;
+      h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
       let relay: Tap | undefined;
       h.plans.relay.push({ pcOnline: false, setup: (tap) => {
         relay = tap;
         tap.rule = (direction, data) => { if (direction === "toPc" && typeof data === "string") queueMicrotask(() => tap.cut()); return "pass"; };
       } });
       h.live.cut();
+      await until(() => direct !== undefined, "the direct lane's socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
       await until(() => relay !== undefined && relay.opening === "e2ee_resume" && !relay.open, "the relay lane's close after the request");
-      h.clock.advance(RESUME_ANSWER_MS);
+      h.clock.advance(RESUME_ANSWER_MS - DIRECT_HEAD_START_MS);
       await until(() => paused(h), "the attempt's pause");
       expect([h.transport.route, h.transport.unreached]).toEqual([undefined, "pc"]);
     });
@@ -669,10 +688,11 @@ describe("E-02 through the web's RelayTransport", () => {
       h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
       h.plans.relay.push({ pcOnline: false, setup: (tap) => { tap.rule = (direction, data) => direction === "toPc" && typeof data === "string" ? "swallow" : "pass"; } });
       h.live.cut();
+      await until(() => direct !== undefined, "the direct lane's socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
       await until(() => h.events.some((event) => event.type === "suspended") && h.transport.unreached === "pc", "the suspension and the relay's word on the PC");
       // the PC forgets the session: the direct lane's request gets 4011
       h.table.endAll();
-      await until(() => direct !== undefined, "the direct lane's socket");
       direct!.assign();
       await until(() => h.events.some((event) => event.type === "refused" && event.code === 4011), "the PC's 4011");
       await until(() => direct!.textsFrom("pc").some((text) => text.includes("e2ee_resume_refused")), "the refusal on the direct lane");
@@ -776,16 +796,6 @@ describe("E-02 through the web's RelayTransport", () => {
       h.network.down = false;
     };
 
-    it("Two relays (Astra cifix4, D1): one relay of a resume's race says it has nobody for the PC and answers its ping, the other's assignment pends: pc, never relay", async () => {
-      const h = await setup({ relay: SEOUL_RELAY });
-      let away: Tap | undefined;
-      await offline41(h, () => h.plans.relay.push({ pcOnline: false, setup: (tap) => { away = tap; } }, { assigned: "manual" }));
-      await until(() => away !== undefined && h.transport.unreached === "pc", "the first relay's word on the PC");
-      expect([h.transport.route, h.transport.unreached, away!.open]).toEqual([undefined, "pc", true]);
-      h.clock.advance(4_000);
-      expect([h.transport.route, h.transport.unreached, away!.open]).toEqual([undefined, "pc", true]);
-    });
-
     it("Direct answer (Astra cifix4, D2): the relay says it has nobody for the PC, then the PC's direct carrier assigns and takes the request, its answer held: no cause", async () => {
       const h = await setup({ direct: true });
       let direct: Tap | undefined;
@@ -793,7 +803,9 @@ describe("E-02 through the web's RelayTransport", () => {
         h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; holdAnswer(tap); } });
         h.plans.relay.push({ pcOnline: false, setup: (tap) => { tap.rule = (to, data) => to === "toPc" && typeof data === "string" ? "swallow" : "pass"; } });
       });
-      await until(() => direct !== undefined && h.transport.unreached === "pc", "the relay's word on the PC and the direct socket");
+      await until(() => direct !== undefined, "the direct socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
+      await until(() => h.transport.unreached === "pc", "the relay's word on the PC");
       direct!.assign();
       await until(() => direct!.opening === "e2ee_resume", "the request on the direct carrier");
       expect([h.transport.route, h.transport.unreached]).toEqual([undefined, undefined]);
@@ -842,7 +854,7 @@ describe("E-02 through the web's RelayTransport", () => {
       h.network.down = true;
       h.live.cut();
       await until(() => paused(h), "the first attempt's pause");
-      h.clock.advance(61_000);
+      h.clock.advance(RESUME_WINDOW_MS + 1_000);
       await until(() => h.disconnects === 1, "the window's end");
       expect(h.transport.unreached).toBe("relay");
       h.network.down = false;
@@ -870,12 +882,12 @@ describe("E-02 through the web's RelayTransport", () => {
       expect([h.transport.route, h.transport.unreached, h.opened("e2ee_hello")]).toEqual([undefined, undefined, 1]);
     });
 
-    /** 61 s offline end the resume window (cause relay), and the network is back for the fresh hello's race. */
+    /** Past the resume window offline ends the window (cause relay), and the network is back for the fresh hello's race. */
     const windowEnded = async (h: Harness): Promise<void> => {
       h.network.down = true;
       h.live.cut();
       await until(() => paused(h), "the first attempt's pause");
-      h.clock.advance(61_000);
+      h.clock.advance(RESUME_WINDOW_MS + 1_000);
       await until(() => h.disconnects === 1, "the window's end");
       expect(h.transport.unreached).toBe("relay");
       h.network.down = false;
@@ -889,7 +901,9 @@ describe("E-02 through the web's RelayTransport", () => {
       h.plans.direct.push({ setup: (tap) => { direct = tap; holdProof(tap); } });
       h.plans.relay.push({ pcOnline: false, setup: (tap) => { relay = tap; tap.rule = (to) => to === "toPc" ? "swallow" : "pass"; } });
       h.clock.advance(0);
-      await until(() => direct?.opening === "e2ee_hello" && direct.records.toPc > 0 && relay?.opening === "e2ee_hello", "the PC's answer on the direct lane, and the relay holding its socket");
+      await until(() => direct?.opening === "e2ee_hello" && direct.records.toPc > 0, "the PC's answer on the direct lane");
+      h.clock.advance(DIRECT_HEAD_START_MS);
+      await until(() => relay?.opening === "e2ee_hello", "the relay holding its socket");
       direct!.cut();
       await until(() => !direct!.open, "the direct lane's close");
       // the relay ends its hold for a PC it does not have (apps/relay/core.ts OFFLINE_WAIT_MS): 1013 after pc_online false
@@ -906,7 +920,9 @@ describe("E-02 through the web's RelayTransport", () => {
       h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
       h.plans.relay.push({ pcOnline: true, setup: (tap) => { relay = tap; tap.rule = (to) => to === "toPc" ? "swallow" : "pass"; } });
       h.clock.advance(0);
-      await until(() => direct !== undefined && relay?.opening === "e2ee_hello", "the relay's assignment while the direct lane pends");
+      await until(() => direct !== undefined, "the direct lane's socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
+      await until(() => relay?.opening === "e2ee_hello", "the relay's assignment while the direct lane pends");
       relay!.cut();
       await until(() => !relay!.open, "the relay's close");
       direct!.cut();
@@ -925,39 +941,6 @@ describe("E-02 through the web's RelayTransport", () => {
       await until(() => paused(h) && !relay!.open, "the retry pause");
       expect([h.transport.route, h.transport.unreached]).toEqual([undefined, cause]);
     });
-
-    it("Fresh race (Astra round 1, 4): one raced relay has nobody for the PC, the other is unreachable, and the fallback to it fails before it assigns: pc, not relay", async () => {
-      const h = await setup({ relay: SEOUL_RELAY });
-      await windowEnded(h);
-      const before = h.taps.length;
-      h.plans.relay.push({ pcOnline: false }, { refuse: true }, { refuse: true });
-      h.clock.advance(0);
-      await until(() => paused(h) && h.taps.length === before + 3 && h.taps.slice(before).every((tap) => !tap.open), "the race, its fallback, and the retry pause");
-      expect([h.transport.route, h.transport.unreached]).toEqual([undefined, "pc"]);
-    });
-
-    it("Fresh race refusal (Astra round 1, 4): one raced relay refuses 1013 before it assigns, the other is unreachable, so the race finds no relay: no cause, not relay", async () => {
-      const h = await setup({ relay: SEOUL_RELAY });
-      await windowEnded(h);
-      const before = h.taps.length;
-      let refusing: Tap | undefined;
-      h.plans.relay.push({ assigned: "manual", setup: (tap) => { refusing = tap; } }, { refuse: true });
-      h.clock.advance(0);
-      await until(() => refusing !== undefined && h.taps.length === before + 2, "both raced relays' sockets");
-      refusing!.cut(1013);
-      await until(() => paused(h) && h.taps.slice(before).every((tap) => !tap.open), "the race's end and the retry pause");
-      expect([h.transport.route, h.transport.unreached]).toEqual([undefined, undefined]);
-    });
-  });
-
-  it("Resumed relay (#6122 E-12, D7): a resume the other raced relay carried makes that relay the transport's", async () => {
-    const h = await setup({ relay: SEOUL_RELAY });
-    const relay = (): string => (h.transport as unknown as { relay: string }).relay;
-    expect(relay()).toBe(SEOUL_RELAY);
-    h.plans.relay.push({ refuse: true }, {});
-    h.live.cut();
-    await h.resumed();
-    expect([h.transport.route, relay(), h.opened("e2ee_hello"), h.disconnects]).toEqual(["relay", GLOBAL_RELAY, 1, 0]);
   });
 
   describe("Late actions (B2)", () => {
@@ -1356,12 +1339,14 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
     h.plans.relay.push({ setup: keepAnswer });
     h.live.cut();
+    await until(() => direct !== undefined, "the direct lane's socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     await accepted(h, 1);
     direct!.assign();
     await refused(h, 4010);
     const from = h.taps.length;
     h.plans.direct.push({});
-    h.clock.advance(RESUME_ANSWER_MS);
+    h.clock.advance(RESUME_ANSWER_MS - DIRECT_HEAD_START_MS);
     await h.resumed();
     expect(resumesSince(h, from)).toEqual([["direct", 2]]);
     expect([h.opened("e2ee_hello"), h.transport.route, h.disconnects]).toEqual([1, "direct", 0]);
@@ -1369,20 +1354,25 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
 
   it("Handover (Sol2 M1): a direct socket that opens only in the second miss still earns the recovery attempt, direct alone with gen + 2", async () => {
     const h = await setup({ direct: true });
-    h.plans.direct.push({ assigned: "manual" });
+    let firstDirect: Tap | undefined;
+    h.plans.direct.push({ assigned: "manual", setup: (tap) => { firstDirect = tap; } });
     h.plans.relay.push({ setup: keepAnswer, pcOnline: true });
     h.live.cut();
+    await until(() => firstDirect !== undefined, "the first direct socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     await accepted(h, 1);
     let direct: Tap | undefined;
     h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
     h.plans.relay.push({ setup: keepAnswer, pcOnline: true });
-    h.clock.advance(RESUME_ANSWER_MS);
+    h.clock.advance(RESUME_ANSWER_MS - DIRECT_HEAD_START_MS);
+    await until(() => direct !== undefined, "the second direct socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     await accepted(h, 2);
     direct!.assign();
     await refused(h, 4010);
     const from = h.taps.length;
     h.plans.direct.push({});
-    h.clock.advance(RESUME_ANSWER_MS);
+    h.clock.advance(RESUME_ANSWER_MS - DIRECT_HEAD_START_MS);
     await h.resumed();
     expect(resumesSince(h, from)).toEqual([["direct", 3]]);
     expect(h.opened("e2ee_hello")).toBe(1);
@@ -1394,13 +1384,15 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
     h.plans.relay.push({ setup: keepAnswer });
     h.live.cut();
+    await until(() => direct !== undefined, "the direct lane's socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     await accepted(h, 1);
     direct!.assign();
     await refused(h, 4010);
     const from = h.taps.length;
     // the recovery attempt's socket never opens
     h.plans.direct.push({ assigned: "manual" });
-    h.clock.advance(RESUME_ANSWER_MS);
+    h.clock.advance(RESUME_ANSWER_MS - DIRECT_HEAD_START_MS);
     await until(() => h.taps.length > from, "the recovery attempt's socket");
     h.clock.advance(RESUME_ANSWER_MS);
     await until(() => h.disconnects === 1, "the stream the hello ends");
@@ -1419,14 +1411,16 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
       h.plans.relay.push({ setup: answerThenSilence });
       const notice = h.provisional();
       h.live.cut();
-      await notice;
+      await until(() => direct !== undefined, "the direct lane's socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
+      const { deadline } = await notice;
       h.clock.advance(1_000);
       direct!.assign();
       await until(() => !direct!.open, "the observer closed");
       expect([direct!.textsFrom("phone"), direct!.records.toPc]).toEqual([[], 0]);
       const from = h.taps.length;
       h.plans.direct.push({});
-      h.clock.advance(RESUME_ANSWER_MS - 1_000);
+      h.clock.advance(deadline - h.clock.now());
       await h.resumed();
       expect(resumesSince(h, from)).toEqual([["direct", 2]]);
       expect(h.opened("e2ee_hello")).toBe(1);
@@ -1434,11 +1428,16 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
 
     it("(2) the relay passes the answer and closes before the direct socket opened, twice: the third attempt is direct alone with gen + 2", async () => {
       const h = await setup({ direct: true });
-      h.plans.direct.push({ assigned: "manual" }, { assigned: "manual" });
+      const directs: Tap[] = [];
+      h.plans.direct.push({ assigned: "manual", setup: (tap) => directs.push(tap) }, { assigned: "manual", setup: (tap) => directs.push(tap) });
       h.plans.relay.push({ setup: answerThenCut }, { setup: answerThenCut });
       const from = h.taps.length;
       h.plans.direct.push({});
       h.live.cut();
+      await until(() => directs.length === 1, "first direct socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
+      await until(() => directs.length === 2, "second direct socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
       await h.resumed();
       expect(resumesSince(h, from).filter(([route]) => route === "relay")).toEqual([["relay", 1], ["relay", 2]]);
       expect(resumesSince(h, from).at(-1)).toEqual(["direct", 3]);
@@ -1463,6 +1462,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
       let direct: Tap | undefined;
       h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
       h.live.cut();
+      await until(() => direct !== undefined, "the direct lane's socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
       await h.resumed();
       await until(() => !direct!.open, "the observer closed");
       expect([h.transport.route, direct!.textsFrom("phone")]).toEqual(["relay", []]);
@@ -1477,6 +1478,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
       h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
       h.plans.relay.push({ setup: (tap) => { relay = tap; holdAnswer(tap); } });
       h.live.cut();
+      await until(() => direct !== undefined, "the direct lane's socket");
+      h.clock.advance(DIRECT_HEAD_START_MS);
       await accepted(h, 1);
       direct!.assign();
       await refused(h, 4010);
@@ -1484,14 +1487,14 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
       const notice = h.provisional();
       answerThenSilence(relay!);
       relay!.releaseWhere("toPhone", (data) => typeof data === "string");
-      await notice;
+      const { deadline } = await notice;
       await expect(h.transport.fetch("/during", { method: "POST" })).rejects.toBeInstanceOf(CarrierDownError);
       expect([h.transport.route, h.socket.connected]).toEqual([undefined, false]);
       await until(() => relay!.records.toPc === 1, "the phone's receipt");
       const from = h.taps.length;
       h.plans.direct.push({});
       if (ending === "closes") relay!.cut();
-      else h.clock.advance(RESUME_ANSWER_MS);
+      else h.clock.advance(deadline - h.clock.now());
       await h.resumed();
       expect(resumesSince(h, from)).toEqual([["direct", 2]]);
       expect(h.events).toContainEqual({ type: "accepted", gen: 2, under: "pending" });
@@ -1562,7 +1565,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     // the probe's socket, then the resume's direct lane
     h.plans.direct.push({}, {});
     const attaches = h.pane.attaches;
-    h.clock.advance(2_000);
+    globalThis.dispatchEvent(new Event("online"));
+    await h.transport.probeCarrier();
     await until(() => h.taps.some((tap) => tap.route === "direct" && !tap.open), "the probe that proved the direct carrier");
     h.clock.advance(5_000);
     await until(() => h.transport.route === "direct", "the switch");
@@ -1584,7 +1588,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     };
     for (let count = 0; count < 12; count++) h.plans.direct.push({ setup: silent });
     const attaches = h.pane.attaches;
-    h.clock.advance(2_000);
+    globalThis.dispatchEvent(new Event("online"));
+    await h.transport.probeCarrier();
     await until(() => h.taps.some((tap) => tap.route === "direct" && tap.url.includes(lan[2]!) && !tap.open), "the probe that proved .22");
     // no new relay carrier: the switch has the direct addresses alone
     for (let count = 0; count < 4; count++) h.plans.relay.push({ refuse: true });
@@ -1616,7 +1621,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     let gated = 0;
     view.closeWhenIdle = (...args: never[]) => { const checks = gate(...args); gated++; signal(); return checks; };
     const attaches = h.pane.attaches;
-    h.clock.advance(2_000);
+    globalThis.dispatchEvent(new Event("online"));
+    await h.transport.probeCarrier();
     await until(() => gated > 0, "the quiet gate the proof of .22 started");
     // its first check found the relay busy: the relay still carries the session when it goes
     expect(h.transport.route).toBe("relay");
@@ -1665,7 +1671,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     servedBy(h, (host) => host === pc);
     const attaches = h.pane.attaches;
     for (let count = 0; count < 8; count++) h.plans.relay.push({ refuse: true });
-    h.clock.advance(2_000);
+    globalThis.dispatchEvent(new Event("online"));
+    await h.transport.probeCarrier();
     await until(() => h.taps.some((tap) => tap.route === "direct" && hostOf(tap) === lan[2] && !tap.open), "the probe that proved .22");
     h.clock.advance(5_000);
     await until(() => h.transport.route === "direct", "the planned switch's direct resume on .22");
@@ -1689,7 +1696,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     const seen = gates(h);
     for (let count = 0; count < 8; count++) h.plans.relay.push({ refuse: true });
     const attaches = h.pane.attaches;
-    h.clock.advance(2_000);
+    globalThis.dispatchEvent(new Event("online"));
+    await h.transport.probeCarrier();
     await until(() => seen.entered >= 2, "both proofs' quiet gates");
     expect(h.transport.route).toBe("relay");
     serving = [lan[1]!];
@@ -1712,7 +1720,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     let pc = lan[2]!;
     servedBy(h, (host) => host === pc);
     const seen = gates(h);
-    h.clock.advance(2_000);
+    globalThis.dispatchEvent(new Event("online"));
+    await h.transport.probeCarrier();
     await until(() => seen.entered > 0, "the quiet gate the proof of .22 started");
     const hellos = (): number => h.taps.filter((tap) => tap.route === "relay" && tap.opening === "e2ee_hello").length;
     await renewAtGate(h);
@@ -1721,6 +1730,7 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     await until(() => h.disconnects === 1, "the stream renew ends");
     h.clock.advance(RETRY_FIRST_MS);
     await until(() => hellos() === 2 && h.transport.route === "relay" && h.socket.connected, "the renewed session on the relay");
+    const disconnects = h.disconnects;
     const attaches = h.pane.attaches;
     pc = lan[1]!;
     for (let count = 0; count < 8; count++) h.plans.relay.push({ refuse: true });
@@ -1729,7 +1739,7 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     await until(() => directResumesSince(h, from).length >= 2 || h.transport.route === "direct", "the new session's resume requests");
     expect(directResumesSince(h, from).slice(0, 2).map(hostOf)).toEqual([lan[0]!, lan[1]!]);
     await until(() => h.transport.route === "direct", "the direct resume on .21");
-    expect([hellos(), h.disconnects, h.pane.attaches]).toEqual([2, 1, attaches]);
+    expect([hellos(), h.disconnects, h.pane.attaches]).toEqual([2, disconnects, attaches]);
   });
 
   /** The blackholed first attempt: the relay keeps its answer and the direct lane reads 4010, so the recovery attempt is next. */
@@ -1738,6 +1748,8 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     h.plans.direct.push({ assigned: "manual", setup: (tap) => { direct = tap; } });
     h.plans.relay.push({ setup: keepAnswer });
     h.live.cut();
+    await until(() => direct !== undefined, "the direct lane's socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     await accepted(h, 1);
     direct!.assign();
     await refused(h, 4010);
@@ -1748,7 +1760,7 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     await blackholed(h);
     let recovery: Tap | undefined;
     h.plans.direct.push({ setup: (tap) => { recovery = tap; holdProof(tap); } });
-    h.clock.advance(RESUME_ANSWER_MS);
+    h.clock.advance(RESUME_ANSWER_MS - DIRECT_HEAD_START_MS);
     await until(() => recovery !== undefined && recovery.kept.toPhone.length > 0, "the recovery attempt's proof, held");
     // past the direct budget of 1.5 s, before the attempt's deadline of 5 s
     h.clock.advance(2_000);
@@ -1763,7 +1775,7 @@ describe("E-02 attempts through the web's RelayTransport, a relay lane and a dir
     await blackholed(h);
     const from = h.taps.length;
     h.plans.direct.push({ refuse: true }, { refuse: true }, {});
-    h.clock.advance(RESUME_ANSWER_MS);
+    h.clock.advance(RESUME_ANSWER_MS - DIRECT_HEAD_START_MS);
     await h.resumed();
     expect(resumesSince(h, from)).toEqual([["direct", 2]]);
     expect(h.opened("e2ee_hello")).toBe(1);
@@ -1776,11 +1788,16 @@ describe("Open witness (Sol4 M1), through the real direct socket factory over th
 
   it("(1) a socket the plugin named that never read its `assigned` is no open: after one such miss every lane races, after two the recovery attempt", async () => {
     const h = await setup({ direct: true, plugin: true });
-    h.plans.direct.push({ assigned: "manual" }, { assigned: "manual" });
+    const directs: Tap[] = [];
+    h.plans.direct.push({ assigned: "manual", setup: (tap) => directs.push(tap) }, { assigned: "manual", setup: (tap) => directs.push(tap) });
     h.plans.relay.push({ setup: answerThenCut }, { setup: answerThenCut });
     const from = h.taps.length;
     h.plans.direct.push({});
     h.live.cut();
+    await until(() => directs.length === 1, "first direct socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
+    await until(() => directs.length === 2, "second direct socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     await h.resumed();
     // the second attempt raced the relay again; the third was the direct lanes alone
     expect(relaysSince(h, from)).toEqual([1, 2]);
@@ -1795,14 +1812,16 @@ describe("Open witness (Sol4 M1), through the real direct socket factory over th
     h.plans.relay.push({ setup: answerThenSilence });
     const notice = h.provisional();
     h.live.cut();
-    await notice;
+    await until(() => direct !== undefined, "the direct lane's socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
+    const { deadline } = await notice;
     h.clock.advance(1_000);
     direct!.assign();
     await until(() => !direct!.open, "the observer closed");
     expect([direct!.textsFrom("phone"), direct!.records.toPc]).toEqual([[], 0]);
     const from = h.taps.length;
     h.plans.direct.push({});
-    h.clock.advance(RESUME_ANSWER_MS - 1_000);
+    h.clock.advance(deadline - h.clock.now());
     await h.resumed();
     expect(relaysSince(h, from)).toEqual([]);
     expect(h.transport.route).toBe("direct");
@@ -1817,6 +1836,8 @@ describe("Open witness (Sol4 M1), through the real direct socket factory over th
     const second = h.plans.relay.length;
     h.plans.relay.push({ setup: holdAnswer });
     h.live.cut();
+    await until(() => direct !== undefined, "the direct lane's socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     await until(() => relaysSince(h, from).length === 2, "the next attempt's relay lane");
     direct!.assign();
     expect(direct!.open).toBe(false);
@@ -1844,6 +1865,8 @@ describe("Open witness (Sol4 M1), through the real direct socket factory over th
     h.plans.relay.push({ setup: answerThenSilence });
     const notice = h.provisional();
     h.live.cut();
+    await until(() => direct !== undefined, "the direct lane's socket");
+    h.clock.advance(DIRECT_HEAD_START_MS);
     const { deadline } = await notice;
     const [expire] = withhold(h.clock, deadline);
     h.clock.advance(deadline - h.clock.now());
@@ -1866,6 +1889,8 @@ describe("Open witness (Sol4 M1), through the real direct socket factory over th
       h.plans.relay.push({ setup: answerThenSilence });
       const notice = h.provisional();
       h.live.cut();
+      await until(() => observers.length === 2, "both direct sockets");
+      h.clock.advance(DIRECT_HEAD_START_MS);
       const { deadline } = await notice;
       // both observers read their `assigned` 1 s in, inside the direct budget, and are closed; the plugin keeps their places
       // until 2 s into the recovery attempt that starts at the deadline, or past that attempt's deadline
@@ -2063,8 +2088,8 @@ describe("Review round 1 (Sol + Astra)", () => {
     expect([h.opened("e2ee_hello"), h.disconnects]).toEqual([1, 0]);
   });
 
-  it("Head start (Sol 2, Astra 4): no relay winner cached, and the one direct address fails at once: the relay lane still runs in that attempt and resumes it", async () => {
-    const h = await setup({ direct: true, headStart: true });
+  it("Head start (Sol 2, Astra 4): the one direct address fails at once: the relay lane still runs in that attempt and resumes it", async () => {
+    const h = await setup({ direct: true });
     const from = h.taps.length;
     h.live.cut();
     await h.resumed();
@@ -2270,7 +2295,7 @@ describe("Review round 3 (Astra confirm 2): time a sleep took counts however sho
   }
 
   it("astra12-window-clock, armed pause (B3 residual): offline at 50 s, a 7 s sleep under the detector's threshold during a pause already armed: within the next 5 s of base time the session is let go", async () => {
-    const h = await setup({ wall: true });
+    const h = await setup({ wall: true, windowMs: 60_000 });
     const { view, core, lostAt, runTo } = await offline(h);
     expect(core.windowMs).toBe(60_000);
     await runTo(lostAt + 50_000);
@@ -2282,7 +2307,7 @@ describe("Review round 3 (Astra confirm 2): time a sleep took counts however sho
   });
 
   it("astra12-window-clock, pause and tick (B3 neighbor): a 9.9 s sleep under the detector's threshold right after the pause's timer was set for base 56.75 s: the detector's tick at 55 s ends the session", async () => {
-    const h = await setup({ wall: true });
+    const h = await setup({ wall: true, windowMs: 60_000 });
     const { view, core, lostAt, runTo } = await offline(h);
     // Astra's schedule: the backoff's last pause, its timer due no sooner than 56,750
     await runTo(lostAt + 51_751);
@@ -2348,5 +2373,147 @@ describe("Review round 4 (CodeRabbit): the pause between attempts, and a role ch
     await until(() => roles.length > sent, "the role changed in the gap, at the PC");
     expect(roles.slice(sent)).toEqual(["interact"]);
     expect(h.disconnects).toBe(0);
+  });
+});
+
+// #7255: a pane frame given while the carrier is down reads as sent on the page, and the resumed stream never got it
+describe("Pane frames while the carrier is down: once the same stream resumes, the PC holds each pane as the page does", () => {
+  /** Cuts the live carrier and returns the carrier its resume made provisional, the PC's proof held: the stream reads CLOSING. */
+  async function down(h: Harness): Promise<Tap> {
+    const shown = h.provisional();
+    const tap = await cutAndResume(h, { setup: holdProof });
+    await shown;
+    expect([h.socket.connected, h.transport.route]).toEqual([false, undefined]);
+    return tap;
+  }
+
+  it("a pane attached again while the relay reconnects is attached at the PC before Chat watches it, and takes input again", async () => {
+    const h = await setup();
+    const errors: string[] = [];
+    h.socket.on((message) => { if (message.type === "error") errors.push(message.code); });
+    // the phone is put away: the PC lets the pane go
+    h.socket.detach(PANE);
+    await until(() => h.pane.controls.length === 2, "the detach at the PC");
+    const tap = await down(h);
+    // back on the same pane while the relay is still reconnecting
+    h.socket.wake();
+    h.socket.attach(PANE, 80, 24);
+    tap.release("toPhone");
+    await h.resumed();
+    h.socket.watchConversation(PANE, true);
+    await until(() => h.pane.controls.includes(`conversation-watch ${PANE}`), "Chat's watch at the PC");
+    expect(h.pane.controls).toEqual([`attach ${PANE}`, `detach ${PANE}`, `attach ${PANE}`, `conversation-watch ${PANE}`]);
+    await until(() => h.socket.canInput(PANE), "the pane taking input again");
+    expect(errors).toEqual([]);
+    expect([h.pane.received, h.opened("e2ee_hello"), h.disconnects]).toEqual([[], 1, 0]);
+  });
+
+  it("a pane let go while the relay reconnects is detached at the PC once the stream resumes", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    h.socket.detach(PANE);
+    tap.release("toPhone");
+    await h.resumed();
+    // a frame sent after the resume: what was owed before it has come by then
+    h.socket.attach("w1:p2", 80, 24);
+    await until(() => h.pane.controls.includes("attach w1:p2"), "the second pane's attach at the PC");
+    expect(h.pane.controls).toEqual([`attach ${PANE}`, `detach ${PANE}`, "attach w1:p2"]);
+    expect([h.opened("e2ee_hello"), h.disconnects]).toEqual([1, 0]);
+  });
+
+  it("a pane resized while the relay reconnects gets its size at the PC, and no second attach", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    h.socket.resize(PANE, 100, 30);
+    tap.release("toPhone");
+    await h.resumed();
+    h.socket.watchConversation(PANE, true);
+    await until(() => h.pane.controls.includes(`conversation-watch ${PANE}`), "Chat's watch at the PC");
+    expect(h.pane.controls).toEqual([`attach ${PANE}`, `resize ${PANE}`, `conversation-watch ${PANE}`]);
+    expect(h.pane.attaches).toBe(1);
+  });
+
+  it("a resume refused after a pane was attached: the fresh stream attaches each pane once, from the page's state", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    h.socket.attach("w1:p2", 80, 24);
+    // the PC forgets the session: the next carrier says hello, and the stream is a new one
+    h.table.endAll();
+    tap.cut();
+    await until(() => h.disconnects === 1, "the stream the hello ends");
+    h.clock.advance(0);
+    await until(() => h.opened("e2ee_hello") === 2 && h.socket.canInput(PANE) && h.socket.canInput("w1:p2"), "the fresh channel and its panes");
+    expect(h.pane.controls).toEqual([`attach ${PANE}`, `attach ${PANE}`, "attach w1:p2"]);
+  });
+
+  it("a pane let go into a read-only view while the relay reconnects is let go and viewed at the PC, at the view's last grid", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    // the pane's release (terminalPresence.ts): its attach goes, and a read-only view of it takes the attach's place
+    h.socket.detach(PANE);
+    expect(h.socket.watch(PANE, 80, 24)).toBe(true);
+    // the released terminal resized meanwhile, and the view follows its grid
+    for (let cols = 81; cols <= 120; cols++) h.socket.watch(PANE, cols, 30);
+    tap.release("toPhone");
+    await h.resumed();
+    h.socket.attach("w1:p2", 80, 24);
+    await until(() => h.pane.controls.includes("attach w1:p2"), "the second pane's attach at the PC");
+    expect(h.pane.controls).toEqual([`attach ${PANE}`, `detach ${PANE}`, `watch ${PANE}`, "attach w1:p2"]);
+    expect(h.pane.grids).toEqual([`watch ${PANE} 120x30`]);
+    expect([h.opened("e2ee_hello"), h.disconnects]).toEqual([1, 0]);
+  });
+
+  it("a pane resized over and over while the relay reconnects gets one resize at the PC, at its last size", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    for (let step = 1; step <= 1_000; step++) h.socket.resize(PANE, 80 + (step % 50), 24 + (step % 20));
+    h.socket.resize(PANE, 120, 40);
+    tap.release("toPhone");
+    await h.resumed();
+    h.socket.watchConversation(PANE, true);
+    await until(() => h.pane.controls.includes(`conversation-watch ${PANE}`), "Chat's watch at the PC");
+    expect(h.pane.controls).toEqual([`attach ${PANE}`, `resize ${PANE}`, `conversation-watch ${PANE}`]);
+    expect(h.pane.grids).toEqual([`resize ${PANE} 120x40`]);
+    expect([h.pane.attaches, h.disconnects]).toEqual([1, 0]);
+  });
+
+  // a newer size frame replaces the one kept for its pane by going last, so it never lands before an attach or a detach kept since
+  it("a pane resized, let go and attached again at another size while the relay reconnects: the PC gets the detach, the attach and then the last size", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    h.socket.resize(PANE, 100, 30);
+    h.socket.detach(PANE);
+    h.socket.attach(PANE, 120, 30);
+    h.socket.resize(PANE, 130, 40);
+    tap.release("toPhone");
+    await h.resumed();
+    await until(() => h.pane.sizing.length === 4, "the pane's frames at the PC");
+    expect(h.pane.sizing).toEqual([`attach ${PANE} 80x24`, `detach ${PANE}`, `attach ${PANE} 120x30`, `resize ${PANE} 130x40`]);
+  });
+
+  it("a pane released, let go, attached again and released while the relay reconnects: the PC gets the detach, the attach and then the release", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    h.socket.releaseSize(PANE);
+    h.socket.detach(PANE);
+    h.socket.attach(PANE, 120, 30);
+    h.socket.releaseSize(PANE);
+    tap.release("toPhone");
+    await h.resumed();
+    await until(() => h.pane.sizing.length === 4, "the pane's frames at the PC");
+    expect(h.pane.sizing).toEqual([`attach ${PANE} 80x24`, `detach ${PANE}`, `attach ${PANE} 120x30`, `release-size ${PANE}`]);
+  });
+
+  it("more than a stream keeps for its resume: the stream ends, and the next one replays the page's state, with nothing kept sent", async () => {
+    const h = await setup();
+    const tap = await down(h);
+    // Chat shown and hidden 301 times, past the 256 frames a stream keeps: none of these takes another's place
+    for (let toggle = 0; toggle <= 300; toggle++) h.socket.watchConversation(PANE, toggle % 2 === 0);
+    tap.release("toPhone");
+    await h.resumed();
+    await until(() => h.pane.controls.includes(`conversation-watch ${PANE}`), "Chat's watch at the PC");
+    expect(h.pane.controls).toEqual([`attach ${PANE}`, `attach ${PANE}`, `conversation-watch ${PANE}`]);
+    expect(h.disconnects).toBeGreaterThan(0);
+    expect(h.opened("e2ee_hello")).toBe(1);
   });
 });

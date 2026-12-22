@@ -11,10 +11,8 @@
  * Ovis connects to the same server (CodexServers) and subscribes to each thread once it runs (`thread/resume`, which
  * also brings back any request already waiting). Codex sends an approval to every subscribed client, the TUI draws its
  * own dialog for it, and whichever answers first wins: the server tells both with `serverRequest/resolved`, which
- * releases the card's held request, and a later answer is ignored (measured on 0.169.0, 0.171.0, 0.172.0 and 0.173.0; on 0.174.0
- * the request, Ovis's answer from its card with the TUI on the server, and `serverRequest/resolved`; on 0.175.0, 0.176.1 and
- * 0.177.3 the request reached both the TUI's dialog and Ovis, Ovis's answer ended the turn, and `serverRequest/resolved`
- * came). The held request
+ * releases the card's held request. Later answers are ignored. Each command approval uses its own request id,
+ * including a 0.179.0 retry outside the sandbox for the same command item. The held request
  * goes through the approval hub (hub.ts `hold`): its card is the dialog the screen reader finds (dialogs/codex.ts),
  * with the command as Codex runs it, its `/bin/bash -lc` taken off, where the screen may have cut or wrapped it.
  * A turn's end comes from `turn/completed` (servedTurnEnd; ServedTurn for the chat queue), a subagent's aside. What the
@@ -30,11 +28,11 @@ import type { PaneContext } from "../../../packages/protocol/protocol.ts";
 import type { TaskOutcome } from "../../../packages/protocol/session-turn.ts";
 import { VIEW_CHOICE, parseViewerMessage, publishChoice, validViewerId, viewerSelection, type ViewerChoice } from "./codex-selection.ts";
 import { askOf, tokenContext, type CodexAsk, type ServedStatus, type ServedThreadSettings } from "./codex-status.ts";
-import { modelPage, type CodexModel } from "./codex-models.ts";
-import type { PaneModelState } from "../../../packages/protocol/pane-model.ts";
+import { readCodexModels, type CodexModel } from "./codex-models.ts";
+import type { ModelChange, PaneModelState } from "../../../packages/protocol/pane-model.ts";
 import type { ApprovalHub } from "./hub.ts";
 import { publishConversationDelta } from "../agents/common/conversation-delta.ts";
-import { APPROVAL_METHODS, codexAnswer, codexCard, COMMAND_MS, COMPLETED_KEPT, isObject, MODEL_PAGES, runsTurn, SOURCE, supportsCodexServer, tellOutside, text, type FileChange, type Json, type Refused, type ServedTurn, type ThreadBinding, type TurnEnd, type TurnShape } from "./codex-server-wire.ts";
+import { APPROVAL_METHODS, codexAnswer, codexCard, COMMAND_MS, COMPLETED_KEPT, isObject, runsTurn, SOURCE, supportsCodexServer, tellOutside, text, type FileChange, type Json, type Refused, type ServedTurn, type ThreadBinding, type TurnEnd, type TurnShape } from "./codex-server-wire.ts";
 import type { CodexServers } from "./codex-servers.ts";
 import { socketHandler } from "../platform/socket-handler.ts";
 import { executeCommand, type CommandAnswer } from "../agents/codex/codex-command.ts";
@@ -293,19 +291,10 @@ export class Connection {
   /** Share ordinary reads. A pick must still be offered after the pane's write gate admits it. */
   private models(refresh: boolean): Promise<CodexModel[] | null> {
     if (!refresh && this.modelList) return this.modelList;
-    const listing = (async () => {
-      const models: CodexModel[] = [];
-      let cursor: string | null = null;
-      for (let page = 0; page < MODEL_PAGES; page++) {
-        const answer = await this.within("model/list", cursor === null ? {} : { cursor });
-        const read = answer === "unknown" ? null : modelPage(answer["result"]);
-        if (read === null) return null;
-        models.push(...read.models);
-        if (read.next === null) return models;
-        cursor = read.next;
-      }
-      return null;
-    })();
+    const listing = readCodexModels(async (params) => {
+      const answer = await this.within("model/list", params);
+      return answer === "unknown" ? null : answer["result"];
+    });
     this.modelList = listing;
     void listing.then(models => {
       if (models === null && this.modelList === listing) this.modelList = null;
@@ -358,7 +347,7 @@ export class Connection {
    * `unsent` when nothing went (any of that not known, or `mayWrite` saying no right before the request), `unknown`
    * when it went and no answer came.
    */
-  async changeSettings(threadId: string, change: { model: string } | { effort: string }, mayWrite: () => boolean = () => true): Promise<"applied" | "refused" | "unsent" | "unknown"> {
+  async changeSettings(threadId: string, change: ModelChange, mayWrite: () => boolean = () => true): Promise<"applied" | "refused" | "unsent" | "unknown"> {
     const selected = this.selection();
     const ready = (): boolean => selected?.threadId === threadId && this.selection() === selected;
     if (!ready()) return "unsent";
@@ -721,6 +710,14 @@ export class Connection {
     return threadId !== null && !this.subagents.has(threadId) && (this.thread === null || threadId === this.thread);
   }
 
+  private matchesLiveTurn(id: unknown): boolean {
+    if (typeof id !== "string") return true;
+    if (this.completed.has(id)) return false;
+    // Codex can announce idle before turn/completed. Keep the last announced turn until its own end.
+    const active = this.runningTurn ?? this.turnId;
+    return active === null || active === id || this.completed.has(active);
+  }
+
   private tellFailure(turnId: string): void {
     if (this.toldFailedTurn === turnId) return;
     this.toldFailedTurn = turnId;
@@ -834,21 +831,16 @@ export class Connection {
         publishConversationDelta(this.paneId, { reset: true });
         break;
       }
-      case "item/agentMessage/delta": {
-        if (threadId === null || threadId !== this.thread || this.subagents.has(threadId)) break;
-        const delta = typeof params["delta"] === "string" ? params["delta"] : "";
-        if (delta === "") break;
-        const itemId = typeof params["itemId"] === "string" ? params["itemId"] : undefined;
-        publishConversationDelta(this.paneId, { kind: "text", delta, ...(itemId !== undefined ? { itemId } : {}) });
-        break;
-      }
+      case "item/agentMessage/delta":
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta": {
         if (threadId === null || threadId !== this.thread || this.subagents.has(threadId)) break;
+        if (!this.matchesLiveTurn(params["turnId"])) break;
         const delta = typeof params["delta"] === "string" ? params["delta"] : "";
         if (delta === "") break;
         const itemId = typeof params["itemId"] === "string" ? params["itemId"] : undefined;
-        publishConversationDelta(this.paneId, { kind: "thinking", delta, ...(itemId !== undefined ? { itemId } : {}) });
+        const kind = method === "item/agentMessage/delta" ? "text" : "thinking";
+        publishConversationDelta(this.paneId, { kind, delta, ...(itemId !== undefined ? { itemId } : {}) });
         break;
       }
       case "thread/settings/updated": {
@@ -888,13 +880,14 @@ export class Connection {
       case "turn/completed": {
         const turn = isObject(params["turn"]) ? params["turn"] : {};
         const id = typeof turn["id"] === "string" ? turn["id"] : null;
-        if (this.ownTurn(threadId)) {
+        const current = this.matchesLiveTurn(id);
+        if (current && this.ownTurn(threadId)) {
           this.turn = turn["status"] === "failed" ? "failed" : "answered";
           if (threadId === this.thread && this.turn === "failed" && id !== null && (this.turnId === null || this.turnId === id)) this.tellFailure(id);
         }
         if (threadId !== null && threadId === this.thread) {
           // the end of a turn before the one the server named last is not the end of that one
-          if (id === null || this.runningTurn === null || this.runningTurn === id) this.threadRuns(false);
+          if (current) this.threadRuns(false);
           // one that names no turn is no named turn's end: which turn ended can no longer be told
           if (id === null) this.tellTurnEnds(false);
           else {
@@ -906,15 +899,15 @@ export class Connection {
             }
             this.tellTurnEnds(true, (wanted) => wanted === id);
           }
-          publishConversationDelta(this.paneId, { reset: true, final: true });
+          if (current) publishConversationDelta(this.paneId, { reset: true, final: true });
         }
         break;
       }
       case "item/started": {
         const item = isObject(params["item"]) ? params["item"] : {};
-        // a subagent Codex starts is told on the parent's thread before its own thread runs; a client that did not
-        // start it gets no thread/started for it (0.171.0)
-        if (item["type"] === "subAgentActivity" && typeof item["agentThreadId"] === "string" && item["agentThreadId"] !== threadId) {
+        // Codex 0.171.0 omits the child's thread/started for observers. An interaction can name the parent.
+        if (item["type"] === "subAgentActivity" && item["kind"] === "started"
+          && typeof item["agentThreadId"] === "string" && item["agentThreadId"] !== threadId) {
           this.subagents.add(item["agentThreadId"]);
           // its turn came first and was taken for the pane's: the parent, which runs a turn now, is
           if (this.thread === item["agentThreadId"] && threadId !== null) { this.own(threadId, true); this.turn = "running"; }

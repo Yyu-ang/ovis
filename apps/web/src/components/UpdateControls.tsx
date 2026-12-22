@@ -1,16 +1,17 @@
-import { useContext, useEffect, useState } from "react";
+import { Suspense, useContext, useEffect, useState } from "react";
 import { Download, FlaskConical, Info, X } from "lucide-react";
 import { CHECKOUT_CHANGED_REASON, DESKTOP_APP_UPDATES, SUMMARY_GROUPS, type SummaryGroup, type UpdateChannel, type UpdateNotes, type UpdateStatus } from "../../../../packages/protocol/update.ts";
+import { BUN_GONE, readBunRefusal } from "../../../../packages/protocol/bun-requirement.ts";
+import { readHcRefusal } from "../../../../packages/protocol/hc-version.ts";
 import { useHerdrUpdate } from "../lib/herdrUpdate.ts";
 import { runningAppVersion, runningHerdrVersion, staleClientVersion, versionLabel } from "../lib/runningVersion.ts";
-import { useSettings } from "../lib/settings.ts";
+import { useResolvedLanguage } from "../lib/settingsSelectors.ts";
 import { announcesUpdate, readAnnounced, readOfferClosed, summaryFor, watchAnnounced, watchOfferClosed, writeAnnounced, writeOfferClosed } from "../lib/updateNotes.ts";
 import { describeUpdate } from "../lib/updateProgress.ts";
 import type { UpdatesModel } from "../lib/updates.ts";
 import { useDesktopAppUpdate, type DesktopAppUpdate, type DesktopUpdateLine } from "../lib/desktopUpdate.ts";
 import { usePreviewAppUpdate } from "../lib/previewAppUpdate.ts";
-import { lazyChunkFailed, onLazyChunkFailure } from "../lib/lazyChunk.ts";
-import { Markdown } from "./Markdown.tsx";
+import { lazyChunkFailed, lazyComponent, onLazyChunkFailure } from "../lib/lazyChunk.ts";
 import { ProgressLine } from "./ProgressBar.tsx";
 import { RenderBoundary } from "./RenderBoundary.tsx";
 import { SettingsBare, SettingsRow, Toggle } from "./SettingsControls.tsx";
@@ -35,10 +36,25 @@ export function blockedReasonWords(reason: string, t: Translate): string {
   return BLOCKED_REASONS.find((entry) => entry.is(reason))?.words(t) ?? reason;
 }
 
+/** What this PC has to do before the update installs, in the reader's language; null for any other error. */
+function updateNeeds(error: string | null | undefined, t: Translate): string | null {
+  if (!error) return null;
+  if (error === BUN_GONE) return t("Bun was replaced on this PC after Ovis started. Restart Ovis there, then press Update and restart.");
+  const core = readHcRefusal(error);
+  if (core !== null) return t("Ovis needs herdr-core {version} or newer. Run `{command}` on the PC, then press Update and restart.", { version: core, command: "herdr-core update" });
+  const bun = readBunRefusal(error);
+  if (bun === null) return null;
+  const values = { version: bun.ovis, floor: bun.floor, have: bun.have, command: bun.update };
+  return bun.update === "brew upgrade bun"
+    ? t("Ovis {version} needs Bun {floor} or newer; this PC has {have}. Run `{command}` on the PC and restart Ovis there, then press Update and restart.", values)
+    : t("Ovis {version} needs Bun {floor} or newer; this PC has {have}. Run `{command}` on the PC, then press Update and restart.", values);
+}
+
 declare const __APP_VERSION__: string;
 
 const CHANGELOG = "https://github.com/ovis-sh/ovis/blob/main/CHANGELOG.md";
 const RESTART_HELP = "https://github.com/ovis-sh/ovis/blob/main/docs/guide.md#updates";
+const Markdown = lazyComponent(() => import("./Markdown.tsx").then((m) => m.Markdown));
 
 const SETTINGS_UPDATES_CLASS =
   "settings-section settings-updates focus:outline-none [&_.settings-hint]:[overflow-wrap:anywhere] [&_.settings-row]:flex-wrap [&_.settings-row]:gap-y-2 [&_.settings-row>.settings-fact]:shrink [&_.settings-row>.settings-fact]:max-w-none [&_.settings-row>.settings-fact]:[overflow-wrap:normal] [&_.settings-row>.settings-hint]:shrink [&_.settings-row>.settings-hint]:min-w-0 [&_.settings-row>.btn]:ms-auto";
@@ -50,29 +66,31 @@ const UPDATE_ACTIONS_CLASS = "update-actions flex flex-wrap items-center gap-2";
 
 function ReleaseNotes({ notes, label }: { notes: Pick<UpdateNotes, "releases" | "omitted" | "truncated">; label: string }) {
   const t = useT();
-  const { resolvedLanguage } = useSettings();
+  const resolvedLanguage = useResolvedLanguage();
   const groups: Record<SummaryGroup, string> = { new: t("New features"), improved: t("Improvements"), fixed: t("Bug fixes") };
   return <>
     <span className="settings-label">{label}</span>
-    <div className="update-notes [--chat-fs-body:var(--fs-sm)] flex flex-col gap-4 p-3 text-text bg-elevated border border-border rounded-sm [&_.markdown_h3]:mt-3 [&_.markdown_h3]:mb-1 [&_.markdown_h3]:mx-0 [&_.markdown_h3]:text-text-dim [&_.markdown_h3]:text-2xs [&_.markdown_h3]:font-semibold [&_.markdown_h3]:tracking-[var(--tracking-caps)] [&_.markdown_h3]:uppercase [&_.markdown>h3:first-child]:mt-0" role="region" aria-label={label}>
+    <div className="update-notes [--chat-fs-body:var(--fs-sm)] flex flex-col gap-4 p-3 text-text bg-surface-well border border-border-hairline rounded-md [&_.markdown_h3]:mt-3 [&_.markdown_h3]:mb-1 [&_.markdown_h3]:mx-0 [&_.markdown_h3]:text-text-dim [&_.markdown_h3]:text-meta [&_.markdown_h3]:font-semibold [&_.markdown_h3]:tracking-[var(--tracking-caps)] [&_.markdown_h3]:uppercase [&_.markdown>h3:first-child]:mt-0" role="region" aria-label={label}>
       {notes.releases.map((release) => {
         const summary = summaryFor(release, resolvedLanguage);
-        const section = <div className="update-changelog max-h-[min(24rem,calc(var(--app-height,100dvh)*0.5))] overflow-y-auto overscroll-contain py-2 px-3 border border-border rounded-sm" role="region" aria-label={t("Full changelog")} tabIndex={0}>
+        const section = <div className="update-changelog max-h-[min(24rem,calc(var(--app-height,100dvh)*0.5))] overflow-y-auto overscroll-contain pt-2 border-t border-border-hairline" role="region" aria-label={t("Full changelog")} tabIndex={0}>
           <RenderBoundary resetKey={release.notes} fallback={() => <p className="settings-hint">{t("These notes could not be shown.")} <ExternalLink kind="link" href={CHANGELOG}>{t("Full changelog")}</ExternalLink></p>}>
-            <Markdown>{release.notes}</Markdown>
+            <Suspense fallback={null}>
+              <Markdown>{release.notes}</Markdown>
+            </Suspense>
           </RenderBoundary>
         </div>;
         return <section key={release.version}>
-          <h4 className="flex flex-wrap items-baseline gap-2 m-0 mb-2 text-text-strong text-md font-semibold">v{release.version}{release.date && <time className="text-text-dim text-xs font-normal">{release.date}</time>}</h4>
+          <h4 className="flex flex-wrap items-baseline gap-2 m-0 mb-2 text-text-strong text-md font-semibold">v{release.version}{release.date && <time className="text-text-dim text-meta font-normal">{release.date}</time>}</h4>
           {summary === null ? section : <>
             <div className="update-summary flex flex-col gap-3 text-text text-sm leading-[var(--lh-base)] [overflow-wrap:anywhere]">
               {SUMMARY_GROUPS.map((group) => summary[group] && <div key={group}>
-                <h5 className="m-0 mb-1 text-text-dim text-2xs font-semibold tracking-[var(--tracking-caps)] uppercase">{groups[group]}</h5>
+                <h5 className="m-0 mb-1 text-text-dim text-meta font-semibold tracking-[var(--tracking-caps)] uppercase">{groups[group]}</h5>
                 <ul className="flex flex-col gap-1 m-0 ps-4">{summary[group].map((line, index) => <li key={index}>{line}</li>)}</ul>
               </div>)}
             </div>
             <details className="update-details group mt-2">
-              <summary className="w-fit text-text-dim text-xs cursor-pointer group-open:mb-2">{t("Show every change")}</summary>
+              <summary className="w-fit text-text-dim text-meta cursor-pointer group-open:mb-2">{t("Show every change")}</summary>
               {section}
             </details>
           </>}
@@ -188,7 +206,7 @@ export function UpdateControls({ updates, bridgesFollow = false }: { updates: Up
     <p className="settings-hint">{t("Running {version}", { version: runningAppVersion(status, __APP_VERSION__) })}</p>
     {tabVersion && reload !== "restart" && <p className="settings-hint">{t("This tab still runs {version} until it is reloaded.", { version: tabVersion })}</p>}
     {installing && !error ? <div role="status"><UpdateProgress status={status} fallback={t(status?.phase === "building" ? "Installing dependencies and building…" : "Restarting the bridge…")} /></div> : <p className="settings-hint" role={error || status?.error || failure === "offer-changed" ? "alert" : "status"}>
-      {(failure === "offer-changed" ? t("A newer release was published after you chose this update, so nothing was installed. Check again to review it.") : null) ?? error ?? status?.error ?? (restart ? <><span>{t("Ovis was updated on this PC. Restart it there to load the update.")}</span> <ExternalLink kind="link" className="settings-link" href={RESTART_HELP}>{t("How to restart")}</ExternalLink></> : null) ?? blocked ?? (busy ? t("Checking for updates…") :
+      {(failure === "offer-changed" ? t("A newer release was published after you chose this update, so nothing was installed. Check again to review it.") : null) ?? error ?? updateNeeds(status?.error, t) ?? status?.error ?? (restart ? <><span>{t("Ovis was updated on this PC. Restart it there to load the update.")}</span> <ExternalLink kind="link" className="settings-link" href={RESTART_HELP}>{t("How to restart")}</ExternalLink></> : null) ?? blocked ?? (busy ? t("Checking for updates…") :
         status?.available ? t("Version {version} is available.", { version: versionLabel(status.latest_version, status.latest_revision) ?? "" }) : status?.checked_at ? t("Up to date.") : t("Waiting for an update check…"))}
     </p>}
     {restart && !error && !status?.error && blocked && <p className="settings-hint">{blocked}</p>}
@@ -305,8 +323,9 @@ export function UpdateNotice({ updates, onOpen }: { updates: UpdatesModel; onOpe
   const changed = failure === "offer-changed";
   const offer = !failed && !changed && !attempted ? status?.latest_revision ?? null : null;
   if (offer !== null && offer === closedOffer) return null;
-  const text = changed ? t("A newer release was published after you chose this update, so nothing was installed. Check again to review it.") : failed ? t("The update could not be installed.") : status?.latest_version ? t("Ovis v{version} is available.", { version: status.latest_version }) : t("An Ovis update is available.");
-  return <div className={changed ? "update-notice is-line is-warning" : "update-notice is-line"} role="status">
+  const needs = failed && error === null ? updateNeeds(status?.error, t) : null;
+  const text = changed ? t("A newer release was published after you chose this update, so nothing was installed. Check again to review it.") : failed ? needs ?? t("The update could not be installed.") : status?.latest_version ? t("Ovis v{version} is available.", { version: status.latest_version }) : t("An Ovis update is available.");
+  return <div className={changed || needs !== null ? "update-notice is-line is-warning" : "update-notice is-line"} role="status">
     <span title={text}>{text}</span>
     {failed ? <button type="button" className="btn btn-ghost" onClick={onOpen}>{t("Details")}</button>
       : notes && <button type="button" className="btn btn-ghost" onClick={onOpen}>{t("What's new")}</button>}

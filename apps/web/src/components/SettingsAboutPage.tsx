@@ -1,5 +1,5 @@
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
-import { Box, Globe, History, MessagesSquare, Puzzle, SquareTerminal, Star } from "lucide-react";
+import { Box, Code, Globe, History, MessagesSquare, Puzzle, SquareTerminal } from "lucide-react";
 
 import { useT } from "../lib/i18n.ts";
 import { awaitRestart, restartState, subscribeRestart } from "../lib/runtimeSwitch.ts";
@@ -8,7 +8,9 @@ import { TerminalCommandRow } from "./TerminalCommandRow.tsx";
 import { SharedSessionRow } from "./SharedSessionRow.tsx";
 import { SettingsBare, SettingsGroup, SettingsQuery, SettingsRow, Toggle } from "./SettingsControls.tsx";
 import { useSettings } from "../lib/settings.ts";
+import { useIntervalRead } from "../lib/useIntervalRead.ts";
 import type { UpdatesModel } from "../lib/updates.ts";
+import { MIN_HC_VERSION, supportedHcVersion } from "../../../../packages/protocol/hc-version.ts";
 import { LOCAL_MACHINE, type HerdrCoreFacts, type HerdrRuntimeFacts, type RuntimeName } from "../../../../packages/protocol/machines.ts";
 import { switchRuntime, fetchBridgeHealth } from "../lib/api.ts";
 import type { PluginActions } from "../../../../packages/protocol/protocol.ts";
@@ -63,14 +65,7 @@ export function RuntimeFacts({ title, version, runtime, core, facts: healthFacts
   const [confirming, setConfirming] = useState<RuntimeName | null>(null);
   const restarting = useSyncExternalStore(subscribeRestart, restartState);
   const [bridgeFacts, setBridgeFacts] = useState<HerdrRuntimeFacts | null>(null);
-  useEffect(() => {
-    if (restarting !== null) return;
-    let live = true;
-    const read = () => fetchBridgeHealth().then((health) => { if (live) setBridgeFacts(health.herdr_runtime ?? null); }, () => {});
-    void read();
-    const timer = setInterval(() => void read(), 10_000);
-    return () => { live = false; clearInterval(timer); };
-  }, [restarting, bootId]);
+  useIntervalRead(restarting === null ? fetchBridgeHealth : null, 10_000, (health) => setBridgeFacts(health.herdr_runtime ?? null), bootId);
   const facts = bridgeFacts ?? healthFacts;
   const served = facts?.serving ?? runtime;
   const known = served === runtime ? version : null;
@@ -88,21 +83,26 @@ export function RuntimeFacts({ title, version, runtime, core, facts: healthFacts
   if (served === null || (known === null && facts === null)) return null;
   const onCore = served === "herdr-core";
   const target = facts?.switch_to ?? null;
-  const hint = facts?.fallback === "no_herdr_core" ? t("The Herdr app was chosen here, but no herdr-core answered, so herdr TUI is shown.")
+  // The bridge and the move plan can see an update before the page refreshes its core version.
+  const outdated = !onCore && core?.version != null && !supportedHcVersion(core.version);
+  const offered = target === "herdr-core" || move.offered;
+  const coreVersion = outdated && offered ? null : core?.version ?? null;
+  const hint = outdated && !offered ? t("Update herdr-core to {version} or newer before switching.", { version: MIN_HC_VERSION })
+    : facts?.fallback === "no_herdr_core" ? t("The Herdr app was chosen here, but no herdr-core answered, so herdr TUI is shown.")
     : facts?.fallback === "herdr_core_failed" ? t("Ovis could not start herdr-core, so herdr TUI is shown for this run. Ovis's log says why.")
     : facts?.locked === "desktop" ? (facts.tui.running ? t("herdr TUI's terminals keep running on this PC. To see them, open Ovis in your browser (the herdr plugin).")
       : facts.tui.installed ? t("herdr TUI is installed on this PC but not running. To see its terminals, start herdr and run Ovis as a herdr plugin.")
       : t("The Ovis desktop app always shows its own Herdr app's terminals. To show herdr TUI's terminals, run Ovis as a herdr plugin instead."))
     : facts?.locked === "env" ? t("OVIS_RUNTIME in Ovis's environment decides which terminals this PC shows; change it there to switch.")
     // where the OS does not serve herdr-core, setting OVIS_RUNTIME=herdr-core would stop Ovis: no how-to
-    : target !== null || onCore || !core?.version || facts?.locked === "platform" || move.offered ? null
-    : <span>{t("The Herdr app's core (hc {version}) is on this PC too. Ovis can show its terminals instead of herdr's.", { version: core.version })} <ExternalLink kind="link" className="settings-link" href={RUNTIME_HELP}>{t("How to switch")}</ExternalLink></span>;
+    : target !== null || onCore || !coreVersion || facts?.locked === "platform" || move.offered ? null
+    : <span>{t("The Herdr app's core (hc {version}) is on this PC too. Ovis can show its terminals instead of herdr's.", { version: coreVersion })} <ExternalLink kind="link" className="settings-link" href={RUNTIME_HELP}>{t("How to switch")}</ExternalLink></span>;
   const toCore = confirming === "herdr-core";
-  const coreInstalled = core?.version != null;
+  const coreInstalled = coreVersion !== null;
   const tuiInstalled = facts?.tui.installed ?? !onCore;
   // herdr's own runtime is its TUI, as Settings → Runtime names it
   const name = (runtime: RuntimeName) => runtime === "herdr" ? "herdr TUI" : runtime;
-  const versionOf = (runtime: RuntimeName) => (runtime === served ? known ?? (onCore ? core?.version ?? null : null) : runtime === "herdr-core" ? core?.version ?? null : null);
+  const versionOf = (runtime: RuntimeName) => (runtime === served ? known ?? (onCore ? coreVersion : null) : runtime === "herdr-core" ? coreVersion : null);
   const installed = (runtime: RuntimeName) => runtime === served || (runtime === "herdr-core" ? coreInstalled : tuiInstalled);
   // the runtime the server would pick by itself on this PC; an older server does not say, and no row is the default
   const defaultRuntime = facts?.default_runtime ?? null;
@@ -185,18 +185,15 @@ export function AboutPage({ updates, herdrVersion, herdrRuntime, herdrRuntimeFac
       {searching ? joined : <div className="settings-joined">{joined}</div>}
       <SettingsGroup title={t("About")} className="settings-about" section="about">
         <DeviceTimingRow />
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <span className="settings-label-line"><Globe className="settings-row-icon" aria-hidden="true" /><ExternalLink kind="link" className="settings-link" href="https://ovis.sh/">ovis.sh</ExternalLink></span>
-          </div>
-          <ExternalLink kind="link" className="btn" href="https://github.com/ovis-sh/ovis"><Star aria-hidden="true" />{t("Star on GitHub")}</ExternalLink>
-        </div>
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <span className="settings-label-line"><MessagesSquare className="settings-row-icon" aria-hidden="true" />{t("Questions and chat")}</span>
-          </div>
+        <SettingsRow icon={Globe} label={t("Website")} keywords="ovis.sh">
+          <ExternalLink kind="link" className="btn" href="https://ovis.sh/">{t("Open ovis.sh")}</ExternalLink>
+        </SettingsRow>
+        <SettingsRow icon={Code} label={t("Source code")} keywords="GitHub ovis.sh">
+          <ExternalLink kind="link" className="btn" href="https://github.com/ovis-sh/ovis">{t("Star on GitHub")}</ExternalLink>
+        </SettingsRow>
+        <SettingsRow icon={MessagesSquare} label={t("Questions and chat")}>
           <ExternalLink kind="link" className="btn" href="https://ovis.sh/discord">{t("Join Discord")}</ExternalLink>
-        </div>
+        </SettingsRow>
       </SettingsGroup>
     </SettingsBare.Provider>
   );

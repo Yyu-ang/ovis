@@ -1,3 +1,5 @@
+import { serialLane } from "./pending.fake.ts";
+import { holdingCore } from "./holding-core.fake.ts";
 import { afterEach, expect, it, mock, spyOn } from "bun:test";
 import * as herdr from "../herdr/client.ts";
 import * as pi from "../agents/pi/pi.ts";
@@ -8,8 +10,8 @@ import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
 
 const ends: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  for (const end of ends.splice(0)) await end();
-  mock.restore();
+  try { for (const end of ends.splice(0)) await end(); }
+  finally { mock.restore(); }
 });
 
 type Frame = { type: string; [key: string]: unknown };
@@ -51,8 +53,7 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
   const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { const frame = JSON.parse(value) as Frame; frames.push(frame); hooks.frame?.(frame); return 1; } };
   owner.data.attached.set("p", { keepSize: false });
   const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 80 };
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialize = <T,>(_pane: string, run: () => T | Promise<T>): Promise<T> => { const next = tail.catch(() => {}).then(run); tail = next; return next; };
+  const { serialize, settled } = serialLane();
   const clients = new Set<unknown>([owner]);
   const delivery = createPendingDelivery({
     options: { submitDelayMs: 0, ompReportPollMs: 1 },
@@ -70,13 +71,9 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
     omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 45_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
   } as unknown as Parameters<typeof createPendingDelivery>[0]);
   const result = (type: string, id: number) => frames.find((frame) => frame.type === type && frame.id === id);
-  const listed = () => (frames.filter((frame) => frame.type === "pending-messages").at(-1)?.["messages"] ?? []) as Row[];
-  const settled = async () => {
-    for (let turn = 0; turn < 20; turn++) {
-      for (let before: unknown; before !== tail;) { before = tail; await tail.catch(() => {}); }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-  };
+  const listed = () => (frames.findLast((frame) => frame.type === "pending-messages")?.["messages"] ?? []) as Row[];
+  const states = () => frames.filter((frame) => frame.type === "pending-messages")
+    .map((frame) => (frame["messages"] as Row[]).map(({ state, waiting }) => waiting !== undefined ? `${state} ${waiting}` : state));
   const eventually = async (what: string, done: () => boolean) => {
     for (const deadline = performance.now() + 4_000; !done();) {
       if (performance.now() > deadline) throw new Error(`timed out waiting for ${what}; calls ${JSON.stringify(calls)}`);
@@ -114,7 +111,7 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
   const type = () => serialize("p", () => { typedCount += 1; calls.push("typed in the terminal"); });
   ends.push(async () => { paneEnds(); await settled(); });
   const paneEnds = () => { delivery.holdPendingPane("p", GONE); delivery.pending.forget("p"); };
-  return { calls, typed, looks: () => looks, asked: () => asked, pane, facts, hooks, ways, first, listed, rest, settled, eventually, serialize, delivery, owner, result, paneEnds, clients, herdrNow, type, frames,
+  return { calls, typed, looks: () => looks, asked: () => asked, pane, facts, hooks, ways, first, listed, states, rest, settled, eventually, serialize, delivery, owner, result, paneEnds, clients, herdrNow, type, frames,
     report: () => { pane["agent_session"] = SESSION; }, revoke: () => { allowed = false; }, advance: (ms: number) => { skew += ms; } };
 }
 type Way = "a queue request typed at once" | "Send now of a held message" | "a new pane's first message";
@@ -125,21 +122,30 @@ const BY_HAND: Way[] = ["a queue request typed at once", "Send now of a held mes
 // in the box and never runs, while its row says sent.
 it.each(WAYS)("types %s into an omp still starting only once its session is reported", async (way) => {
   const d = omp();
+  let waiting: Row[] = [], beforeReport: string[] | undefined;
   d.hooks.look = (looks) => {
-    if (looks !== 3) return;
-    expect(d.typed(), "nothing is typed before omp takes an Enter").toEqual([]);
-    d.report();
+    if (looks === 2) waiting = d.listed();
+    if (looks === 3) { beforeReport = d.typed(); d.report(); }
   };
   const answer = await d.ways[way]();
+  expect(beforeReport, "nothing is typed before omp takes an Enter").toEqual([]);
   expect(d.calls).toEqual(["look", "look", "look", PASTE, "Enter"]);
-  if (answer) expect(answer).toMatchObject({ ok: true });
-  expect(d.listed().filter((message) => message.state !== "sending")).toEqual([]);
+  if (way !== "a new pane's first message") expect(answer).toMatchObject({ ok: true });
+  if (way === "a new pane's first message") {
+    expect(waiting).toMatchObject([{ state: "queued", waiting: "omp_starting" }]);
+    expect(d.states()).toEqual([["queued"], ["queued omp_starting"], ["queued"], ["sending"], []]);
+  } else if (way === "Send now of a held message") {
+    expect(d.states()).toEqual([["held"], ["sending"], ["sending omp_starting"], ["sending"], []]);
+  } else {
+    expect(d.listed()).toEqual([]);
+  }
 });
 
 it.each(WAYS)("types %s at once into an omp whose session is reported, with no look at its start", async (way) => {
   const d = omp({ reported: true });
   await d.ways[way]();
   expect(d.calls).toEqual([PASTE, "Enter"]);
+  if (way === "a new pane's first message") expect(d.states()).toEqual([["queued"], ["sending"], []]);
 });
 
 it.each([
@@ -220,6 +226,34 @@ it.each([
   expect(d.typed()).toEqual([PASTE, key]);
 });
 
+it("queues inside omp on herdr-core right after the last check, not when hc lets go of a named key", async () => {
+  const d = omp({ reported: true });
+  d.pane["agent_status"] = "working";
+  const box = (text: string) => ({ text: `Running…\n π > model > 0% ▶────\n╰─ ${text}` }) as Awaited<ReturnType<typeof herdr.paneRead>>;
+  const read = spyOn(herdr, "paneRead").mockResolvedValue(box(""));
+  using core = holdingCore("omp", { pasted: () => { read.mockResolvedValue(box("first words")); } });
+  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 1, pane_id: "p", text: "first words", payload: "first words",
+    delivery: "queue", queue_agent: "omp", agent_only: true });
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: true });
+  expect(core.input).toEqual(['"\\u001b[113;5u" on the paste']);
+});
+
+it.each([
+  ["another client typed into its box", "╰─ first words, no"],
+  // omp's approval cards take ctrl+q too
+  ["a card came up over its box", " Allow tool: bash\n Command: ls\n ❯ Approve\n   Deny"],
+])("sends omp no queue key once %s, while the key's attach opens on herdr-core", async (_, after) => {
+  const d = omp({ reported: true });
+  d.pane["agent_status"] = "working";
+  const box = (text: string) => ({ text: `Running…\n π > model > 0% ▶────\n${text}` }) as Awaited<ReturnType<typeof herdr.paneRead>>;
+  const read = spyOn(herdr, "paneRead").mockResolvedValue(box("╰─"));
+  using core = holdingCore("omp", { pasted: () => { read.mockResolvedValue(box("╰─ first words")); }, painted: () => { read.mockResolvedValue(box(after)); } });
+  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 1, pane_id: "p", text: "first words", payload: "first words",
+    delivery: "queue", queue_agent: "omp", agent_only: true });
+  expect(core.input).toEqual([]);
+  expect(d.result("submit-result", 1)).toMatchObject({ ok: false, code: "pasted_not_sent" });
+});
+
 it("queues a queue request whose omp is at work by its report, and types it at that turn's end", async () => {
   const d = omp();
   d.hooks.look = (looks) => { if (looks === 2) { d.report(); d.pane["agent_status"] = "working"; } };
@@ -265,30 +299,6 @@ it("holds every message that waits behind a starting omp once something is typed
   await d.eventually("the hold", () => rows().every((message) => message.state === "held"));
   expect(rows().map((message) => [message.text, message.error?.code])).toEqual([["first words", "typed_while_waiting"], ["second words", "typed_while_waiting"]]);
   expect(d.typed()).toEqual(["typed in the terminal"]);
-});
-
-it("shows a new pane's first message as queued and waiting for omp, not as being sent, and takes the note away with the wait", async () => {
-  const d = omp();
-  let shown: Array<[string, string | undefined]> | undefined;
-  d.hooks.look = (looks) => { if (looks === 2) shown = d.listed().map((message) => [message.state, message.waiting]); else if (looks === 3) d.report(); };
-  await d.ways["a new pane's first message"]();
-  expect(shown).toEqual([["queued", "omp_starting"]]);
-  const rows = d.frames.filter((frame) => frame.type === "pending-messages").map((frame) => (frame["messages"] as Row[]).map((message) => `${message.state}${message.waiting ? " waiting" : ""}`).join());
-  expect(rows).toEqual(["queued", "queued waiting", "queued", "sending", ""]);
-});
-
-it("says on the row of a Send now that it waits for omp, for as long as it does", async () => {
-  const d = omp();
-  d.hooks.look = (looks) => { if (looks === 3) d.report(); };
-  expect(await d.ways["Send now of a held message"]()).toMatchObject({ ok: true });
-  const rows = d.frames.filter((frame) => frame.type === "pending-messages").map((frame) => (frame["messages"] as Row[]).map((message) => `${message.state}${message.waiting ? " waiting" : ""}`).join());
-  expect(rows).toEqual(["held", "sending", "sending waiting", "sending", ""]);
-});
-
-it("says nothing of a wait on a row sent to an omp that takes input", async () => {
-  const d = omp({ reported: true });
-  await d.ways["a new pane's first message"]();
-  expect(d.frames.filter((frame) => frame.type === "pending-messages").flatMap((frame) => (frame["messages"] as Row[]).map((message) => message.waiting))).toEqual([undefined, undefined]);
 });
 
 it("takes a first message with its pane when the pane ends while the message waits for omp", async () => {
@@ -628,12 +638,14 @@ it("holds a first message with herdr's own word once herdr has not said for half
 
 it.each(["steer", "discard"] as const)("holds nothing typed after a first message left the queue by its %s while omp started with nothing typed", async (action) => {
   const d = omp();
+  using waits = spyOn(d.delivery.pending, "waitingFor");
   const message = await d.first();
   await d.eventually("the wait for omp", () => d.looks() >= 2);
   d.hooks.look = () => { d.hooks.look = undefined; d.report(); };
   await d.delivery.pendingFrames["pending-action"](d.owner as never, { type: "pending-action", id: 9, pane_id: "p", pending_id: message.id, action } as never);
-  await d.settled();
-  await d.eventually("the queue's wait", () => d.listed().length === 0);
+  // The start poll runs outside the pane's lane. A discard removes the row before the poll retires.
+  await d.eventually("the end of the omp start poll", () =>
+    d.listed().length === 0 && waits.mock.calls.some(([pane, reason]) => pane === "p" && reason === undefined));
   await d.type();
   await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
   await d.settled();

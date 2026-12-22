@@ -4,6 +4,7 @@ import { type FontSettled, isFontSettled, loadFontStack, markFontSettled, measur
 import { modalOpen } from "./focus.ts";
 import { addServedFonts } from "./userFonts.ts";
 import { inUse, keepsCoreGrid, takeKeptCoreGrid } from "./paneTerminalShared.ts";
+import { TERMINAL_LINE_HEIGHT_DEFAULT_DESKTOP } from "./settings-model.ts";
 import { fitLineHeight } from "./terminalLineHeight.ts";
 import type { TerminalPeek } from "./terminalPeek.ts";
 import type { HerdrSocket } from "./ws.ts";
@@ -25,6 +26,10 @@ export interface TerminalRefitsDeps {
   fittedRef: RefObject<() => void>;
   fixedGridRef: RefObject<boolean>;
   follow: boolean;
+  keepWidth?: boolean;
+  keepWidthRef?: RefObject<boolean>;
+  reattachRef?: RefObject<() => void>;
+  retireOutputRef?: RefObject<() => void>;
   followCursorRef: RefObject<() => void>;
   keyboardHoldsRef: RefObject<(force: boolean) => boolean>;
   observeRef: RefObject<boolean>;
@@ -39,10 +44,12 @@ export interface TerminalRefitsDeps {
   termRef: RefObject<GhosttyTerminal | null>;
   terminalFontFamily: string;
   terminalFontSize: number;
+  terminalLineHeight?: number;
 }
 
 export function useTerminalRefits(deps: TerminalRefitsDeps): void {
-  const { activeRef, autoSelected, baseFontRef, pinchingRef, fontSettledRef, chatView, chatViewRef, coarseRef, findOpenRef, fitRef, fittedRef, fixedGridRef, follow, followCursorRef, keyboardHoldsRef, observeRef, colors, paneRef, peekRef, releasedRef, sharedGridRef, shown, sizesPty, socketRef, termRef, terminalFontFamily, terminalFontSize } = deps;
+  const { activeRef, autoSelected, baseFontRef, pinchingRef, fontSettledRef, chatView, chatViewRef, coarseRef, findOpenRef, fitRef, fittedRef, fixedGridRef, follow, keepWidth = false, keepWidthRef, reattachRef, retireOutputRef, followCursorRef, keyboardHoldsRef, observeRef, colors, paneRef, peekRef, releasedRef, sharedGridRef, shown, sizesPty, socketRef, termRef, terminalFontFamily, terminalFontSize, terminalLineHeight = TERMINAL_LINE_HEIGHT_DEFAULT_DESKTOP } = deps;
+  const keepingWidth = (): boolean => keepWidthRef?.current ?? keepWidth;
   // a fit that sizes no pty (out of use, or not this page's to size: a following split) leaves a kept herdr-core
   // pty drawn in its grid
   const keptUndriven = (): boolean => keepsCoreGrid(socketRef.current, paneRef.current) && !(inUse() && sizesPty());
@@ -69,11 +76,17 @@ export function useTerminalRefits(deps: TerminalRefitsDeps): void {
       // only a face that has loaded: one still loading would be measured as its fallback, so it is
       // set once it arrives (below)
       const family = measurableFontStack(openingFontStack(fontFamily));
-      if (term.options.fontSize === size && term.options.fontFamily === family) return;
-      term.options.fontSize = size;
-      term.options.fontFamily = family;
-      fitLineHeight(term);
-      if (observeRef.current || fixedGridRef.current || chatViewRef.current || keyboardHoldsRef.current(true) || keptUndriven()) return;
+      const fontChanged = term.options.fontSize !== size || term.options.fontFamily !== family;
+      if (fontChanged) {
+        term.options.fontSize = size;
+        term.options.fontFamily = family;
+      }
+      const lineHeightChanged = fitLineHeight(term, terminalLineHeight);
+      if (!fontChanged && !lineHeightChanged) return;
+      if (observeRef.current || fixedGridRef.current || keepingWidth() || chatViewRef.current || keyboardHoldsRef.current(true) || keptUndriven()) {
+        if (keepingWidth() || fixedGridRef.current || observeRef.current) followCursorRef.current();
+        return;
+      }
       try {
         fitRef.current?.fit();
         fittedRef.current();
@@ -97,7 +110,7 @@ export function useTerminalRefits(deps: TerminalRefitsDeps): void {
       if (openingFontStack(fontFamily) !== fontFamily) void monoFaceArrived(terminalFontSize).then(apply);
     });
     return () => { superseded = true; };
-  }, [terminalFontSize, fontFamily]);
+  }, [terminalFontSize, fontFamily, terminalLineHeight]);
 
   // the grid must re-fit when the lens switches back: the chat lens covered it, and a
   // resize while covered may have been skipped by a zero-size layout
@@ -119,7 +132,7 @@ export function useTerminalRefits(deps: TerminalRefitsDeps): void {
       if (shown && !terminalScreen(shown).hasSelection()) shown.scrollToBottom();
     };
     const reclaim = paneRef.current && socketRef.current?.canRequestWindowsFit(paneRef.current);
-    if (observeRef.current || (fixedGridRef.current && !reclaim) || keptUndriven()) { landAtBottom(); return; }
+    if (observeRef.current || keepingWidth() || (fixedGridRef.current && !reclaim) || keptUndriven()) { landAtBottom(); return; }
     if (keyboardHoldsRef.current(true)) { landAtBottom(); return; }
     const term = termRef.current;
     try {
@@ -140,7 +153,7 @@ export function useTerminalRefits(deps: TerminalRefitsDeps): void {
     if (wasShown.current === shown) return;
     wasShown.current = shown;
     const pane = paneRef.current;
-    if (!pane || observeRef.current || fixedGridRef.current || chatViewRef.current) return;
+    if (!pane || observeRef.current || fixedGridRef.current || keepingWidth() || chatViewRef.current) return;
     if (!shown) {
       socketRef.current?.keepSize(pane);
       const hidden = termRef.current;
@@ -166,8 +179,8 @@ export function useTerminalRefits(deps: TerminalRefitsDeps): void {
     wasFollowing.current = follow;
     const pane = paneRef.current;
     const term = termRef.current;
-    if (!pane || !term || observeRef.current || fixedGridRef.current) {
-      if (fixedGridRef.current || observeRef.current) followCursorRef.current();
+    if (!pane || !term || observeRef.current || fixedGridRef.current || keepingWidth()) {
+      if (fixedGridRef.current || observeRef.current || keepingWidth()) followCursorRef.current();
       return;
     }
     if (follow) {
@@ -187,4 +200,44 @@ export function useTerminalRefits(deps: TerminalRefitsDeps): void {
     }
     if (sizesPty() && inUse()) socketRef.current?.resize(pane, term.cols, term.rows, true);
   }, [follow]);
+
+  const wasKeepingWidth = useRef(keepWidth);
+  useEffect(() => {
+    if (wasKeepingWidth.current === keepWidth) return;
+    wasKeepingWidth.current = keepWidth;
+    const pane = paneRef.current;
+    const term = termRef.current;
+    if (!pane || !term || observeRef.current) {
+      if (observeRef.current) followCursorRef.current();
+      return;
+    }
+    if (keepWidth) {
+      const socket = socketRef.current;
+      const drove = socket !== null && !socket.keepsSize(pane);
+      socket?.keepSize(pane);
+      if (drove && !fixedGridRef.current && !releasedRef?.current && !chatViewRef.current
+        && !socket.hasTerminalHistory() && !socket.offersWindowsFit(pane) && reattachRef?.current) {
+        // herdr's TUI keeps a pane at the attach's width until the attach ends; detaching and
+        // reattaching with keep_size lets herdr give the pane its own width back, and announces it.
+        socket.detach(pane);
+        retireOutputRef?.current();
+        reattachRef.current();
+      } else {
+        const shared = sharedGridRef.current;
+        if (shared && (term.cols !== shared.cols || term.rows !== shared.rows)) term.resize(shared.cols, shared.rows);
+      }
+      followCursorRef.current();
+      return;
+    }
+    followCursorRef.current();
+    const reclaim = Boolean(socketRef.current?.canRequestWindowsFit(pane));
+    if ((fixedGridRef.current && !reclaim) || chatViewRef.current || keyboardHoldsRef.current(true) || keptUndriven()) return;
+    try {
+      fitRef.current?.fit();
+      fittedRef.current();
+    } catch {
+      return;
+    }
+    if (sizesPty() && inUse()) socketRef.current?.resize(pane, term.cols, term.rows, true);
+  }, [keepWidth]);
 }

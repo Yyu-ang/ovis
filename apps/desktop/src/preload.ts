@@ -1,5 +1,22 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webFrame } from "electron";
 import { linkHold } from "./openLink.ts";
+import { applyMacTitleBar, isMacTitleBarState, macTitleBarFromArgv, type MacTitleBarState } from "./titleBar.ts";
+
+// the starting state comes with the window's arguments; main pushes each change, and the live state again once a page loads
+if (process.platform === "darwin") {
+  let latestTitleBar: MacTitleBarState | null = macTitleBarFromArgv(process.argv);
+  const syncTitleBar = (): void => {
+    if (document.documentElement) applyMacTitleBar(document.documentElement, latestTitleBar, webFrame.getZoomFactor());
+  };
+  syncTitleBar();
+  document.addEventListener("readystatechange", syncTitleBar);
+  window.addEventListener("DOMContentLoaded", syncTitleBar, { once: true });
+  window.addEventListener("resize", syncTitleBar);
+  ipcRenderer.on("ovis:titlebar", (_event, state: unknown) => {
+    latestTitleBar = isMacTitleBarState(state) ? state : null;
+    syncTitleBar();
+  });
+}
 
 // the update the app has downloaded (main.ts UpdateLine, or null), for the connection screen and the
 // server's pages alike: main answers only those
@@ -66,8 +83,15 @@ if (isConnectionScreen) {
     switch: (): Promise<unknown> => ipcRenderer.invoke("ovis:session-switch"),
   });
   // the server's pages sign in to the account through the system browser (apps/web/src/accountSignIn.ts);
-  // main answers only its own server's pages, and only while an account service is named
-  const named = ipcRenderer.sendSync("ovis:account-service") as { service?: unknown; providers?: unknown } | null;
+  // passed via webPreferences.additionalArguments to avoid a synchronous renderer IPC round-trip on load,
+  // and exposed only on the local server's own loopback origin (main enforces ours() on start/open too)
+  const isLocalServerPage = location.protocol === "http:" && (location.hostname === "127.0.0.1" || location.hostname === "localhost");
+  const accountArgPrefix = "--ovis-account-service=";
+  const rawAccountArg = isLocalServerPage ? process.argv.find((arg) => arg.startsWith(accountArgPrefix)) : undefined;
+  let named: { service?: unknown; providers?: unknown } | null = null;
+  if (rawAccountArg !== undefined) {
+    try { named = JSON.parse(rawAccountArg.slice(accountArgPrefix.length)) as { service?: unknown; providers?: unknown } | null; } catch { named = null; }
+  }
   if (typeof named?.service === "string") {
     contextBridge.exposeInMainWorld("ovisAccount", {
       service: named.service,

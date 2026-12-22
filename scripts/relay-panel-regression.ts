@@ -27,8 +27,10 @@ import { FakeAccountService } from "../packages/mux/account-service-fake.ts";
 import type { PairedDevice, PairingCode, RelayStatus, RemoteAccess } from "../packages/protocol/protocol.ts";
 import { decodeOffer } from "../packages/mux/relay-offer.ts";
 import { appContext } from "./app-context.ts";
+import { gotoFirstLoad } from "./browser-page.ts";
 import { routeDrained } from "./drained-route.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { slowStep } from "./slow-step.ts";
 import { runClientDir } from "./built-client.ts";
 
 export interface RelayFixture {
@@ -46,7 +48,6 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
   const service = new RelayService({
     stateDir,
     relay: `wss://127.0.0.1:${relay.port}`,
-    pairCodeRelay: `wss://127.0.0.1:${relay.port}`,
     connect: (url) => {
       const target = new URL(url);
       return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
@@ -56,7 +57,7 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
     port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false,
     tailscaleServeOnly: options.serveOnly ?? false, relay: service, usage: new UsageService(undefined, []), registerBridge: false,
     // the SSH tab reads a fixture, never the runner's own ssh config or Tailscale
-    tailnetPcs: { readStatus: async () => null }, sshCandidates: { sshDir: join(stateDir, "no-ssh"), readStatus: async () => null },
+    sshCandidates: { sshDir: join(stateDir, "no-ssh"), readStatus: async () => null },
   });
   return {
     origin: `http://127.0.0.1:${server.port}`,
@@ -67,14 +68,15 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
       const devices = server.context.services.devices;
       const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
       const key = Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url");
-      const paired = devices.pairRelayApproved(label, key, { path: "code" });
+      const code = devices.activePairing()?.code ?? devices.startPairing().code;
+      const paired = devices.pairRelay(code, label, key);
       assert.ok(paired, "the fixture's device was let in");
       assert.ok(devices.linkAccountKey(paired.device.id, key, key, account), "and linked itself to the account");
     },
     async stop() {
-      await service.shutdown();
-      await server.stop();
-      await relay.stop();
+      await slowStep("the relay fixture's PC link", () => service.shutdown());
+      await slowStep("the relay fixture's server", () => server.stop());
+      await slowStep("the relay fixture's relay", () => relay.stop());
       rmSync(stateDir, { recursive: true, force: true });
     },
   };
@@ -162,8 +164,7 @@ export async function openPhoneSettings(page: Page, origin: string): Promise<voi
   page.on("pageerror", noteError);
   page.on("console", noteConsole);
   try {
-    await page.goto(origin, { waitUntil: "domcontentloaded" });
-    await page.locator(".conn-live").waitFor({ state: "attached" });
+    await gotoFirstLoad(page, origin, { waitUntil: "domcontentloaded", waitFor: ".conn-live", state: "attached" });
   } catch (error) {
     // a page that stopped running scripts never answers: the read gives up, so the timeout above is still reported
     let gaveUp: ReturnType<typeof setTimeout> | undefined;
@@ -347,7 +348,7 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await ui.closeSheet();
     await ui.openMore();
     await moreSwitch.click();
-    await moreState.filter({ hasText: "Online. No phone connected." }).waitFor({ state: "attached" });
+    await moreState.filter({ hasText: "Online · Incoming connections to this PC (0)" }).waitFor({ state: "attached" });
     assert.equal((await relayState()).phase, "online", "the server's relay link is online");
     await connect.click();
     await ui.openTab("relay");
@@ -444,7 +445,7 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     assert.equal(fixture.pendingCode(), null, "and makes none");
     await ui.closeSheet();
     const askedAgain: string[] = [];
-    const noteOffer = (request: Request): void => { if (isPost(request, "/api/relay/offer") || isPost(request, "/api/relay/code") || isPost(request, "/api/devices/pair/start")) askedAgain.push(new URL(request.url()).pathname); };
+    const noteOffer = (request: Request): void => { if (isPost(request, "/api/relay/offer") || isPost(request, "/api/devices/pair/start")) askedAgain.push(new URL(request.url()).pathname); };
     page.on("request", noteOffer);
     await connect.click();
     await ui.openTab("relay");
@@ -499,14 +500,14 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await ui.moreReset.click();
     await confirm.getByRole("button", { name: "Reset", exact: true }).click();
     await confirm.waitFor({ state: "detached" });
-    await moreState.filter({ hasText: "Online. No phone connected." }).waitFor();
+    await moreState.filter({ hasText: "Online · Incoming connections to this PC (0)" }).waitFor();
     assert.notEqual(await relayId(), idBefore, "Reset gives the PC a new relay identity");
 
     // served on the tailnet, the PC has an address a phone opens: the Tailscale tab still shows no code, and the one the
     // relay tab makes on a press pairs the phone that opened that address
     await page.route("**/api/access", (route) => route.fulfill({ json: TAILNET }));
     await openPhoneSettings(page, fixture.origin);
-    await moreState.filter({ hasText: "Online. No phone connected." }).waitFor({ state: "attached" });
+    await moreState.filter({ hasText: "Online · Incoming connections to this PC (0)" }).waitFor({ state: "attached" });
     await connect.click();
     await ui.openTab("tailscale");
     assert.equal(await tailscaleTab.locator(".compact-pair, [role='img']").count(), 0, "with the tailnet address too, the Tailscale tab shows no code and no QR code");
@@ -615,7 +616,7 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await net.openTab("relay");
     await net.addRelayOff.click();
     // this fixture's account service lists no PC: the add stops there, after the relay came on
-    await net.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
+    await net.moreState.filter({ hasText: "Online · Incoming connections to this PC" }).waitFor({ state: "attached" });
     assert.equal((await tailnetRelay()).phase, "online", "the one button turned the server's relay on as it added the PC");
     await net.closeSheet();
     await tailnetContext.close();
@@ -697,7 +698,7 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "off", "a start that failed leaves the relay off, and the button there to try again");
     rmSync(savedChoice, { recursive: true });
     await failed.addRelayOff.click();
-    await failed.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
+    await failed.moreState.filter({ hasText: "Online · Incoming connections to this PC" }).waitFor({ state: "attached" });
     assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "online", "the button turned the relay on once the cause was gone");
     await failed.relayTab.getByRole("alert").filter({ hasText: /relay/i }).waitFor({ state: "detached" });
     assert.deepEqual(pageErrors, [], "the relay panel raises no page error");

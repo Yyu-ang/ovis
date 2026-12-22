@@ -1,3 +1,4 @@
+import { remember } from "../../platform/remember.ts";
 import { closeSync, type Dir, lstatSync, opendirSync } from "node:fs";
 import { lstat, opendir } from "node:fs/promises";
 import { join, sep } from "node:path";
@@ -6,7 +7,7 @@ import { commandHistory, resetCommandHistory, sameHistory, vouchedEnds, type His
 import type { OmoTask } from "../../../../packages/protocol/protocol.ts";
 import type { SubagentDetail, TaskNotification } from "../common/subagent-detail.ts";
 import { hcNotes } from "../common/transcript-records.ts";
-import { FD_DIR, folderId, folderIdAsync, heldFolder, intact, intactAsync, openIn, openPlain, plain, plainAsync, type PlainStat, READ_BUDGET, readAt, readBytes, readLines, remember, sessionFolder, stillThere, type Folder } from "./claude-subagent-files.ts";
+import { FD_DIR, folderId, folderIdAsync, heldFolder, intact, intactAsync, openIn, openPlain, plain, plainAsync, type PlainStat, READ_BUDGET, readAt, readBytes, readLines, sessionFolder, stillThere, type Folder } from "./claude-subagent-files.ts";
 
 /**
  * Claude keeps, beside the session's
@@ -620,13 +621,11 @@ function readTail(path: string, where: string, stat: { size: number; mtimeMs: nu
   const end = chunk.lastIndexOf(0x0a) + 1;
   const start = from === 0 ? 0 : chunk.indexOf(0x0a) + 1;
   let decisive = false;
-  let lines = 0;
   if (end > start) {
     for (const line of chunk.subarray(start, end).toString("utf8").split("\n")) {
       let entry: Row | null;
       try { entry = row(JSON.parse(line)); } catch { continue; }
       if (entry === null) continue;
-      lines += 1;
       const at = stamp(entry["timestamp"]);
       if (at !== null) { if (from === 0) tail.firstAt ??= at; tail.lastAt = at; }
       if (at !== null && isDispatch(entry)) tail.dispatchAt = at;

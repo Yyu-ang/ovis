@@ -18,7 +18,7 @@ import { sanitizeTabPins } from "./tabPins.ts";
 import { WEB_LINK_TARGETS } from "./webPanel.ts";
 import { FILE_OPEN_TARGETS } from "./filePresentation.ts";
 import { CLAUDE_EFFORTS, CLAUDE_LAUNCH_MODES, CODEX_EFFORTS, CODEX_LAUNCH_MODES, launchChoiceFault, sanitizeAgentModels, sanitizeAgentPermissions } from "./agentLaunchMode.ts";
-import { CHAT_WIDTHS, DEFAULT_SETTINGS, DIFF_STYLES, isDictationLanguage, VOICE_BUTTONS, VOICE_ENGINES, WORKING_STYLES, type AgentSort, type ChatWidth, type FileFontBase, type Settings, type VoiceButton, type VoiceEngineChoice, type WorkingStyle } from "./settings-model.ts";
+import { CHAT_WIDTHS, DEFAULT_SETTINGS, DIFF_STYLES, isDictationLanguage, TERMINAL_DISPLAY_MODES, VOICE_BUTTONS, VOICE_ENGINES, WORKING_STYLES, type AgentSort, type ChatWidth, type FileFontBase, type Settings, type TerminalDisplayMode, type VoiceButton, type VoiceEngineChoice, type WorkingStyle } from "./settings-model.ts";
 
 export const QUICK_REPLIES_MAX = 12;
 export const USAGE_KEYS_MAX = 64;
@@ -43,6 +43,10 @@ function voiceButton(value: unknown): VoiceButton {
 
 export const TERMINAL_FONT_MIN = 9;
 export const TERMINAL_FONT_MAX = 22;
+export const TERMINAL_LINE_HEIGHT_MIN = 1.0;
+export const TERMINAL_LINE_HEIGHT_MAX = 1.6;
+export const TERMINAL_LINE_HEIGHT_STEP = 0.05;
+const TERMINAL_LINE_HEIGHT_SCALE = Math.round(1 / TERMINAL_LINE_HEIGHT_STEP);
 export const TERMINAL_WHEEL_SPEED_MIN = 1;
 export const TERMINAL_WHEEL_SPEED_MAX = 10;
 /** the amounts of terminal history Settings offers, in MB: 2 is about 1,800 rows of 120 columns, 50 about 48,000 */
@@ -56,6 +60,11 @@ function clampFont(size: number): number {
   return Math.min(TERMINAL_FONT_MAX, Math.max(TERMINAL_FONT_MIN, Math.round(size)));
 }
 
+export function clampTerminalLineHeight(value: number): number {
+  const clamped = Math.min(TERMINAL_LINE_HEIGHT_MAX, Math.max(TERMINAL_LINE_HEIGHT_MIN, value));
+  return Math.round(clamped * TERMINAL_LINE_HEIGHT_SCALE) / TERMINAL_LINE_HEIGHT_SCALE;
+}
+
 function sanitizeAgentSort(raw: unknown): AgentSort {
   const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   return { by: record["by"] === "name" ? "name" : "order", reverse: record["reverse"] === true };
@@ -66,6 +75,7 @@ export function sanitizeSettings(raw: unknown): Settings {
   const { theme, darkTheme, lightTheme } = sanitizeAppearance(record);
   const density = record["density"];
   const font = record["terminalFontSize"];
+  const lineHeight = record["terminalLineHeight"];
   const chatFont = record["chatFontSize"];
   const keyBarExtras = sanitizeKeyBarExtras(record["keyBarExtras"], DEFAULT_SETTINGS.keyBarExtras);
   const keyBarFallback = Array.isArray(record["keyBarExtras"])
@@ -120,6 +130,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     paletteLight: lightTheme,
     paletteDark: darkTheme,
     terminalFontSize: typeof font === "number" && Number.isFinite(font) ? clampFont(font) : DEFAULT_SETTINGS.terminalFontSize,
+    terminalLineHeight: typeof lineHeight === "number" && Number.isFinite(lineHeight) ? clampTerminalLineHeight(lineHeight) : DEFAULT_SETTINGS.terminalLineHeight,
     terminalWheelSpeed: typeof record["terminalWheelSpeed"] === "number" && Number.isFinite(record["terminalWheelSpeed"])
       ? Math.min(TERMINAL_WHEEL_SPEED_MAX, Math.max(TERMINAL_WHEEL_SPEED_MIN, Math.round(record["terminalWheelSpeed"])))
       : DEFAULT_SETTINGS.terminalWheelSpeed,
@@ -147,6 +158,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     keyBarHaptics: record["keyBarHaptics"] === true,
     terminalSecretField: typeof record["terminalSecretField"] === "boolean" ? record["terminalSecretField"] : null,
     terminalMirrorWrap: typeof record["terminalMirrorWrap"] === "boolean" ? record["terminalMirrorWrap"] : null,
+    terminalDisplayMode: TERMINAL_DISPLAY_MODES.includes(record["terminalDisplayMode"] as TerminalDisplayMode) ? record["terminalDisplayMode"] as TerminalDisplayMode : DEFAULT_SETTINGS.terminalDisplayMode,
     releasePaneAway: typeof record["releasePaneAway"] === "boolean" ? record["releasePaneAway"] : DEFAULT_SETTINGS.releasePaneAway,
     followHerdrFocus: typeof record["followHerdrFocus"] === "boolean" ? record["followHerdrFocus"] : DEFAULT_SETTINGS.followHerdrFocus,
     codexDrag: record["codexDrag"] === true,
@@ -165,6 +177,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     showThinking: typeof record["showThinking"] === "boolean" ? record["showThinking"] : DEFAULT_SETTINGS.showThinking,
     expandThinking: typeof record["expandThinking"] === "boolean" ? record["expandThinking"] : DEFAULT_SETTINGS.expandThinking,
     foldWork: typeof record["foldWork"] === "boolean" ? record["foldWork"] : DEFAULT_SETTINGS.foldWork,
+    foldUpdates: typeof record["foldUpdates"] === "boolean" ? record["foldUpdates"] : DEFAULT_SETTINGS.foldUpdates,
     keepScreenOn: typeof record["keepScreenOn"] === "boolean" ? record["keepScreenOn"] : DEFAULT_SETTINGS.keepScreenOn,
     language: LANGUAGE_SETTINGS.includes(record["language"] as LanguageSetting) ? record["language"] as LanguageSetting : DEFAULT_SETTINGS.language,
     alertsOn: typeof record["alertsOn"] === "boolean" ? record["alertsOn"] : DEFAULT_SETTINGS.alertsOn,
@@ -176,9 +189,17 @@ export function sanitizeSettings(raw: unknown): Settings {
       : [...DEFAULT_SETTINGS.quickReplies],
     showQuickReplies: typeof record["showQuickReplies"] === "boolean" ? record["showQuickReplies"] : DEFAULT_SETTINGS.showQuickReplies,
     showUsage: typeof record["showUsage"] === "boolean" ? record["showUsage"] : DEFAULT_SETTINGS.showUsage,
+    showPullRequests: typeof record["showPullRequests"] === "boolean" ? record["showPullRequests"] : DEFAULT_SETTINGS.showPullRequests,
     usageCount: record["usageCount"] === "used" || record["usageCount"] === "left" ? record["usageCount"] : DEFAULT_SETTINGS.usageCount,
     usageGlance: record["usageGlance"] === "week" || record["usageGlance"] === "session" ? record["usageGlance"] : DEFAULT_SETTINGS.usageGlance,
     usageSort: record["usageSort"] === "manual" || record["usageSort"] === "remaining" || record["usageSort"] === "used" ? record["usageSort"] : DEFAULT_SETTINGS.usageSort,
+    usageSource: record["usageSource"] === "" || record["usageSource"] === "local"
+      ? ""
+      : record["usageSource"] === "*"
+        ? "*"
+        : typeof record["usageSource"] === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(record["usageSource"]) && record["usageSource"] !== "." && record["usageSource"] !== ".."
+          ? record["usageSource"]
+          : DEFAULT_SETTINGS.usageSource,
     defaultView: record["defaultView"] === "chat" || record["defaultView"] === "terminal" || record["defaultView"] === "auto" ? record["defaultView"] : DEFAULT_SETTINGS.defaultView,
     usageOrder: usageKeys(record["usageOrder"]),
     usageHidden: usageKeys(record["usageHidden"]),

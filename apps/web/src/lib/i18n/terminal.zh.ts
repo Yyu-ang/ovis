@@ -6,12 +6,16 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const TERMINAL_ZH: Record<string, string> = {
+  "Could not read the terminal output.": "无法读取终端输出。",
+  "Up to 2,000 recent lines. Searching or scrolling this copy leaves other screens in place.": "最多显示最近 2,000 行。在副本中搜索或滚动不会移动其他设备的画面。",
+  "Read a copy": "阅读副本",
   "Paste text with line breaks?": "要粘贴包含换行符的文本吗？",
   "Each line break can run a command in this terminal.": "在此终端中，每次换行都可能执行一条命令。",
   "Not pasted. Remove control characters before pasting several lines.": "未粘贴。请在粘贴多行文本前移除控制字符。",
   "Searching…": "搜索中…",
   "Pane changed. Search again.": "窗格内容已更改，请重新搜索。",
   "Search moves the pane for every client.": "搜索会移动所有已连接客户端的窗格视图。",
+  "Search the output loaded on this device. Only your view moves.": "搜索此设备已加载的终端输出。只有此设备的视图会移动。",
   "This terminal could not be drawn. Reload the page to try again.": "无法绘制此终端。请刷新页面后重试。",
   "Waiting for terminal input…": "正在准备终端输入…",
   "Holding keys until the terminal is ready…": "正在暂存按键，等待终端就绪…",
@@ -119,8 +123,6 @@ export const TERMINAL_ZH: Record<string, string> = {
   "Close pane {name}?": "关闭面板 {name}？",
   "The pane's running processes will stop. Closing its last pane also closes the workspace.": "面板中运行的进程将停止。关闭最后一个面板也会关闭工作区。",
   "The pane's running processes will stop. It is the last pane of a pinned tab, which closes with it.": "面板中运行的进程将停止。它是已固定标签页的最后一个面板，标签页会随之关闭。",
-  "Wrap to screen": "按屏幕宽度换行",
-  "Original width": "按原始宽度显示",
   "Move tab left": "向左移动标签页",
   "Move tab right": "向右移动标签页",
   "Pin tab": "固定标签页",
@@ -156,4 +158,5 @@ export const TERMINAL_ZH: Record<string, string> = {
   "Copy all": "全部复制",
   "Selection start": "选择起点",
   "Selection end": "选择终点",
+  "Copy terminal text to this device?": "将终端文本复制到此设备？",
 };

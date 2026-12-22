@@ -59,7 +59,21 @@ export function pendingActionUncertain(code: string, state: string): boolean {
   return code === "pending_not_found" || !submitNotTyped(code);
 }
 
-export type DraftRefusal = { note: string; draft: string } | { note: string; anyway: true; plain?: boolean };
+/** `withheld`: the message Claude Code's box holds with its Enter withheld, which Send it and Take it back act on */
+export type DraftRefusal = { note: string; draft: string } | { note: string; anyway: true; plain?: boolean } | { note: string; withheld: string };
+
+/**
+ * A Claude send pasted with its Enter withheld (FALLBACK_ENTER_WITHHELD_MESSAGE), or Send it or Take it back refused:
+ * `changed` when the paste cannot be verified (`input_changed`), `note` for any other reason.
+ */
+export function withheldRefusal(text: string, note?: string, changed = false): DraftRefusal {
+  return {
+    note: changed
+      ? t("Ovis could not verify the pasted message in Claude Code. Check the terminal.")
+      : note ?? t("Not sent yet: the message is in Claude Code's input box, but Enter was held back because a menu could not be ruled out."),
+    withheld: text,
+  };
+}
 
 export function submitRefusal(code: string, message: string, draft?: string, box?: string, agent?: string | null): string | DraftRefusal {
   if (code === "input_draft" && draft) return { note: t("Not sent: Claude Code's input box in the terminal already holds “{draft}”.", { draft }), draft };
@@ -68,7 +82,7 @@ export function submitRefusal(code: string, message: string, draft?: string, box
 }
 
 export function draftSendNote(result: string | DraftRefusal, draft: string): string | DraftRefusal {
-  if (typeof result !== "string" && "draft" in result) return result;
+  if (typeof result !== "string" && ("draft" in result || "withheld" in result)) return result;
   const note = typeof result === "string" ? result : "plain" in result && result.plain === true ? result.note : submitNote("input_draft", result.note);
   return `${note}\n${t("Draft: “{draft}”", { draft })}`;
 }
@@ -325,9 +339,6 @@ export function removeMention(text: string, mention: PlacedMention, others: read
   return { text: text.slice(0, start) + text.slice(stop), edit: { start, removed: stop - start, inserted: 0 } };
 }
 
-/** Ready states affect the held-message hint only; sending always requires a user action. */
-export const QUEUE_READY_STATUS: Readonly<Partial<Record<string, true>>> = { done: true, idle: true };
-
 /**
  * The agent's own menu hides an `agent-hidden` row (Claude's agents,
  * heapdump, setup-bedrock), and this one mirrors it: never listed, and typed by hand it is sent
@@ -367,7 +378,7 @@ export function atSkillReplacement(command: SlashCommand): string {
 
 export function composerStatusWord(status?: AgentStatus): string {
   const known = knownStatus(status);
-  return known === "unknown" ? STATUS_WORD.idle : STATUS_WORD[known];
+  return known === "unknown" ? "Status unknown" : STATUS_WORD[known];
 }
 
 /**

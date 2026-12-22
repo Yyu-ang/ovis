@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef } from "react";
-import { machinePath, windowPcId } from "../../../../../packages/protocol/machines.ts";
+import { machinePath } from "../../../../../packages/protocol/machines.ts";
 import { SERVER_ID_PATTERN } from "../../../../../packages/protocol/relay-id.ts";
 import { apiFetch } from "../host.ts";
 import { usePageVisible } from "../visibility.ts";
@@ -35,7 +35,7 @@ export function usePcLinks(shown: boolean, targets: readonly Target[], selfDevic
     const wanted = new Map<string, string>();
     for (const { server_id: id, machineId, word } of targets) {
       if (visible && word === "on" && SERVER_ID_PATTERN.test(id) &&
-        (machineId === "local" || machineId === otherPcId(id) || machineId === windowPcId(id))) wanted.set(id, machineId);
+        (machineId === "local" || machineId === otherPcId(id))) wanted.set(id, machineId);
     }
     for (const [id, job] of work.current) {
       if (wanted.get(id) !== job.machineId) { job.stop(); work.current.delete(id); }
@@ -58,7 +58,7 @@ export function usePcLinks(shown: boolean, targets: readonly Target[], selfDevic
             const body: unknown = await response.json();
             answer = pcLinksAnswer(body);
           }
-          // An old PC has no route; the window proxy can also return 404 when its row disappeared.
+          // A PC without pc-links can return 404. The last observation should then expire.
           if (!signal.aborted && (answer || response.status === 404)) { keepPcLinks(id, answer); kept.current.set(id, answer); }
         } catch { /* a failed read has only display history, never live presence */ }
         finally { signal.removeEventListener("abort", expired); }

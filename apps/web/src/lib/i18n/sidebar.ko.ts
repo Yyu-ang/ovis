@@ -14,7 +14,6 @@ export const SIDEBAR_KO: Record<string, string> = {
   "Alerts muted": "알림 꺼짐",
   "Pin workspace": "워크스페이스 고정",
   "Unpin workspace": "워크스페이스 고정 해제",
-  "Background agents": "백그라운드 에이전트",
   "+{n} background": "+{n} 백그라운드",
   "+{n} ready": "+{n} 준비됨",
   "Background workspaces": "백그라운드 워크스페이스",
@@ -101,4 +100,6 @@ export const SIDEBAR_KO: Record<string, string> = {
   "Open #{number} on GitHub": "GitHub에서 #{number} 열기",
   "Pull requests on this worktree": "이 워크트리의 풀 리퀘스트",
   "Back to pull requests": "풀 리퀘스트 목록으로 돌아가기",
+  "Background agents": "백그라운드 에이전트",
+  "Selected": "선택됨",
 };

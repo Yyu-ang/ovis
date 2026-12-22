@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { lastAttemptArtifacts } from "./ci-browser-timings.ts";
@@ -16,7 +16,7 @@ describe("the unit and integration file list", () => {
   it("holds every tracked test file but the desktop app's, so a new or moved folder runs in CI", () => {
     const git = Bun.spawnSync(["git", "ls-files", "-z", "--", "*.test.ts", "*.test.tsx"], { cwd: repo });
     expect(git.exitCode).toBe(0);
-    const tracked = git.stdout.toString().split("\0").filter(Boolean);
+    const tracked = git.stdout.toString().split("\0").filter((file) => file !== "" && existsSync(join(repo, file)));
     expect(tracked.length).toBeGreaterThan(1000);
     const listed = new Set(testFiles());
     expect(tracked.filter((file) => !file.startsWith(DESKTOP) && !listed.has(file)),
@@ -26,11 +26,11 @@ describe("the unit and integration file list", () => {
   it("reads the workspace packages", () => {
     const root = mkdtempSync(join(tmpdir(), "ci-test-files-"));
     made.push(root);
-    for (const file of ["packages/fap-link/link.test.ts", "packages/protocol/src/frames.test.tsx", "packages/fap-link/link.ts"]) {
+    for (const file of ["packages/hc/connection.test.ts", "packages/protocol/src/frames.test.tsx", "packages/hc/connection.ts"]) {
       mkdirSync(dirname(join(root, file)), { recursive: true });
       writeFileSync(join(root, file), "");
     }
-    expect(testFiles(root)).toEqual(["packages/fap-link/link.test.ts", "packages/protocol/src/frames.test.tsx"]);
+    expect(testFiles(root)).toEqual(["packages/hc/connection.test.ts", "packages/protocol/src/frames.test.tsx"]);
   });
 
   it("balances measured integration files across shards without mixing in unit tests", () => {

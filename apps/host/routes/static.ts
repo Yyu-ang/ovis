@@ -9,6 +9,7 @@ import type { BunFile } from "bun";
 import { existsSync } from "node:fs";
 import { join, normalize, resolve, sep } from "node:path";
 import { accountServiceOrigin, CSP_DIRECTIVES, DEFAULT_ACCOUNT_SERVICE, IMMUTABLE_CACHE, pagePolicy, parseFrameAncestors, REVALIDATE, shellContentSecurityPolicy } from "../../../packages/protocol/web-policy.ts";
+import { GLOBAL_RELAY, REGIONAL_RELAYS } from "../../../packages/protocol/relay-regions.ts";
 import { RENDER_HOST_HTML, RENDER_HOST_PATH } from "../../../packages/protocol/render-host.ts";
 import { ASSETS } from "../platform/entries.ts";
 
@@ -17,19 +18,10 @@ export { accountServiceOrigin, DEFAULT_ACCOUNT_SERVICE, IMMUTABLE_CACHE, parseFr
 // A URL's pathname is not a file path: on Windows it is `/C:/...`, and spaces come percent-encoded.
 const DIST_DIR = join(ASSETS, "dist");
 
-const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
+/** Bun's built-in MIME table serves .md as text/markdown and omits charset on .webmanifest. */
+const MIME_OVERRIDES: Record<string, string> = {
   ".md": "text/plain; charset=utf-8",
   ".webmanifest": "application/manifest+json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-  ".wasm": "application/wasm",
 };
 
 /** Files whose URL never changes but whose contents decide what the app becomes. */
@@ -37,10 +29,13 @@ const REVALIDATED_PATHS = new Set(["/sw.js", "/manifest.webmanifest", "/index.ht
 
 const SHORT_CACHE = "public, max-age=86400";
 
-function contentTypeFor(path: string): string {
+function contentTypeFor(path: string, file: BunFile): string {
   const dot = path.lastIndexOf(".");
-  if (dot === -1) return "application/octet-stream";
-  return MIME[path.slice(dot)] ?? "application/octet-stream";
+  if (dot !== -1) {
+    const override = MIME_OVERRIDES[path.slice(dot)];
+    if (override !== undefined) return override;
+  }
+  return (file.type || "application/octet-stream").replace(";charset=", "; charset=");
 }
 
 function cacheControlFor(pathname: string): string {
@@ -59,14 +54,29 @@ export const CONTENT_SECURITY_POLICY = CSP_DIRECTIVES.join("; ");
 /** A host name or bracketed IPv6 address, nothing that could end or add a directive. */
 const FRAMEABLE_HOST = /^(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])$/i;
 
+/** A directory entry never extends the page policy. Only configured and built-in relay origins do. */
+function browserRelays(): string {
+  const relays = new Set([GLOBAL_RELAY, ...REGIONAL_RELAYS]);
+  const configured = process.env["OVIS_RELAY_URL"];
+  if (configured) {
+    try {
+      const url = new URL(configured);
+      if (url.protocol === "wss:" && !url.username && !url.password && FRAMEABLE_HOST.test(url.hostname)) relays.add(url.origin);
+    } catch { /* a malformed setting adds nothing */ }
+  }
+  return [...relays].join(" ");
+}
+
 const cspCache = new Map<string, string>();
 const warnedFrameAncestors = new Set<string>();
 
 /** The policy for a request from `origin` (requestOrigin): its host's other ports may be framed. */
 export function contentSecurityPolicy(origin?: string, options?: { allowFrameAncestors?: boolean }): string {
   const account = accountServiceOrigin(process.env["OVIS_ACCOUNT_SERVICE_URL"] ?? DEFAULT_ACCOUNT_SERVICE);
+  // Browser-direct multi-PC (OtherPcs) also opens migrated/saved relay pairings when the account service is off.
+  const relays = browserRelays();
   const rawAncestors = options?.allowFrameAncestors === false ? "" : (process.env["OVIS_FRAME_ANCESTORS"] ?? "");
-  const key = `${origin ?? ""}\0${account ?? ""}\0${rawAncestors}`;
+  const key = `${origin ?? ""}\0${account ?? ""}\0${relays}\0${rawAncestors}`;
   const cached = cspCache.get(key);
   if (cached !== undefined) return cached;
   let host: string | null = null;
@@ -83,8 +93,15 @@ export function contentSecurityPolicy(origin?: string, options?: { allowFrameAnc
     console.warn("Ignoring invalid OVIS_FRAME_ANCESTORS; keeping frame-ancestors 'none'. Expected whitespace-separated https:// origins with no wildcards or paths.");
   }
   const policy = CSP_DIRECTIVES.map((directive) => {
-    if (directive === "frame-src 'self'" && frameable) return `frame-src 'self' http://${host}:* https://${host}:*`;
-    if (directive === "connect-src 'self'" && account !== null) return `connect-src 'self' ${account}`;
+    if (directive === "frame-src 'self'") {
+      const extras = [frameable ? `http://${host}:* https://${host}:*` : "", account !== null ? "blob:" : ""].filter(Boolean);
+      return extras.length > 0 ? `frame-src 'self' ${extras.join(" ")}` : directive;
+    }
+    if (directive === "connect-src 'self'") {
+      const extras = [account ?? "", relays].filter(Boolean);
+      return extras.length > 0 ? `connect-src 'self' ${extras.join(" ")}` : directive;
+    }
+    if (directive === "media-src 'self'" && account !== null) return "media-src 'self' blob:";
     if (directive === "frame-ancestors 'none'" && ancestors.origins.length > 0) return `frame-ancestors 'self' ${ancestors.origins.join(" ")}`;
     return directive;
   }).join("; ");
@@ -152,7 +169,7 @@ const APPLE_TITLE = /(<meta name="apple-mobile-web-app-title" content=")[^"]*(")
 
 /** The shell under another name: an iOS home-screen install takes its label from this meta. */
 export function renameShell(html: string, name: string): string {
-  const content = name.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const content = Bun.escapeHTML(name);
   return html.replace(APPLE_TITLE, (_, start: string, end: string) => `${start}${content}${end}`);
 }
 
@@ -223,7 +240,7 @@ export function staticSite(named = DIST_DIR): (pathname: string, acceptEncoding?
         if (hasIdentity) {
           // Only immutable JS/CSS/WebAssembly get build-time sidecars (scripts/compressed-assets.ts).
           // Never compress user/API data, the service worker, or the shell on a request's hot path.
-          const contentType = contentTypeFor(candidate);
+          const contentType = contentTypeFor(candidate, file);
           for (const encoding of encodings(acceptEncoding)) {
             const bodyFile = encoding === "identity" ? file : encoding === "br" ? (hasBr ? brCandidate : null) : (hasGz ? gzCandidate : null);
             if (bodyFile === null) continue;
@@ -235,7 +252,7 @@ export function staticSite(named = DIST_DIR): (pathname: string, acceptEncoding?
       } else if (await isRegularFile(file)) {
         const kind = pathname === "/manifest.webmanifest" ? "manifest" : candidate === indexPath ? "shell" : null;
         return new Response(await body(file, kind, origin), {
-          headers: { "content-type": contentTypeFor(candidate), "cache-control": cacheControlFor(pathname), ...cspHeader(origin) },
+          headers: { "content-type": contentTypeFor(candidate, file), "cache-control": cacheControlFor(pathname), ...cspHeader(origin) },
         });
       }
     }

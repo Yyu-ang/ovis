@@ -10,7 +10,8 @@ build, the listing, the privacy and age answers, and the review notes. Screensho
 (`TARGETED_DEVICE_FAMILY = "1,2"`, so the listing needs iPad screenshots too), and the version
 (`MARKETING_VERSION`) and build (`CURRENT_PROJECT_VERSION`) in the project's build settings, which
 the app and its extension share (not a target's General tab). Signing is automatic with no team
-set: the owner picks the team in Xcode (section 3). `Info.plist` holds the camera, microphone and
+set: the owner picks the team in Xcode (section 3). GitHub Actions signs by hand instead, changing
+only its own checkout (section 3). `Info.plist` holds the camera, microphone and
 speech recognition texts and `ITSAppUsesNonExemptEncryption = false`, so uploads skip the export
 compliance question. The privacy manifest is `apps/mobile/ios/App/App/PrivacyInfo.xcprivacy` (section 5).
 
@@ -19,20 +20,23 @@ compliance question. The privacy manifest is `apps/mobile/ios/App/App/PrivacyInf
 The App Store Connect record: name `Ovis for herdr`, primary language English (U.S.), bundle ID
 `sh.ovis.app`, SKU `ovis-ios`.
 
-**API key**, for GitHub Actions TestFlight uploads (or command-line uploads without Xcode): App Store Connect > Users and
-Access > Integrations > App Store Connect API > Team Keys > +, name `ovis-upload`. For Xcode cloud-managed
-distribution signing (`xcodebuild -exportArchive` without a local distribution `.p12`), the key needs **Admin**
-(or **Cloud Managed Distribution** permission alongside **App Manager**). If you prefer an **App Manager** key
-without cloud-managed distribution signing, also provide an Apple Distribution certificate via `IOS_DIST_CERT_P12`
-and `IOS_DIST_CERT_P12_PASSWORD`. Download the `.p8` once and keep it with the Key ID and Issuer ID in your password
-manager; it never goes into the repository.
+**API key**, for GitHub Actions uploads and review submissions: App Store Connect > Users and Access > Integrations >
+App Store Connect API > Team Keys > +, name `ovis-upload`, role **App Manager** (it reads the provisioning profiles,
+uploads builds and submits versions). Download the `.p8` once and keep it with the Key ID and Issuer ID in your
+password manager; it never goes into the repository.
 
-Create the GitHub environment `ios-release` restricted to deployment branch `main`, and add its secrets:
-- `IOS_ASC_KEY_P8` (raw PEM or base64), `IOS_ASC_KEY_ID`, `IOS_ASC_ISSUER_ID` (required)
-- `IOS_DEV_CERT_P12` (base64 `.p12`) and `IOS_DEV_CERT_P12_PASSWORD` (optional, to reuse one Apple Development
-  certificate across CI runs instead of creating one per run)
-- `IOS_DIST_CERT_P12` (base64 `.p12`) and `IOS_DIST_CERT_P12_PASSWORD` (optional, if not using cloud-managed
-  distribution signing)
+**Distribution certificate and profiles**: the team has no registered devices, so Xcode cannot make the development
+profile automatic signing needs, and CI signs by hand. In the Apple Developer portal, keep one Apple Distribution
+certificate (export it with its private key as a `.p12`) and an **App Store** provisioning profile with that
+certificate for each of `sh.ovis.app` and `sh.ovis.app.notifications`. CI finds the active profiles that hold the
+certificate by itself, so a renewed profile needs no change here.
+
+Create the GitHub environment `ios-release` restricted to deployment branch `main`, and add its secrets (all required):
+- `IOS_ASC_KEY_P8` (raw PEM or base64), `IOS_ASC_KEY_ID`, `IOS_ASC_ISSUER_ID`
+- `IOS_DIST_CERT_P12` (base64 `.p12` of the Apple Distribution certificate) and `IOS_DIST_CERT_P12_PASSWORD`
+
+The repository variable `APPLE_TEAM_ID` overrides the team (default `5987KT43TJ`). The repository variable
+`STORE_RELEASE_IOS` set to `on` makes every Release run submit its tag for review (below).
 
 Xcode's own local upload needs no key.
 
@@ -40,22 +44,47 @@ Xcode's own local upload needs no key.
 
 ### From GitHub Actions (no Mac required)
 
-Once the `ios-release` environment secrets above are set, run **Actions → iOS TestFlight → Run workflow** on `main`
-(or via `gh`):
+With `STORE_RELEASE_IOS` on, the Release run calls this workflow for its tag once the shell is attached, with
+`submit_for_review` on: nothing is left to do by hand but answer App Review. By hand, run **Actions → iOS TestFlight →
+Run workflow** on `main` (or via `gh`):
 
 ```bash
-gh workflow run ios-testflight.yml --ref main -f tag=v0.5.17 -f version=1.0.8 -f build_number=17
+gh workflow run ios-testflight.yml --ref main -f tag=v0.5.18                                # TestFlight only
+gh workflow run ios-testflight.yml --ref main -f tag=v0.5.18 -f submit_for_review=true      # and App Review
 ```
 
-- `verify` (no secrets, no checkout) checks that the release is published, downloads `dist-shell.tar.gz`,
-  verifies its SHA-256 and `release.yml@refs/heads/main` build attestation, and outputs the attested commit SHA.
+Runs of this workflow wait for each other (one group for the app), and only the newest published release ships.
+
+- `verify` (no secrets, no checkout) checks that the release is published and is the newest release (an older
+  one would go out as an update over it; `upload` and `submit` ask again, so re-running an older release's failed
+  job is refused too), downloads `dist-shell.tar.gz`, verifies its SHA-256 and `release.yml@refs/heads/main`
+  build attestation, and outputs the attested commit SHA.
 - `prepare` (no secrets, Xcode 26) checks out that immutable commit SHA, runs `check.sh`, installs packages,
   and packs the verified release shell via `bun run sync`.
-- `upload` (`environment: ios-release`, Xcode 26) checks App Store Connect so duplicate build numbers fail
-  before archiving, archives, verifies every file and provenance field inside `App.app/bundled-shell`, and
-  uploads to TestFlight.
-- `version` / `build_number`: optional overrides when uploading from a tag whose `project.pbxproj`
-  still holds an already-uploaded build number.
+- `upload` (`environment: ios-release`, Xcode 26) takes the tag's `MARKETING_VERSION` with its patch raised past
+  every version of the same X.Y on App Store Connect that can no longer take a build (1.0.8 becomes 1.0.9 once
+  1.0.8 is on sale; a 1.0.9 still being prepared is used again), takes the build number one above the highest on
+  App Store Connect, imports the distribution certificate into a temporary keychain, fetches the App Store
+  profiles that hold it, sets manual signing in the Release configurations of App and OvisNotifications in its
+  checkout only (`scripts/ios-manual-signing.ts`, `scripts/app-store-connect.ts`), archives, verifies every file and provenance field inside
+  `App.app/bundled-shell`, and uploads to TestFlight.
+- `submit` (`environment: ios-release`, only with `submit_for_review`) waits up to an hour for the build to be
+  valid, creates the version or reuses its own record (released once approved), sets What's New in every
+  localization (`release_notes`, and `release_notes_ko` for Korean), attaches the build and submits the version
+  for review (`scripts/app-store-connect.ts`). A version still in review with an older build is replaced: its
+  review is cancelled (only when that submission holds nothing else) and the same version goes back with the new
+  build. A retry that finds this build in review does nothing, and a newer build, in review or attached to the
+  version still being prepared (a later run of the same tag), is never replaced, nor is one it cannot tell. It never
+  renames another version, uses the draft that holds this version or else an empty one, and reads the draft and
+  the version's build again just before submitting: anything else in the draft, or another run's build on the
+  version, stops the run, which names it. A rejected submission (answer or cancel it in App Store Connect first),
+  or release notes over What's New's 4,000 characters, stops it before anything changes.
+- `version` / `build_number`: optional overrides. A `version` must be above the one on the App Store; a
+  `build_number` already uploaded for that version fails the run before the archive. With
+  `submit_for_review`, whatever `submit` would refuse (another version being prepared or approved and on its way
+  to release, a rejected submission) fails `upload` before the archive, and so does a tag that has shipped (a
+  version out or in review holds a build uploaded after its release came out) unless `version` is given. A run
+  without `submit_for_review` never touches a review: it goes past a version in review to the next one.
 - `upload=false`: runs an unsigned archive and bundled-shell verification in `prepare` without touching `ios-release`.
 - When updating Swift packages on a Mac, commit `Package.resolved` so CI locks resolution with
   `-onlyUsePackageVersionsFromResolvedFile`.
@@ -66,12 +95,13 @@ What App Store Connect has:
 
 | Version (build) | Built from | Where it went |
 |---|---|---|
+| 1.0.8 (17) | tag `v0.5.17` | approved, on sale since 2026-12-17 |
 | 1.0.7 (16) | tag `v0.5.15` | internal TestFlight testing only |
 | 1.0.6 (15) | tag `v0.5.14` | internal TestFlight testing only |
 | 1.0.5 (14) | tag `v0.5.13` | internal TestFlight testing only |
 | 1.0.4 (13) | tag `v0.5.12` | internal TestFlight testing only |
 | 1.0.3 (12) | tag `v0.5.11` (`ba4d41e3`) | internal TestFlight testing only, not submitted for review |
-| 1.0.2 (11) | main at `d30527fd` | approved, on sale since 2026-11-20 |
+| 1.0.2 (11) | main at `d30527fd` | approved, on sale from 2026-11-20 until 1.0.8 |
 | build 10 | `0c4f0673` | the build before build 11 |
 
 Check App Store Connect for a later build before uploading. The App and OvisNotifications targets
@@ -264,7 +294,10 @@ natively that no website can:
 
 ## 9. Every upload
 
-- Raise `CURRENT_PROJECT_VERSION`; raise `MARKETING_VERSION` for each public release. Both are the
-  project's build settings, so the app and its extension keep one version.
-- Archive and upload as in section 3, and try the build in TestFlight on a phone.
-- For review: select the build on the version page > Add for Review > Submit.
+- CI raises the patch of `MARKETING_VERSION` past App Store Connect's and picks the build number itself; raise
+  the major or minor in the project by hand. Both are project build settings, so the app and its extension keep
+  one version. Archiving locally in Xcode, which picks neither, raise `CURRENT_PROJECT_VERSION` first, and
+  `MARKETING_VERSION` too once its version is on the App Store or in review (1.0.8 is live: archive 1.0.9).
+- While the repository variable `STORE_RELEASE_IOS` is `on`, the Release run uploads and submits it (section 3).
+  Otherwise: run the workflow with `-f submit_for_review=true`, or archive and upload as in section 3, try the
+  build in TestFlight on a phone, then select it on the version page > Add for Review > Submit.

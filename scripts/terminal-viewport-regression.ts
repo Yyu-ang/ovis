@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { Request, Route } from "playwright-core";
 import { herdrRpc, paneScrollInfo } from "../apps/host/herdr/client.ts";
 import type { PaneFindResponse } from "../packages/protocol/protocol.ts";
-import { waitUntil } from "./browser-page.ts";
+import { FIRST_LOAD_TIMEOUT_MS, gotoFirstLoad, waitUntil } from "./browser-page.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
@@ -48,8 +48,8 @@ await withLiveBrowser({ tempPrefix: "herdr-viewport-browser-" }, async ({ root: 
         await acknowledged.catch(async (error) => { throw new Error(`no page POST toward ${direction > 0 ? "top" : "bottom"} from ${JSON.stringify(info)}, focus ${await page.evaluate(() => document.activeElement?.className)}: ${error}`); });
       }
     };
-    const firstMetrics = page.waitForResponse((response) => response.url().includes("/api/pane/scroll?") && response.request().method() === "GET");
-    await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
+    const firstMetrics = page.waitForResponse((response) => response.url().includes("/api/pane/scroll?") && response.request().method() === "GET", { timeout: FIRST_LOAD_TIMEOUT_MS });
+    await gotoFirstLoad(page, `${origin}/?pane=${encodeURIComponent(paneId)}`);
     await firstMetrics;
     const backgrounds = await page.evaluate(() => ({
       viewport: getComputedStyle(document.querySelector(".xterm-viewport")!).backgroundColor,
@@ -268,11 +268,9 @@ await withLiveBrowser({ tempPrefix: "herdr-viewport-browser-" }, async ({ root: 
     await page.keyboard.press("ControlOrMeta+Shift+f");
     const find = page.getByRole("search", { name: "Find in terminal", exact: true });
     const input = find.getByRole("searchbox");
-    await waitUntil(async () => {
-      const native = await paneScrollInfo(paneId);
-      return !!native && native.viewport_rows < beforeFindRows
-        && native.viewport_rows === await page.evaluate(() => document.querySelectorAll(".ghostty-row").length);
-    }, "the search bar's native geometry is ready", 10000);
+    await input.waitFor();
+    assert.equal(await page.locator(".ghostty-row").count(), beforeFindRows, "the floating search keeps every row visible");
+    assert.equal((await paneScrollInfo(paneId))!.viewport_rows, beforeFindRows, "search leaves native geometry alone");
     await input.fill("mark_needle");
     await input.press("Enter");
     await waitHighlight();

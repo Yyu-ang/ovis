@@ -20,6 +20,7 @@ import { checkClosedPaneKeyboard } from "./closed-pane-keyboard-regression.ts";
 import { UsageService } from "../apps/host/services/usage/usage.ts";
 import { systemUsageContext } from "../apps/host/services/usage/usage-system.ts";
 import { watchCsp, assertCspClean } from "./csp-violations.ts";
+import { gotoFirstLoad } from "./browser-page.ts";
 import type { CspWatch } from "./csp-violations.ts";
 import { browserEvidencePage, browserEvidenceTracing, startBrowserEvidence } from "./browser-evidence.ts";
 import type { BrowserEvidenceSession } from "./browser-evidence.ts";
@@ -108,7 +109,7 @@ async function uiSetup() {
   }
   const [paneA, paneB] = panes as [string, string];
   // no provider is asked with the test machine's own sign-ins
-  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "push"), usage: new UsageService({ ...systemUsageContext(), home: root, env: {} }, []), tailnetPcs: { readStatus: async () => null }, sshCandidates: { sshDir: join(root, "no-ssh"), readStatus: async () => null } });
+  server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "push"), usage: new UsageService({ ...systemUsageContext(), home: root, env: {} }, []), sshCandidates: { sshDir: join(root, "no-ssh"), readStatus: async () => null } });
   const origin = `http://127.0.0.1:${server.port}`;
   browser = await chromium.launch({
     executablePath: chromePath(),
@@ -206,8 +207,7 @@ async function uiDesktopPage(s: UiSetup) {
         }
       });
     });
-    await page.goto(`${origin}/?pane=${encodeURIComponent(paneA)}`);
-    await page.locator(".conn-live").waitFor();
+    await gotoFirstLoad(page, `${origin}/?pane=${encodeURIComponent(paneA)}`, { waitFor: ".conn-live" });
     await until(() => painted.has(paneA), "owned pane paint");
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     await composer.waitFor();
@@ -532,11 +532,10 @@ async function uiMainA(s: UiSetup, a: UiDesktopPage) {
       const offlinePage = await offlineContext.newPage();
       offlineEvidence = evidenceDirectory ? await watchBrowserEvidence(offlineContext, offlinePage, "offline-cached-roster") : undefined;
       await offlinePage.goto(`${origin}/?pane=${encodeURIComponent(paneA)}`);
-      const offlineResting = offlinePage.locator(".agents-sidebar .agent-resting-label .agent-background-toggle");
-      if (await offlineResting.getAttribute("aria-expanded") === "false") await offlineResting.click();
-      await offlinePage.locator('.agents-sidebar .agent-resting-label .agent-background-toggle[aria-expanded="true"]').waitFor();
+      // A cached roster has no live reports. Its agents stay visible without a Ready fold.
       const offlineAgent = offlinePage.locator(`.agents-sidebar .agent-item[data-machine="local"][data-pane="${paneB}"] .agent-select`);
       await offlineAgent.waitFor();
+      assert.equal(await offlinePage.locator(".agents-sidebar .agent-resting-label").count(), 0, "offline agents never count as ready");
       assert.equal(await offlineAgent.isDisabled(), true, "a cached offline agent cannot select its pane");
       const offlineWorkspace = offlinePage.locator('.machine-offline').first();
       assert.equal(await offlineWorkspace.evaluate((element) => (element as HTMLElement).inert), true,

@@ -1,4 +1,3 @@
-import { stripVTControlCharacters } from "node:util";
 import { ConnectionDiagnostics, transportFailureCode } from "../platform/connection-diagnostics.ts";
 import type {
   AgentIntegration,
@@ -169,7 +168,9 @@ export async function sessionSnapshot(socketPath?: string, timeoutMs?: number): 
       if (info) snapshotProcessInfos.set(pane, info);
     }
   }
-  return result.snapshot;
+  // A legacy runtime may omit the separate agent roster entirely. Keep its
+  // panes and process evidence intact without inventing an agent or status.
+  return result.snapshot.agents == null ? { ...result.snapshot, agents: [] } : result.snapshot;
 }
 
 /** One pane's metadata; an unknown pane rejects with herdr's `pane_not_found`. */
@@ -472,7 +473,7 @@ export async function paneRead(options: PaneReadOptions, socketPath?: string): P
   const params: Record<string, unknown> = { pane_id: paneId, source, format: passiveText ? "ansi" : format, strip_ansi: strip };
   if (lines !== undefined) params["lines"] = lines;
   const result = await herdrRpc<{ read: PaneReadResult }>("pane.read", params, socketPath, timeoutMs);
-  return passiveText ? { ...result.read, format, text: strip ? stripVTControlCharacters(result.read.text) : result.read.text } : result.read;
+  return passiveText ? { ...result.read, format, text: strip ? Bun.stripANSI(result.read.text) : result.read.text } : result.read;
 }
 
 /** A cell in a pane's whole history: rows count from the top of the scrollback. */
@@ -603,9 +604,12 @@ export async function agentPrompt(target: string, text: string, socketPath?: str
   await herdrRpc("agent.prompt", { target, text }, socketPath, PROMPT_TIMEOUT_MS, guard, confirm, handOff);
 }
 
-/** Presses `keys` in the pane; `automatic` as paneSendText's. */
-export async function paneSendKeys(paneId: string, keys: string[], socketPath?: string, guard?: () => boolean, confirm?: () => Promise<boolean>, automatic?: boolean, handOff?: HandOff): Promise<void> {
-  await herdrRpc("pane.send_keys", automatic ? { pane_id: paneId, keys, automatic } : { pane_id: paneId, keys }, socketPath, undefined, guard, confirm, handOff);
+/**
+ * Presses `keys` in the pane; `automatic` as paneSendText's. `direct`, for herdr-core alone: right after `confirm` and
+ * `guard`, as the bytes the program reads, where hc holds a key by name until nobody has typed for ~3 s.
+ */
+export async function paneSendKeys(paneId: string, keys: string[], socketPath?: string, guard?: () => boolean, confirm?: () => Promise<boolean>, automatic?: boolean, handOff?: HandOff, direct?: boolean): Promise<void> {
+  await herdrRpc("pane.send_keys", automatic || direct ? { pane_id: paneId, keys, ...(automatic && { automatic }), ...(direct && { direct }) } : { pane_id: paneId, keys }, socketPath, undefined, guard, confirm, handOff);
 }
 
 export async function paneClose(paneId: string, socketPath?: string, guard?: () => boolean): Promise<void> {
@@ -882,3 +886,6 @@ export function subscribeEvents(
   if (rpcCounts) rpcCounts.set("events.subscribe", (rpcCounts.get("events.subscribe") ?? 0) + 1);
   return subscribeRuntime(socketPath, subscriptions, handlers, nextId);
 }
+
+/** What the status collector (herdr-host/collector.ts) asks of herdr. */
+export const collectorHerdr = { subscribe: subscribeEvents, snapshot: () => sessionSnapshot(), focusFromMove };

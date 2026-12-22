@@ -52,7 +52,11 @@ import { outcomeChip, outcomeCommand, outcomeLabel, outcomeNote, outcomePath, ou
 import type { CommandOutcome, ConversationPart, ConversationTurn, OmoTaskResult } from "../../../../packages/protocol/protocol.ts";
 import { TurnTime } from "./TurnTime.tsx";
 import { currentLocale, useT } from "../lib/i18n.ts";
+import { modelText } from "../lib/modelName.ts";
 import { ImageGallery, ToolPathRootContext, turnWork, useUserImages, WorkBlockView } from "./ChatWork.tsx";
+import { badgeClasses } from "./ui/Badge.tsx";
+import { cn } from "./ui/cn.ts";
+import { frameClasses, framePanelClasses } from "./ui/Frame.tsx";
 
 export const userText = (turn: ConversationTurn): string => turn.parts.filter((part): part is Extract<ConversationPart, { kind: "text" }> => part.kind === "text").map((part) => part.text).join("\n\n");
 
@@ -263,6 +267,7 @@ interface TurnProps {
   showThinking: boolean;
   expandThinking?: boolean;
   foldWork?: boolean;
+  foldUpdates?: boolean;
   requestDetails?: boolean;
   skills?: SkillMatcher | null;
   /** omo only: the user's own `$skill:x` and the `[skill: x]` omo leaves where one stood are chipped too */
@@ -292,84 +297,124 @@ function useSelectionGuardedToggle(onToggle: () => void) {
   return { onPointerDown, onClick };
 }
 
+const RESULT_DONE_CLS = "text-[color-mix(in_srgb,var(--status-done)_76%,var(--text-dim))]";
+const RESULT_STATUS_CLS = "chat-task-result-status inline-flex items-center flex-none h-[calc(var(--icon-size-md)+var(--space-1))] text-xs whitespace-nowrap";
+const RESULT_TIME_CLS = "chat-task-result-time inline-flex items-center flex-none h-[calc(var(--icon-size-md)+var(--space-1))] text-text-dim text-xs [font-variant-numeric:var(--font-numeric)] whitespace-nowrap";
+const RESULT_NOTE_CLS = "chat-task-result-note mt-[var(--space-1)] mb-0 text-text-dim text-xs";
+
+interface ResultCardProps {
+  className: string;
+  /** a card that is a turn of its own is a region named by its title */
+  region?: boolean;
+  fresh?: boolean;
+  /** what the chat remembers its open state under */
+  stateKey: string;
+  icon: ComponentType<LucideProps>;
+  iconCls?: string | undefined;
+  title: string;
+  titleCls?: string;
+  /** a command or a shell: the terminal's icon, title and preview in the terminal's face */
+  command?: boolean;
+  /** the alert icon in the blocked tone, and its output is called an error */
+  failed?: boolean;
+  /** under the title while the card is closed */
+  preview: string | null;
+  previewCls?: string;
+  meta?: ReactNode;
+  /** between the title and the caret */
+  trailing: ReactNode;
+  /** the output its copy row copies; an empty one has no copy row */
+  copy: string;
+  /** above the copy row; a copy button in it reports to the card */
+  lead?: (copied: (ok: boolean) => void) => ReactNode;
+  /** hears a press before the card is drawn anew, with the title as it stood */
+  onToggle?: (open: boolean, title: HTMLElement | null) => void;
+  children: ReactNode;
+}
+
+/** One line for something that came back to the chat (an ended task, a teammate's message, a notice), opening to all of it. */
+function ResultCard({ className, region = false, fresh = false, stateKey, icon, iconCls = "text-text-dim", title, titleCls = "", command = false, failed = false, preview, previewCls = "text-meta", meta, trailing, copy, lead, onToggle, children }: ResultCardProps) {
+  const t = useT();
+  const [chosen, setOpen] = useChatRowToggle(stateKey, false);
+  const open = chosen === true;
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copied = (ok: boolean): void => setCopyFailed(!ok);
+  const titleRef = useRef<HTMLSpanElement>(null);
+  const toggleHandlers = useSelectionGuardedToggle(() => {
+    onToggle?.(!open, titleRef.current);
+    setOpen(!open);
+  });
+  const Root = region ? "section" : "div";
+  const Icon = failed ? CircleAlert : command ? SquareTerminal : icon;
+  return <Root className={`chat-task-result ${className}${command ? " is-command" : ""}${open ? " is-open" : ""} rounded-md`} data-fresh={fresh ? "true" : undefined} aria-label={region ? title : undefined}>
+    <button type="button" className={`chat-task-result-head group/thead flex items-start gap-[var(--space-2)] w-full min-h-[calc(var(--icon-size)+var(--space-2-5))] p-[var(--space-1)] border-0 rounded-md text-left cursor-pointer select-text transition-[background-color,color] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)] hover:bg-hover hover:text-text [&_.chat-time]:min-h-0 [&_.chat-time]:my-0 [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation ${open ? "bg-[color-mix(in_srgb,var(--bg-elevated)_55%,transparent)] text-text" : "bg-transparent text-text-dim"}`} aria-expanded={open} title={title} {...toggleHandlers}>
+      <span className={`chat-task-result-icon relative inline-flex items-center justify-center flex-none w-[var(--icon-size-md)] h-[calc(var(--icon-size-md)+var(--space-1))] [&>svg]:w-[var(--icon-size-sm)] [&>svg]:h-[var(--icon-size-sm)] ${failed ? "text-status-blocked" : iconCls}`} aria-hidden="true"><Icon aria-hidden="true" /></span>
+      <span className="chat-task-result-main flex flex-1 flex-col min-w-0 gap-[var(--space-half)]">
+        <span ref={titleRef} className={`chat-task-result-title ${titleCls} overflow-hidden font-normal leading-[calc(var(--icon-size-md)+var(--space-1))] text-ellipsis ${open ? "whitespace-normal wrap-anywhere" : "whitespace-nowrap"} ${command ? `font-mono text-xs ${open ? "text-text" : "text-text-dim group-hover/thead:text-text"}` : "text-sm text-text"}`}>{title}</span>
+        {!open && preview !== null && <span className={`chat-task-result-preview overflow-hidden text-text-dim leading-[var(--lh-base)] whitespace-nowrap text-ellipsis ${command ? "font-mono " : ""}${previewCls}`}>{preview}</span>}
+        {meta}
+      </span>
+      {trailing}
+      <ChevronRight className={`chat-task-result-caret w-[var(--icon-size-sm)] h-[var(--icon-size-sm)] mt-[var(--space-px-3)] flex-none text-text-dim transition-[transform,opacity] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none group-hover/thead:opacity-90 ${open ? "rotate-90 opacity-85" : "opacity-55"}`} aria-hidden="true" />
+    </button>
+    <AnimatedHeight open={open} animateContent={false}>
+      <div className="chat-task-result-body mt-[var(--space-1)] mb-[var(--space-2)] ml-[calc(var(--space-1)+var(--space-2))] py-[var(--space-1)] pr-[var(--space-2)] pl-[var(--space-3)] border-l-[length:var(--hairline)] border-l-border wrap-anywhere">
+        {lead?.(copied)}
+        {copy.length > 0 && <div className="chat-task-result-body-head flex items-center justify-between gap-[var(--space-2)] mb-[var(--space-1)]">
+          <span className={`chat-task-result-body-label text-meta font-medium tracking-[var(--tracking-caps)] uppercase ${failed ? "text-status-blocked" : "text-text-dim"}`}>{t(failed ? "Error" : "Output")}</span>
+          <CopyButton className={CHAT_TASK_RESULT_COPY_CLS} text={copy} label={t("Copy output")} onResult={copied} />
+        </div>}
+        {copyFailed && <p className={CHAT_COPY_ERROR_CLS} role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
+        {children}
+      </div>
+    </AnimatedHeight>
+  </Root>;
+}
+
 function TaskResultRow({ task, onOpenChange }: { task: OmoTaskResult; onOpenChange?: (id: string, open: boolean) => void }) {
   const t = useT();
   const openFile = useContext(OpenFileContext);
   const word: Record<OmoTaskResult["status"], string> = { completed: t("done"), failed: t("failed"), cancelled: t("cancelled") };
   const details = [
-    task.model,
+    modelText(task.model),
     task.turns === null ? null : t(task.turns === 1 ? "{n} turn" : "{n} turns", { n: task.turns }),
     task.tool_calls === null ? null : t(task.tool_calls === 1 ? "{n} tool call" : "{n} tool calls", { n: task.tool_calls }),
     task.tokens === null || task.tokens === 0 ? null : t("{n} tokens", { n: formatTokens(task.tokens) }),
   ].filter((item) => item !== null);
   const isCommand = task.agent === "command";
+  const isFailed = task.status === "failed";
   const inlineKind = details.length === 0 && task.agent !== null && !isCommand ? task.agent : null;
   const meta = details.length > 0 ? [task.agent, ...details].filter((item) => item !== null).join(" · ") : "";
   const elapsed = task.duration_ms === null ? null : formatElapsed(task.duration_ms);
   const rightMeta = [inlineKind, elapsed].filter((item) => item !== null).join(" · ");
   const exitCode = useMemo(() => extractCommandExitCode(task.result), [task.result]);
   const showExitChip = exitCode !== null && exitCode !== 0;
-  const rawPreview = useMemo(() => workLogPreview(task.result), [task]);
-  const preview = rawPreview !== null && rawPreview !== task.title.trim() ? rawPreview : null;
-  const [chosen, setOpen] = useChatRowToggle(`task:${task.id}`, false);
-  const open = chosen === true;
-  const [copyFailed, setCopyFailed] = useState(false);
-  const titleRef = useRef<HTMLSpanElement>(null);
+  const preview = useMemo(() => workLogPreview(task.result), [task]);
   const [titleClipped, setTitleClipped] = useState(false);
-  const toggleHandlers = useSelectionGuardedToggle(() => {
-    if (!open && isCommand && titleRef.current !== null) {
-      setTitleClipped(titleRef.current.scrollWidth > titleRef.current.clientWidth);
-    }
-    const next = !open;
-    setOpen(next);
-    onOpenChange?.(task.id, next);
-  });
   const showFullCmdHeader = isCommand && (titleClipped || task.title.includes("\n") || task.title.length > 72);
-  const icon = task.status === "failed" ? <CircleAlert aria-hidden="true" />
-    : isCommand ? <SquareTerminal aria-hidden="true" />
-      : <GitBranch aria-hidden="true" />;
-  const taskHeadCls = `chat-task-result-head group/thead flex items-start gap-[var(--space-2)] w-full min-h-[calc(var(--icon-size)+var(--space-2-5))] p-[var(--space-1)] border-0 rounded-md text-left cursor-pointer select-text transition-[background-color,color] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)] hover:bg-hover hover:text-text [&_.chat-time]:min-h-0 [&_.chat-time]:my-0 [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation ${open ? "bg-[color-mix(in_srgb,var(--bg-elevated)_55%,transparent)] text-text" : "bg-transparent text-text-dim"}`;
-  const taskIconTone = task.status === "failed" ? "text-status-blocked" : task.status === "completed" && !isCommand ? "text-[color-mix(in_srgb,var(--status-done)_76%,var(--text-dim))]" : "text-text-dim";
-  const taskTitleCls = `chat-task-result-title overflow-hidden font-normal leading-[calc(var(--icon-size-md)+var(--space-1))] text-ellipsis ${open ? "whitespace-normal wrap-anywhere" : "whitespace-nowrap"} ${isCommand ? `font-mono text-xs ${open ? "text-text" : "text-text-dim group-hover/thead:text-text"}` : "text-sm text-text"}`;
-  return <div className={`chat-task-result is-${task.status}${isCommand ? " is-command" : ""}${open ? " is-open" : ""} rounded-md`}>
-    <button type="button" className={taskHeadCls} aria-expanded={open} title={task.title} {...toggleHandlers}>
-      <span className={`chat-task-result-icon relative inline-flex items-center justify-center flex-none w-[var(--icon-size-md)] h-[calc(var(--icon-size-md)+var(--space-1))] [&>svg]:w-[var(--icon-size-sm)] [&>svg]:h-[var(--icon-size-sm)] ${taskIconTone}`} aria-hidden="true">{icon}</span>
-      <span className="chat-task-result-main flex flex-1 flex-col min-w-0 gap-[var(--space-half)]">
-        <span ref={titleRef} className={taskTitleCls}>{task.title}</span>
-        {!open && preview !== null && <span className={`chat-task-result-preview overflow-hidden text-text-dim leading-[var(--lh-base)] whitespace-nowrap text-ellipsis ${isCommand ? "font-mono text-2xs" : "text-xs"}`}>{preview}</span>}
-        {meta.length > 0 && <span className="chat-task-result-meta overflow-hidden text-text-dim text-2xs [font-variant-numeric:var(--font-numeric)] whitespace-nowrap text-ellipsis">{meta}</span>}
-      </span>
-      {showExitChip && <span className="chat-task-result-exit inline-flex items-center flex-none h-[var(--icon-size)] mt-[var(--hairline)] px-[var(--space-1-5)] rounded-sm bg-status-blocked-tint text-status-blocked font-mono text-2xs font-medium [font-variant-numeric:var(--font-numeric)] leading-none whitespace-nowrap">{t("exit {code}", { code: exitCode })}</span>}
-      {task.status === "completed"
-        ? <span className="visually-hidden">{word[task.status]}</span>
-        : <span className={`chat-task-result-status inline-flex items-center flex-none h-[calc(var(--icon-size-md)+var(--space-1))] text-xs whitespace-nowrap ${task.status === "failed" ? "text-status-blocked" : "text-text-dim"}`}>{word[task.status]}</span>}
-      {rightMeta.length > 0 && <span className="chat-task-result-time inline-flex items-center flex-none h-[calc(var(--icon-size-md)+var(--space-1))] text-text-dim text-xs [font-variant-numeric:var(--font-numeric)] whitespace-nowrap">{rightMeta}</span>}
-      <ChevronRight className={`chat-task-result-caret w-[var(--icon-size-sm)] h-[var(--icon-size-sm)] mt-[var(--space-px-3)] flex-none text-text-dim transition-[transform,opacity] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none group-hover/thead:opacity-90 ${open ? "rotate-90 opacity-85" : "opacity-55"}`} aria-hidden="true" />
-    </button>
-    <AnimatedHeight open={open} animateContent={false}>
-      <div className="chat-task-result-body mt-[var(--space-1)] mb-[var(--space-2)] ml-[calc(var(--space-1)+var(--space-2))] py-[var(--space-1)] pr-[var(--space-2)] pl-[var(--space-3)] border-l-[length:var(--hairline)] border-l-border wrap-anywhere">
-        {showFullCmdHeader && <div className="chat-task-result-cmd flex items-start gap-[var(--space-2)] mb-[var(--space-2)] py-[var(--space-1-5)] pr-[var(--space-2)] pl-[var(--space-2-5)] border-[length:var(--hairline)] border-solid border-border rounded-md bg-[color-mix(in_srgb,var(--bg-elevated)_55%,var(--bg-panel))]">
-          <span className={CHAT_CMD_PROMPT_CLS} aria-hidden="true">$</span>
-          <pre className={CHAT_CMD_LINE_CLS}>{linkFilePaths(task.title, openFile)}</pre>
-          <CopyButton className={CHAT_TASK_RESULT_COPY_CLS} text={task.title} label={t("Copy command")} onResult={(ok) => setCopyFailed(!ok)} />
-        </div>}
-        {task.result.length > 0 ? <>
-          <div className="chat-task-result-body-head flex items-center justify-between gap-[var(--space-2)] mb-[var(--space-1)]">
-            <span className={`chat-task-result-body-label text-2xs font-medium tracking-[var(--tracking-caps)] uppercase ${task.status === "failed" ? "text-status-blocked" : "text-text-dim"}`}>{t(task.status === "failed" ? "Error" : "Output")}</span>
-            <CopyButton className={CHAT_TASK_RESULT_COPY_CLS} text={task.result} label={t("Copy output")} onResult={(ok) => setCopyFailed(!ok)} />
-          </div>
-          {copyFailed && <p className={CHAT_COPY_ERROR_CLS} role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
-          {isCommand
-            ? <pre className={`${chatToolIoCls({ unbounded: true })} chat-task-result-output`}>{linkFilePaths(task.result, openFile)}</pre>
-            : <Markdown>{taskResultMarkdown(task.result)}</Markdown>}
-        </> : <>
-          {copyFailed && <p className={CHAT_COPY_ERROR_CLS} role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
-          <p className="chat-task-result-note mt-[var(--space-1)] mb-0 text-text-dim text-xs">{t("The task reported no result")}</p>
-        </>}
-        {task.result_cut === true && <p className="chat-task-result-note mt-[var(--space-1)] mb-0 text-text-dim text-xs">{t("This is the first part of a longer result")}</p>}
-      </div>
-    </AnimatedHeight>
-  </div>;
+  return <ResultCard className={`is-${task.status}`} stateKey={`task:${task.id}`} title={task.title} command={isCommand} failed={isFailed}
+    icon={GitBranch} iconCls={task.status === "completed" && !isCommand ? RESULT_DONE_CLS : undefined}
+    preview={preview !== task.title.trim() ? preview : null} copy={task.result}
+    meta={meta.length > 0 && <span title={task.model ?? undefined} className="chat-task-result-meta overflow-hidden text-text-dim text-meta [font-variant-numeric:var(--font-numeric)] whitespace-nowrap text-ellipsis">{meta}</span>}
+    trailing={<>
+      {showExitChip && <span className={cn("chat-task-result-exit mt-[var(--hairline)]", badgeClasses("[&.chat-task-result-exit]:font-mono", { tone: "danger", radius: "sm" }))}>{t("exit {code}", { code: exitCode })}</span>}
+      <span className={task.status === "completed" ? "visually-hidden" : `${RESULT_STATUS_CLS} ${isFailed ? "text-status-blocked" : "text-text-dim"}`}>{word[task.status]}</span>
+      {rightMeta.length > 0 && <span className={RESULT_TIME_CLS}>{rightMeta}</span>}
+    </>}
+    lead={(copied) => showFullCmdHeader && <div className="chat-task-result-cmd flex items-start gap-[var(--space-2)] mb-[var(--space-2)] py-[var(--space-1-5)] pr-[var(--space-2)] pl-[var(--space-2-5)] border-[length:var(--hairline)] border-solid border-border rounded-md bg-[color-mix(in_srgb,var(--bg-elevated)_55%,var(--bg-panel))]">
+      <span className={CHAT_CMD_PROMPT_CLS} aria-hidden="true">$</span>
+      <pre className={CHAT_CMD_LINE_CLS}>{linkFilePaths(task.title, openFile)}</pre>
+      <CopyButton className={CHAT_TASK_RESULT_COPY_CLS} text={task.title} label={t("Copy command")} onResult={copied} />
+    </div>}
+    onToggle={(open, title) => {
+      if (open && isCommand && title !== null) setTitleClipped(title.scrollWidth > title.clientWidth);
+      onOpenChange?.(task.id, open);
+    }}>
+    {task.result.length === 0 ? <p className={RESULT_NOTE_CLS}>{t("The task reported no result")}</p>
+      : isCommand ? <pre className={`${chatToolIoCls({ unbounded: true })} chat-task-result-output`}>{linkFilePaths(task.result, openFile)}</pre>
+        : <Markdown>{taskResultMarkdown(task.result)}</Markdown>}
+    {task.result_cut === true && <p className={RESULT_NOTE_CLS}>{t("This is the first part of a longer result")}</p>}
+  </ResultCard>;
 }
 
 function TaskResultsSection({ tasks, time, fresh }: { tasks: readonly OmoTaskResult[]; time: ReactNode; fresh: boolean }) {
@@ -411,40 +456,18 @@ function TaskResultsSection({ tasks, time, fresh }: { tasks: readonly OmoTaskRes
  *  is free again, not a verdict on its task. */
 function TeammateMessageRow({ message, stateKey }: { message: TeammateMessage; stateKey: string }) {
   const t = useT();
-  const [chosen, setOpen] = useChatRowToggle(`teammate:${stateKey}`, false);
-  const open = chosen === true;
-  const [copyFailed, setCopyFailed] = useState(false);
-  const toggleHandlers = useSelectionGuardedToggle(() => setOpen(!open));
-  const preview = useMemo(() => message.summary || workLogPreview(message.text) || "", [message.summary, message.text]);
-  const copyPayload = message.text || message.raw;
-  const completed = message.status !== "idle";
-  const headCls = `chat-task-result-head group/thead flex items-start gap-[var(--space-2)] w-full min-h-[calc(var(--icon-size)+var(--space-2-5))] p-[var(--space-1)] border-0 rounded-md text-left cursor-pointer select-text transition-[background-color,color] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)] hover:bg-hover hover:text-text [&_.chat-time]:min-h-0 [&_.chat-time]:my-0 [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation ${open ? "bg-[color-mix(in_srgb,var(--bg-elevated)_55%,transparent)] text-text" : "bg-transparent text-text-dim"}`;
-  const iconCls = `chat-task-result-icon relative inline-flex items-center justify-center flex-none w-[var(--icon-size-md)] h-[calc(var(--icon-size-md)+var(--space-1))] [&>svg]:w-[var(--icon-size-sm)] [&>svg]:h-[var(--icon-size-sm)] ${completed ? "text-[color-mix(in_srgb,var(--status-done)_76%,var(--text-dim))] after:content-[''] after:absolute after:right-0 after:bottom-[var(--space-half)] after:w-[var(--space-1)] after:h-[var(--space-1)] after:rounded-pill after:bg-status-done after:shadow-[0_0_0_var(--hairline)_var(--bg)]" : "text-text-dim"}`;
-  return <div className={`chat-task-result chat-teammate-message${completed ? " is-completed" : " is-idle"}${open ? " is-open" : ""} rounded-md border-t-0`}>
-    <button type="button" className={headCls} aria-expanded={open} title={message.name} {...toggleHandlers}>
-      <span className={iconCls} aria-hidden="true"><Users aria-hidden="true" /></span>
-      <span className="chat-task-result-main flex flex-1 flex-col min-w-0 gap-[var(--space-half)]">
-        <span className={`chat-task-result-title overflow-hidden text-text text-sm font-normal leading-[calc(var(--icon-size-md)+var(--space-1))] text-ellipsis ${open ? "whitespace-normal wrap-anywhere" : "whitespace-nowrap"}`}>{message.name}</span>
-        {!open && preview.length > 0 && <span className="chat-task-result-preview chat-teammate-preview overflow-hidden text-text-dim text-xs leading-[var(--lh-base)] whitespace-nowrap text-ellipsis">{preview}</span>}
-      </span>
-      <span className="chat-task-result-status inline-flex items-center flex-none h-[calc(var(--icon-size-md)+var(--space-1))] text-text-dim text-xs whitespace-nowrap">{message.status === "idle" ? t("Teammate idle") : t("Teammate message")}</span>
-      <ChevronRight className={`chat-task-result-caret w-[var(--icon-size-sm)] h-[var(--icon-size-sm)] mt-[var(--space-px-3)] flex-none text-text-dim transition-[transform,opacity] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none group-hover/thead:opacity-90 ${open ? "rotate-90 opacity-85" : "opacity-55"}`} aria-hidden="true" />
-    </button>
-    <AnimatedHeight open={open} animateContent={false}>
-      <div className="chat-task-result-body mt-[var(--space-1)] mb-[var(--space-2)] ml-[calc(var(--space-1)+var(--space-2))] py-[var(--space-1)] pr-[var(--space-2)] pl-[var(--space-3)] border-l-[length:var(--hairline)] border-l-border wrap-anywhere">
-        {copyPayload.length > 0 && <div className="chat-task-result-body-head flex items-center justify-between gap-[var(--space-2)] mb-[var(--space-1)]">
-          <span className="chat-task-result-body-label text-text-dim text-2xs font-medium tracking-[var(--tracking-caps)] uppercase">{t("Output")}</span>
-          <CopyButton className={CHAT_TASK_RESULT_COPY_CLS} text={copyPayload} label={t("Copy output")} onResult={(ok) => setCopyFailed(!ok)} />
-        </div>}
-        {copyFailed && <p className={CHAT_COPY_ERROR_CLS} role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
-        {message.text ? <Markdown>{message.text}</Markdown> : <p className="chat-task-result-note mt-[var(--space-1)] mb-0 text-text-dim text-xs">{t("The teammate is available; no result was included")}</p>}
-        <ChatDetails memoryKey={`teammate-raw:${stateKey}`} className="chat-teammate-raw mt-[var(--space-3)] text-text-dim text-xs [&>summary]:cursor-pointer [&>summary]:[@media(pointer:coarse)]:min-h-[var(--touch-target)] [&>summary]:[@media(pointer:coarse)]:touch-manipulation [&>pre]:whitespace-pre-wrap [&>pre]:wrap-anywhere">
-          <summary>{t("Original delivery")}</summary>
-          <pre>{message.raw}</pre>
-        </ChatDetails>
-      </div>
-    </AnimatedHeight>
-  </div>;
+  const preview = useMemo(() => message.summary || workLogPreview(message.text), [message.summary, message.text]);
+  const idle = message.status === "idle";
+  return <ResultCard className={`chat-teammate-message ${idle ? "is-idle" : "is-completed"} border-t-0`} stateKey={`teammate:${stateKey}`} title={message.name}
+    icon={Users} iconCls={idle ? undefined : `${RESULT_DONE_CLS} after:content-[''] after:absolute after:right-0 after:bottom-[var(--space-half)] after:w-[var(--space-1)] after:h-[var(--space-1)] after:rounded-pill after:bg-status-done after:shadow-[0_0_0_var(--hairline)_var(--bg)]`}
+    preview={preview} previewCls="chat-teammate-preview text-xs" copy={message.text || message.raw}
+    trailing={<span className={`${RESULT_STATUS_CLS} text-text-dim`}>{idle ? t("Teammate idle") : t("Teammate message")}</span>}>
+    {message.text ? <Markdown>{message.text}</Markdown> : <p className={RESULT_NOTE_CLS}>{t("The teammate is available; no result was included")}</p>}
+    <ChatDetails memoryKey={`teammate-raw:${stateKey}`} className="chat-teammate-raw mt-[var(--space-3)] text-text-dim text-xs [&>summary]:cursor-pointer [&>summary]:[@media(pointer:coarse)]:min-h-[var(--touch-target)] [&>summary]:[@media(pointer:coarse)]:touch-manipulation [&>pre]:whitespace-pre-wrap [&>pre]:wrap-anywhere">
+      <summary>{t("Original delivery")}</summary>
+      <pre>{message.raw}</pre>
+    </ChatDetails>
+  </ResultCard>;
 }
 
 function compactCounts(t: ReturnType<typeof useT>, part: Extract<ConversationPart, { kind: "compact" }>): string[] {
@@ -493,40 +516,15 @@ function noticePreviewFor(notice: Extract<ConversationPart, { kind: "notice" }>,
 function NoticeRow({ notice, time, fresh }: { notice: Extract<ConversationPart, { kind: "notice" }>; time: ReactNode; fresh: boolean }) {
   const t = useT();
   const openFile = useContext(OpenFileContext);
-  const [chosen, setOpen] = useChatRowToggle("notice", false);
-  const open = chosen === true;
-  const [copyFailed, setCopyFailed] = useState(false);
-  const toggleHandlers = useSelectionGuardedToggle(() => setOpen(!open));
   const isError = notice.source === "error";
-  const isShell = notice.source === "shell" || notice.source === "local-command";
   const label = noticeLabel(t, notice);
   const preview = useMemo(() => noticePreviewFor(notice, label), [notice, label]);
-  const icon = isError ? <CircleAlert aria-hidden="true" />
-    : isShell ? <SquareTerminal aria-hidden="true" />
-      : <Bell aria-hidden="true" />;
-  const noticeHeadCls = `chat-task-result-head group/thead flex items-start gap-[var(--space-2)] w-full min-h-[calc(var(--icon-size)+var(--space-2-5))] p-[var(--space-1)] border-0 rounded-md text-left cursor-pointer select-text transition-[background-color,color] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)] hover:bg-hover hover:text-text [&_.chat-time]:min-h-0 [&_.chat-time]:my-0 [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation ${open ? "bg-[color-mix(in_srgb,var(--bg-elevated)_55%,transparent)] text-text" : "bg-transparent text-text-dim"}`;
-  const noticeTitleCls = `chat-task-result-title chat-notice-label flex-none overflow-hidden font-normal leading-[calc(var(--icon-size-md)+var(--space-1))] text-ellipsis ${open ? "whitespace-normal wrap-anywhere" : "whitespace-nowrap"} ${isShell ? `font-mono text-xs ${open ? "text-text" : "text-text-dim group-hover/thead:text-text"}` : "text-sm text-text"}`;
-  return <section className={`chat-task-result chat-notice${isError ? " is-failed is-error" : ""}${isShell ? " is-command" : ""}${open ? " is-open" : ""} rounded-md my-[var(--space-2)] ${CHAT_FRESH_FADE_CLS}`} data-fresh={fresh ? "true" : undefined} aria-label={label}>
-    <button type="button" className={noticeHeadCls} aria-expanded={open} title={label} {...toggleHandlers}>
-      <span className={`chat-task-result-icon relative inline-flex items-center justify-center flex-none w-[var(--icon-size-md)] h-[calc(var(--icon-size-md)+var(--space-1))] [&>svg]:w-[var(--icon-size-sm)] [&>svg]:h-[var(--icon-size-sm)] ${isError ? "text-status-blocked" : "text-text-dim"}`} aria-hidden="true">{icon}</span>
-      <span className="chat-task-result-main flex flex-1 flex-col min-w-0 gap-[var(--space-half)]">
-        <span className={noticeTitleCls}>{label}</span>
-        {!open && preview !== null && <span className={`chat-task-result-preview overflow-hidden text-text-dim leading-[var(--lh-base)] whitespace-nowrap text-ellipsis ${isShell ? "font-mono text-2xs" : "text-xs"}`}>{preview}</span>}
-      </span>
-      {time !== null && <span className="chat-task-result-time inline-flex items-center flex-none h-[calc(var(--icon-size-md)+var(--space-1))] text-text-dim text-xs [font-variant-numeric:var(--font-numeric)] whitespace-nowrap">{time}</span>}
-      <ChevronRight className={`chat-task-result-caret w-[var(--icon-size-sm)] h-[var(--icon-size-sm)] mt-[var(--space-px-3)] flex-none text-text-dim transition-[transform,opacity] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none group-hover/thead:opacity-90 ${open ? "rotate-90 opacity-85" : "opacity-55"}`} aria-hidden="true" />
-    </button>
-    <AnimatedHeight open={open} animateContent={false}>
-      <div className="chat-task-result-body mt-[var(--space-1)] mb-[var(--space-2)] ml-[calc(var(--space-1)+var(--space-2))] py-[var(--space-1)] pr-[var(--space-2)] pl-[var(--space-3)] border-l-[length:var(--hairline)] border-l-border wrap-anywhere">
-        {notice.text.length > 0 && <div className="chat-task-result-body-head flex items-center justify-between gap-[var(--space-2)] mb-[var(--space-1)]">
-          <span className={`chat-task-result-body-label text-2xs font-medium tracking-[var(--tracking-caps)] uppercase ${isError ? "text-status-blocked" : "text-text-dim"}`}>{t(isError ? "Error" : "Output")}</span>
-          <CopyButton className={CHAT_TASK_RESULT_COPY_CLS} text={notice.text} label={t("Copy output")} onResult={(ok) => setCopyFailed(!ok)} />
-        </div>}
-        {copyFailed && <p className={CHAT_COPY_ERROR_CLS} role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
-        <pre className={`${chatToolIoCls({ unbounded: true })} chat-notice-text`}>{linkFilePaths(notice.text, openFile)}</pre>
-      </div>
-    </AnimatedHeight>
-  </section>;
+  return <ResultCard className={`chat-notice${isError ? " is-failed is-error" : ""} my-[var(--space-2)] ${CHAT_FRESH_FADE_CLS}`} region fresh={fresh} stateKey="notice"
+    title={label} titleCls="chat-notice-label flex-none" command={notice.source === "shell" || notice.source === "local-command"} failed={isError}
+    icon={Bell} preview={preview} copy={notice.text}
+    trailing={time !== null && <span className={RESULT_TIME_CLS}>{time}</span>}>
+    <pre className={`${chatToolIoCls({ unbounded: true })} chat-notice-text`}>{linkFilePaths(notice.text, openFile)}</pre>
+  </ResultCard>;
 }
 
 type GoalWait = Extract<ConversationPart, { kind: "goal_wait" }>;
@@ -591,21 +589,21 @@ function TurnFilesSummary({ parts }: { parts: readonly ConversationPart[] }) {
   const preview = files.slice(0, TURN_FILES_PREVIEW_LIMIT);
   const extra = files.length - preview.length;
   const showTotalStats = hasAnyStats && (totalAdded > 0 || totalRemoved > 0);
-  const fileBtnBase = "chat-turn-file-btn group/fbtn flex items-center gap-[var(--space-2)] w-full min-h-[calc(var(--control-h)-2px)] px-[var(--space-2)] py-[var(--space-1)] border-[length:var(--hairline)] border-solid border-transparent rounded-md bg-transparent text-text font-mono text-xs text-left select-text [-webkit-touch-callout:default] transition-[border-color,background-color,color] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:px-[var(--space-3)] [@media(pointer:coarse)]:touch-manipulation";
-  return <section className={`chat-turn-files${expanded ? " is-open overflow-hidden border-border rounded-lg bg-panel" : " border-transparent rounded-md bg-transparent"} w-full flex flex-col mt-[var(--space-1)] border-[length:var(--hairline)] border-solid transition-[border-color,background-color] duration-[var(--dur-fast)] ease-out`} aria-label={heading}>
-    <button type="button" className={`chat-turn-files-head flex items-center gap-[var(--space-2)] w-full min-h-[var(--control-h)] [@media(pointer:fine)]:min-h-[28px] [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation border-0 text-text-dim text-xs font-medium text-left cursor-pointer transition-[background-color,color] duration-[var(--dur-fast)] ease-out hover:bg-hover hover:text-text focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[-2px] ${expanded ? "px-[var(--space-3)] py-[var(--space-1)] rounded-none border-b-[length:var(--hairline)] border-b-border bg-[color-mix(in_srgb,var(--bg-elevated)_40%,var(--bg-panel))]" : "px-[var(--space-1)] py-0 rounded-md bg-transparent"}`} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+  const fileBtnBase = "chat-turn-file-btn group/fbtn flex items-center gap-[var(--space-2)] w-full min-h-[calc(var(--control-h)-2px)] px-[var(--space-2)] py-[var(--space-1)] border-0 rounded-md bg-transparent text-text font-mono text-xs text-left select-text [-webkit-touch-callout:default] transition-[background-color,color] duration-[var(--dur-fast)] ease-out motion-reduce:transition-none [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:px-[var(--space-3)] [@media(pointer:coarse)]:touch-manipulation";
+  return <section className={cn("chat-turn-files w-full mt-[var(--space-1)] transition-[background-color] duration-[var(--dur-fast)] ease-out", expanded ? cn("is-open", frameClasses(undefined, { radius: "lg" })) : "flex flex-col rounded-md bg-transparent")} aria-label={heading}>
+    <button type="button" className={`chat-turn-files-head flex items-center gap-[var(--space-2)] w-full min-h-[var(--control-h)] [@media(pointer:fine)]:min-h-[28px] [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:touch-manipulation border-0 rounded-md bg-transparent text-text-dim text-meta font-medium text-left cursor-pointer transition-[background-color,color] duration-[var(--dur-fast)] ease-out hover-fine:hover:bg-hover hover-fine:hover:text-text focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[-2px] ${expanded ? "px-[var(--space-2)] py-[var(--space-1)]" : "px-[var(--space-1)] py-0"}`} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
       <FileDiff className="chat-turn-files-icon flex-none w-[var(--fs-sm)] h-[var(--fs-sm)] text-text-dim" aria-hidden="true" />
       <span className="chat-turn-files-title flex-none text-text-strong font-semibold whitespace-nowrap">{heading}</span>
       {!expanded && <span className="chat-turn-files-preview inline-flex items-center gap-[var(--space-1)] flex-1 min-w-0 overflow-hidden" aria-hidden="true">
         {preview.map((file) => {
           const statusLetter = file.action === "write" ? "A" : file.action === "delete" ? "D" : "M";
           const { base } = splitDisplayPath(toolPathLabel(file.path, root));
-          return <span key={file.path} className="chat-turn-file-chip inline-flex items-center gap-[4px] max-w-[13rem] py-[1px] pr-[var(--space-2)] pl-[3px] border-0 rounded-sm bg-[color-mix(in_srgb,var(--bg-elevated)_60%,transparent)] text-text font-mono text-2xs whitespace-nowrap overflow-hidden text-ellipsis [&>span:last-child]:overflow-hidden [&>span:last-child]:text-ellipsis">
+          return <span key={file.path} className="chat-turn-file-chip inline-flex items-center gap-[var(--space-1)] max-w-[13rem] py-[1px] pr-[var(--space-2)] pl-[var(--space-px-3)] border-0 rounded-sm bg-elevated text-text font-mono text-meta whitespace-nowrap overflow-hidden text-ellipsis [&>span:last-child]:overflow-hidden [&>span:last-child]:text-ellipsis">
             <span className={`chat-turn-file-status is-${file.action} flex-none inline-grid place-items-center w-[18px] h-[18px] rounded-sm font-mono text-2xs font-bold ${FILE_STATUS_TONES[file.action] ?? ""}`}>{statusLetter}</span>
             <span>{base}</span>
           </span>;
         })}
-        {extra > 0 && <span className="chat-turn-file-more flex-none text-text-dim font-mono text-2xs">+{extra}</span>}
+        {extra > 0 && <span className="chat-turn-file-more flex-none text-text-dim font-mono text-meta">+{extra}</span>}
       </span>}
       {showTotalStats && <span className={`${WORK_ROW_DIFFSTAT_CLS} ml-auto`} aria-hidden="true">
         {totalAdded > 0 && <span className="diffstat-add text-status-done">+{formatCompactCount(totalAdded)}</span>}
@@ -613,7 +611,7 @@ function TurnFilesSummary({ parts }: { parts: readonly ConversationPart[] }) {
       </span>}
       <span className={`chat-turn-files-caret flex-none inline-flex items-center justify-center w-[var(--fs-md)] h-[var(--fs-md)] text-text-dim [&_svg]:w-full [&_svg]:h-full ${showTotalStats ? "ml-0" : "ml-auto"}`} aria-hidden="true">{expanded ? <ChevronDown /> : <ChevronRight />}</span>
     </button>
-    {expanded && <ul className="chat-turn-files-list flex flex-col m-0 p-[var(--space-1)] list-none gap-[2px]">
+    {expanded && <ul className={cn("chat-turn-files-list flex flex-col m-0 p-[var(--space-1)] list-none gap-[var(--space-half)]", framePanelClasses(undefined, { radius: "lg" }))}>
       {files.map((file) => {
         const statusLetter = file.action === "write" ? "A" : file.action === "delete" ? "D" : "M";
         const label = toolPathLabel(file.path, root);
@@ -625,7 +623,7 @@ function TurnFilesSummary({ parts }: { parts: readonly ConversationPart[] }) {
         const statusCls = `chat-turn-file-status is-${file.action} flex-none inline-grid place-items-center w-[18px] h-[18px] rounded-sm font-mono text-2xs font-bold ${FILE_STATUS_TONES[file.action] ?? ""}`;
         return <li key={file.path} className={`chat-turn-file is-${file.action}`}>
           {open !== null ? (
-            <button type="button" className={`${fileBtnBase} cursor-pointer hover:border-border hover:bg-hover hover:text-text-strong focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)]`} aria-label={t("Open {path}", { path: file.path })} title={t("Open {path}", { path: file.path })} onClick={() => open(file.path)}>
+            <button type="button" className={`${fileBtnBase} cursor-pointer hover-fine:hover:bg-hover hover-fine:hover:text-text-strong focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-offset)]`} aria-label={t("Open {path}", { path: file.path })} title={t("Open {path}", { path: file.path })} onClick={() => open(file.path)}>
               <span className={statusCls} aria-hidden="true">{statusLetter}</span>
               {pathNode}
               {badge}
@@ -644,7 +642,7 @@ function TurnFilesSummary({ parts }: { parts: readonly ConversationPart[] }) {
   </section>;
 }
 
-export const Turn = memo(function Turn({ paneId, agent = null, turn, rowKey, live, waiting, showThinking, expandThinking = false, foldWork = false, requestDetails = false, skills = null, userSkills = null, outcome = null, outcomeActions = null, arrived = false }: TurnProps) {
+export const Turn = memo(function Turn({ paneId, agent = null, turn, rowKey, live, waiting, showThinking, expandThinking = false, foldWork = false, foldUpdates = false, requestDetails = false, skills = null, userSkills = null, outcome = null, outcomeActions = null, arrived = false }: TurnProps) {
   const t = useT();
   const memory = useContext(ChatRowMemoryContext);
   // What the reader has seen stays still: a row that was there when the chat opened, and one the
@@ -718,27 +716,40 @@ export const Turn = memo(function Turn({ paneId, agent = null, turn, rowKey, liv
       <SkillActivityList parts={turn.parts} inUser />
     </article>;
   }
-  const { answer } = splitTurn(turn.parts);
+  const { work: workParts, answer } = splitTurn(turn.parts);
   const answerText = answer.filter((part) => !requestDetails || part.failed !== true).map((part) => part.text).join("\n\n");
   const goal = turnGoal(turn.parts);
-  const segments = turnSegments(turn.parts);
+  const segments = turnSegments(turn.parts, !(foldWork && foldUpdates));
   const runs = segments.filter((segment): segment is WorkSegment => segment.kind === "work");
-  const head = runs.filter((run) => visibleWorkParts(run.parts, showThinking).length > 0).at(-1) ?? runs.at(-1);
   const work = turnWork(turn.parts, rowKey);
   const drawn = (run: WorkSegment): boolean => visibleWorkParts(run.parts, showThinking).length > 0;
+  const head = runs.filter(drawn).at(-1) ?? runs.at(-1);
   const names = runNames(runs, work.at, memory?.runs ?? new Map(), drawn, memory?.dormant ?? new Map());
   const partNames = (shown: boolean) => new Map(runs.flatMap((run, index) => drawn(run) === shown ? run.parts.map((part) => [work.at.get(part)!, names[index]!] as const) : []));
   named.current = { runs: partNames(true), dormant: partNames(false) };
   // the words still arriving: a running turn's last part, not one waiting on the user (its words have stopped).
-  // Narration is left alone: Codex commentary, the only kind, is recorded whole
   const streaming = live && !waiting ? turn.parts.at(-1) : undefined;
+  const last = segments.at(-1);
+  const lastVisible = last?.kind === "work" && !drawn(last) ? segments.at(-2) : last;
+  // Codex's words still arriving come with no phase yet (its live preview), as often a report as its answer: the work
+  // under way stays below them, as below a report, rather than above them and then below once they are recorded.
+  // Only when Turn owns the live work indicator (matching ChatView's workBlockLive); otherwise ChatView's footer draws it.
+  const unrecorded = agent === "codex" && live && !waiting && visibleWorkParts(workParts, showThinking).length > 0
+    && lastVisible?.kind === "answer" && lastVisible.parts.at(-1) === turn.parts.at(-1)
+    && lastVisible.parts.every((part) => part.phase === undefined);
+  const afterUpdate = live && (lastVisible?.kind === "commentary" || unrecorded);
   const block = (run: WorkSegment | null) => {
-    const isHead = run === null || run === head;
+    if (run === null && afterUpdate && waiting) {
+      return <div role="status" className="work-block is-live is-waiting text-sm text-text-dim">
+        <span className="work-block-title-text">{t("Needs you")}</span>
+      </div>;
+    }
+    const isHead = run === null || (!afterUpdate && run === head);
     const key = run === null ? `work:${turn.parts.length}` : names[runs.indexOf(run)]!;
     return <WorkBlockView key={key} paneId={paneId} parts={run?.parts ?? []} work={work} memoryKey={key}
       duration={isHead ? formatWorkDuration(turn.ts, turn.end_ts ?? null) : null} startedAt={isHead ? turn.ts : null} live={live && isHead} waiting={waiting && isHead}
-      defaultOpen={workBlockStartsOpen({ live: live && isHead, waiting: waiting && isHead, last: run !== null && run === segments.at(-1) }, turn.parts, foldWork)}
-      showThinking={showThinking} expandThinking={expandThinking} pendingHead={isHead && answer.length === 0} />;
+      defaultOpen={workBlockStartsOpen({ live: live && isHead, waiting: waiting && isHead, last: run !== null && run === last }, run?.parts ?? [], foldWork)}
+      showThinking={showThinking} expandThinking={expandThinking} pendingHead={isHead && (afterUpdate || answer.length === 0)} />;
   };
   const agentName = agent ? agentDisplayLabel(agent) : null;
   const hasTools = !live && answer.length > 0 && turn.parts.some((part) => part.kind === "tool" && part.error !== true);
@@ -749,12 +760,12 @@ export const Turn = memo(function Turn({ paneId, agent = null, turn, rowKey, liv
     </div>}
     <SkillActivityList parts={turn.parts} />
     {goal !== null && <GoalActivity goal={goal} />}
-    {/* the pending head stands only above no answer: one above words would leave a gap when the turn ends */}
-    {head === undefined && live && answer.length === 0 && block(null)}
     {segments.map((segment) => segment.kind === "work" ? block(segment)
+      : segment.kind === "commentary" ? segment.parts.map(part => <Markdown key={`update:${work.at.get(part)}`}>{part.text}</Markdown>)
       : answerItems(segment.parts, requestDetails).map((item) => item.kind === "text"
         ? <Markdown key={`answer:${work.at.get(item.part)}`} skills={skills} visualizations streaming={item.part === streaming} seen={seen.current}>{item.part.text}</Markdown>
         : <FailedRequests key={`failed:${work.at.get(item.parts[0]!)}`} at={work.at.get(item.parts[0]!)!} parts={item.parts} followed={work.at.get(item.parts.at(-1)!)! < turn.parts.length - 1} live={live} />))}
+    {(afterUpdate || (head === undefined && live && answer.length === 0)) && block(null)}
     {hasTools && <TurnFilesSummary parts={turn.parts} />}
     {answerText.length > 0 && <div className={`${CHAT_AGENT_META_BASE_CLS}${touchHide}`}>
       {/* a mouse reads one copy glyph and the words "Plain text"; touch reads the two formats */}

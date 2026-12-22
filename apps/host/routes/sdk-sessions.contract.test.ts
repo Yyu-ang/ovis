@@ -11,7 +11,6 @@ import { closeTestWorkspaces } from "../../../scripts/test-herdr.ts";
 import * as herdr from "../herdr/client.ts";
 import { createServer } from "../index.ts";
 import { bounded, deferred } from "../relay/test-helpers.ts";
-import * as fap from "../services/fap/bridge.ts";
 import type { Writer } from "../terminal/input-ledger.ts";
 import { typingLeases } from "../terminal/typing-lease.ts";
 
@@ -22,7 +21,7 @@ const PANE_WRITES = ["pane.send_text", "pane.send_keys", "agent.prompt", "tab.cr
 const AGENT = `
 const fs = require("node:fs");
 ${CLAUDE_RECORDER}
-if (process.argv[3] === "verified") recordClaudeSession();
+if (process.argv[3] === "verified") { recordClaudeSession(); echoClaudePaste(); }
 process.stdin.setRawMode(true);
 process.stdin.on("data", (bytes) => fs.appendFileSync(process.argv[2] + "-input", bytes));
 process.stdin.resume();
@@ -180,11 +179,10 @@ for (const agent of ["claude", "pi"] as const) {
   }
 }
 
-it("native SDK sessions use the live pane and withhold a chat submit from a shell without starting FAP", async () => {
+it("native SDK sessions use the live pane and withhold a chat submit from a shell", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "ovis-native-sessions-"));
   const token = crypto.randomUUID();
   const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token, machines: false, tailscaleOwner: null });
-  const bridge = spyOn(fap, "hostBridge");
   let workspace: string | undefined;
   try {
     await app.statusReady;
@@ -198,9 +196,7 @@ it("native SDK sessions use the live pane and withhold a chat submit from a shel
     const marker = "must-not-reach-shell-" + crypto.randomUUID();
     await expect(live.send(marker, { signal: AbortSignal.timeout(8000) })).rejects.toMatchObject({ code: "agent_not_ready" });
     expect((await live.terminal.read()).text).not.toContain(marker);
-    expect(bridge).not.toHaveBeenCalled();
   } finally {
-    bridge.mockRestore();
     await closeTestWorkspaces([workspace]);
     await app.stop();
     rmSync(stateDir, { recursive: true, force: true });
@@ -315,9 +311,9 @@ it("refuses an owner SDK send to an unverified Claude without writing to the pan
     const client = createNativeClient({ url: `http://127.0.0.1:${app.port}`, token });
     const agent = await agentPane(client, stateDir, id => { workspace = id; });
     herdr.herdrRpcCountingForTests(true);
-    // A Claude process name alone cannot identify the conversation the SDK would type into.
+    // A Claude process name alone cannot identify the conversation the SDK would type into. This one has only just started.
     await expect(client.sessions.get(agent.paneId).send("unverified", { signal: AbortSignal.timeout(8000) }))
-      .rejects.toMatchObject({ code: "pending_target_changed" });
+      .rejects.toMatchObject({ code: "agent_not_ready" });
     const counts = herdr.herdrRpcCounts();
     expect(PANE_WRITES.filter(method => counts[method] !== undefined)).toEqual([]);
   } finally {

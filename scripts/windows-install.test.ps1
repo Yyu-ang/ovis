@@ -14,7 +14,7 @@ $originalConfigHome = $env:XDG_CONFIG_HOME
 $originalRuntime = $env:OVIS_RUNTIME
 $originalHcBin = $env:OVIS_HC_BIN
 $env:OVIS_RUNTIME = 'herdr'
-$state = @{ installed = $false; installs = 0; uninstalls = 0; ref = ''; running = $true; started = $false; failInstall = $false; bunVersion = '1.4.2'; failBun = $false; windowsRelease = $true; refId = 'devswha.ovis'; installedId = ''; manifestBlocked = $false; startedLegacy = $false; legacyInstalled = $false; stopStateDirs = @(); handStarted = $false; pluginSource = ''; launcherCalls = @(); failBuild = $false; cutBuild = $null; annotated = @(); moved = @(); offline = $false; releaseDown = $false; noGit = $false; serverRecord = ''; builtUnderServer = $false; gitPrefix = ''; badBinary = $false; headMoves = $false; gitFails = $false }
+$state = @{ installed = $false; installs = 0; uninstalls = 0; ref = ''; running = $true; started = $false; failInstall = $false; bunVersion = '1.5.0'; failBun = $false; windowsRelease = $true; refId = 'devswha.ovis'; installedId = ''; manifestBlocked = $false; startedLegacy = $false; legacyInstalled = $false; stopStateDirs = @(); handStarted = $false; pluginSource = ''; launcherCalls = @(); failBuild = $false; cutBuild = $null; annotated = @(); moved = @(); offline = $false; releaseDown = $false; noGit = $false; serverRecord = ''; builtUnderServer = $false; gitPrefix = ''; badBinary = $false; headMoves = $false; gitFails = $false }
 $global:herdrInstallOpened = @()
 $star = @{ asked = 0; answer = ''; failAsk = $false }
 $ghStandIn = Join-Path ([IO.Path]::GetTempPath()) "herdr-installer-gh-$PID"
@@ -156,10 +156,11 @@ function bun {
     }
     else { throw "Unexpected Bun command: $args" }
 }
+$state.herdrVersion = '0.9.3'
 function herdr {
     $global:LASTEXITCODE = 0
     switch ($args -join ' ') {
-        '--version' { 'herdr 0.9.3' }
+        '--version' { "herdr $($state.herdrVersion)" }
         'plugin list --json' {
             $plugins = @()
             if ($state.installed) { $plugins = @(@{ plugin_id = $state.installedId; plugin_root = $pluginRoot }) }
@@ -333,6 +334,11 @@ exit /b 1
     $read = { @(Get-Content -LiteralPath $ghCalls -ErrorAction SilentlyContinue | Where-Object { $_ -match 'user/starred' -and $_ -notmatch '--method PUT' }).Count }
     Set-Content -LiteralPath (Join-Path $ghStandIn 'mode.txt') -Encoding Ascii -Value 'signed-out'
 
+    $state.herdrVersion = '0.9.2'
+    $refused = ''
+    try { & $installer -Ref '' } catch { $refused = $_.Exception.Message }
+    Assert ($refused.Contains('Needs herdr 0.9.3 or newer') -and $state.installs -eq 0 -and -not $state.started) "An older herdr must be left alone: $refused"
+    $state.herdrVersion = '0.9.3'
     & $installer -Ref ''
     Assert ($state.installed -and $state.ref -eq 'v1.10.0' -and $state.started) 'Install must choose the highest stable release and start a running server'
     & $installer -Ref ''
@@ -344,15 +350,15 @@ exit /b 1
         Assert (-not (Test-Path Function:\Run-Tool)) 'The one-line installer must keep helper functions in its own scope'
     }
 
-    $state.bunVersion = '1.3.0'
+    $state.bunVersion = '1.4.2'
     & $installer -Ref ''
-    Assert ($state.bunVersion -eq '1.4.4') 'An old Bun must be updated through its installer'
+    Assert ($state.bunVersion -eq '1.5.0') 'An old Bun must be updated through its installer'
     Assert ($env:PATH.EndsWith($originalPath)) "Bun's installer must not leave the session without the machine PATH"
-    $state.bunVersion = '1.3.0'; $state.failBun = $true
+    $state.bunVersion = '1.4.2'; $state.failBun = $true
     $failed = $false
-    try { & $installer -Ref '' } catch { $failed = $_.Exception.Message -match 'Needs Bun' }
+    try { & $installer -Ref '' } catch { $failed = $_.Exception.Message -match 'Needs Bun 1\.5' }
     Assert $failed 'An unsuccessful Bun bootstrap must stop installation'
-    $state.bunVersion = '1.4.2'; $state.failBun = $false
+    $state.bunVersion = '1.5.0'; $state.failBun = $false
 
     $state.installed = $false; $state.running = $false; $state.started = $false; $state.herdrStarts = @()
     & $installer -Ref 'feat/windows-install'
@@ -1289,6 +1295,7 @@ console.log(key.publicKey);
     Assert ((Get-FileHash $exe).Hash -eq (Get-FileHash (Join-Path $releaseDir 'v1.2.3\ovis-server-windows-x64.exe')).Hash) 'The checked binary must be installed in bin'
     Assert ((Get-Content -Raw (Join-Path $ovisHome 'bin\dist\index.html')) -match '1\.2\.3') 'The client must be unpacked beside it'
     Assert ($state.linkedRoot -eq (Join-Path $ovisHome 'plugin') -and (Test-Path (Join-Path $ovisHome 'plugin\herdr-plugin.toml'))) 'The plugin that runs it must be linked into herdr'
+    Assert ((Get-Content -Raw (Join-Path $ovisHome 'plugin\herdr-plugin.toml')).Contains('min_herdr_version = "0.9.3"')) 'The linked plugin must require the same herdr as the installer'
     # Ovis for Windows runs the plugin's commands through this run.ps1 (Setup.PluginCommandLine), in Windows PowerShell with
     # stdout and stderr piped: a command's first line and exit code decide its status, StoppedServer and a failed stop (#4006)
     $runCheck = Join-Path $binaryScratch 'run.ps1 as the app runs it'
@@ -1417,7 +1424,7 @@ try { $null = Install-OvisBinary $Version; exit 0 } catch { Write-Output $_.Exce
     Add-Type -OutputType ConsoleApplication -OutputAssembly $hcExe -TypeDefinition @'
 public static class HcStandIn {
     public static int Main(string[] args) {
-        if (args.Length == 1 && args[0] == "--version") { System.Console.Out.WriteLine("hc 0.1.21"); return 0; }
+        if (args.Length == 1 && args[0] == "--version") { System.Console.Out.WriteLine("hc " + (System.Environment.GetEnvironmentVariable("TEST_HC_VERSION") ?? "0.1.23")); return 0; }
         System.Console.Error.WriteLine("only --version may be run"); return 9;
     }
 }
@@ -1426,6 +1433,15 @@ public static class HcStandIn {
     $coreRun = { param([string]$Name) $env:LOCALAPPDATA = Join-Path $binaryScratch "$Name app data"; $env:USERPROFILE = Join-Path $binaryScratch "$Name profile"; $state.coreStops = @(); $state.herdrStarts = @(); $state.coreDown = $true; $state.coreRunValue = $null; $state.corePidBirth = $null }
     & $coreRun 'core'
     $env:OVIS_RUNTIME = 'herdr-core'; $state.installed = $false; $state.linkedRoot = ''; $state.runValue = $null
+    $savedHcVersion = $env:TEST_HC_VERSION
+    try {
+        foreach ($old in '0.1.22', '0.1.23-rc.1') {
+            $env:TEST_HC_VERSION = $old
+            $refused = ''
+            try { & $copy -Ref 'v1.2.3' } catch { $refused = $_.Exception.Message }
+            Assert ($refused.Contains('needs herdr-core 0.1.23 or newer') -and -not $state.linkedRoot -and $state.herdrStarts.Count -eq 0) "An old core must not start or change runtimes: $refused"
+        }
+    } finally { $env:TEST_HC_VERSION = $savedHcVersion }
     $said = & $copy -Ref 'v1.2.3' 6>&1 | Out-String
     $ovisHome = Join-Path $env:LOCALAPPDATA 'ovis'
     $settings = Join-Path $env:USERPROFILE '.config\ovis\env'

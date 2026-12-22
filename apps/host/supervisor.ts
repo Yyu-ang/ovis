@@ -1,5 +1,4 @@
 import { legacyLaunch } from "./platform/adopt-legacy-env.ts";
-import { dropDesktopOwnerFd } from "./account/local-confirm.ts";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DEFAULT_PORT } from "../../packages/protocol/protocol.ts";
@@ -12,6 +11,8 @@ import { installedBinaryAt, pluginBinaryOf } from "./services/updates/updater.ts
 import { acquireOwnerDirectory } from "./platform/owner-guard.ts";
 import { profileFolderRefusal } from "./platform/profile-marker.ts";
 import { stateFolderRefusal } from "./platform/state-folder.ts";
+import { FAILED_START, ShownFailure, stoppedAt } from "./platform/shown-failure.ts";
+import { readStartRefusal } from "./platform/start-refusal.ts";
 import { updateChannel, Updater, type Release } from "./services/updates/updater.ts";
 import { boundedStop, installMissingRustHost } from "./services/updates/rust-host-install.ts";
 
@@ -31,9 +32,12 @@ function legacyCheckout(appStateDir: string, port: number): { root: string; stat
   } catch { return null; }
 }
 
+/** A bridge still running when its startup health check gave up: slow to answer (a busy host), not seen to fail (#6980). */
+class SlowStart extends ShownFailure {}
+/** how long the last words of a bridge that ended may still be on their way */
+const LAST_WORDS_MS = 1_000;
+
 export async function runSupervisor(source?: string) {
-  // the desktop app's confirm channel is the server's alone: never passed on, never held by a child of this one
-  dropDesktopOwnerFd(process.argv);
   let root = resolve(source ?? ROOT);
   const port = Number(process.env["PORT"] || DEFAULT_PORT);
   const host = process.env["HOST"] ?? "127.0.0.1";
@@ -93,7 +97,7 @@ export async function runSupervisor(source?: string) {
   // gap stopped the bridge under the check, and the start failed: commands wait for the start.
   const started = Promise.withResolvers<void>();
   const publish = () => {
-    if (updater.status.phase === "error") console.error(`Update failed: ${updater.status.error}`);
+    if (updater.status.phase === "error") console.error(`Update failed: ${updater.failureDetail ?? updater.status.error}`);
     // revision_bound_install: this supervisor reads `update-install-revision` and installs only the revision it names
     try { child?.send({ type: "update-status", status: { ...updater.status, revision_bound_install: true }, notes: updater.notes, installed: updater.installed }); } catch {}
   };
@@ -113,12 +117,16 @@ export async function runSupervisor(source?: string) {
   async function launch(release: Release | null) {
     if (stopping) throw new Error("Server is stopping");
     const bootId = crypto.randomUUID();
+    let refusal: string | null = null;
+    const silent = Promise.withResolvers<void>();
     const settings = { OVIS_MANAGED: "1", OVIS_RUNTIME_SWITCH: "1", OVIS_BOOT_ID: bootId, OVIS_STATE_DIR: appStateDir, OVIS_REVISION: release?.revision ?? "" };
     // The selected release can be older than this supervisor. Both layouts expose this installed entry.
     const candidate = Bun.spawn(entryCommand("serve", "."), {
       cwd: release && release.directory !== root ? release.directory : bridgeHome, windowsHide: true, stdin: "ignore", stdout: "inherit", stderr: "inherit",
       env: { ...process.env, ...settings, HERDR_SOCKET: socketPath },
+      onDisconnect: () => silent.resolve(),
       ipc(message) {
+        refusal ??= readStartRefusal(message);
         if (message?.type === "update-status-request") publish();
         if (message?.type === "runtime-restart" && typeof message.id === "string") {
           const id: string = message.id;
@@ -147,7 +155,7 @@ export async function runSupervisor(source?: string) {
     child = candidate;
     const deadline = Date.now() + 20_000;
     const ours = (body: { web_ui?: { boot_id?: string } }) => body.web_ui?.boot_id === bootId;
-    while (Date.now() < deadline && !stopping && candidate.exitCode === null) {
+    while (Date.now() < deadline && !stopping && candidate.exitCode === null && candidate.signalCode === null) {
       try {
         const bridge = await fetch(`${origin}/api/health?scope=bridge`, { signal: AbortSignal.timeout(1000) });
         const own = await bridge.json() as { web_ui?: { boot_id?: string }; runtime?: string };
@@ -169,8 +177,12 @@ export async function runSupervisor(source?: string) {
       } catch { /* wait for this exact bridge, never mistake another port owner for it */ }
       await Bun.sleep(100);
     }
+    // read before the stop ends it; a bridge a signal ended has no exit code, and is no slow one
+    const running = candidate.exitCode === null && candidate.signalCode === null;
     await stopChild();
-    throw new Error("The new bridge failed its startup health check.");
+    if (!running) await Promise.race([silent.promise, Bun.sleep(LAST_WORDS_MS)]);
+    const message = refusal ?? FAILED_START;
+    throw running ? new SlowStart(message) : new ShownFailure(message);
   }
   let lane: Promise<unknown> = Promise.resolve();
   function exclusive<T>(change: () => Promise<T>): Promise<T> {
@@ -232,7 +244,8 @@ export async function runSupervisor(source?: string) {
             await stopChild();
             if (replacedSwitch !== null && restoreRuntime(appStateDir, port, replacedSwitch)) console.error("Going back to the runtime from before the switch made during the update.");
             await launch(active);
-            throw new Error(`${error instanceof Error ? error.message : error} Previous version restored.`);
+            const shown = error instanceof ShownFailure ? error.shown : stoppedAt("restart");
+            throw new ShownFailure(`${error instanceof Error ? error.message : error} Previous version restored.`, `${shown} Previous version restored.`);
           }
           active = next;
         } finally { replacedSwitch = null; switching = false; checkBridge(); }
@@ -258,11 +271,14 @@ export async function runSupervisor(source?: string) {
     try { await launch(active); }
     catch (error) {
       // a launcher from before the rename cannot run its checkout's bridge: it rescues with the previous release, which
-      // finds current.json as it was
-      if (!active || active.directory === root || legacy !== null) throw error;
-      console.error("Saved release failed; starting the source checkout.", error);
-      rmSync(join(stateDir, "current.json"), { force: true });
-      active = await updater.initialize();
+      // finds current.json as it was; a stop is no failure of the release
+      if (stopping || !active || active.directory === root || legacy !== null) throw error;
+      // only a bridge that ended during its start forgets the release; one still running was slow (herdr restoring its
+      // panes on a busy host), so the checkout runs this time and the next start tries the release again (#6980)
+      const slow = error instanceof SlowStart;
+      console.error(slow ? "Saved release did not answer in time; starting the source checkout for this run only." : "Saved release failed; starting the source checkout.", error);
+      if (!slow) rmSync(join(stateDir, "current.json"), { force: true });
+      active = await updater.initialize(!slow);
       await launch(active);
     }
     switching = false;

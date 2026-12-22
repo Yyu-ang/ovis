@@ -2,15 +2,13 @@ import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
 import { act } from "react";
 import type { PaneModelState } from "../../../../packages/protocol/pane-model.ts";
 import type { SlashCommand } from "../../../../packages/protocol/protocol.ts";
-import { openPage, type Page } from "../lib/page.fixture.ts";
+import type { Language } from "../lib/i18n.ts";
+import { ResolvedLanguageContext } from "../lib/settings-context.ts";
+import type { Page } from "../lib/page.fixture.ts";
+import { openComposerPage } from "./Composer.fixture.ts";
 import { Composer } from "./Composer.tsx";
-import * as settingsModule from "../lib/settings.ts";
-import { DEFAULT_SETTINGS } from "../lib/settings-model.ts";
 import * as commandsModule from "../lib/usePaneCommands.ts";
-import * as usageModule from "../lib/usage.ts";
-import * as facesModule from "../lib/fontFaces.ts";
 import { composerDrafts } from "../lib/composerDraft.ts";
-import { paneLifetimes } from "../lib/paneLifetime.ts";
 
 const LISTED: PaneModelState = {
   via: "claude",
@@ -33,27 +31,13 @@ let listed: PaneModelState;
 /** a change is answered once this settles; null answers it at once */
 let changeHolds: Promise<void> | null;
 const DRAFT = "ovis:composer-draft:pill-pane";
-const frameGlobals = ["requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver"] as const;
-const saved = new Map<string, PropertyDescriptor | undefined>();
 let page: Page;
 
 beforeEach(() => {
   listed = LISTED;
   changeHolds = null;
-  page = openPage("https://ovis.test/");
-  for (const key of frameGlobals) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  Object.defineProperty(globalThis, "requestAnimationFrame", { configurable: true, value: () => 1 });
-  Object.defineProperty(globalThis, "cancelAnimationFrame", { configurable: true, value: () => {} });
-  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: page.window.ResizeObserver });
-  const data = new Map<string, string>();
-  spyOn(paneLifetimes.paneStorage, "getItem").mockImplementation((key) => data.get(key) ?? null);
-  spyOn(paneLifetimes.paneStorage, "setItem").mockImplementation((key, value) => { data.set(key, value); });
-  spyOn(paneLifetimes.paneStorage, "removeItem").mockImplementation((key) => { data.delete(key); });
+  page = openComposerPage({ dictation: "real" });
   composerDrafts.set(DRAFT, "", "replace");
-  spyOn(settingsModule, "useSettings").mockImplementation(() => ({ settings: { ...DEFAULT_SETTINGS, showUsage: false }, resolvedLanguage: "en" }) as ReturnType<typeof settingsModule.useSettings>);
-  spyOn(commandsModule, "usePaneCommands").mockReturnValue([]);
-  spyOn(usageModule, "useUsage").mockReturnValue({ report: null } as ReturnType<typeof usageModule.useUsage>);
-  spyOn(facesModule, "useFacesArrived").mockReturnValue(0);
   spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const { pathname } = new URL(input instanceof Request ? input.url : String(input), "http://localhost/");
     if (pathname !== "/api/pane/model") return new Response(null, { status: 404 });
@@ -67,22 +51,19 @@ afterEach(async () => {
   await page.close();
   composerDrafts.set(DRAFT, "", "replace");
   mock.restore();
-  for (const [key, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-    else Reflect.deleteProperty(globalThis, key);
-  }
-  saved.clear();
 });
 
 /** Renders the composer and waits for its model button, which is drawn once the agent's lists were read. */
-async function composerWithSwitch(agent: string, sent: unknown[] = []): Promise<void> {
+async function composerWithSwitch(agent: string, sent: unknown[] = [], language: Language = "en"): Promise<void> {
   const drawn = Promise.withResolvers<void>();
   const Observer = page.window.MutationObserver as unknown as typeof MutationObserver;
   const watch = new Observer(() => { if (page.container.querySelector(".composer-model-switch")) drawn.resolve(); });
   watch.observe(page.container, { childList: true, subtree: true });
   const deadline = setTimeout(() => drawn.reject(new Error("no model button was drawn")), 2_000);
-  await page.render(<Composer paneId="pill-pane" agent={agent} agentStatus="idle" connected autoFocus={false}
-    metadata={{ model: null, reasoning_effort: null }} onSend={(text) => { sent.push(text); return true; }} onAbort={() => {}} onUploadImage={async () => ""} />);
+  await page.render(<ResolvedLanguageContext.Provider value={language}>
+    <Composer paneId="pill-pane" agent={agent} agentStatus="idle" connected autoFocus={false}
+      metadata={{ model: null, reasoning_effort: null }} onSend={(text) => { sent.push(text); return true; }} onAbort={() => {}} onUploadImage={async () => ""} />
+  </ResolvedLanguageContext.Provider>);
   try {
     await act(async () => { await drawn.promise; });
   } finally {
@@ -108,6 +89,36 @@ async function sendAlone(command: string): Promise<void> {
 }
 const panel = () => document.querySelector<HTMLElement>(".composer-model-menu");
 
+it("shows the Antigravity icon for Gemini in an OmO chat without changing the Google filter or the running agent", async () => {
+  listed = {
+    via: "omo",
+    models: [{ id: "google/gemini-4-neon", label: "Gemini 4 Neon" }, { id: "openai/gpt-6", label: "GPT-6" }],
+    efforts: [], current: { model: "google/gemini-4-neon", effort: null },
+  };
+  await composerWithSwitch("omo");
+  expect(page.container.querySelectorAll(".composer-pill .agent-mark.agy")).toHaveLength(1);
+  expect(page.one(".composer-agent-label").textContent?.toLowerCase()).toBe("omo");
+  await act(async () => { page.one(".composer-model-switch").click(); });
+  expect(panel()!.querySelectorAll('.picker-sources [aria-label="Google"] .agent-mark.agy')).toHaveLength(1);
+  expect(panel()!.querySelectorAll('[data-model-id="google/gemini-4-neon"] .agent-mark.agy')).toHaveLength(1);
+  expect(panel()!.querySelectorAll('[data-model-id="openai/gpt-6"] .agent-mark.codex')).toHaveLength(1);
+});
+
+it.each(["en", "ko", "ja", "zh"] as const)("keeps the agent's reasoning levels and custom labels in the %s UI", async (locale) => {
+  listed = {
+    ...LEVELLED,
+    efforts: [...LEVELLED.efforts, { id: "xhigh", label: "xhigh" }, { id: "max", label: "Deep" }],
+    current: { model: "gemini-4-neon", effort: "xhigh" },
+  };
+  await composerWithSwitch("agy", [], locale);
+  expect(page.one(".composer-reasoning-short").textContent).toBe("xhigh");
+  expect(page.one(".composer-reasoning-full").textContent).toContain("xhigh");
+  await act(async () => { page.one(".composer-model-switch").click(); });
+  const levels = panel()!.querySelectorAll(".composer-model-levels .menu-item-main");
+  expect([...levels].map((row) => row.textContent)).toEqual(["low", "high", "xhigh", "Deep"]);
+  if (locale === "ko") expect(panel()!.querySelector(".composer-model-head")?.textContent).toBe("추론 강도");
+});
+
 it.each([
   ["/model", "Gemini 4 Neon"],
   ["/effort", "high"],
@@ -131,7 +142,7 @@ it("keeps the command in the box while a change is still out, sending nothing be
   await composerWithSwitch("agy", sent);
   const button = page.one<HTMLElement>(".composer-model-switch");
   await act(async () => { button.click(); });
-  await act(async () => { [...panel()!.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((row) => row.textContent === "Gemini 4 Carbon")!.click(); });
+  await act(async () => { [...panel()!.querySelectorAll<HTMLElement>('[role="radio"]')].find((row) => row.textContent === "Gemini 4 Carbon")!.click(); });
   expect(button.getAttribute("aria-busy")).toBe("true");
   await sendAlone("/model");
   expect([panel(), sent, box().value.trim()]).toEqual([null, [], "/model"]);

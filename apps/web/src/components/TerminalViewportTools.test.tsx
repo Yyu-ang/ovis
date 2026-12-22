@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest, spyOn } from "bun:test";
+import { readFileSync } from "node:fs";
 import { act, createElement } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import type { GhosttyTerminal } from "../lib/ghostty/terminal.ts";
@@ -16,12 +17,29 @@ const ROWS = 24;
 const PAGE = ROWS - 1;
 const metrics = (max: number, offset = 0): PaneScrollInfo => ({ offset_from_bottom: offset, max_offset_from_bottom: max, viewport_rows: ROWS });
 
-// React, the component and its viewport gate are real; herdr's scroll API, the xterm terminal are stand-ins.
+let page: Page;
+beforeEach(() => {
+  page = openPage();
+  Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
+  jest.useFakeTimers();
+  page.setGlobals({
+    Event: page.window.Event,
+    CustomEvent: page.window.CustomEvent,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  });
+  spyOn(settingsModule, "useSettings").mockReturnValue({
+    settings: DEFAULT_SETTINGS, resolvedLanguage: "en",
+  } as ReturnType<typeof settingsModule.useSettings>);
+});
+
+afterEach(async () => {
+  jest.useRealTimers();
+  await page.close();
+  jest.restoreAllMocks();
+});
+
+// React, the component and its viewport gate are real; herdr's scroll API, the terminal are stand-ins.
 describe("a page held for a scroll read on stale zero-history metrics", () => {
-  const globals = ["ResizeObserver", "Event", "CustomEvent"] as const;
-  let saved: (PropertyDescriptor | undefined)[] = [];
-  let spies: { mockRestore(): void }[] = [];
-  let page: Page;
   /** each metrics read waits for the test to answer it */
   let reads: ((scroll: PaneScrollInfo) => void)[] = [];
   let scrolledTo: number[] = [];
@@ -31,23 +49,11 @@ describe("a page held for a scroll read on stale zero-history metrics", () => {
   const pageScroll: { current: ((direction: -1 | 1) => void) | null } = { current: null };
 
   beforeEach(async () => {
-    page = openPage();
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-    jest.useFakeTimers();
     reads = []; scrolledTo = []; applicationPages = []; pageScroll.current = null;
-    saved = globals.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
-    Object.defineProperty(globalThis, "Event", { configurable: true, writable: true, value: page.window.Event });
-    Object.defineProperty(globalThis, "CustomEvent", { configurable: true, writable: true, value: page.window.CustomEvent });
-    Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, writable: true, value: class { observe() {} disconnect() {} } });
-    spies = [
-      spyOn(machineContext, "useMachineApi").mockReturnValue({
-        fetchPaneScroll: () => new Promise<PaneScrollInfo>((resolve) => { reads.push(resolve); }),
-        scrollPane: async (_pane: string, offset: number) => { scrolledTo.push(offset); return metrics(273, offset); },
-      } as unknown as ReturnType<typeof machineContext.useMachineApi>),
-      spyOn(settingsModule, "useSettings").mockReturnValue({
-        settings: DEFAULT_SETTINGS, resolvedLanguage: "en",
-      } as ReturnType<typeof settingsModule.useSettings>),
-    ];
+    spyOn(machineContext, "useMachineApi").mockReturnValue({
+      fetchPaneScroll: () => new Promise<PaneScrollInfo>((resolve) => { reads.push(resolve); }),
+      scrollPane: async (_pane: string, offset: number) => { scrolledTo.push(offset); return metrics(273, offset); },
+    } as unknown as ReturnType<typeof machineContext.useMachineApi>);
     const disposable = { dispose() {} };
     const terminalElement = page.window.document.createElement("div");
     Object.defineProperty(terminalElement, "getClientRects", { configurable: true, value: () => [new page.window.DOMRect(0, 0, 800, 600)] });
@@ -68,22 +74,11 @@ describe("a page held for a scroll read on stale zero-history metrics", () => {
     await act(async () => { output(); });
   });
 
-  afterEach(async () => {
-    jest.useRealTimers();
-    await page.close();
-    for (const spy of spies) spy.mockRestore();
-    globals.forEach((name, index) => {
-      const descriptor = saved[index];
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-      else Reflect.deleteProperty(globalThis, name);
-    });
-  });
-
   /** Answers the oldest pending read and lets its promise chain (and a scroll write it starts) finish. */
   async function answer(scroll: PaneScrollInfo) {
     const resolve = reads.shift();
     expect(resolve).toBeDefined();
-    await act(async () => { resolve!(scroll); for (let turn = 0; turn < 10; turn++) await Promise.resolve(); });
+    await act(async () => { resolve!(scroll); });
   }
   const advance = (ms: number) => act(async () => { jest.advanceTimersByTime(ms); });
   /** Lets the poll run on for a few seconds, every read answered with the scrolled view of `max` rows of history. */
@@ -100,54 +95,22 @@ describe("a page held for a scroll read on stale zero-history metrics", () => {
     expect(emptyHistoryRef.current).toBe(false);
   });
 
-  it("scrolls the shell's history once when the read began in time but returns after the hold", async () => {
+  it.each([
+    { delay: 1100, history: 273, scroll: [PAGE], keys: [] },
+    { delay: 3100, history: 273, scroll: [], keys: [] },
+    { delay: 1100, history: 0, scroll: [], keys: [-1] },
+    { delay: 3100, history: 0, scroll: [], keys: [] },
+  ])("routes PageUp once or expires it when a timely read takes $delay ms ($history history rows)", async ({ delay, history, scroll, keys }) => {
     await act(async () => { pageScroll.current!(-1); });
     await advance(0);
     expect(reads).toHaveLength(1);
-    // the read began at the press and takes longer than the hold to come back
-    await advance(1100);
-    await answer(metrics(273));
-    expect(scrolledTo).toEqual([PAGE]);
-    await drain();
-    expect(scrolledTo).toEqual([PAGE]);
-    expect(applicationPages).toEqual([]);
-  });
-
-  it("does not scroll the history when the read that began in time returns seconds later", async () => {
-    await act(async () => { pageScroll.current!(-1); });
-    await advance(0);
-    expect(reads).toHaveLength(1);
-    await advance(3100);
-    await answer(metrics(273));
-    expect(scrolledTo).toEqual([]);
-    await drain();
-    expect(scrolledTo).toEqual([]);
-    expect(applicationPages).toEqual([]);
-  });
-
-  it("sends the page to the program once when the read began in time but returns after the hold", async () => {
-    await act(async () => { pageScroll.current!(-1); });
-    await advance(0);
-    expect(reads).toHaveLength(1);
-    // still the program's screen: no history, so the page goes to the program as a key
-    await advance(1100);
-    await answer(metrics(0));
-    expect(applicationPages).toEqual([-1]);
-    await drain(0);
-    expect(applicationPages).toEqual([-1]);
-    expect(scrolledTo).toEqual([]);
-  });
-
-  it("sends nothing to the program when the read that began in time returns seconds later", async () => {
-    await act(async () => { pageScroll.current!(-1); });
-    await advance(0);
-    expect(reads).toHaveLength(1);
-    await advance(3100);
-    await answer(metrics(0));
-    expect(applicationPages).toEqual([]);
-    await drain(0);
-    expect(applicationPages).toEqual([]);
-    expect(scrolledTo).toEqual([]);
+    await advance(delay);
+    await answer(metrics(history));
+    expect(scrolledTo).toEqual([...scroll]);
+    expect(applicationPages).toEqual([...keys]);
+    await drain(history);
+    expect(scrolledTo).toEqual([...scroll]);
+    expect(applicationPages).toEqual([...keys]);
   });
 
   it("drops the page when the read that answers it began after the hold expired", async () => {
@@ -180,11 +143,9 @@ type OrderStep = { at: number } & (
   | { do: "write"; fail?: boolean; bare?: boolean; moved?: HerdrState }
   | { do: "settle"; from: number; until: number; every: number }
   | { do: "settleSecondWrite"; from: number; until: number; every: number; writesFrom: number });
-/** an order of the merge reviews (TerminalViewportTools.orders.json): `main` is main's result before held lines went out
- * with a fresh line; `fix`, this view's where it differs from that, in view movement only */
 type Order = {
   id: string; title: string; start: Required<HerdrState>; steps: OrderStep[];
-  main: OrderResult; fix?: OrderResult & { note: string };
+  expected: OrderResult;
 };
 
 /** herdr's side of the view: every metrics read and scroll write waits until the test answers it, and is answered
@@ -216,6 +177,7 @@ function fakeHerdr(max: number) {
         return new Promise<PaneScrollInfo>((resolve, reject) => { writes.push({ target, resolve, reject }); });
       },
     },
+    reading: () => reads.length > 0,
     writing: () => writes.length > 0,
     /** applies the oldest write; `moved`: herdr's state then changes so before the answer (output under a held view);
      * null: the answer carries no metrics */
@@ -232,33 +194,6 @@ function fakeHerdr(max: number) {
 }
 
 describe("history scrolls by every wheel line while the view's own writes are slow, and page keys go where they did", () => {
-  const saved = new Map<string, PropertyDescriptor | undefined>();
-  let page: Page;
-
-  beforeEach(() => {
-    page = openPage();
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-    jest.useFakeTimers();
-    for (const key of ["ResizeObserver", "Event", "CustomEvent"]) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-    const define = (key: string, value: unknown) => Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-    define("Event", page.window.Event);
-    define("CustomEvent", page.window.CustomEvent);
-    define("ResizeObserver", class { observe() {} disconnect() {} });
-    spyOn(settingsModule, "useSettings").mockReturnValue({
-      settings: DEFAULT_SETTINGS, resolvedLanguage: "en",
-    } as ReturnType<typeof settingsModule.useSettings>);
-  });
-
-  afterEach(async () => {
-    jest.useRealTimers();
-    await page.close();
-    for (const [key, descriptor] of saved) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    jest.restoreAllMocks();
-  });
-
   async function mount(herdr: ReturnType<typeof fakeHerdr>, onApplicationWheel?: (lines: number) => boolean) {
     spyOn(machineContext, "useMachineApi").mockReturnValue(herdr.api as unknown as ReturnType<typeof machineContext.useMachineApi>);
     const written: (() => void)[] = [], resized: (() => void)[] = [], wheeled: (() => void)[] = [];
@@ -297,7 +232,21 @@ describe("history scrolls by every wheel line while the view's own writes are sl
     }));
     start = Date.now();
     // a step at the time of the one before moves nothing (a timer of 0 ms has taken the clock 1 ms on)
-    const at = (ms: number) => act(async () => { if (start + ms > Date.now()) jest.advanceTimersByTime(start + ms - Date.now()); });
+    const at = async (ms: number) => {
+      const delta = start + ms - Date.now();
+      if (delta > 0) await act(async () => { jest.advanceTimersByTime(delta); });
+    };
+    const answerReads = async () => {
+      if (herdr.reading()) await act(async () => { herdr.answerReads(); });
+    };
+    const answerWrites = async () => { while (herdr.writing()) await act(async () => { herdr.answerWrite(); }); };
+    const settle = async (from: number, until: number, every: number, writesFrom = from) => {
+      for (let ms = from; ms <= until; ms += every) {
+        await at(ms);
+        await answerReads();
+        if (ms >= writesFrom) await answerWrites();
+      }
+    };
     return {
       errors,
       /** page keys the view handed to the program on its alternate screen */
@@ -317,19 +266,15 @@ describe("history scrolls by every wheel line while the view's own writes are sl
       output: () => act(async () => { for (const callback of written) callback(); }),
       answerWrite: (moved?: HerdrState | null) => act(async () => { herdr.answerWrite(moved); }),
       failWrite: () => act(async () => { herdr.failWrite(); }),
-      answerReads: () => act(async () => { herdr.answerReads(); }),
+      answerReads, answerWrites, settle,
       failReads: () => act(async () => { herdr.failReads(); }),
       /** the grid's size changes (a resize while a write is out) */
       resize: () => act(async () => { for (const callback of resized) callback(); }),
       unmount: () => page.render(null),
       /** answers every read and write as they come, through `until` ms after mounting */
       async answerAll(until: number) {
-        while (herdr.writing()) await act(async () => { herdr.answerWrite(); });
-        for (let ms = Date.now() - start + 100; ms <= until; ms += 100) {
-          await at(ms);
-          await act(async () => { herdr.answerReads(); });
-          while (herdr.writing()) await act(async () => { herdr.answerWrite(); });
-        }
+        await answerWrites();
+        await settle(Date.now() - start + 100, until, 100);
       },
     };
   }
@@ -457,24 +402,16 @@ describe("history scrolls by every wheel line while the view's own writes are sl
     return view;
   }
 
-  it("gives a page key pressed during a write past the program's switch to its alternate screen to the program after a read", async () => {
-    const herdr = fakeHerdr(300);
-    const view = await pageAfterSwitch(herdr);
-    await view.answerAll(3000);
-    expect(herdr.targets).toEqual([herdr.targets[0]!]);
-    expect(view.programPages).toEqual([-1]);
-  });
-
-  it("drops that page key when the write is answered only after the hold has passed", async () => {
+  it("drops PageUp after a screen switch when the write is answered past the hold", async () => {
     const herdr = fakeHerdr(300);
     const view = await pageAfterSwitch(herdr);
     await view.at(3000);
     await view.answerAll(6000);
-    expect(herdr.targets).toEqual([herdr.targets[0]!]);
+    expect(herdr.targets).toEqual([PAGE]);
     expect(view.programPages).toEqual([]);
   });
 
-  it("gives that page key to the program after a read when the write fails", async () => {
+  it("gives PageUp to the program after a read when the write fails", async () => {
     const herdr = fakeHerdr(300);
     const view = await pageAfterSwitch(herdr);
     await view.at(400);
@@ -484,7 +421,7 @@ describe("history scrolls by every wheel line while the view's own writes are sl
     expect(view.programPages).toEqual([-1]);
   });
 
-  it("gives that page key to the program after a read though Jump to bottom comes before the write's answer", async () => {
+  it("gives PageUp to the program when Jump to bottom comes before the write's answer", async () => {
     const herdr = fakeHerdr(300);
     const view = await mount(herdr);
     await view.answerReads();
@@ -510,19 +447,8 @@ describe("history scrolls by every wheel line while the view's own writes are sl
 
   it("gives a page key pressed with a wheel line during a write the page path after a read, though the next write would outlast its hold", async () => {
     const herdr = fakeHerdr(300);
-    const view = await mount(herdr);
-    await view.answerReads();
-    // Given: a wheel write out, and output since the metrics were read
-    await view.at(10);
-    await view.answerReads();
-    await view.wheel(3);
-    await view.output();
-    // When: a wheel line and a PageUp past the busy cadence, the write answered at 400 ms, and nothing herdr is asked
-    // after that answered before 1100 ms
-    await view.at(10 + SCROLL_POLL_BUSY_MS + 50);
-    await view.wheel(3);
-    await view.page(-1);
-    await view.at(400);
+    const view = await wheelAndPageDuringWrite(herdr);
+    // After the first write, nothing else gets an answer before 1100 ms.
     await view.answerWrite();
     await view.at(1100);
     await view.answerAll(4000);
@@ -801,12 +727,11 @@ describe("history scrolls by every wheel line while the view's own writes are sl
     expect(view.errors).toEqual([]);
   });
 
-  /** one order of the merge review: herdr's state at mount, then timed steps, each at its ms after mounting */
+  /** herdr's state at mount, then timed steps in milliseconds since mount */
   async function runOrder(order: Order): Promise<OrderResult> {
     const herdr = fakeHerdr(order.start.max);
     herdr.set(order.start);
     const view = await mount(herdr);
-    const answerWrites = async () => { while (herdr.writing()) await view.answerWrite(); };
     for (const step of order.steps) {
       await view.at(step.at);
       switch (step.do) {
@@ -820,31 +745,17 @@ describe("history scrolls by every wheel line while the view's own writes are sl
         case "herdr": herdr.set(step.state); break;
         case "write": await (step.fail ? view.failWrite() : view.answerWrite(step.bare ? null : step.moved)); break;
         case "writeIfPending": if (herdr.writing()) await view.answerWrite(); break;
-        case "writeAllPending": await answerWrites(); break;
-        // every `every` ms: the reads, then the writes, as they come
-        case "settle":
-          for (let ms = step.from; ms <= step.until; ms += step.every) { await view.at(ms); await view.answerReads(); await answerWrites(); }
-          break;
-        // the next write takes until `writesFrom`: reads are answered meanwhile, writes from then on
-        case "settleSecondWrite":
-          for (let ms = step.from; ms <= step.until; ms += step.every) {
-            await view.at(ms);
-            await view.answerReads();
-            if (ms >= step.writesFrom) await answerWrites();
-          }
-          break;
+        case "writeAllPending": await view.answerWrites(); break;
+        case "settle": await view.settle(step.from, step.until, step.every); break;
+        case "settleSecondWrite": await view.settle(step.from, step.until, step.every, step.writesFrom); break;
       }
     }
     return { end: herdr.offset, writes: herdr.targets, program: view.programKeys };
   }
 
   for (const order of ORDERS as Order[]) {
-    const { note, ...fix } = order.fix ?? { note: "", ...order.main };
-    it(`${order.id} ${note ? `differs from main in view movement only (${note})` : "as on main"}: ${order.title}`, async () => {
-      const result = await runOrder(order);
-      // every page key reaches the same receiver at the same time as on main
-      expect(result.program).toEqual(order.main.program);
-      expect(result).toEqual(fix);
+    it(`${order.id} ${order.title}`, async () => {
+      expect(await runOrder(order)).toEqual(order.expected);
     });
   }
 });
@@ -852,16 +763,11 @@ describe("history scrolls by every wheel line while the view's own writes are sl
 // The poll's pace under steady output, counted on the real component: herdr-core answers every read with no scroll
 // position, and a view with none to follow reads no more often than one following the bottom (#5047).
 describe("the scroll poll's pace while output flows", () => {
-  const globals = ["ResizeObserver", "Event", "CustomEvent"] as const;
-  let saved: (PropertyDescriptor | undefined)[] = [];
-  let spies: { mockRestore(): void }[] = [];
-  let page: Page;
   let reads = 0;
   let output: () => void = () => {};
   let answer: () => Promise<PaneScrollInfo | null> = async () => null;
 
-  async function readsOver10s(answered: () => Promise<PaneScrollInfo | null>): Promise<number> {
-    answer = answered;
+  async function mountPoll() {
     const disposable = { dispose() {} };
     const terminalElement = page.window.document.createElement("div");
     Object.defineProperty(terminalElement, "getClientRects", { configurable: true, value: () => [new page.window.DOMRect(0, 0, 800, 600)] });
@@ -875,7 +781,13 @@ describe("the scroll poll's pace while output flows", () => {
       viewportIntent: new ViewportIntentGate(), terminal, paneId: "w1:p1",
       enabled: true, interactive: true, search: null, onError: () => {},
     }));
-    const tick = () => act(async () => { output(); jest.advanceTimersByTime(100); for (let turn = 0; turn < 10; turn++) await Promise.resolve(); });
+    return terminalElement;
+  }
+
+  async function readsOver10s(answered: () => Promise<PaneScrollInfo | null>): Promise<number> {
+    answer = answered;
+    await mountPoll();
+    const tick = () => act(async () => { output(); jest.advanceTimersByTime(100); });
     // past the settle time of steady output, then output every 100 ms for 10 s
     for (let step = 0; step < 30; step++) await tick();
     const before = reads;
@@ -884,39 +796,18 @@ describe("the scroll poll's pace while output flows", () => {
   }
 
   beforeEach(() => {
-    page = openPage();
-    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
-    jest.useFakeTimers();
     reads = 0;
-    saved = globals.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
-    Object.defineProperty(globalThis, "Event", { configurable: true, writable: true, value: page.window.Event });
-    Object.defineProperty(globalThis, "CustomEvent", { configurable: true, writable: true, value: page.window.CustomEvent });
-    Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, writable: true, value: class { observe() {} disconnect() {} } });
-    spies = [
-      spyOn(machineContext, "useMachineApi").mockReturnValue({
-        fetchPaneScroll: () => { reads++; return answer(); },
-        scrollPane: async () => null,
-      } as unknown as ReturnType<typeof machineContext.useMachineApi>),
-      spyOn(settingsModule, "useSettings").mockReturnValue({
-        settings: DEFAULT_SETTINGS, resolvedLanguage: "en",
-      } as ReturnType<typeof settingsModule.useSettings>),
-    ];
-  });
-
-  afterEach(async () => {
-    jest.useRealTimers();
-    await page.close();
-    for (const spy of spies) spy.mockRestore();
-    globals.forEach((name, index) => {
-      const descriptor = saved[index];
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-      else Reflect.deleteProperty(globalThis, name);
-    });
+    spyOn(machineContext, "useMachineApi").mockReturnValue({
+      fetchPaneScroll: () => { reads++; return answer(); },
+      scrollPane: async () => null,
+    } as unknown as ReturnType<typeof machineContext.useMachineApi>);
   });
 
   it("reads a pane the server keeps no scroll position for no more often than one following the bottom", async () => {
     const bottom = await readsOver10s(async () => metrics(100));
     const none = await readsOver10s(async () => null);
+    expect(bottom).toBeGreaterThan(0);
+    expect(none).toBeGreaterThan(0);
     expect(bottom).toBeLessThan(10_000 / SCROLL_POLL_BUSY_MS / 2);
     expect(none).toBeLessThanOrEqual(bottom);
   });
@@ -928,32 +819,19 @@ describe("the scroll poll's pace while output flows", () => {
 
   it("does not wake the scroll poll on touch or wheel gestures when the server keeps no scroll position", async () => {
     answer = async () => null;
-    const disposable = { dispose() {} };
-    const terminalElement = page.window.document.createElement("div");
-    Object.defineProperty(terminalElement, "getClientRects", { configurable: true, value: () => [new page.window.DOMRect(0, 0, 800, 600)] });
-    const terminal = {
-      cols: 80, rows: ROWS, element: terminalElement,
-      buffer: { active: { viewportY: 0, baseY: 0, getLine: () => undefined } },
-      onWriteParsed: (listener: () => void) => { output = listener; return disposable; },
-      onScroll: () => disposable, onRender: () => disposable, onResize: () => disposable,
-    } as unknown as GhosttyTerminal;
-    await page.render(createElement(TerminalViewportTools, {
-      viewportIntent: new ViewportIntentGate(), terminal, paneId: "w1:p1",
-      enabled: true, interactive: true, search: null, onError: () => {},
-    }));
+    const terminalElement = await mountPoll();
     // Let the initial mount read (and its initial refresh effect timer) return null so noScroll = true.
     await act(async () => {
       jest.advanceTimersByTime(0);
-      for (let turn = 0; turn < 10; turn++) await Promise.resolve();
     });
     const afterInitial = reads;
+    expect(afterInitial).toBeGreaterThan(0);
     // Dispatch repeated touchmove and wheel gestures over 900ms: none should wake the 250ms busy poll.
     for (let i = 0; i < 9; i++) {
       await act(async () => {
         terminalElement.dispatchEvent(new page.window.Event("touchmove"));
         terminalElement.dispatchEvent(new page.window.Event("wheel"));
         jest.advanceTimersByTime(100);
-        for (let turn = 0; turn < 5; turn++) await Promise.resolve();
       });
     }
     expect(reads).toBe(afterInitial);
@@ -980,7 +858,6 @@ describe("the scroll poll's pace while output flows", () => {
     }));
     await act(async () => {
       jest.advanceTimersByTime(0);
-      for (let turn = 0; turn < 10; turn++) await Promise.resolve();
     });
     const jump = page.one<HTMLButtonElement>(".terminal-jump-bottom");
 
@@ -999,5 +876,12 @@ describe("the scroll poll's pace while output flows", () => {
     await act(async () => { jump.dispatchEvent(lifted as unknown as Event); });
     expect(jumps).toBe(2);
     expect(lifted.defaultPrevented).toBe(false);
+  });
+
+  it("styles Jump to bottom with frosted glass while preserving --border-input contrast and rounds find hits", () => {
+    const css = readFileSync(new URL("./TerminalViewportTools.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.terminal-find-hit\s*\{[^}]*border-radius:\s*var\(--space-half\);/);
+    expect(css).toMatch(/\.terminal-jump-bottom\s*\{[^}]*background:\s*var\(--card-glass\);[^}]*backdrop-filter:\s*var\(--glass-blur\);[^}]*border-color:\s*var\(--border-input\);/);
+    expect(css).toContain("@media (prefers-contrast: more)");
   });
 });

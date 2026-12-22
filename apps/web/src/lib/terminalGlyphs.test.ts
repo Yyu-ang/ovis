@@ -1,38 +1,50 @@
 import { describe, expect, it } from "bun:test";
-import { coversAny, followLateFaces, glyphFit, iconScale, type LateFace, oversizedIcon, stretchedView } from "./terminalGlyphs.ts";
+import { stubGlobals } from "./test-helpers.ts";
+import { coversAny, fitCompositionView, followLateFaces, glyphFit, iconScale, type LateFace, oversizedIcon, stretchedView } from "./terminalGlyphs.ts";
 
 // iPhone Safari at 13px: Menlo cells are 7.84px, Hangul from Apple SD Gothic Neo 11.24px
 const IOS_CELL = 7.8367;
 const IOS_HANGUL = 11.245;
 
 describe("glyphFit", () => {
-  it("widens an iPhone Hangul syllable as far as a stretch goes, enlarges it for the rest, capped, and centers what is left", () => {
-    const fit = glyphFit(2 * IOS_CELL - IOS_HANGUL, IOS_HANGUL, IOS_CELL);
-    expect(fit?.stretch).toBe(1.1);
-    expect(fit!.scale * fit!.stretch).toBeCloseTo(1.2, 6);
+  it("uniformly scales a narrow Hangul syllable up to 116% without horizontal stretch, and centers what is left", () => {
+    const fit = glyphFit("한", IOS_HANGUL, IOS_CELL, 2);
+    expect(fit?.stretch).toBe(1);
+    expect(fit?.scale).toBeCloseTo(1.16, 6);
     expect(IOS_HANGUL * fit!.scale * fit!.stretch + fit!.spacing).toBeCloseTo(2 * IOS_CELL, 6);
     expect(fit!.spacing).toBeGreaterThan(0);
   });
 
-  it("widens a 1em Hangul or Han glyph until it fills 90% of its cells, keeping its height", () => {
-    const fit = glyphFit(2 * IOS_CELL - 13, 13, IOS_CELL);
-    // D2Coding's syllable beside Menlo: enlarged it grew as tall as the row, and Korean lines touched
-    expect(fit!.scale).toBe(1);
-    expect(13 * fit!.stretch).toBeCloseTo(0.9 * 2 * IOS_CELL, 6);
-    expect(fit!.spacing).toBeCloseTo(0.1 * 2 * IOS_CELL, 6);
+  it("uniformly scales a Pretendard syllable at 14px beside JetBrains Mono Web with zero horizontal distortion", () => {
+    // Pretendard Hangul advance is 0.864258em = 12.1px at 14px inside a 16.8px (2 * 8.4px) slot
+    const pretendard = 14 * 0.864258;
+    const fit = glyphFit("글", pretendard, 8.4, 2);
+    expect(fit?.stretch).toBe(1);
+    expect(fit?.scale).toBeCloseTo(1.16, 6);
+    expect(pretendard * fit!.scale + fit!.spacing).toBeCloseTo(16.8, 6);
+    expect(glyphFit("글", pretendard, 8, 2)?.scale).toBeCloseTo(0.86 * 16 / pretendard, 6);
   });
 
-  it("leaves a glyph that nearly fills its cells as drawn (CJK on Linux)", () => {
-    expect(glyphFit(1.04, 13, 7.02)).toBeNull();
+  it("uniformly enlarges a 1em glyph in wide Menlo cells until it reaches 86% fill without stretching", () => {
+    const fit = glyphFit("界", 13, IOS_CELL, 2);
+    expect(fit!.stretch).toBe(1);
+    expect(13 * fit!.scale).toBeCloseTo(0.86 * 2 * IOS_CELL, 6);
+    expect(fit!.spacing).toBeCloseTo(0.14 * 2 * IOS_CELL, 6);
+  });
+
+  it("leaves a glyph that fills at least 86% of its cells as drawn (CJK on Linux)", () => {
+    expect(glyphFit("界", 13, 7.02, 2)).toBeNull();
+    // 14px 1em glyph in 16px slot = 87.5% fill >= 86%: left crisp without scaling
+    expect(glyphFit("한", 14, 8, 2)).toBeNull();
   });
 
   it("only centers a narrow glyph in one cell, never enlarges it", () => {
-    expect(glyphFit(IOS_CELL - 3.25, 3.25, IOS_CELL)).toEqual({ scale: 1, stretch: 1, spacing: IOS_CELL - 3.25 });
+    expect(glyphFit("·", 3.25, IOS_CELL, 1)).toEqual({ scale: 1, stretch: 1, spacing: IOS_CELL - 3.25 });
   });
 
   it("leaves rounding-level spacing and glyphs wider than their cells alone", () => {
-    expect(glyphFit(0.6, 4, 4.6)).toBeNull();
-    expect(glyphFit(2 * IOS_CELL - 17, 17, IOS_CELL)).toBeNull();
+    expect(glyphFit("·", 4, 4.6, 1)).toBeNull();
+    expect(glyphFit("한", 17, IOS_CELL, 2)).toBeNull();
   });
 });
 
@@ -103,7 +115,107 @@ const follow = (faces: FakeFace[]) => {
 
 const settled = (faces: FakeFace[]) => Promise.allSettled(faces.map((each) => each.loaded));
 
+it("refits active IME text when its font arrives and when a Latin suffix changes the scale limit", async () => {
+  const hangul = face("Ovis Hangul Mono", HANGUL_RANGE);
+  const frames: (() => void)[] = [];
+  let changed!: () => void;
+  const view = { textContent: "한", classList: { contains: () => true }, style: { transform: "" } } as unknown as HTMLElement;
+  const ctx = { measureText: () => ({ width: hangul.status === "loaded" ? 12 : 15 }) };
+  const restore = stubGlobals({
+    document: { fonts: [hangul], createElement: () => ({ style: {}, getContext: () => ctx }) },
+    requestAnimationFrame: (frame: () => void) => frames.push(frame),
+    MutationObserver: class {
+      constructor(notify: () => void) { changed = notify; }
+      observe() {}
+      disconnect() {}
+    },
+  });
+  let stop: (() => void) | undefined;
+  try {
+    stop = fitCompositionView(view, () => 8.4, () => ({ family: STACK, size: 14 }));
+    changed();
+    expect(view.style.fontSize).toBe("14px");
+    hangul.arrive();
+    await hangul.loaded;
+    expect(frames).toHaveLength(1);
+    frames[0]!();
+    expect(Number.parseFloat(view.style.fontSize)).toBeCloseTo(14 * 1.16);
+    expect(Number.parseFloat(view.style.letterSpacing)).toBeCloseTo(16.8 - 12 * 1.16);
+
+    view.textContent = "한a";
+    changed();
+    expect(Number.parseFloat(view.style.fontSize)).toBeCloseTo(14 * 1.08);
+    expect(Number.parseFloat(view.style.letterSpacing)).toBeCloseTo(16.8 - 12 * 1.08);
+    view.textContent = "한ㄱ";
+    changed();
+    expect(Number.parseFloat(view.style.fontSize)).toBeCloseTo(14 * 1.16);
+  } finally {
+    stop?.();
+    restore();
+  }
+});
+
 describe("followLateFaces", () => {
+  it("reads each subset's range only once across draws and picks up added and replaced faces", async () => {
+    let reads = 0;
+    const chunks = Array.from({ length: 86 }, (_, i) => {
+      const range = `U+${(0xac00 + i).toString(16)}`;
+      const chunk = face("Ovis Hangul Mono", range);
+      Object.defineProperty(chunk, "unicodeRange", { get() { reads++; return range; } });
+      return chunk;
+    });
+    const { late, runFrames, arrivals } = follow(chunks);
+    for (let i = 0; i < 50; i++) {
+      if (i % 10 === 0) await Promise.resolve();
+      late.ask(STACK, String.fromCodePoint(0xac00 + i));
+    }
+    expect(reads).toBeLessThanOrEqual(chunks.length);
+    const added = face("Ovis Hangul Mono", "U+D7A3");
+    chunks.push(added);
+    late.ask(STACK, "힣");
+    chunks[51]!.arrive();
+    await chunks[51]!.loaded;
+    runFrames();
+    expect(arrivals()).toBe(0);
+    chunks[49]!.arrive();
+    await chunks[49]!.loaded;
+    runFrames();
+    expect(arrivals()).toBe(1);
+
+    added.arrive();
+    await added.loaded;
+    runFrames();
+    expect(arrivals()).toBe(2);
+    const replacement = face("Ovis Hangul Mono", "U+D7A2");
+    chunks[chunks.length - 1] = replacement;
+    late.ask(STACK, "힢");
+    replacement.arrive();
+    await replacement.loaded;
+    runFrames();
+    expect(arrivals()).toBe(3);
+    late.stop();
+  });
+
+  it("matches across a page boundary and follows a different stack on the same draw", async () => {
+    const crossing = face("Selected", "U+ACFF-AD01");
+    const nearby = face("Selected", "U+AD02");
+    const icon = face("Selected", "U+1F680");
+    const { late, runFrames, arrivals } = follow([crossing, nearby, icon]);
+    late.ask(STACK, "가");
+    late.ask("Selected, monospace", "\uAD00🚀");
+    nearby.arrive();
+    await nearby.loaded;
+    runFrames();
+    expect(arrivals()).toBe(0);
+    for (const chunk of [crossing, icon]) {
+      chunk.arrive();
+      await chunk.loaded;
+      runFrames();
+    }
+    expect(arrivals()).toBe(2);
+    late.stop();
+  });
+
   it("measures again once for faces that arrive between two frames, and again for a later one", async () => {
     const icons = face('"Symbols Nerd Font Mono"', ICON_RANGE);
     const regular = face("Ovis Hangul Mono", HANGUL_RANGE);

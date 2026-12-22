@@ -2,6 +2,7 @@ import { useState, useSyncExternalStore, type DragEvent, type HTMLAttributes, ty
 import { Monitor, Plus } from "lucide-react";
 
 import type { Machine } from "../../../../packages/protocol/machines.ts";
+import { StatusDot, type StatusDotState } from "./StatusDot.tsx";
 import { useT } from "../lib/i18n.ts";
 import { pcWay, usePcWayWord } from "../lib/pcWay.ts";
 import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
@@ -20,14 +21,14 @@ export function collapsedKey(machineId: string, page: { relayShell: boolean; pat
 const noSubscription = (): (() => void) => () => {};
 
 /**
- * A PC's fold, one for the sidebar and the agent inbox alike: folded in one, it is folded in the other. The hosted app's
- * other PCs keep theirs in their list (relay/otherPcs.ts), which connects a PC as it is unfolded.
+ * A PC's fold, one for the sidebar and the agent inbox alike: folded in one, it is folded in the other. Other PCs
+ * opened by this window keep theirs in their list (relay/otherPcs.ts), which connects a PC as it is unfolded.
  */
-export function useMachineFold(machineId: string): [collapsed: boolean, toggle: () => void] {
-  const [others] = useState(() => (otherPcServer(machineId) === null ? null : currentOtherPcs()));
-  const otherFolded = useSyncExternalStore(others?.subscribe ?? noSubscription, () => others?.folded(machineId) ?? false);
+export function useMachineFold(machineId: string, treeId = machineId): [collapsed: boolean, toggle: () => void] {
+  const others = otherPcServer(treeId) === null ? null : currentOtherPcs();
+  const otherFolded = useSyncExternalStore(others?.subscribe ?? noSubscription, () => others?.folded(treeId, machineId) ?? false);
   const [collapsed, setCollapsed] = useState(() => { try { return localStorage.getItem(collapsedKey(machineId)) === "1"; } catch { return false; } });
-  if (others !== null) return [otherFolded, () => others.setFolded(machineId, !otherFolded)];
+  if (others !== null) return [otherFolded, () => others.setFolded(treeId, !otherFolded)];
   const toggle = (): void => {
     setCollapsed(!collapsed);
     try { localStorage.setItem(collapsedKey(machineId), collapsed ? "0" : "1"); } catch {}
@@ -35,7 +36,19 @@ export function useMachineFold(machineId: string): [collapsed: boolean, toggle: 
   return [collapsed, toggle];
 }
 
+/** PC titles have one size and weight in each sidebar density, including PCs without an open session. */
+export function machineTitleClass(compact: boolean, current = false, menuOpen = false): string {
+  return `machine-title m-0 flex min-h-[var(--side-row)] min-w-0 flex-auto cursor-pointer items-center rounded-sm border-0 p-0 text-left font-[inherit] leading-[var(--lh-tight)] [.machine-group.is-offline>.machine-header_&]:opacity-50 ${menuOpen ? "bg-[var(--side-hover)]" : "bg-transparent"} ${compact ? `text-xs font-normal text-text-dim${current ? " [.machine-list:has(.machine-group:nth-of-type(2))_&]:font-[var(--fw-selected)] [.machine-list:has(.machine-group:nth-of-type(2))_&]:text-text" : ""}` : `text-sm font-semibold text-text-strong${current ? "" : " [.machine-list:has(.machine-group:nth-of-type(2))_&]:font-medium [.machine-list:has(.machine-group:nth-of-type(2))_&]:text-text"}`}`;
+}
+
+export function AccountPcDot({ dot, title }: { dot: StatusDotState | undefined; title: string }) {
+  return <span className="account-pc-dot ms-auto inline-flex shrink-0 items-center ps-2" title={title}>
+    {dot && <StatusDot state={dot} size="inline" />}
+  </span>;
+}
+
 export interface MachineHeaderProps {
+  accountStatus?: { dot: StatusDotState | undefined; title: string } | undefined;
   machine: Machine;
   folded: boolean;
   onToggle(): void;
@@ -60,7 +73,7 @@ export interface MachineHeaderProps {
   onNew?: (() => void) | undefined;
 }
 
-export function MachineHeader({ machine, folded, onToggle, compact, dot, current = false, name, tail, titleRef, actions, menu, arrange, onNew }: MachineHeaderProps) {
+export function MachineHeader({ machine, accountStatus, folded, onToggle, compact, dot, current = false, name, tail, titleRef, actions, menu, arrange, onNew }: MachineHeaderProps) {
   const t = useT();
   const wayWord = usePcWayWord();
   const way = pcWay(machine);
@@ -85,6 +98,7 @@ export function MachineHeader({ machine, folded, onToggle, compact, dot, current
     {machine.kind === "local" && <span className="machine-kind ml-2 flex-none text-xs font-normal text-text-dim" title={t("The computer this app runs on")}>{t("Host")}</span>}
     {way !== null && <span className="machine-kind ml-2 flex-none text-xs font-normal text-text-dim" data-way={way}>{wayWord(way)}</span>}
     {machine.view_only === true && <span className="machine-kind ml-2 flex-none text-xs font-normal text-text-dim">{t("View only")}</span>}
+    {accountStatus && <AccountPcDot {...accountStatus} />}
     {dot !== null && <span className={dotClass(dot.state)} title={dot.title} aria-hidden="true" />}
   </>;
   const menuWords = menu ? t("Right-click or press and hold for its menu") : null;
@@ -97,7 +111,7 @@ export function MachineHeader({ machine, folded, onToggle, compact, dot, current
     event.preventDefault();
     arrange.onMove(event.key === "ArrowUp" ? -1 : 1);
   };
-  const titleBase = `machine-title m-0 flex min-h-[var(--side-row)] min-w-0 flex-auto cursor-pointer items-center rounded-sm border-0 p-0 text-left font-[inherit] leading-[var(--lh-tight)] [.machine-group.is-offline>.machine-header_&]:opacity-50 ${menu?.open ? "bg-[var(--side-hover)]" : "bg-transparent"} ${compact ? `text-xs font-normal text-text-dim${current ? " [.machine-list:has(.machine-group:nth-of-type(2))_&]:font-[var(--fw-selected)] [.machine-list:has(.machine-group:nth-of-type(2))_&]:text-text" : ""}` : `text-sm font-semibold text-text-strong${current ? "" : " [.machine-list:has(.machine-group:nth-of-type(2))_&]:font-medium [.machine-list:has(.machine-group:nth-of-type(2))_&]:text-text"}`}`;
+  const titleBase = machineTitleClass(compact, current, menu?.open);
   return <header className={`machine-header${compact ? " is-compact" : ""}${menu?.open ? " is-menu-open" : ""}${onNew ? " group/mh [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:focus-within:pr-[calc(var(--side-gutter)+var(--side-action))] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:hover:pr-[calc(var(--side-gutter)+var(--side-action))]" : ""} relative flex items-center px-[var(--side-gutter)] select-none [-webkit-touch-callout:none]`} {...menu?.handlers}
     draggable={draggable || undefined} onDragStart={draggable ? arrange.onDragStart : undefined} onDragEnd={draggable ? arrange.onDragEnd : undefined}>
     {name !== undefined

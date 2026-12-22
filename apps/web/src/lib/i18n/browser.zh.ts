@@ -27,6 +27,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "{pc} is disconnected.": "{pc} 已断开连接。",
   "Only the owner's own signed-in or paired devices can open a page of an SSH PC.": "只有所有者自己登录或配对的设备才能打开 SSH 电脑上的页面。",
   "Update Ovis to open pages of other PCs.": "更新 Ovis 后才能打开其他电脑上的页面。",
+  "A page on {pc}'s own localhost shows here while an agent there drives it. Open Ovis at {pc}'s own address to see it at other times.": "{pc} localhost 上的页面在那台电脑的智能体操作它时显示在这里。其他时候请用 {pc} 自己的地址打开 Ovis 查看。",
   "The page could not be opened.": "无法打开页面。",
   "Opened {address}": "打开了 {address}",
   "Read the page": "读取了页面",
@@ -43,7 +44,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "An agent is using this page": "智能体正在使用此页面",
   "Let the agent continue": "交还给智能体",
   "The agent's page. Click, scroll or type here to take it over.": "智能体的页面。在此点击、滚动或输入即可接管。",
-  "Starting the agent's browser…": "正在启动智能体的浏览器…",
   "The agent's browser on {pc}, with a profile of its own: not this browser's cookies or sign-ins": "{pc} 上的智能体浏览器，使用自己的配置文件，不使用此浏览器的 Cookie 和登录信息",
   "The agent's browser on {pc} shows this site while an agent drives it.": "智能体操作此网站时，由 {pc} 上的智能体浏览器显示。",
+  "Starting the agent's browser…": "正在启动智能体的浏览器…",
 };

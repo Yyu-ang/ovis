@@ -11,6 +11,11 @@ const workflow = parseWorkflow(WORKFLOW_PATH);
 const verify = workflow.jobs["verify"]!;
 const prepare = workflow.jobs["prepare"]!;
 const upload = workflow.jobs["upload"]!;
+const submit = workflow.jobs["submit"]!;
+const STORE_TOOLS = { ref: "${{ github.sha }}", path: "store-tools", "persist-credentials": false, "sparse-checkout-cone-mode": false };
+type Inputs = Record<string, { type?: string; default?: unknown; required?: boolean }>;
+type Secrets = Record<string, { required?: boolean }>;
+const triggers = workflow.on as { workflow_dispatch: { inputs: Inputs }; workflow_call: { inputs: Inputs; secrets: Secrets } };
 
 describe("ios-testflight.yml", () => {
   test("isolates release verification and package installation from signing credentials", () => {
@@ -38,6 +43,59 @@ describe("ios-testflight.yml", () => {
     expect(JSON.stringify(upload)).not.toContain("MAC_NOTARY");
     expect(upload.steps?.some((step) => /\bbun install\b/.test(step.run ?? ""))).toBe(false);
     expect(upload.steps?.some((step) => /check\.sh/.test(step.run ?? ""))).toBe(false);
+    const credentialCheck = upload.steps?.[0];
+    expect(credentialCheck?.name).toBe("Check iOS release credentials");
+    expect(Object.keys(credentialCheck?.env ?? {}).sort()).toEqual(["IOS_ASC_ISSUER_ID", "IOS_ASC_KEY_ID", "IOS_ASC_KEY_P8", "IOS_DIST_CERT_P12", "IOS_DIST_CERT_P12_PASSWORD"]);
+    expect(credentialCheck?.run).toContain('if [ -z "$IOS_ASC_KEY_P8" ] || [ -z "$IOS_ASC_KEY_ID" ] || [ -z "$IOS_ASC_ISSUER_ID" ]; then');
+    expect(credentialCheck?.run).toContain('if [ -z "$IOS_DIST_CERT_P12" ] || [ -z "$IOS_DIST_CERT_P12_PASSWORD" ]; then');
+
+    // submit waits for the upload on a Linux runner in the same environment, and installs nothing
+    expect(submit["runs-on"]).toBe("ubuntu-24.04");
+    expect(submit.environment).toBe("ios-release");
+    expect(submit.permissions).toEqual({});
+    expect(submit.needs).toBe("upload");
+    expect(submit.if).toBe("inputs.submit_for_review");
+    expect(submit.steps?.some((step) => /\bbun install\b/.test(step.run ?? ""))).toBe(false);
+    expect(Object.keys(workflow.jobs)).toEqual(["verify", "prepare", "upload", "submit"]);
+  });
+
+  test("takes the same inputs from Actions and from Release, with submission off and the release notes defaulted", () => {
+    expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch", "workflow_call"]);
+    const dispatch = triggers.workflow_dispatch.inputs;
+    const call = triggers.workflow_call.inputs;
+    expect(Object.keys(call)).toEqual(Object.keys(dispatch));
+    expect(Object.keys(dispatch)).toEqual(["tag", "version", "build_number", "upload", "submit_for_review", "release_notes", "release_notes_ko"]);
+    for (const inputs of [dispatch, call]) {
+      expect(inputs["submit_for_review"]).toMatchObject({ type: "boolean", default: false });
+      expect(inputs["upload"]).toMatchObject({ type: "boolean", default: true });
+      expect(inputs["release_notes"]?.default).toBe("Bug fixes and stability improvements.");
+      expect(inputs["release_notes_ko"]?.default).toBe("버그 수정 및 안정성 개선.");
+      expect(inputs["tag"]?.required).toBe(true);
+    }
+    expect(Object.keys(triggers.workflow_call.secrets).sort()).toEqual(["IOS_ASC_ISSUER_ID", "IOS_ASC_KEY_ID", "IOS_ASC_KEY_P8", "IOS_DIST_CERT_P12", "IOS_DIST_CERT_P12_PASSWORD"]);
+    expect(Object.values(triggers.workflow_call.secrets).every((secret) => secret.required === false)).toBe(true);
+  });
+
+  test("runs one at a time for the app, and ships only the newest published release", async () => {
+    // two runs would pick the same version and build number on App Store Connect
+    expect(workflow.concurrency).toEqual({ group: "ios-testflight", "cancel-in-progress": false });
+
+    const run = verify.steps?.find((step) => step.name === "Verify release and download attested shell")?.run ?? "";
+    const guard = /newest=\$\(gh release list [^|]*\|([\s\S]*?\n\s*fi\n)/.exec(run);
+    expect(guard).not.toBeNull();
+    const pick = async (tags: string[], tag: string) => {
+      const dir = mkdtempSync(join(tmpdir(), "ios-newest-release-"));
+      try {
+        return await runScript(`newest=$(printf '%s\\n' $TAGS |${guard![1]}`, dir, { TAGS: tags.join(" "), RELEASE_TAG: tag });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    expect((await pick(["v0.5.9", "v0.5.18", "v0.5.10", "remote-v62"], "v0.5.18")).code).toBe(0);
+    const older = await pick(["v0.5.19", "v0.5.18", "v0.4.99"], "v0.5.18");
+    expect(older.code).not.toBe(0);
+    expect(older.output).toContain("v0.5.18 is not the newest release (v0.5.19)");
+    expect((await pick(["v1.0.0", "v0.10.0"], "v0.10.0")).code).not.toBe(0);
   });
 
   test("selects Xcode 26, checks iOS SDK >= 26, and locks SwiftPM resolution on both macOS jobs", () => {
@@ -56,32 +114,56 @@ describe("ios-testflight.yml", () => {
     expect(signedArchive?.run).toContain("-onlyUsePackageVersionsFromResolvedFile");
   });
 
-  test("checks out the verified immutable commit SHA and validates duplicate builds scoped to marketing version + IOS", () => {
+  test("checks out the verified immutable commit SHA, and the store scripts from the workflow's own commit", () => {
     for (const job of [prepare, upload]) {
       const checkout = job.steps?.find((step) => step.uses?.startsWith("actions/checkout@"));
       expect(checkout?.with?.["ref"]).toBe("${{ needs.verify.outputs.sha }}");
       expect(checkout?.with?.["persist-credentials"] as unknown).toBe(false);
     }
 
-    const prepCreds = upload.steps?.find((step) => step.name === "Prepare App Store Connect credentials and check build number");
-    expect(prepCreds?.env?.["APP_VERSION"]).toBe("${{ needs.prepare.outputs.version }}");
-    expect(prepCreds?.run).toContain('"filter[bundleId]": "sh.ovis.app"');
-    expect(prepCreds?.run).toContain('"filter[preReleaseVersion.platform]": "IOS"');
-    expect(prepCreds?.run).toContain('"filter[preReleaseVersion.version]": process.env.APP_VERSION!');
-    expect(prepCreds?.run).toContain("/v1/builds?");
-    expect(prepCreds?.run).not.toContain("key_id=");
-    expect(prepCreds?.run).not.toContain("issuer_id=");
-    expect(prepCreds?.run).not.toContain("AuthKey_${");
+    // the App Store Connect and signing scripts come from the workflow's own commit, nothing else of it
+    const tools = (job: typeof upload) => job.steps?.filter((step) => step.uses?.startsWith("actions/checkout@") && step.with?.["path"] === "store-tools") ?? [];
+    expect(tools(upload).map((step) => step.with as unknown)).toEqual([{ ...STORE_TOOLS, "sparse-checkout": "scripts/app-store-connect.ts\nscripts/ios-manual-signing.ts\nscripts/store-api.ts\n" }]);
+    expect(tools(submit).map((step) => step.with as unknown)).toEqual([{ ...STORE_TOOLS, "sparse-checkout": "scripts/app-store-connect.ts\nscripts/store-api.ts\n" }]);
+  });
 
+  test("signs by hand with the required distribution certificate and fetched profiles, never automatic signing", () => {
+    const prepCreds = upload.steps?.find((step) => step.name === "Prepare signing keychain, build number and App Store profiles");
+    expect(Object.keys(prepCreds?.env ?? {}).sort()).toEqual(["APPLE_TEAM_ID", "APP_BUILD", "APP_VERSION", "GH_TOKEN", "IOS_ASC_ISSUER_ID", "IOS_ASC_KEY_ID", "IOS_ASC_KEY_P8", "IOS_DIST_CERT_P12", "IOS_DIST_CERT_P12_PASSWORD", "PROJECT_VERSION", "RELEASE_TAG", "SUBMIT"]);
+    // the version input overrides; else the project's, its patch raised past App Store Connect's (app-store-connect.ts)
+    expect(prepCreds?.env?.["APP_VERSION"]).toBe("${{ inputs.version }}");
+    expect(prepCreds?.env?.["PROJECT_VERSION"]).toBe("${{ needs.prepare.outputs.version }}");
+    expect(prepCreds?.env?.["SUBMIT"]).toBe("${{ inputs.submit_for_review }}");
+    expect(prepCreds?.env?.["APP_BUILD"]).toBe("${{ inputs.build_number }}");
+    expect(prepCreds?.run).toContain("bun store-tools/scripts/app-store-connect.ts prepare");
+    expect(JSON.stringify(workflow)).not.toContain("allowProvisioningUpdates");
+    expect(JSON.stringify(workflow)).not.toContain("IOS_DEV_CERT");
+
+    const signing = upload.steps?.find((step) => step.name === "Sign the Release configurations by hand in this checkout");
+    expect(signing?.run).toBe('bun store-tools/scripts/ios-manual-signing.ts "$MOBILE_ROOT/ios/App/App.xcodeproj/project.pbxproj" "$RUNNER_TEMP/ExportOptions.plist"');
+    expect(signing?.env?.["APP_PROFILE"]).toBe("${{ steps.asc.outputs.app_profile }}");
+    expect(signing?.env?.["NOTIFICATIONS_PROFILE"]).toBe("${{ steps.asc.outputs.notifications_profile }}");
+
+    const archive = upload.steps?.find((step) => step.name === "Archive iOS app and verify archived shell");
+    expect(archive?.run).toContain('"OTHER_CODE_SIGN_FLAGS=--keychain $KEYCHAIN"');
+    expect([archive?.env?.["APP_VERSION"], archive?.env?.["APP_BUILD"]]).toEqual(["${{ steps.asc.outputs.version }}", "${{ steps.asc.outputs.build_number }}"]);
     const exportStep = upload.steps?.find((step) => step.name === "Upload to TestFlight");
-    expect(exportStep?.run).toContain("<string>app-store-connect</string>");
-    expect(exportStep?.run).toContain("<string>upload</string>");
-    expect(exportStep?.run).toContain("<key>manageAppVersionAndBuildNumber</key>");
-    expect(exportStep?.run).toContain("<false/>");
+    expect(exportStep?.run).toContain('-exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"');
+    expect(exportStep?.run).toContain('-authenticationKeyPath "$KEY_PATH"');
+    expect(upload.outputs).toEqual({ version: "${{ steps.asc.outputs.version }}", build_number: "${{ steps.asc.outputs.build_number }}" });
+    expect(JSON.stringify(upload).match(/needs\.prepare\.outputs\.version/g)).toHaveLength(1);
+
+    const submitting = submit.steps?.find((step) => step.name === "Wait for the build and submit it for review");
+    expect(submitting?.run).toBe("bun store-tools/scripts/app-store-connect.ts submit");
+    expect([submitting?.env?.["APP_VERSION"], submitting?.env?.["APP_BUILD"]]).toEqual(["${{ needs.upload.outputs.version }}", "${{ needs.upload.outputs.build_number }}"]);
+    // each job that changes App Store Connect asks again whether its tag is still the newest release: a re-run skips verify
+    for (const env of [prepCreds?.env, submitting?.env]) expect([env?.["RELEASE_TAG"], env?.["GH_TOKEN"]]).toEqual(["${{ inputs.tag }}", "${{ github.token }}"]);
+    expect(submitting?.env?.["RELEASE_NOTES_KO"]).toBe("${{ inputs.release_notes_ko }}");
 
     const cleanup = upload.steps?.find((step) => step.name === "Clean up signing credentials");
     expect(cleanup?.if).toBe("always()");
     expect(cleanup?.run).toContain('rm -rf "$RUNNER_TEMP/asc"');
+    expect(cleanup?.run).toContain('rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$name"');
     expect(cleanup?.run).toContain('security delete-keychain "$RUNNER_TEMP/ovis-ios-build.keychain-db"');
   });
 

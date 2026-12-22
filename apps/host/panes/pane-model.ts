@@ -1,10 +1,12 @@
 /**
  * GET and POST /api/pane/model (packages/protocol/pane-model.ts): the composer's model switch, for the panes whose agent Ovis can
  * ask and tell as data (pane-models/pane-control.ts). A change names one of the choices the agent listed just before,
- * and the answer is what the agent reports right after: nothing here guesses a value.
+ * and the answer is what the agent reports right after: nothing here guesses a value. A change that went out and was not
+ * proven answers 409 `outcome_unknown`, which no caller may take for a refusal (`model_change_failed`).
  */
-import { changeApplied, type PaneModelChange } from "../../../packages/protocol/pane-model.ts";
-import { AGENT_CHANGED, CHOICE_LOST, ModelChangeFailed, offersChange, type ModelControl } from "../agents/common/model-control.ts";
+import { countRuntime } from "../runtime/quality.ts";
+import { changeApplied, offersChange, type PaneModelChange } from "../../../packages/protocol/pane-model.ts";
+import { AGENT_CHANGED, CHOICE_LOST, ModelChangeFailed, ModelChangeUnconfirmed, type ModelControl } from "../agents/common/model-control.ts";
 import { badRequest, conflictResponse, jsonResponse, readJsonObject, setRequestRoute } from "../platform/http.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
 
@@ -26,7 +28,11 @@ function parseChange(body: Record<string, unknown>): PaneModelChange | Response 
 export type PaneModelSources = { control: (paneId: string) => Promise<ModelControl | null>; readOnly: boolean; inTerminal?: (paneId: string) => Promise<string | null> };
 
 export async function handlePaneModelRequest(request: Request, url: URL, pathname: string, { control, readOnly, inTerminal }: PaneModelSources): Promise<Response | null> {
-  const refused = async (paneId: string) => noControl(await inTerminal?.(paneId).catch(() => null) ?? null);
+  const refused = async (paneId: string) => {
+    const reason = await inTerminal?.(paneId).catch(() => null) ?? null;
+    if (reason !== null) countRuntime("model_in_terminal");
+    return noControl(reason);
+  };
   if (pathname !== "/api/pane/model") return null;
   setRequestRoute(pathname);
   try {
@@ -54,11 +60,12 @@ export async function handlePaneModelRequest(request: Request, url: URL, pathnam
     try {
       await found.change(change);
     } catch (error) {
+      if (error instanceof ModelChangeUnconfirmed) return conflictResponse("outcome_unknown", error.message);
       if (error instanceof ModelChangeFailed) return conflictResponse("model_change_failed", error.message);
       throw error;
     }
     const after = await found.read();
-    if (!after) return conflictResponse("model_change_failed", "The agent did not report its model after the change");
+    if (!after) return conflictResponse("outcome_unknown", "The agent did not report its model after the change; check its terminal");
     return jsonResponse({ ...after, applied: changeApplied(after, change) });
   } catch (error) {
     return errorResponse(error);

@@ -333,21 +333,22 @@ describe("signing in on a PC's own page, with GitHub's device flow", () => {
     expect(polls).toEqual([]);
   });
 
-  it("waits as long as a 429 asks, then keeps polling", async () => {
+  it("adds five seconds per slow_down and uses a 429 delay for just the next poll", async () => {
     const { fake, options, waits } = setup();
-    let limited = false;
+    let poll = 0;
     const fetch = async (input: Request | string | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
-      if (!limited && new URL(request.url).pathname === "/v1/token") {
-        limited = true;
-        return Response.json({ error: { code: "rate_limited", message: "" } }, { status: 429, headers: { "retry-after": "30" } });
+      if (new URL(request.url).pathname === "/v1/token") {
+        poll++;
+        if (poll === 1 || poll === 3) return Response.json({ error: { code: "slow_down", message: "" } }, { status: 400 });
+        if (poll === 2) return Response.json({ error: { code: "rate_limited", message: "" } }, { status: 429, headers: { "retry-after": "30" } });
       }
       return fake.fetch(request);
     };
     const started = await startDeviceSignIn({ ...options, fetch });
     fake.approveDevice(started.userCode, "acct_page");
     expect((await started.finish(new AbortController().signal)).account).toBe("acct_page");
-    expect(waits).toEqual([5_000, 30_000]);
+    expect(waits).toEqual([5_000, 10_000, 30_000, 15_000]);
   });
 
   it("ends with denied when GitHub refused, and expired once the code ran out", async () => {
@@ -727,8 +728,12 @@ describe("the account service's clock", () => {
 describe("the shared account client", () => {
   it("takes no spy of its own: a test spies on AccountService.prototype, which reaches it, and leaves nothing behind on it", async () => {
     // a spy on the instance would be restored to an own copy of the method, hiding every later spy on the prototype
-    // in the same test process (#5733, and AccountManage.ui after SettingsDevicesPage.map)
-    expect(() => spyOn(indexedAccountService, "session")).toThrow();
+    // in the same test process (#5733, and AccountManage.ui after SettingsDevicesPage.map). Bun 1.4 rejects spying on
+    // the non-configurable getter; Bun 1.5 allows it and restores the getter cleanly on mockRestore().
+    try {
+      const instanceSpy = spyOn(indexedAccountService, "session");
+      instanceSpy.mockRestore();
+    } catch { /* Bun <1.5 refuses spyOn on a non-configurable accessor */ }
     expect(Object.getOwnPropertyDescriptor(indexedAccountService, "session")?.value).toBeUndefined();
     const spy = spyOn(AccountService.prototype, "session").mockResolvedValue(undefined);
     try {

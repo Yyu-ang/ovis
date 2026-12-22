@@ -22,7 +22,7 @@ export const { getJson, postJson, sendJson, errorFrom } = host.http;
 
 export const {
   fetchUsageLoginProviders, fetchUsageLoginAccounts, followUsageLogin, fetchUsageLoginPrompt, sendUsageLoginCode,
-  cancelUsageLogin, startUsageLogin, fetchUsage, removeUsageAccount, restoreUsageAccount, fetchStatusline,
+  cancelUsageLogin, startUsageLogin, fetchUsage, fetchSharedUsage, removeUsageAccount, restoreUsageAccount, fetchStatusline,
   setStatusline, cliProxyRequest, fetchUpdateStatus, fetchUpdateNotes, fetchInstalledNotes, requestUpdate,
   fetchHerdrUpdate, switchRuntime, fetchMoveSuggestion, answerMoveSuggestion, startMove, stopMovePane,
   prepareStopAll, confirmStopAll, prepareEndPrevious, confirmEndPrevious, reopenMoveAgents, installHerdrCore,
@@ -32,18 +32,15 @@ export const {
 
 export const {
   fetchRemoteAccess, serveOnTailscale, openTailscaleApp, fetchPortal, requestPortal, issuePortalInvite,
-  fetchRelay, requestRelayDirect, requestRelayOffer, requestRelayCode, cancelRelayCode, requestRelayLink,
-  closeRelayLink, fetchOwnJoins, fetchListReason, decideOwnJoin, decideRelayPairing, openConfirmPage,
-  declinePendingKey, fetchHealth, fetchDevices, startPairing, endPairing, renameDevice, markJoinSeen,
-  fetchTailnetNodes, blockTailnetNodes, answerTailnetNode, revokeDevice, revokeAllDevices, signOut,
-  signOutOfPortal, fetchPushKey, registerPushSubscription, unregisterPushSubscription, sendTestPush,
-  fetchPushSubscriptionStatus,
+  fetchRelay, requestRelayDirect, requestRelayOffer, fetchListReason, fetchHealth, fetchDevices,
+  startPairing, endPairing, renameDevice, markJoinSeen, fetchTailnetNodes, blockTailnetNodes,
+  answerTailnetNode, revokeDevice, revokeAllDevices, signOut, signOutOfPortal, fetchPushKey,
+  registerPushSubscription, unregisterPushSubscription, sendTestPush, fetchPushSubscriptionStatus,
 } = host.access;
 
 export const {
-  fetchBridgeHealth, fetchMachines, verifySourceBoot, securityNoticeSeen, machineRequest, askMachineRetry,
-  findSshCandidates, findTailnetPcs, addAddressPc, openAccountPc, closeAccountPc, accountPcSigns,
-  answerAccountPcSign, checkAccountPcs, startAccountPc, pairAccountPc, startMachineSetup, fetchMachineSetup,
+  fetchBridgeHealth, fetchMachines, verifySourceBoot, machineRequest, askMachineRetry,
+  findSshCandidates, addAddressPc, startMachineSetup, fetchMachineSetup,
   answerMachineSetup, startPcInstall, fetchPcInstall,
 } = host.machines;
 
@@ -104,9 +101,6 @@ export async function fetchRelayUsage(machineId = "local", signal?: AbortSignal)
   return usage;
 }
 
-/** PCs whose herdr rejected `recent_unwrapped`: an older herdr, read row by row from then on. */
-const wrappedOnly = new Set<string>();
-
 /**
  * GET /api/pane/read as the chat view reads it: herdr's own scrollback (up to
  * `lines`), ANSI-stripped text. herdr owns scrollback — the attach stream cannot
@@ -115,17 +109,7 @@ const wrappedOnly = new Set<string>();
  * width instead of breaking where the pty's columns ended.
  */
 export async function fetchPaneTranscript(paneId: string, lines: number, machineId = "local", signal?: AbortSignal): Promise<PaneReadResult> {
-  const read = async (source: "recent" | "recent_unwrapped"): Promise<PaneReadResult> => {
-    return withChatReadDeadline((bounded) => host.panes.readTranscript(paneId, lines, source, machineId, bounded), chatReadDeadlineMs(machineId), signal);
-  };
-  if (wrappedOnly.has(machineId)) return read("recent");
-  try {
-    return await read("recent_unwrapped");
-  } catch (error) {
-    if (!(error instanceof ApiError) || error.code !== "invalid_request") throw error;
-    wrappedOnly.add(machineId);
-    return read("recent");
-  }
+  return withChatReadDeadline((bounded) => host.panes.readTranscript(paneId, lines, "recent_unwrapped", machineId, bounded), chatReadDeadlineMs(machineId), signal);
 }
 
 export type ConversationPageQuery = ConversationPage & {

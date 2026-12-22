@@ -1,14 +1,13 @@
-import { machineVisibility } from "../services/machines/machine-events.ts";
 import { machineReadError, machineRoster } from "../services/machines/machine-profile.ts";
 import { connectionData } from "../core/index.ts";
 import { bearerMatches, isSecureRequest, unauthorizedJson } from "../services/access/auth.ts";
 import { newStreamKey, streamCookie, streamKeys } from "../services/access/devices.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
-import { handleMachineRequest, windowPcOnly } from "./machine-api.ts";
+import { handleMachineRequest } from "./machine-api.ts";
+import { personCaller } from "./browser-routes.ts";
 import type { MachineRelay } from "../services/machines/machine-relay.ts";
 import { badRequest, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { sameOrigin } from "../services/access/machine-security.ts";
-import { FAP_SOCKET_PATH, handleFapSocket } from "./fap-routes.ts";
 import { auditConnection } from "../services/access/audit-log.ts";
 import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.ts";
 import { paneContext } from "../agents/common/pane-context.ts";
@@ -42,9 +41,9 @@ async function otherMachineFileResponse(
   return jsonResponse({ error: { code: "unsupported", message: "Diffs, git, edits and searches of another machine of herdr-core are not reachable from Ovis yet" } }, 501);
 }
 
-/** Another PC's files, this PC as another server's bridge, its PCs and their links, and the sockets: the terminal's and the agent link's. */
+/** Another PC's files, this PC as another server's bridge, its PCs and their links, and terminal sockets. */
 export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer> {
-  const { request, url, headers, ctx, target, permissions, access, bridgeAuthorized, ownWindow, windowCredential, profileRoster, engineRefusal, pathname } = route;
+  const { request, url, ctx, target, permissions, access, bridgeAuthorized, ownWindow, profileRoster, engineRefusal, pathname } = route;
   const { options, token, bootId, devices, preferences, herdrSidebar, browserSnapshot, seen } = ctx.services;
   const { sidecar, clientSnapshot, machines } = ctx.services.core;
   if (options.localFiles === false && OTHER_MACHINE_FILES.test(pathname)) {
@@ -96,8 +95,9 @@ export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer
       const { issuedKey, pairings } = eventSubscription(route, pathname === "/api/machines/events");
       const response = await handleMachineRequest(request, machines, {
         target, preferences, herdrSidebar, seen, browserPanels: ctx.services.browserPanels ?? undefined, pairings, relayBudget: ctx.relayBodyBudget,
-        readOnly: permissions.readOnly, owner: permissions.owner, ownWindow: windowCredential,
-        onRevoke: permissions.streamLifetime(devices), accountOpensAll: devices.opensAll(), source: devices, ovisPort: ctx.port,
+        readOnly: permissions.readOnly, owner: permissions.owner, ownWindow,
+        onRevoke: permissions.streamLifetime(devices), accountOpensAll: devices.opensAll(), ovisPort: ctx.port,
+        person: personCaller(route, { device: false }),
       });
       response.headers.set("cache-control", "no-store");
       if (issuedKey !== null && response.ok) response.headers.append("set-cookie", streamCookie(issuedKey, isSecureRequest(request)));
@@ -105,20 +105,6 @@ export function pcRoutes(route: RouteRequest): RouteAnswer | Promise<RouteAnswer
     })();
   }
   if (target.kind === "socket") return terminalSocket(route, target.id);
-  if (pathname === FAP_SOCKET_PATH) {
-    setRequestRoute(pathname);
-    return handleFapSocket(
-      request,
-      access,
-      (owner, socketReadOnly = false) =>
-        ctx.upgrade(request, { headers, data: connectionData({ relay: owner, ...permissions.socketGrant(socketReadOnly) }) }),
-      {
-        ...(options.fapDisabled !== undefined ? { fapDisabled: options.fapDisabled } : {}),
-        ...(options.localFiles !== undefined ? { localFiles: options.localFiles } : {}),
-        ...(route.actor === null ? {} : { audit: { log: ctx.services.auditLog, actor: route.actor } }),
-      },
-    );
-  }
   return NO_ROUTE;
 }
 
@@ -131,7 +117,7 @@ function eventSubscription(route: RouteRequest, issue: boolean) {
 }
 
 async function terminalSocket(route: RouteRequest, machineId: string | null): Promise<Response | undefined> {
-  const { request, pathname, url, headers, ctx, permissions, access, bridgeAuthorized, windowCredential, loopback, requestIngress } = route;
+  const { request, pathname, url, headers, ctx, permissions, access, bridgeAuthorized, loopback, requestIngress } = route;
   const { options, token, preferences, herdrSidebar, browserSnapshot, seen } = ctx.services;
   const { machines } = ctx.services.core;
   const { deviceId, readOnly } = permissions;
@@ -141,7 +127,6 @@ async function terminalSocket(route: RouteRequest, machineId: string | null): Pr
   const commandBrowser = browser && RECEIPT_RESUME_ID.test(browser) ? browser : undefined;
   if (machineId !== null) {
     if (access.level === "none") return unauthorizedJson(access.reason);
-    if (!windowCredential && machines?.ownWindowDrives(machineId)) return windowPcOnly();
     let relay: MachineRelay | undefined;
     try {
       relay = await machines?.openTerminal(machineId, {
@@ -169,8 +154,7 @@ async function terminalSocket(route: RouteRequest, machineId: string | null): Pr
   const events = useMachineEvents ? eventSubscription(route, true) : undefined;
   if (events?.issuedKey) headers.append("set-cookie", streamCookie(events.issuedKey, isSecureRequest(request)));
   const machineEvents = machines && events ? {
-    manager: machines, preferences, herdrSidebar, seen, browserPanels: ctx.services.browserPanels ?? undefined, pairings: events.pairings,
-    ...machineVisibility(machines, windowCredential),
+    manager: machines, viewer: permissions, preferences, herdrSidebar, seen, browserPanels: ctx.services.browserPanels ?? undefined, pairings: events.pairings,
   } : undefined;
   const managedReceipts = options.bridgeOnly === true && ctx.peer.kind !== "relay" && bearerMatches(request, token);
   const upgraded = ctx.upgrade(request, { headers, data: auditConnection(connectionData({

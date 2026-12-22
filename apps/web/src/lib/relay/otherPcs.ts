@@ -1,17 +1,18 @@
 /**
- * The hosted app's other PCs as trees in its sidebar (docs/guide.md, "The account's other PCs"): the page
+ * The current device's other PCs as trees in its sidebar (docs/guide.md, "The account's other PCs"): the page
  * opens one relay session of its own to each PC this device is paired with whose row is unfolded, with the key it holds
  * for that PC, and lists that PC's own workspaces under its row as it lists its own PC's. Nothing goes through the PC
  * whose page this is: its requests, sockets and event stream go straight to that PC (routedTransport).
  *
  * What that costs is held down: only an unfolded PC (or the one whose pane is shown) is connected, at most
  * MAX_OPEN at once (unfolding one more folds the one unfolded longest ago), a folded PC's session ends FOLD_CLOSE_MS
- * after it was folded, and every one ends as soon as the page is hidden (the app in the background), to be opened again
- * when it shows.
+ * after it was folded. On a brief app switch a healthy relay can stay connected for HIDDEN_CLOSE_MS.
+ * Nothing opens while the page is hidden.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import type { HerdrIdentity, Machine, MachineEvent } from "../../../../../packages/protocol/machines.ts";
+import { predatesFinish } from "../../../../../packages/protocol/pane-status.ts";
 import { ACCOUNT_PCS_CHANGED_EVENT } from "../account/myPcs.ts";
 import type { PcOpenReason } from "./pcPick.ts";
 import { ACCOUNT_SESSION_EVENT } from "../../../../../packages/account/store.ts";
@@ -29,6 +30,8 @@ export { PAGE_SLOTS as MAX_OPEN, PC_RECHECK_MS as ACCOUNT_REREAD_MS, PAGE_RETRIE
 
 /** A folded PC's session ends this long after it was folded: unfolding it again meanwhile opens nothing. */
 export const FOLD_CLOSE_MS = 120_000;
+/** Shorter than the PC's first idle ping. A brief app switch can reuse a live tree. */
+export const HIDDEN_CLOSE_MS = 15_000;
 /**
  * A session open NO_ROSTER_MS with no roster from its PC has failed, as one that did not open has: it is closed, its slot
  * given back, and tried again as RETRY_MS says, each try waiting one NO_ROSTER_MS longer (10, 20, 30 s), so a big
@@ -67,6 +70,16 @@ export interface OtherPcCandidate {
   readonly relay: string;
   /** the last finished check's finding object: a failed open is tried again only after a newer one that answered */
   readonly check?: { readonly kind: string } | undefined;
+  /** On a PC-served page only this browser sign-in and this verified directory route can open the row. */
+  readonly browser?: { readonly account: string; readonly signInId: string; readonly serverPublicKey: string };
+  /** A browser-saved pairing in IndexedDB (migrated from legacy host relay-pcs or paired directly), opened without an account. */
+  readonly saved?: {
+    readonly deviceId?: string;
+    readonly publicSpki?: string;
+    readonly relay?: string;
+    readonly serverPublicKey: string;
+    readonly direct?: readonly string[] | undefined;
+  };
 }
 
 /**
@@ -89,7 +102,14 @@ export interface AccountOtherPc {
 }
 
 /** A session to one PC: what routedTransport sends that PC's requests through. */
-export type OtherPcTransport = Transport & { close(): void };
+export type OtherPcTransport = Transport & {
+  close(): void;
+  readonly role?: "watch" | "drive" | undefined;
+  readonly answeredRoute?: "relay" | "lan" | "tailscale" | undefined;
+  readonly activeRelay?: string | undefined;
+  readonly rttMs?: number | undefined;
+  onLatencyChange?(listener: () => void): () => void;
+};
 
 export interface OtherPcEvents {
   /** the PC's roster pushed, or read again (its own entry is this row's) */
@@ -107,10 +127,11 @@ export interface OtherPcsDeps {
    * Opens a session with this device's saved key for the PC; rejects when it cannot (off, revoked, gone). `fatal`: the
    * PC turned this device away after it was in, so no later attempt can do better.
    */
-  open(serverId: string, signal: AbortSignal, fatal: (error: Error) => void): Promise<OtherPcTransport>;
+  open(serverId: string, signal: AbortSignal, fatal: (error: Error) => void, candidate: OtherPcCandidate): Promise<OtherPcTransport>;
   /** subscribes to the PC's machine events over its session, for the row `machineId` */
   events(machineId: string, transport: OtherPcTransport, events: OtherPcEvents): () => void;
   readonly hidden: () => boolean;
+  readonly now?: () => number;
   onVisibility(listener: () => void): () => void;
   readonly setTimeout: (run: () => void, ms: number) => () => void;
   readonly storage: Pick<Storage, "getItem" | "setItem"> | null;
@@ -128,6 +149,7 @@ interface Connection {
   opening?: Promise<OtherPcTransport>;
   transport: OtherPcTransport | null;
   stopEvents: (() => void) | null;
+  stopRoute?: () => void;
   /** the PC's own entry of its roster, once its event stream sent one */
   self: Machine | null;
   live: boolean;
@@ -135,6 +157,8 @@ interface Connection {
   fresh: boolean;
   /** pending close of a folded PC */
   cancelClose: (() => void) | null;
+  /** Independent of the fold timer, which may already be about to expire. */
+  hiddenClose?: { until: number; cancel: () => void };
   /** the wait for the first roster (NO_ROSTER_MS), while it runs */
   cancelRoster: (() => void) | null;
   polling: boolean;
@@ -150,6 +174,17 @@ export class OtherPcs {
   /** the rows the person folded on this page (and has not unfolded since): theirs to keep when the PC comes into use */
   private readonly foldedByPerson = new Set<string>();
   private readonly connections = new Map<string, Connection>();
+  private latency = new Map<string, number>();
+  /** The map can read local measurements without changing the roster on each pong. */
+  latencies = (): ReadonlyMap<string, number> => this.latency;
+
+  private setLatency(id: string, ms: number | undefined): void {
+    if (this.latency.get(id) === ms) return;
+    this.latency = new Map(this.latency);
+    if (ms === undefined) this.latency.delete(id);
+    else this.latency.set(id, ms);
+    for (const listener of this.listeners) listener();
+  }
   /** what each PC last showed, kept while its session is closed: a folded row draws nothing of it, an unfolded one greys it */
   private readonly lastSelf = new Map<string, Machine>();
   /** each PC's herdr as its own /api/health named it (its roster's own row does not): what the app's layout and header read */
@@ -313,11 +348,14 @@ export class OtherPcs {
 
 
   /** Whether a row is folded: a PC's row is folded until it is unfolded here (and stays as it was left). */
-  folded = (machineId: string): boolean => {
+  folded = (machineId: string, savedId = machineId): boolean => {
     const known = this.folds.get(machineId);
     if (known !== undefined) return known;
     let stored: string | null = null;
-    try { stored = this.deps.storage?.getItem(this.deps.foldKey(machineId)) ?? null; } catch { /* no storage: folded */ }
+    try {
+      stored = this.deps.storage?.getItem(this.deps.foldKey(machineId)) ?? null;
+      if (stored === null && machineId !== savedId) stored = this.deps.storage?.getItem(this.deps.foldKey(savedId)) ?? null;
+    } catch { /* no storage: folded */ }
     const folded = stored !== "0";
     this.folds.set(machineId, folded);
     if (!folded) this.unfolded.push(machineId);
@@ -352,6 +390,33 @@ export class OtherPcs {
 
   /** The PCs this device may list as trees: the front page's off ones stay its links, as do ones that failed to open. */
   setCandidates(candidates: readonly OtherPcCandidate[]): void {
+    const sameSaved = (a: OtherPcCandidate["saved"], b: OtherPcCandidate["saved"]): boolean => {
+      if (a === undefined && b === undefined) return true;
+      if (a === undefined || b === undefined) return false;
+      return a.deviceId === b.deviceId && a.publicSpki === b.publicSpki
+        && a.serverPublicKey === b.serverPublicKey && a.relay === b.relay;
+    };
+    // Never carry a browser's transport, retry or cached terminal roster across sign-ins, unlisting,
+    // or removal/replacement of a saved pairing (including a saved fallback beneath an account candidate).
+    for (const prior of this.candidates) {
+      if (!prior.browser && !prior.saved) continue;
+      const next = candidates.find(pc => pc.server_id === prior.server_id);
+      const browserSame = prior.browser === undefined
+        ? next?.browser === undefined
+        : next?.browser?.signInId === prior.browser.signInId && next.browser.account === prior.browser.account
+          && next.browser.serverPublicKey === prior.browser.serverPublicKey && next.relay === prior.relay;
+      const id = otherPcId(prior.server_id);
+      const savedSame = sameSaved(prior.saved, next?.saved);
+      const liveAccountWithoutSaved = prior.saved === undefined && this.connections.get(id)?.transport !== undefined;
+      if (browserSame && (savedSame || liveAccountWithoutSaved)) continue;
+      this.lastSelf.delete(id);
+      this.herdrOf.delete(id);
+      this.watched.delete(id);
+      this.retries.get(id)?.cancel?.();
+      this.retries.delete(id);
+      this.close(id);
+      this.forgetFailure(prior.server_id);
+    }
     for (const [serverId, check] of this.failed) {
       const now = candidates.find((candidate) => candidate.server_id === serverId)?.check;
       // a PC that sent no roster answers its checks all the same: only Check again offers it again
@@ -420,11 +485,28 @@ export class OtherPcs {
     if (!hidden) for (const id of [...this.unfolded]) if (this.listed(id) && !this.refused(id) && !wanted.has(id)) this.keepFold(id, true);
     const lingering: string[] = [];
     for (const [id, connection] of this.connections) {
+      if (!hidden && connection.hiddenClose) {
+        const { until, cancel } = connection.hiddenClose;
+        cancel();
+        delete connection.hiddenClose;
+        // The OS may have frozen the page before the timer ran.
+        if ((this.deps.now ?? Date.now)() >= until && !this.refused(id)) { this.close(id); continue; }
+      }
       if (wanted.has(id)) { connection.cancelClose?.(); connection.cancelClose = null; continue; }
       // a session of a PC refused for a changed offer, its one direct try maybe still under way, ends only by its transport,
       // while the list still has it: one gone from the list (the account ended) closes as any other
       if (this.refused(id) && this.listed(id)) continue;
-      // hidden, gone from the list, or past the limit: now. Folded: after a while, in case it is unfolded again
+      if (hidden && this.listed(id) && connection.transport?.route === "relay" && connection.live
+          && connection.fresh && !connection.polling && rosterUsable(connection.self)) {
+        connection.hiddenClose ??= {
+          until: (this.deps.now ?? Date.now)() + HIDDEN_CLOSE_MS,
+          cancel: this.deps.setTimeout(() => {
+            if (this.connections.get(id) === connection && this.deps.hidden() && !this.refused(id)) this.close(id);
+          }, HIDDEN_CLOSE_MS),
+        };
+        continue;
+      }
+      // A hidden page never keeps a pending open or a session waiting for its roster.
       if (hidden || !this.listed(id) || !this.folded(id)) { this.close(id); continue; }
       connection.cancelClose ??= this.deps.setTimeout(() => { connection.cancelClose = null; if (!this.refused(id)) this.close(id); }, FOLD_CLOSE_MS);
       lingering.push(id);
@@ -454,7 +536,7 @@ export class OtherPcs {
       // a changed security offer is final, never tried again by a timer (DESIGN 2.3, the guard on 4012)
       // a refusal for a changed offer is recorded for every opener, whoever's open said it (pcRefusals)
       if (error instanceof SecurityOfferChangedError) refusePc(serverId, error);
-      const wait = fatal || pcRefusal(serverId) !== undefined ? undefined : pcRetryDelay("page", retry.count);
+      const wait = fatal || pcRefusal(serverId) !== undefined ? undefined : pcRetryDelay(retry.count);
       if (wait !== undefined) {
         retry.count += 1;
         retry.cancel = this.deps.setTimeout(() => { retry.cancel = null; this.reconcile(); }, wait);
@@ -475,10 +557,22 @@ export class OtherPcs {
       this.reconcile();
       for (const listener of this.listeners) listener();
     };
-    connection.opening = this.deps.open(serverId, connection.abort.signal, (error) => failed(error, true));
+    const candidate = this.candidates.find(pc => pc.server_id === serverId)!;
+    connection.opening = this.deps.open(serverId, connection.abort.signal, (error) => failed(error, true), candidate);
     connection.opening.then((transport) => {
       if (this.connections.get(machineId) !== connection) { transport.close(); return; }
       connection.transport = transport;
+      const measured = () => {
+        if (this.connections.get(machineId) === connection) this.setLatency(machineId, transport.route && transport.rttMs);
+      };
+      const stopRoute = transport.onRouteChange?.(() => {
+        if (this.connections.get(machineId) !== connection) return;
+        measured();
+        this.publish();
+      });
+      const stopLatency = transport.onLatencyChange?.(measured);
+      connection.stopRoute = () => { stopRoute?.(); stopLatency?.(); };
+      measured();
       // the PC let this device in again: no longer removed (removedPcs)
       if (pcRemoval(readRemovals(), serverId, null) !== undefined) clearPcRemoved(serverId);
       // an open session the PC sends nothing over holds a slot for good: it fails as one that did not open
@@ -494,7 +588,8 @@ export class OtherPcs {
         const health = (await response.json()) as { herdr?: HerdrIdentity; auth?: { role?: string } };
         // asked once the body is in: a connection closed while it came (its row reopened) says nothing of the new one
         if (this.connections.get(machineId) !== connection) return;
-        if (health.auth?.role === "watch") this.watched.add(machineId); else this.watched.delete(machineId);
+        if (health.auth?.role === "watch") this.watched.add(machineId);
+        else if (health.auth?.role === "drive") this.watched.delete(machineId);
         const herdr = health.herdr;
         if (typeof herdr?.version === "string" && Number.isInteger(herdr.protocol)) this.herdrOf.set(machineId, herdr);
         this.publish();
@@ -524,6 +619,9 @@ export class OtherPcs {
           if (event.machine_id !== "local" || this.connections.get(machineId) !== connection) return;
           const message = event.message;
           if (message.type === "pane-status" && connection.self !== null) {
+            // This connection can be ahead of the last roster React painted.
+            // Discard a superseded alert before telling any page listener.
+            if (predatesFinish(connection.self.snapshot, message)) return;
             const shown = machineWithPaneStatus(connection.self, message);
             if (shown !== connection.self) { connection.self = shown; this.lastSelf.set(machineId, shown); }
           }
@@ -535,6 +633,10 @@ export class OtherPcs {
           if (this.connections.get(machineId) !== connection || connection.live === up) return;
           connection.live = up;
           connection.fresh = false;
+          if (!up && connection.hiddenClose && this.deps.hidden() && !this.refused(machineId)) {
+            this.close(machineId);
+            return;
+          }
           this.publish();
         },
         polling: (on) => {
@@ -559,6 +661,9 @@ export class OtherPcs {
       return;
     }
     this.connections.delete(machineId);
+    connection.stopRoute?.();
+    this.setLatency(machineId, undefined);
+    connection.hiddenClose?.cancel();
     connection.cancelClose?.();
     connection.cancelRoster?.();
     connection.abort.abort();
@@ -568,11 +673,13 @@ export class OtherPcs {
   }
 
   private publish(): void {
-    const rows = this.candidates.filter((candidate) => this.listed(otherPcId(candidate.server_id))).map((candidate): Machine => {
+    // Hosted pages fall back to their link on failure. A PC-served page keeps retry and removal on the same tree (both account and saved pairings).
+    const rows = this.candidates.filter((candidate) => candidate.browser || candidate.saved || this.listed(otherPcId(candidate.server_id))).map((candidate): Machine => {
       const id = otherPcId(candidate.server_id);
       const connection = this.connections.get(id);
       const self = connection?.self ?? this.lastSelf.get(id) ?? null;
       const up = connection !== undefined && connection.self !== null && connection.live && connection.fresh && connection.transport?.route !== undefined;
+      const via = up && connection.transport?.route === "direct" ? connection.transport.answeredRoute : undefined;
       // tried again on its own: a session closed for a try to come is not a resting one
       const retrying = connection === undefined && this.retries.get(id)?.cancel != null;
       // a PC whose roster says its herdr is away goes on saying so while its tries go on, not Connecting ⇄ Disconnected: this
@@ -581,16 +688,17 @@ export class OtherPcs {
       const unusable = !up && away !== undefined;
       return {
         id, name: candidate.name ?? self?.name ?? candidate.server_id.slice(0, 8), kind: "relay",
-        relay: { server_id: candidate.server_id, relay: candidate.relay }, server_id: candidate.server_id,
+        relay: { server_id: candidate.server_id, relay: connection?.transport?.activeRelay ?? candidate.relay }, server_id: candidate.server_id,
         enabled: true,
         // reached, the PC says how its own herdr is (an error keeps its last workspaces, greyed)
         error: up ? self!.error : unusable ? away!.error : null,
         state: up ? self!.state : unusable ? "error" : connection === undefined ? (retrying ? "connecting" : "disconnected") : connection.self !== null ? "reconnecting" : "connecting",
-        ...(this.watched.has(id) ? { view_only: true as const } : {}),
+        ...(connection?.transport?.role === "watch" || this.watched.has(id) ? { view_only: true as const } : {}),
         snapshot: self?.snapshot ?? null,
         ...(this.herdrOf.has(id) ? { herdr: this.herdrOf.get(id)! } : self?.herdr === undefined ? {} : { herdr: self.herdr }),
         ...(self?.runtime === undefined ? {} : { runtime: self.runtime }),
         ...(up && connection.transport?.route !== undefined ? { route: connection.transport.route } : {}),
+        ...(via === "lan" || via === "tailscale" ? { direct_via: via } : {}),
         ...(up && connection.polling ? { polling: true as const } : {}),
       };
     });
@@ -602,7 +710,7 @@ export class OtherPcs {
 
   /** a newer answer offers a failed PC again, but not one only a kept removal failed: nothing opens that by itself */
   private reoffers(serverId: string, newer: boolean): boolean {
-    return !this.kept.has(serverId) && pcRefusal(serverId) === undefined && reofferOnEvidence("page", this.failedWhy.get(serverId), newer);
+    return !this.kept.has(serverId) && pcRefusal(serverId) === undefined && reofferOnEvidence(this.failedWhy.get(serverId), newer);
   }
 
   /** Forgets that `serverId` failed (a newer check answered, the account was read again, Check again): whether it had. */
@@ -640,7 +748,7 @@ let installed: OtherPcs | null = null;
 const NO_ROWS: readonly Machine[] = [];
 const noSubscription = (): (() => void) => () => {};
 
-/** The hosted app's list for the PC whose page this is, set before its app renders; null anywhere else. */
+/** Browser-owned PC trees, installed before the app renders. */
 export function installOtherPcs(pcs: OtherPcs | null): void {
   if (installed !== pcs) installed?.dispose();
   installed = pcs;
@@ -650,7 +758,7 @@ export function currentOtherPcs(): OtherPcs | null {
   return installed;
 }
 
-/** The other PCs' rows of the list installed when the app mounted (none outside the hosted app). */
+/** Other PCs opened by this browser, desktop window or phone. */
 export function useOtherPcRows(store: RosterStore) {
   const [pcs] = useState(currentOtherPcs);
   useEffect(() => {
@@ -781,7 +889,8 @@ function sameAccountPc(a: AccountOtherPc, b: AccountOtherPc): boolean {
 }
 
 function sameRow(a: Machine, b: Machine): boolean {
-  return a.id === b.id && a.name === b.name && a.state === b.state && a.error === b.error && a.view_only === b.view_only && a.snapshot === b.snapshot && a.route === b.route && a.polling === b.polling && a.herdr === b.herdr && a.runtime === b.runtime;
+  return a.id === b.id && a.name === b.name && a.state === b.state && a.error === b.error && a.view_only === b.view_only && a.snapshot === b.snapshot
+    && a.route === b.route && a.direct_via === b.direct_via && a.relay?.relay === b.relay?.relay && a.polling === b.polling && a.herdr === b.herdr && a.runtime === b.runtime;
 }
 
 /** `/api/machines/<id>/<rest>` of a row of this list: that PC's own `/api/<rest>`. */
@@ -835,10 +944,10 @@ export function routedTransport(base: Transport, pcs: Pick<OtherPcs, "transportO
   };
   return {
     kind: base.kind,
+    usesRelay: (path) => resolve(path).transport.kind === "relay",
     get route() { return base.route; },
     get unreached() { return base.unreached; },
     get security() { return base.security; },
-    ...(base.acknowledgeNotice ? { acknowledgeNotice: (security: Transport["security"]) => base.acknowledgeNotice!(security) } : {}),
     ...(base.onRouteChange ? { onRouteChange: (listener: () => void) => base.onRouteChange!(listener) } : {}),
     ...(base.reconnectNow ? { reconnectNow: () => base.reconnectNow?.() } : {}),
     fetch(input, init) {

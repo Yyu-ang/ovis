@@ -19,6 +19,12 @@ import { channelOf, framesOf, megabyte, oneTab, received, resetRuns, sentTo, set
 
 afterEach(resetRuns);
 
+// events.subscribe returns its own credit on a wall timer. Only terminal channels spend the frame budget.
+function paneCredits(run: Run, from = 0) {
+  const channels = new Set(run.core.viewers().map((viewer) => viewer.channel));
+  return framesOf(run, FRAME_CREDIT, from).filter((frame) => channels.has(frame.channel));
+}
+
 it("a refused picker jump under another tab's zoom does not become the last pane", async () => {
   const run = await start({ core: zoomedElsewhere() });
   await run.live();
@@ -118,7 +124,7 @@ describe("the loop", () => {
       const before = run.core.credited("t1");
       const sent = run.sent.length;
       await run.advance(FRAME_PASS_MS);
-      expect(framesOf(run, FRAME_CREDIT, sent).length).toBeLessThanOrEqual(1);
+      expect(paneCredits(run, sent).length).toBeLessThanOrEqual(1);
       expect(run.core.credited("t1") - before).toBeLessThanOrEqual(PASS_CREDIT_BYTES);
     }
     expect(run.core.credited("t1")).toBeGreaterThan(credited);
@@ -134,8 +140,10 @@ describe("the loop", () => {
     await run.settle();
     const focused = channelOf(run, "t3");
     const sent = run.sent.length;
+    const passes = run.loop.report().passes;
     await run.advance(FRAME_PASS_MS);
-    const credits = framesOf(run, FRAME_CREDIT, sent);
+    expect(run.loop.report().passes - passes).toBe(1);
+    const credits = paneCredits(run, sent);
     expect(credits[0]?.channel).toBe(focused);
     expect(credits.reduce((sum, frame) => sum + Buffer.from(frame.payload).readUInt32LE(0), 0)).toBeLessThanOrEqual(PASS_CREDIT_BYTES);
     expect(credits.length).toBeLessThan(3);
@@ -151,8 +159,8 @@ describe("the loop", () => {
     expect(run.core.credited("t2")).toBe(0);
     let during = -1;
     const before = run.core.credited("t1");
-    run.host.duringNextWrite(() => { during = framesOf(run, FRAME_CREDIT).length; });
-    const credits = framesOf(run, FRAME_CREDIT).length;
+    run.host.duringNextWrite(() => { during = paneCredits(run).length; });
+    const credits = paneCredits(run).length;
     run.core.program("t1").output("more\r\n");
     await run.advance(FRAME_PASS_MS * 2);
     expect(during).toBe(credits);
@@ -656,3 +664,27 @@ describe("the loop", () => {
     expect(run.host.bytes().length).toBe(writtenBeforeIdle);
   }, TEST_MS);
 });
+
+// a colour-scheme notice makes the screen ask the host's colours again (host.refreshDisplay): the OSC 11 answer comes after the start probe
+it("follows the host's background colour after the start probe: light chrome on a light background, dark again on a dark one", async () => {
+  const run = await start({ fixture: demo, answerFirst: "\x1b]11;rgb:0000/0000/0000\x1b\\" });
+  await run.live();
+  expect(run.loop.report().theme).toBe("dark");
+  const dark = run.host.bytes().length;
+  run.type("\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+  await run.advance(FRAME_PASS_MS);
+  await run.settle();
+  expect(run.loop.report().theme).toBe("light");
+  expect(run.host.bytes().length).toBeGreaterThan(dark);
+  const light = run.host.bytes().length;
+  run.type("\x1b]11;rgb:f0f0/f0f0/f0f0\x07");
+  await run.advance(FRAME_PASS_MS);
+  await run.settle();
+  expect(run.loop.report().theme).toBe("light");
+  expect(run.host.bytes().length).toBe(light);
+  run.type("\x1b]11;#101010\x07");
+  await run.advance(FRAME_PASS_MS);
+  await run.settle();
+  expect(run.loop.report().theme).toBe("dark");
+  expect(run.host.bytes().length).toBeGreaterThan(light);
+}, TEST_MS);
