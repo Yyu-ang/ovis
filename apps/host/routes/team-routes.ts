@@ -14,7 +14,15 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: outcome.error }, outcome.status);
 
   if (pathname === "/api/team/state" && request.method === "GET") {
-    return jsonResponse(store.state(url.searchParams.get("archived") === "1"));
+    const q = url.searchParams;
+    const archived = q.get("archived") === "1";
+    const keys = ["team_id", "state", "executor_id", "machine", "workspace", "q", "limit", "offset"];
+    if (!keys.some((key) => q.has(key))) return jsonResponse(store.state(archived));
+    const limit = q.get("limit") === null ? undefined : Number(q.get("limit"));
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)) return badRequest("invalid_filter", "limit must be an integer from 1 to 500");
+    const offset = q.get("offset") === null ? undefined : Number(q.get("offset"));
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) return badRequest("invalid_filter", "offset must be a non-negative integer");
+    return jsonResponse(store.listTasks(teamStateQuery(q, archived, limit, offset)));
   }
   if (pathname === "/api/team/remote-send" && request.method === "POST") {
     const value = await body();
@@ -75,4 +83,19 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     if (action === "delete") return answer(store.deleteTask(id));
   }
   return jsonResponse({ error: { code: "not_found", message: `No team route ${pathname}` } }, 404);
+}
+
+function teamStateQuery(q: URLSearchParams, include_archived: boolean, limit: number | undefined, offset: number | undefined) {
+  const value = (key: string): string | undefined => { const v = q.get(key); return v === null || v === "" ? undefined : v; };
+  return {
+    include_archived,
+    ...(value("team_id") === undefined ? {} : { team_id: value("team_id")! }),
+    ...(value("state") === undefined ? {} : { state: value("state")! }),
+    ...(value("executor_id") === undefined ? {} : { executor_id: value("executor_id")! }),
+    ...(value("machine") === undefined ? {} : { machine: value("machine")! }),
+    ...(value("workspace") === undefined ? {} : { workspace: value("workspace")! }),
+    ...(value("q") === undefined ? {} : { q: value("q")! }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(offset === undefined ? {} : { offset }),
+  };
 }

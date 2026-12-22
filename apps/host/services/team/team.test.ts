@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TeamStore } from "./team.ts";
+import { handleTeamRequest } from "../../routes/team-routes.ts";
 
 const team = {
   id: "main", name: "Main",
@@ -165,5 +166,69 @@ describe("TeamStore coordinator queue, rework, anti-cross-talk", () => {
     expect(teamStore.queueList().map((i) => i.task_id)).toEqual([c.value.id, b.value.id]);
     teamStore.cancelQueue(c.value.id);
     expect(teamStore.queueList().map((i) => i.task_id)).toEqual([b.value.id]);
+  });
+});
+
+describe("TeamStore report timeline and task queries", () => {
+  it("appends linked reports to the timeline without changing card state or version", () => {
+    const { teamStore } = store();
+    teamStore.saveTeam(team);
+    const created = teamStore.createTask("main", "Fix jump", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    const before = teamStore.getTask(id);
+    teamStore.recordReport({ id: "report-0001", type: "progress", body: "halfway there", requirement_id: id });
+    teamStore.recordReport({ id: "report-0002", type: "progress", body: "ignored", requirement_id: "REQ-unknown" });
+    const after = teamStore.getTask(id);
+    expect(after?.state).toBe(before?.state);
+    expect(after?.version).toBe(before?.version);
+    expect(after?.plan).toEqual(before?.plan);
+    const reportActivity = (after?.activity ?? []).filter((item) => item.kind === "report") ?? [];
+    expect(reportActivity).toHaveLength(1);
+    expect(reportActivity[0]).toMatchObject({ kind: "report", text: "[progress] halfway there", report_id: "report-0001", report_type: "progress" });
+  });
+  it("filters tasks by team/state/executor/machine/workspace/q and paginates with total", async () => {
+    const { teamStore } = store();
+    teamStore.saveTeam(team);
+    const a = teamStore.createTask("main", "fix jump", []);
+    const b = teamStore.createTask("main", "fix style", []);
+    const c = teamStore.createTask("main", "other work", []);
+    if (!a.ok || !b.ok || !c.ok) throw new Error("create failed");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(teamStore.submitPlan(a.value.id, { ...plan, requirement_id: a.value.id, requirement_version: 1 }).ok).toBe(true);
+    expect(teamStore.listTasks({ q: "FIX" }).total).toBe(2);
+    const page = teamStore.listTasks({ q: "fix", limit: 1, offset: 1 });
+    expect(page.tasks).toHaveLength(1);
+    expect(page.total).toBe(2);
+    expect(teamStore.listTasks({ executor_id: "exec1", machine: "PC", workspace: "ovis" }).tasks.map((item) => item.id)).toEqual([a.value.id]);
+    expect(teamStore.listTasks({ executor_id: "nobody" }).tasks).toHaveLength(0);
+    expect(teamStore.listTasks({ state: "refining" }).tasks.every((item) => item.state === "refining")).toBe(true);
+    teamStore.archive(a.value.id);
+    expect(teamStore.listTasks().tasks.map((item) => item.id)).not.toContain(a.value.id);
+    expect(teamStore.listTasks({ include_archived: true }).tasks.map((item) => item.id)).toContain(a.value.id);
+    expect(teamStore.listTasks({ team_id: "main", state: "refining", q: "other" }).tasks.map((item) => item.id)).toEqual([c.value.id]);
+  });
+});
+
+describe("team state route filters", () => {
+  it("filters, paginates, validates and keeps unfiltered state unchanged", async () => {
+    const { teamStore } = store();
+    teamStore.saveTeam(team);
+    const created = teamStore.createTask("main", "route filter card", []);
+    if (!created.ok) throw new Error("create failed");
+    const url = new URL("http://localhost/api/team/state?q=filter&limit=1&offset=0");
+    const res = await handleTeamRequest(new Request(url), url, url.pathname, teamStore, false);
+    expect(res.status).toBe(200);
+    const body = await res.json() as { tasks: { id: string }[]; total: number };
+    expect(body.tasks.map((t) => t.id)).toEqual([created.value.id]);
+    expect(body.total).toBe(1);
+    const badUrl = new URL("http://localhost/api/team/state?limit=0");
+    const bad = await handleTeamRequest(new Request(badUrl), badUrl, badUrl.pathname, teamStore, false);
+    expect(bad.status).toBe(400);
+    const fullUrl = new URL("http://localhost/api/team/state");
+    const full = await handleTeamRequest(new Request(fullUrl), fullUrl, fullUrl.pathname, teamStore, false);
+    const fullBody = await full.json() as { tasks: unknown[]; total?: number };
+    expect(fullBody.tasks).toHaveLength(1);
+    expect(fullBody.total).toBeUndefined();
   });
 });

@@ -22,7 +22,7 @@ export function serviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteA
   // the finishes read in some browser of this server; a watching device reads them and cannot add to them (above)
   if (pathname === "/api/seen") { setRequestRoute(pathname); return handleSeenRequest(request, seen); }
   // AI report center: local reports and synced PC reports live in one durable local store
-  if (pathname === "/api/inbox" || pathname.startsWith("/api/inbox/")) { setRequestRoute(pathname); return handleInboxRequest(request, url, pathname, ctx.services.inbox, route.readOnly); }
+  if (pathname === "/api/inbox" || pathname.startsWith("/api/inbox/")) { setRequestRoute(pathname); return handleInboxRequest(request, url, pathname, ctx.services.inbox, route.readOnly, ctx.services.team); }
   // team desk: requirement cards, coordinator plans and confirmed dispatch
   if (pathname === "/api/team" || pathname.startsWith("/api/team/")) { setRequestRoute(pathname); return handleTeamRequest(request, url, pathname, ctx.services.team, route.readOnly); }
 

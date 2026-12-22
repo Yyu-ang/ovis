@@ -3,7 +3,12 @@ import { inboxNotifyPrefsFrom, isReportType, reportInputFrom, type InboxFilter, 
 import type { InboxStore } from "../services/inbox/inbox.ts";
 
 /** The AI report center: local post, filters, read/handled/archive/delete, preferences, notifications and incremental sync. */
-export async function handleInboxRequest(request: Request, url: URL, pathname: string, store: InboxStore, readOnly: boolean): Promise<Response> {
+export interface InboxReportLinkSink {
+  /** Record a report that carries requirement_id on the linked card's timeline. */
+  recordReport(report: InboxReport): void;
+}
+
+export async function handleInboxRequest(request: Request, url: URL, pathname: string, store: InboxStore, readOnly: boolean, linkSink?: InboxReportLinkSink): Promise<Response> {
   setRequestRoute(pathname);
   const mutation = request.method !== "GET" && request.method !== "HEAD";
   if (mutation && readOnly) return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
@@ -14,6 +19,15 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
     if (view !== null && view !== "all" && view !== "unread" && view !== "pending") return badRequest("invalid_filter", "view must be all, unread or pending");
     const type = q.get("type");
     if (type !== null && !isReportType(type)) return badRequest("invalid_filter", "unknown report type");
+    const order = q.get("order");
+    if (order !== null && order !== "newest" && order !== "oldest") return badRequest("invalid_filter", "order must be newest or oldest");
+    const rawLimit = q.get("limit");
+    const limit = rawLimit === null ? undefined : Number(rawLimit);
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)) return badRequest("invalid_filter", "limit must be an integer from 1 to 500");
+    const rawOffset = q.get("offset");
+    const offset = rawOffset === null ? undefined : Number(rawOffset);
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) return badRequest("invalid_filter", "offset must be a non-negative integer");
+    const keyword = q.get("q");
     const filter: InboxFilter = {
       ...(view === null ? {} : { view }),
       ...(q.get("machine") ? { machine: q.get("machine")! } : {}),
@@ -22,6 +36,10 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
       ...(type === null ? {} : { type }),
       ...(q.get("requirement_id") ? { requirement_id: q.get("requirement_id")! } : {}),
       ...(q.get("archived") === "1" ? { include_archived: true } : {}),
+      ...(keyword !== null && keyword.trim() !== "" ? { q: keyword } : {}),
+      ...(order === null ? {} : { order }),
+      ...(limit === undefined ? {} : { limit }),
+      ...(offset === undefined ? {} : { offset }),
     };
     const answer = store.list(filter);
     return jsonResponse({ ...answer, reports: answer.reports.map(present) });
@@ -58,6 +76,9 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
     if (input === null) return jsonResponse({ error: { code: "invalid_report", message: "Expected a report with machine, workspace, ai, type, body and optional action/jump fields" } }, 400);
     const result = store.post(input);
     if (!result.ok) return jsonResponse({ error: result.error }, result.status);
+    if (result.outcome === "delivered" && result.report.requirement_id !== undefined && linkSink !== undefined) {
+      linkSink.recordReport(result.report);
+    }
     return jsonResponse({ outcome: result.outcome, report: present(result.report) }, result.outcome === "delivered" ? 201 : 200);
   }
 

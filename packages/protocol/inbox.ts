@@ -1,6 +1,7 @@
 /**
  * Agent Inbox wire types: one report an agent or herdr pane sends to the Ovis AI report center.
- * A report's visible text (machine, workspace, AI, body, jump label) must fit in 100 characters.
+ * A report's visible summary (machine, workspace, AI, body, jump label) must fit in 100 characters;
+ * an optional detail field carries the long report without counting toward that limit.
  */
 
 export const REPORT_TYPES = ["delivery", "progress", "finding", "decision", "blocked", "error"] as const;
@@ -10,6 +11,8 @@ export type ReportType = (typeof REPORT_TYPES)[number];
 export const REPORT_NEEDS_ACTION_TYPES: ReadonlySet<ReportType> = new Set(["decision", "blocked", "error"]);
 
 export const REPORT_MAX_CHARS = 100;
+/** Long report body limit (not counted toward REPORT_MAX_CHARS); optional. */
+export const REPORT_DETAIL_MAX_CHARS = 20_000;
 export const REPORT_JUMP_LABEL = "跳转";
 export const REPORT_DEFAULT_POLL_MS = 6_000;
 
@@ -26,7 +29,10 @@ export interface InboxReportInput {
   readonly session_id?: string;
   readonly pane_id?: string;
   readonly type: ReportType;
+  /** Short summary shown in lists and notifications; counted with machine/workspace/ai/jump label against REPORT_MAX_CHARS. */
   readonly body: string;
+  /** Optional long report (text/markdown, up to REPORT_DETAIL_MAX_CHARS); not counted toward the visible summary limit. */
+  readonly detail?: string;
   /** True when a person is expected to handle this report (decision/blocked/error or explicit --action). */
   readonly action: boolean;
   readonly jump_label?: string;
@@ -62,6 +68,12 @@ export interface InboxFilter {
   readonly type?: ReportType;
   readonly requirement_id?: string;
   readonly include_archived?: boolean;
+  /** Case-insensitive keyword over id, summary/detail body, machine, workspace, ai and requirement id. */
+  readonly q?: string;
+  /** Sort by local seq; newest first by default. */
+  readonly order?: "newest" | "oldest";
+  readonly limit?: number;
+  readonly offset?: number;
 }
 
 /** The visible characters counted against REPORT_MAX_CHARS: machine, workspace, AI, body and jump label. */
@@ -88,6 +100,7 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
   const body = text("body", 400);
   const type = row.type;
   if (machine === null || workspace === null || ai === null || body === null || !isReportType(type)) return null;
+  const detail = optionalText("detail", REPORT_DETAIL_MAX_CHARS); if (detail === null) return null;
   const id = optionalText("id", 64);
   if (id === null) return null;
   if (id !== undefined && !ID_RE.test(id)) return null;
@@ -108,6 +121,7 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
     workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
     ai, ...(aiId === undefined ? {} : { ai_id: aiId }), ...(sessionId === undefined ? {} : { session_id: sessionId }), ...(paneId === undefined ? {} : { pane_id: paneId }),
     type, body, action,
+    ...(detail === undefined ? {} : { detail }),
     ...(jumpLabel === undefined ? {} : { jump_label: jumpLabel }),
     ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }),
     ...(requirementId === undefined ? {} : { requirement_id: requirementId }),

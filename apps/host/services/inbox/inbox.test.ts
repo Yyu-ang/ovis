@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InboxStore } from "./inbox.ts";
 import { handleInboxRequest } from "../../routes/inbox-routes.ts";
-import { REPORT_JUMP_LABEL, REPORT_MAX_CHARS, reportVisibleLength, type InboxReport, type InboxReportInput } from "../../../../packages/protocol/inbox.ts";
+import { REPORT_DETAIL_MAX_CHARS, REPORT_JUMP_LABEL, REPORT_MAX_CHARS, reportVisibleLength, type InboxReport, type InboxReportInput } from "../../../../packages/protocol/inbox.ts";
 
 const dir = (): string => mkdtempSync(join(tmpdir(), "ovis-inbox-"));
 
@@ -159,7 +159,7 @@ describe("cross-PC incremental sync", () => {
 
     const calls: string[] = [];
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(String(input));
+      const url = new URL(input instanceof Request ? input.url : input);
       calls.push(`${url.pathname}${url.search}`);
       expect(new Headers(init?.headers).get("authorization")).toBe("Bearer peer-token");
       return handleInboxRequest(new Request(url), url, url.pathname, remote, false);
@@ -196,7 +196,7 @@ describe("cross-PC incremental sync", () => {
     let response: () => Promise<Response> = () => Promise.reject(new Error("offline"));
     const office = new InboxStore(officeDir, {
       peers: () => [{ id: "xyp", name: "xyp", url: "http://peer.test", token: "t" }],
-      fetch: ((input: string | URL | Request, init?: RequestInit) => response()) as typeof fetch,
+      fetch: ((_input: string | URL | Request, _init?: RequestInit) => response()) as typeof fetch,
     });
     await office.syncPeers();
     const remote = new InboxStore(dir());
@@ -290,5 +290,61 @@ describe("inbox HTTP routes and notification preferences", () => {
     expect((await call(store, "/api/inbox/reports?type=spam")).status).toBe(400);
     expect((await call(store, "/api/inbox/reports", "POST", { machine: "PC" })).status).toBe(400);
     expect((await call(store, "/api/inbox/sync?after=-1")).status).toBe(400);
+    expect((await call(store, "/api/inbox/reports?limit=0")).status).toBe(400);
+    expect((await call(store, "/api/inbox/reports?offset=-1")).status).toBe(400);
+    expect((await call(store, "/api/inbox/reports?order=sideways")).status).toBe(400);
+  });
+});
+
+describe("Inbox long detail, keyword search and pagination", () => {
+  it("stores a long detail while the visible summary stays within 100 characters", () => {
+    const store = new InboxStore(dir());
+    const first = store.post(report({ id: "detail-0001", body: "done", detail: "长".repeat(500) }));
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.report.detail).toBe("长".repeat(500));
+    expect(store.list().reports[0]?.detail).toBe("长".repeat(500));
+    expect(store.post(report({ id: "detail-0002", detail: "x".repeat(REPORT_DETAIL_MAX_CHARS + 1) })).ok).toBe(false);
+    expect(store.post(report({ body: "x".repeat(REPORT_MAX_CHARS), detail: "ok" })).ok).toBe(false);
+  });
+  it("persists detail across reloads and sync", () => {
+    const stateDir = dir();
+    const first = new InboxStore(stateDir);
+    expect(first.post(report({ id: "detail-persist", detail: "long detail body" })).ok).toBe(true);
+    const again = new InboxStore(stateDir);
+    expect(again.list().reports[0]?.detail).toBe("long detail body");
+    expect(again.syncSince(0).reports[0]?.detail).toBe("long detail body");
+  });
+  it("searches keyword q, sorts and paginates through the route", async () => {
+    const store = new InboxStore(dir());
+    const call = (path: string): Promise<Response> => {
+      const url = new URL(`http://localhost${path}`);
+      return handleInboxRequest(new Request(url), url, url.pathname, store, false);
+    };
+    const rows = [[1, "alpha build", "deep detail about widget"], [2, "beta deploy", "other"], [3, "gamma widget", "alpha detail"]] as const;
+    for (const [index, body, detail] of rows) {
+      const response = await handleInboxRequest(new Request("http://localhost/api/inbox/reports", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(report({ id: `search-000${index}`, body, detail, machine: index === 3 ? "other-pc" : "PC" })) }), new URL("http://localhost/api/inbox/reports"), "/api/inbox/reports", store, false);
+      expect(response.status).toBe(201);
+    }
+    const widget = await (await call("/api/inbox/reports?q=WIDGET")).json() as { reports: InboxReport[]; total: number };
+    expect(widget.reports.map((item) => item.body)).toEqual(["gamma widget", "alpha build"]);
+    expect(widget.total).toBe(2);
+    expect((await (await call("/api/inbox/reports?q=alpha+detail")).json() as { reports: InboxReport[] }).reports.map((item) => item.body)).toEqual(["gamma widget"]);
+    expect((await (await call("/api/inbox/reports?q=other-pc")).json() as { reports: InboxReport[] }).reports.map((item) => item.body)).toEqual(["gamma widget"]);
+    const page = await (await call("/api/inbox/reports?order=oldest&limit=1&offset=1")).json() as { reports: InboxReport[]; total: number };
+    expect(page.reports.map((item) => item.body)).toEqual(["beta deploy"]);
+    expect(page.total).toBe(3);
+  });
+  it("records a linked report on the card timeline once when delivered", async () => {
+    const recorded: string[] = [];
+    const store = new InboxStore(dir());
+    const sink = { recordReport: (item: InboxReport) => { recorded.push(`${item.requirement_id}:${item.id}`); } };
+    const post = (id: string) => {
+      const url = new URL("http://localhost/api/inbox/reports");
+      return handleInboxRequest(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(report({ id, body: "done", requirement_id: "REQ-abcd1234" })) }), url, url.pathname, store, false, sink);
+    };
+    expect((await post("linked-0001")).status).toBe(201);
+    expect((await post("linked-0001")).status).toBe(200);
+    expect(recorded).toEqual(["REQ-abcd1234:linked-0001"]);
   });
 });
