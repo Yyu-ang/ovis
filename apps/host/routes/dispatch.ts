@@ -66,6 +66,8 @@ import { handlePushRequest } from "../services/notify/push-requests.ts";
 type PortalStartup = { ok: true } | { ok: false; error: unknown };
 
 export interface RequestServices {
+  readonly browserPanels: BrowserPanels | null;
+  readonly browserControls: BrowserControls | null;
   readonly runtimeMove: MoveService | null;
   /** the agents a restart of this PC's runtime stopped; null where the server keeps no record of them */
   readonly stoppedSessions: StoppedSessions | null;

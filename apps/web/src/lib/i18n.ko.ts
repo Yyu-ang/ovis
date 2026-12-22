@@ -801,6 +801,8 @@ export const KO_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_KO,
   "runtime-move": RUNTIME_MOVE_KO,
   "move-suggestion": MOVE_SUGGESTION_KO,
+  stoppedSessions: STOPPED_SESSIONS_KO,
+  browser: BROWSER_KO,
   inbox: INBOX_KO,
   team: TEAM_KO,
 };

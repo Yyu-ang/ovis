@@ -1,5 +1,5 @@
 import type { ReactNode, RefObject } from "react";
-import { ChevronDown, ClipboardList, Ellipsis, Eye, FolderOpen, Inbox, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
+import { ChevronDown, ClipboardList, Ellipsis, Eye, FolderOpen, Inbox, GitPullRequest, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
 import { cn } from "./components/ui/cn.ts";
 import { AgentMark } from "./components/AgentMark.tsx";
 import { agentName } from "./lib/runtimeMove.ts";
@@ -232,6 +232,7 @@ export interface AppHeaderProps {
   fapAvailable?: boolean;
   fapOpen?: boolean;
   onToggleFap?: () => void;
+  onOpenPullRequests?: (() => void) | undefined;
   inboxUnread?: number;
   inboxOpen?: boolean;
   onToggleInbox?: () => void;
@@ -248,7 +249,7 @@ export function AppHeader({
   connWord, session, sessionLines, sessionShort, position, actions, herdrPrefixWaiting, pcSwitch, shortcutTitle, isSheetWidth, tabsInHeader, tabSheet,
   toggleTabSheet, closeTabSheet, more, toggleMore, closeMore, moreGroup, closeMoreGroup, groupItems, moreItems, chatShown, preloadFiles, phoneTabRow,
   workspaceTabCount, stripInHeader, statusBarShown, showWaiting, moreBase, moreCrumbGoal, filesBeside, toggleFiles,
-  fapAvailable = false, fapOpen = false, onToggleFap, inboxUnread = 0, inboxOpen = false, onToggleInbox, teamOpen = false, onToggleTeam
+  fapAvailable = false, fapOpen = false, onToggleFap, onOpenPullRequests, inboxUnread = 0, inboxOpen = false, onToggleInbox, teamOpen = false, onToggleTeam
 }: AppHeaderProps) {
   const t = useT();
   const moreButton = <SessionSummaryContext.Consumer>{({ waiting }) => {

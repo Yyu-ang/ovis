@@ -1,4 +1,8 @@
 import "./platform/adopt-legacy-env.ts";
+import { BrowserPanels } from "./services/browser/browser-panels.ts";
+import { BrowserControls } from "./services/browser/browser-control.ts";
+import { AGENT_BROWSER_DIR, AgentBrowser } from "./services/browser/headless-page.ts";
+import { AuditLog } from "./services/access/audit-log.ts";
 import { LAUNCHED_BY_RUST } from "./platform/launcher-channel.ts";
 import { launcherUpdates } from "./services/updates/launcher-updates.ts";
 import { claimServerState, machineEngine, machineFailure, machineHerdrBinary, machineSnapshot, machineSocket, machineSocketRefusal, machineUnauthorized, MACHINE_DIRECT_CARRIER_ENABLED, ownerSocketPath } from "./services/machines/machine-profile.ts";
@@ -8,7 +12,6 @@ import { fleetPreview } from "./platform/preview.ts";
 import { createCore, serverPorts, StoppedSessions, type SocketData } from "./core/index.ts";
 import { ClientConnectionLog } from "./routes/client-connection-log.ts";
 import { RequestLog } from "./routes/request-log.ts";
-import { AuditLog } from "./services/access/audit-log.ts";
 import { RelayReceiptIds } from "./services/machines/machine-relay.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { OrderSequence } from "./platform/order-sequence.ts";
@@ -865,6 +868,7 @@ export function createServer(
     accountMove,
     browserPanels,
     browserControls,
+    auditLog: new AuditLog(stateDir),
     bridgeChannel: channelKey !== undefined,
     get localConfirms() { return devices.accountPolicyActive() ? localConfirms : undefined; },
     get pendingRedemptions() { return devices.accountPolicyActive() ? pendingRedemptions : undefined; },

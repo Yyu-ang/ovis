@@ -803,6 +803,8 @@ export const JA_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_JA,
   "runtime-move": RUNTIME_MOVE_JA,
   "move-suggestion": MOVE_SUGGESTION_JA,
+  stoppedSessions: STOPPED_SESSIONS_JA,
+  browser: BROWSER_JA,
   inbox: INBOX_JA,
   team: TEAM_JA,
 };

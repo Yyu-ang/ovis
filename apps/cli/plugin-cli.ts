@@ -9,7 +9,7 @@
 import { mcpHelp } from "./mcp-server.ts";
 import { sdkHelp } from "./sdk-cmd.ts";
 
-export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp" | "report" | "task" | "skill" | "inbox";
+export type Command = "start" | "stop" | "status" | "pair" | "link" | "logout" | "phone" | "phone-setup" | "tui" | "sdk" | "mcp" | "report" | "task" | "skill" | "inbox" | "audit";
 
 export type Parsed =
   | { readonly kind: "help"; readonly text: string }
@@ -132,11 +132,7 @@ const SPECS: Readonly<Record<string, Spec>> = {
     summary: "Read and mark AI inbox reports",
     usage: "ovis inbox <summary|list|read|mark|mark-all-read> [arguments]",
   },
-  skill: {
-    command: "skill", passThrough: true,
-    summary: "Install ovis-report / ovis-coordinator skills into agent clients",
-    usage: "ovis skill <install|update|status|uninstall> [ovis-report|ovis-coordinator] [--ssh user@host]",
-  },
+
   mcp: {
     command: "mcp", passThrough: true,
     summary: "Run the Ovis MCP server over stdio or loopback HTTP",

@@ -808,6 +808,8 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   dashboard: DASHBOARD_ZH,
   "runtime-move": RUNTIME_MOVE_ZH,
   "move-suggestion": MOVE_SUGGESTION_ZH,
+  stoppedSessions: STOPPED_SESSIONS_ZH,
+  browser: BROWSER_ZH,
   inbox: INBOX_ZH,
   team: TEAM_ZH,
 };

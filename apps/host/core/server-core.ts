@@ -102,6 +102,25 @@ export function createCore({ options, shellAgents, devices, preferences, usage, 
   // the one Ovis on its runtime: this server holds its herdr-core's lock (S3). On herdr, or a core another Ovis holds, none
   const leaseAuthority = () => heldCoreEndpoint() !== null;
   const leaseFrames = createLeaseFrames({ authority: leaseAuthority, clients, sight, mayType: (client) => mayType(client) });
+  const delegations = new DelegationBook({
+    waiting: (paneId) => status.cards.waiting(paneId),
+    // one more connection of this host's own socket handlers, sending as a page does (delegation-send.ts)
+    send: (order) => sendDelegatedTask({
+      open: (client) => socketHandlers.open(client as Parameters<typeof socketHandlers.open>[0]),
+      message: (client, raw) => socketHandlers.message(client as Parameters<typeof socketHandlers.message>[0], raw),
+      close: (client, code, reason) => socketHandlers.close(client as Parameters<typeof socketHandlers.close>[0], code, reason),
+      scopeOf: (client, paneId, requestId) => pendingFrames.tasks.keyOf(client, paneId, requestId),
+    }, order),
+    publish: (frame) => status.broadcastAll(frame),
+    now: () => Date.now(),
+    newId: () => crypto.randomUUID(),
+    schedule: (at, run) => {
+      const timer = setTimeout(run, Math.max(0, at - Date.now()));
+      timer.unref();
+      return () => clearTimeout(timer);
+    },
+  });
+  pendingFrames.tasks.watch((receipt, key) => delegations.receipt(receipt, key));
   const status = createStatusHub({
     options: {
       ...options,
