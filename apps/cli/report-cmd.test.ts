@@ -140,7 +140,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     const transport: ReportTransport = async (path, init) => {
       if (path === "/api/machines") return Response.json({ machines: MACHINES });
       if (path === "/api/inbox/reports") {
-        posted.push(JSON.parse(String(init?.body)));
+        posted.push(JSON.parse(init?.body as string));
         return Response.json({ outcome: "delivered", report: { id: "r-1" } }, { status: 201 });
       }
       return new Response("not found", { status: 404 });
@@ -205,7 +205,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     const posted: Record<string, unknown>[] = [];
     const online: ReportTransport = async (path, init) => {
       if (path === "/api/machines") return Response.json({ machines: MACHINES });
-      posted.push(JSON.parse(String(init?.body)));
+      posted.push(JSON.parse(init?.body as string));
       return Response.json({ outcome: "delivered", report: { id: "new" } }, { status: 201 });
     };
     const second = io();
@@ -258,5 +258,51 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     });
     expect(code).toBe(2);
     expect(stream.err[0]).toContain("unknown type");
+  });
+});
+
+
+describe("result-first structured report fields", () => {
+  it("parses --next and repeatable --link flags without counting them in the summary limit", () => {
+    const parsed = parseReportArgs([
+      "PR #42 已就绪，可以审阅。", "--type", "decision", "--action",
+      "--next", "先检查测试结果和关键代码变更",
+      "--link", "查看 PR=https://github.com/Yyu-ang/ovis/pull/42",
+      "--link", "查看测试=https://github.com/Yyu-ang/ovis/actions/runs/1",
+    ]);
+    expect(parsed.kind).toBe("run");
+    if (parsed.kind !== "run") return;
+    expect(parsed.options.explicit.nextStep).toBe("先检查测试结果和关键代码变更");
+    expect(parsed.options.explicit.links).toEqual([
+      { label: "查看 PR", url: "https://github.com/Yyu-ang/ovis/pull/42" },
+      { label: "查看测试", url: "https://github.com/Yyu-ang/ovis/actions/runs/1" },
+    ]);
+    expect(parseReportArgs(["hi", "--next", "字".repeat(81)]).kind).toBe("error");
+    expect(parseReportArgs(["hi", "--link", "bad=javascript:alert(1)"]).kind).toBe("error");
+    expect(parseReportArgs(["hi", "--link", "no-url"]).kind).toBe("error");
+  });
+
+  it("carries structured fields through buildReportInput and dedupes by them", () => {
+    const context = {
+      machine: "xyp", workspace: "ovis", workspace_id: "w1", ai: "Claude Code", ai_id: "claude", time: "2026-12-21T10:00:00.000Z",
+      sources: { machine: "local", workspace: "env", ai: "pane", pane: "env", session: "none" as const },
+    };
+    const simple = buildReportInput(context, { body: "提交 Issue 任务已完成：#18。", type: "delivery", action: false });
+    expect(simple.next_step).toBeUndefined();
+    expect(simple.links).toBeUndefined();
+    const withFields = buildReportInput(context, {
+      body: "PR #42 已就绪，可以审阅。", type: "decision", action: false,
+      nextStep: "先检查测试结果和关键代码变更",
+      links: [{ label: "查看 PR", url: "https://github.com/Yyu-ang/ovis/pull/42" }],
+    });
+    expect(withFields.action).toBe(true);
+    expect(withFields.next_step).toBe("先检查测试结果和关键代码变更");
+    expect(withFields.links).toHaveLength(1);
+    const changed = buildReportInput(context, {
+      body: "PR #42 已就绪，可以审阅。", type: "decision", action: false,
+      nextStep: "直接合并",
+      links: [{ label: "查看 PR", url: "https://github.com/Yyu-ang/ovis/pull/42" }],
+    });
+    expect(changed.dedupe_key).not.toBe(withFields.dedupe_key);
   });
 });

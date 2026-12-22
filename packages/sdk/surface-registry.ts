@@ -1028,7 +1028,7 @@ const SURFACE_SPECS = [
     name: "team.task_report",
     category: "team",
     access: "write",
-    description: "Post a report linked to a requirement card (display only; never changes card state).",
+    description: "Post a report linked to a requirement card; an action report (blocked/error/decision or action) returns a dispatched card to needs_action.",
     schema: z.strictObject({
       ...MACHINE_ID_PROP,
       id: NON_EMPTY,
@@ -1038,6 +1038,8 @@ const SURFACE_SPECS = [
       ai: z.string().optional(),
       machine: z.string().optional(),
       action: z.boolean().optional(),
+      next_step: z.string().optional(),
+      links: z.array(z.strictObject({ label: z.string().min(1).max(40), url: z.string().min(1).max(500) })).max(5).optional(),
     }),
   },
 ] as const satisfies readonly SurfaceEntrySpec[];

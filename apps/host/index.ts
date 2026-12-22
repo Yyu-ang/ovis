@@ -592,12 +592,14 @@ export function createServer(
   }, devices, preferences, usage, usageLogin, browserSnapshot, TYPED_SETTLE_MS, KEY_SETTLE_MS, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS });
   const { machines, collector, queueFirstMessage, push } = core;
   const seen = new SeenStore(stateDir, (pc, epoch) => machines?.finishEnded(pc, epoch) ?? false);
+  let teamReporter: ((report: import("../../packages/protocol/inbox.ts").InboxReport) => void) | null = null;
   const inbox = new InboxStore(stateDir, {
     peers: () => (machines?.list() ?? []).flatMap((machine) => {
       if (machine.id === LOCAL_MACHINE || !machine.enabled) return [];
       const endpoint = machines!.endpoint(machine.id);
       return endpoint ? [{ id: machine.id, name: machine.name, url: endpoint.url, token: endpoint.token }] : [];
     }),
+    onReport: (report) => teamReporter?.(report),
   });
   inbox.startSync();
   const localSnapshot = () => machines?.list().find((machine) => machine.id === LOCAL_MACHINE)?.snapshot ?? null;
@@ -656,6 +658,8 @@ export function createServer(
       }
     },
   });
+  teamReporter = (report) => team.applyReport(report);
+
   machines?.subscribe((event) => {
     if (event.type !== "machine-message" || event.machine_id === LOCAL_MACHINE || event.message.type !== "pane-moved") return;
     void seen.moved(event.machine_id, event.message.from, event.message.to).catch((error) => console.warn("seen: could not carry remote reads:", error));

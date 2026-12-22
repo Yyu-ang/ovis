@@ -13,8 +13,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, r
 import { hostname } from "node:os";
 import { join } from "node:path";
 import {
-  REPORT_JUMP_LABEL, REPORT_MAX_CHARS, REPORT_NEEDS_ACTION_TYPES, REPORT_TYPES, isReportType,
-  reportInputFrom, reportVisibleLength, type InboxReportInput, type ReportType,
+  REPORT_JUMP_LABEL, REPORT_MAX_CHARS, REPORT_MAX_LINKS, REPORT_MAX_NEXT_STEP_CHARS, REPORT_NEEDS_ACTION_TYPES, REPORT_TYPES, isReportType,
+  reportInputFrom, reportLinkFrom, reportVisibleLength, type InboxReportInput, type InboxReportLink, type ReportType,
 } from "../../packages/protocol/inbox.ts";
 import { knownReportAgentList, resolveReportAgent } from "../../packages/protocol/report-agent.ts";
 
@@ -32,10 +32,13 @@ Flags:
   --session <id>         override the session
   --id <report_id>       reuse one report id when retrying
   --jump <label>         jump button text (default ${REPORT_JUMP_LABEL})
+  --next <text>          optional next-step suggestion (<= ${REPORT_MAX_NEXT_STEP_CHARS} chars), shown separately from the summary
+  --link <label>=<url>   optional real PR/issue/artifact link (http/https), repeatable up to ${REPORT_MAX_LINKS}
   --dedupe-key <key>     explicit repeat-suppression key
   --requirement <REQ-id> link this report to a Team Desk requirement (optional; standalone otherwise)
 
 The visible text (machine + workspace + AI + body + jump label) must be at most ${REPORT_MAX_CHARS} characters.
+The optional --next suggestion and --link entries are structured fields outside that 100-character summary.
 Prints one JSON line whose outcome is delivered, queued, duplicate, failed or context.
 Exit codes: 0 delivered/duplicate/queued/context, 1 failed, 2 bad arguments.
 delivered means this PC stored the report; other PCs receive it on the next sync (poll every ${6} s by default).
@@ -71,6 +74,8 @@ export interface ReportExplicit {
   readonly session?: string;
   readonly id?: string;
   readonly jumpLabel?: string;
+  readonly nextStep?: string;
+  readonly links?: readonly InboxReportLink[];
   readonly dedupeKey?: string;
   readonly requirement?: string;
 }
@@ -107,11 +112,34 @@ export function parseReportArgs(args: readonly string[]): ParsedReportArgs {
   let action = false;
   let type: ReportType = "delivery";
   const explicit: Record<string, string> = {};
+  const links: InboxReportLink[] = [];
   const words: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
     if (arg === "--context") { contextOnly = true; continue; }
     if (arg === "--action") { action = true; continue; }
+    if (arg === "--next" || arg.startsWith("--next=")) {
+      const eq = arg.indexOf("=");
+      const value = eq > 0 ? arg.slice(eq + 1) : args[index + 1];
+      if (value === undefined || value === "" || (eq < 0 && value.startsWith("-"))) return { kind: "error", message: "ovis report: --next needs a value" };
+      if (eq < 0) index++;
+      if (Array.from(value).length > REPORT_MAX_NEXT_STEP_CHARS) return { kind: "error", message: `ovis report: --next must be at most ${REPORT_MAX_NEXT_STEP_CHARS} characters` };
+      explicit["nextStep"] = value;
+      continue;
+    }
+    if (arg === "--link" || arg.startsWith("--link=")) {
+      const eq = arg.indexOf("=");
+      const value = eq > 0 ? arg.slice(eq + 1) : args[index + 1];
+      if (value === undefined || value === "" || (eq < 0 && value.startsWith("-"))) return { kind: "error", message: "ovis report: --link needs <label>=<url>" };
+      if (eq < 0) index++;
+      const split = value.indexOf("=");
+      if (split <= 0) return { kind: "error", message: "ovis report: --link needs <label>=<url>" };
+      const link = reportLinkFrom({ label: value.slice(0, split), url: value.slice(split + 1) });
+      if (link === null) return { kind: "error", message: "ovis report: --link needs a short label and an http(s) url" };
+      if (links.length >= REPORT_MAX_LINKS) return { kind: "error", message: `ovis report: at most ${REPORT_MAX_LINKS} --link entries` };
+      links.push(link);
+      continue;
+    }
     if (arg.startsWith("-")) {
       const equals = arg.indexOf("=");
       const name = equals > 0 ? arg.slice(0, equals) : arg;
@@ -130,12 +158,13 @@ export function parseReportArgs(args: readonly string[]): ParsedReportArgs {
     }
     words.push(arg);
   }
+  if (links.length > 0) (explicit as Record<string, unknown>)["links"] = links;
   if (explicit["requirement"] !== undefined && !/^REQ-[A-Za-z0-9-]{4,60}$/.test(explicit["requirement"])) {
     return { kind: "error", message: `ovis report: --requirement must look like REQ-xxxxxxxx` };
   }
   const body = words.join(" ").trim();
   if (!contextOnly && body === "") return { kind: "error", message: `ovis report: needs a message, e.g. ovis report "已完成构建"` };
-  return { kind: "run", options: { contextOnly, action, type, body, explicit: explicit as ReportExplicit } };
+  return { kind: "run", options: { contextOnly, action, type, body, explicit: explicit as unknown as ReportExplicit } };
 }
 
 export interface ResolvedReportContext {
@@ -294,13 +323,15 @@ export function buildReportInput(context: ResolvedReportContext, options: {
   readonly action: boolean;
   readonly id?: string;
   readonly jumpLabel?: string;
+  readonly nextStep?: string;
+  readonly links?: readonly InboxReportLink[];
   readonly dedupeKey?: string;
   readonly requirement?: string;
 }): InboxReportInput {
   const jumpLabel = options.jumpLabel ?? REPORT_JUMP_LABEL;
   const action = options.action || REPORT_NEEDS_ACTION_TYPES.has(options.type);
   const dedupeKey = options.dedupeKey ?? `ovis-report-${createHash("sha256")
-    .update(`${context.machine_id ?? context.machine}|${context.pane_id ?? context.workspace_id ?? context.workspace}|${options.type}|${options.body}`)
+    .update(`${context.machine_id ?? context.machine}|${context.pane_id ?? context.workspace_id ?? context.workspace}|${options.type}|${options.body}|${options.nextStep ?? ""}|${JSON.stringify(options.links ?? [])}`)
     .digest("hex").slice(0, 32)}`;
   return {
     ...(options.id === undefined ? {} : { id: options.id }),
@@ -314,6 +345,8 @@ export function buildReportInput(context: ResolvedReportContext, options: {
     type: options.type,
     body: options.body,
     action,
+    ...(options.nextStep === undefined ? {} : { next_step: options.nextStep }),
+    ...(options.links === undefined ? {} : { links: options.links }),
     jump_label: jumpLabel,
     dedupe_key: dedupeKey,
     ...(options.requirement === undefined ? {} : { requirement_id: options.requirement }),
@@ -520,6 +553,8 @@ export async function runReportCommand(args: readonly string[], deps: Partial<Re
     body: options.body, type: options.type, action: options.action,
     ...(options.explicit.id === undefined ? {} : { id: options.explicit.id }),
     ...(options.explicit.jumpLabel === undefined ? {} : { jumpLabel: options.explicit.jumpLabel }),
+    ...(options.explicit.nextStep === undefined ? {} : { nextStep: options.explicit.nextStep }),
+    ...(options.explicit.links === undefined ? {} : { links: options.explicit.links }),
     ...(options.explicit.dedupeKey === undefined ? {} : { dedupeKey: options.explicit.dedupeKey }),
     ...(options.explicit.requirement === undefined ? {} : { requirement: options.explicit.requirement }),
   });

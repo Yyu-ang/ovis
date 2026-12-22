@@ -167,3 +167,39 @@ describe("TeamStore coordinator queue, rework, anti-cross-talk", () => {
     expect(teamStore.queueList().map((i) => i.task_id)).toEqual([b.value.id]);
   });
 });
+
+
+describe("TeamStore linked action reports", () => {
+  it("returns a dispatched card to needs_action when a linked blocked report arrives", async () => {
+    const { teamStore } = store();
+    teamStore.saveTeam(team);
+    const created = teamStore.createTask("main", "jump is hard", []);
+    if (!created.ok) throw new Error("create failed");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
+    teamStore.confirm(created.value.id, {});
+    const dispatched = await teamStore.dispatch(created.value.id);
+    expect(dispatched.ok && dispatched.value.state).toBe("dispatched");
+    expect(teamStore.state().tasks.find((task) => task.id === created.value.id)?.state).toBe("dispatched");
+
+    teamStore.applyReport({ requirement_id: created.value.id, action: true, type: "blocked", body: "PR 校验失败，需要选择替代方案" });
+    const card = teamStore.state().tasks.find((task) => task.id === created.value.id);
+    expect(card?.state).toBe("needs_action");
+    expect(card?.note).toBe("PR 校验失败，需要选择替代方案");
+  });
+
+  it("ignores ordinary delivery reports and reports for other requirements", async () => {
+    const { teamStore } = store();
+    teamStore.saveTeam(team);
+    const created = teamStore.createTask("main", "jump is hard", []);
+    if (!created.ok) throw new Error("create failed");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
+    teamStore.confirm(created.value.id, {});
+    await teamStore.dispatch(created.value.id);
+    teamStore.applyReport({ requirement_id: created.value.id, action: false, type: "delivery", body: "完成了" });
+    expect(teamStore.state().tasks.find((task) => task.id === created.value.id)?.state).toBe("dispatched");
+    teamStore.applyReport({ requirement_id: "REQ-ffffffff", action: true, type: "blocked", body: "other" });
+    expect(teamStore.state().tasks.find((task) => task.id === created.value.id)?.state).toBe("dispatched");
+  });
+});

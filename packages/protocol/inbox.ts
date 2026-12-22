@@ -13,6 +13,17 @@ export const REPORT_MAX_CHARS = 100;
 export const REPORT_JUMP_LABEL = "跳转";
 export const REPORT_DEFAULT_POLL_MS = 6_000;
 
+/** Optional structured fields travel beside the 100-character summary, never inside it. */
+export const REPORT_MAX_NEXT_STEP_CHARS = 80;
+export const REPORT_MAX_LINKS = 5;
+export const REPORT_MAX_LINK_LABEL_CHARS = 40;
+export const REPORT_MAX_LINK_URL_CHARS = 500;
+
+export interface InboxReportLink {
+  readonly label: string;
+  readonly url: string;
+}
+
 export interface InboxReportInput {
   /** Optional client-generated globally unique id, reused across retries so a queued post cannot duplicate. */
   readonly id?: string;
@@ -29,6 +40,10 @@ export interface InboxReportInput {
   readonly body: string;
   /** True when a person is expected to handle this report (decision/blocked/error or explicit --action). */
   readonly action: boolean;
+  /** Optional short AI next-step suggestion, shown separately from the summary. Omit when there is no real next action. */
+  readonly next_step?: string;
+  /** Optional real links (PR / issue / artifact) opened from the card; http(s) only. */
+  readonly links?: readonly InboxReportLink[];
   readonly jump_label?: string;
   /** Stable key for repeat suppression (same pane + type + body); optional. */
   readonly dedupe_key?: string;
@@ -64,6 +79,52 @@ export interface InboxFilter {
   readonly include_archived?: boolean;
 }
 
+/** An http(s) URL safe to render as a link, or null when the value is not one. */
+export function safeReportLinkUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > REPORT_MAX_LINK_URL_CHARS) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+export function reportLinkFrom(value: unknown): InboxReportLink | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.label !== "string" || row.label.trim() === "" || row.label.length > REPORT_MAX_LINK_LABEL_CHARS) return null;
+  const url = safeReportLinkUrl(row.url);
+  if (url === null) return null;
+  return { label: row.label.trim(), url };
+}
+
+export function reportLinksFrom(value: unknown): readonly InboxReportLink[] | undefined | null {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > REPORT_MAX_LINKS) return null;
+  const out: InboxReportLink[] = [];
+  for (const item of value) {
+    const link = reportLinkFrom(item);
+    if (link === null) return null;
+    out.push(link);
+  }
+  return out;
+}
+
+/** 2 = needs user action, 1 = important delivery with a real link, 0 = ordinary report. */
+export function reportPriority(report: Pick<InboxReportInput, "type" | "action" | "links"> & { handled_at?: string | null }): number {
+  const handled = report.handled_at !== undefined && report.handled_at !== null;
+  if (!handled && (report.action === true || REPORT_NEEDS_ACTION_TYPES.has(report.type))) return 2;
+  if (report.type === "delivery" && (report.links?.length ?? 0) > 0) return 1;
+  return 0;
+}
+
+/** Default pending view: unhandled and not archived; read-but-unhandled stays, handled leaves. */
+export function reportIsPending(report: Pick<InboxReport, "handled_at" | "archived_at">): boolean {
+  return report.archived_at === null && report.handled_at === null;
+}
+
 /** The visible characters counted against REPORT_MAX_CHARS: machine, workspace, AI, body and jump label. */
 export function reportVisibleLength(report: Pick<InboxReportInput, "machine" | "workspace" | "ai" | "body" | "jump_label">): number {
   const count = (value: string) => Array.from(value).length;
@@ -97,6 +158,8 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
   const paneId = optionalText("pane_id", 128); if (paneId === null) return null;
   const aiId = optionalText("ai_id", 64); if (aiId === null) return null;
   const jumpLabel = optionalText("jump_label", 32); if (jumpLabel === null) return null;
+  const nextStep = optionalText("next_step", REPORT_MAX_NEXT_STEP_CHARS); if (nextStep === null) return null;
+  const links = reportLinksFrom(row.links); if (links === null) return null;
   const dedupeKey = optionalText("dedupe_key", 128); if (dedupeKey === null) return null;
   const requirementId = optionalText("requirement_id", 64); if (requirementId === null) return null;
   if (requirementId !== undefined && !/^REQ-[A-Za-z0-9-]{4,60}$/.test(requirementId)) return null;
@@ -108,6 +171,8 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
     workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
     ai, ...(aiId === undefined ? {} : { ai_id: aiId }), ...(sessionId === undefined ? {} : { session_id: sessionId }), ...(paneId === undefined ? {} : { pane_id: paneId }),
     type, body, action,
+    ...(nextStep === undefined ? {} : { next_step: nextStep }),
+    ...(links === undefined ? {} : { links }),
     ...(jumpLabel === undefined ? {} : { jump_label: jumpLabel }),
     ...(dedupeKey === undefined ? {} : { dedupe_key: dedupeKey }),
     ...(requirementId === undefined ? {} : { requirement_id: requirementId }),
@@ -171,9 +236,9 @@ export function inboxNotifyPrefsFrom(value: unknown): InboxNotifyPrefs | null {
 }
 
 /** A report raises a desktop notification only when its type is on and none of its machine/workspace/AI names is muted. */
-export function inboxNotifyAllowed(prefs: InboxNotifyPrefs, report: Pick<InboxReportInput, "type" | "machine" | "machine_id" | "workspace" | "workspace_id" | "ai">): boolean {
+export function inboxNotifyAllowed(prefs: InboxNotifyPrefs, report: Pick<InboxReportInput, "type" | "action" | "machine" | "machine_id" | "workspace" | "workspace_id" | "ai">): boolean {
   if (!prefs.enabled) return false;
-  if (!(prefs.types[report.type] ?? REPORT_NEEDS_ACTION_TYPES.has(report.type))) return false;
+  if (!(prefs.types[report.type] ?? (REPORT_NEEDS_ACTION_TYPES.has(report.type) || report.action === true))) return false;
   const muted = (map: Record<string, boolean>, keys: readonly (string | undefined)[]): boolean => keys.some((key) => key !== undefined && map[key] === false);
   return !muted(prefs.machines, [report.machine, report.machine_id])
     && !muted(prefs.workspaces, [report.workspace, report.workspace_id])

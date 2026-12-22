@@ -5,6 +5,8 @@ import {
   teamConfigFrom, teamPlanFrom,
   type TeamConfig, type TeamTask, type TeamTaskPlan,
 } from "../../../../packages/protocol/team-desk.ts";
+import { REPORT_NEEDS_ACTION_TYPES } from "../../../../packages/protocol/inbox.ts";
+import type { InboxReport } from "../../../../packages/protocol/inbox.ts";
 import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
 
 export interface TeamDispatchSender {
@@ -197,6 +199,24 @@ export class TeamStore {
     return this.task(id) ?? null;
   }
 
+  /**
+   * A linked report that needs user action (blocked/error/decision or explicit action) returns a
+   * dispatched card to needs_action so it re-enters the default pending view. Display reports
+   * never move a card otherwise, and this only ever affects the linked requirement.
+   */
+  applyReport(report: Pick<InboxReport, "requirement_id" | "action" | "type" | "body">): void {
+    if (report.requirement_id === undefined) return;
+    const task = this.task(report.requirement_id);
+    if (task === undefined || task.archived_at !== null || task.state !== "dispatched") return;
+    const urgent = report.action === true || REPORT_NEEDS_ACTION_TYPES.has(report.type);
+    if (!urgent) return;
+    const next: TeamTask = {
+      ...task, state: "needs_action", note: report.body, updated_at: new Date().toISOString(),
+    };
+    this.replace(next);
+    this.logActivity(task.id, "report", `关联汇报需要处理：${report.body}`);
+  }
+
   /** Coordinator submits the completed plan. Validated against the team's enabled executors/workspaces. */
   submitPlan(id: string, value: unknown): TeamOutcome<TeamTask> {
     const task = this.task(id);
@@ -209,11 +229,11 @@ export class TeamStore {
     }
     const echo = value as Record<string, unknown>;
     if (echo.requirement_id !== undefined && echo.requirement_id !== id) {
-      return fail(409, "requirement_mismatch", `Plan echoes ${String(echo.requirement_id)} but was submitted for ${id}; refusing to cross requirements`);
+      return fail(409, "requirement_mismatch", `Plan echoes ${JSON.stringify(echo.requirement_id)} but was submitted for ${id}; refusing to cross requirements`);
     }
     const expectedVersion = task.version ?? 1;
     if (echo.requirement_version !== undefined && echo.requirement_version !== expectedVersion) {
-      return fail(409, "version_mismatch", `Plan is for ${id} v${String(echo.requirement_version)} but the card is at v${expectedVersion}; stale round refused`);
+      return fail(409, "version_mismatch", `Plan is for ${id} v${JSON.stringify(echo.requirement_version)} but the card is at v${expectedVersion}; stale round refused`);
     }
     const active = this.doc.active?.[task.team_id];
     if (active !== undefined && active.task_id === id && echo.requirement_version === undefined) {
@@ -584,7 +604,7 @@ export class TeamStore {
       `[Ovis 执行者注入包] 你是团队需求 ${task.id}（第 ${task.version ?? 1} 版）的执行者。这是独立需求，与其他需求无关。`,
       `原始需求：${task.requirement}`,
       `验收要求：${plan.acceptance.join("；") || "见执行提示词"}`,
-      `回报方式：完成/进展/阻塞时用 ovis report "简短内容" --requirement ${task.id} 回报（交付用 --type delivery，需要用户决策加 --action）；不要只在会话里说。`,
+      `回报方式：完成/进展/阻塞时用 ovis report "简短内容" --requirement ${task.id} 回报（交付用 --type delivery，需要用户决策用 --type decision --action，并用 --next 给具体下一步、--link "查看 PR=https://..." 附真实链接）；不要只在会话里说。`,
       `--- 执行提示词 ---`,
       plan.prompt,
     ].join("\n");

@@ -24,7 +24,7 @@ describe("InboxStore delivery and limits", () => {
     expect(result.report.seq).toBe(1);
     expect(result.report.read_at).toBeNull();
     expect(result.report.handled_at).toBeNull();
-    expect(store.summary()).toEqual({ unread: 1, pending: 0, needs_action: 0, last_seq: 1 });
+    expect(store.summary()).toEqual({ unread: 1, pending: 1, needs_action: 0, last_seq: 1 });
   });
 
   it("accepts exactly 100 visible characters and refuses 101 without truncating", () => {
@@ -94,8 +94,9 @@ describe("InboxStore delivery and limits", () => {
     expect(store.list({ workspace: "w-2" }).reports[0]?.machine).toBe("B");
     expect(store.list({ ai: "Claude Code" }).reports).toHaveLength(1);
     expect(store.list({ type: "decision" }).reports).toHaveLength(1);
-    expect(store.list({ view: "pending" }).reports).toHaveLength(1);
-    expect(store.summary().pending).toBe(1);
+    expect(store.list({ view: "pending" }).reports).toHaveLength(2);
+    expect(store.list({ view: "pending" }).reports[0]?.type).toBe("decision");
+    expect(store.summary()).toMatchObject({ pending: 2, needs_action: 1 });
   });
 });
 
@@ -159,7 +160,7 @@ describe("cross-PC incremental sync", () => {
 
     const calls: string[] = [];
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(String(input));
+      const url = typeof input === "string" ? new URL(input) : input instanceof URL ? input : new URL(input.url);
       calls.push(`${url.pathname}${url.search}`);
       expect(new Headers(init?.headers).get("authorization")).toBe("Bearer peer-token");
       return handleInboxRequest(new Request(url), url, url.pathname, remote, false);
@@ -196,7 +197,7 @@ describe("cross-PC incremental sync", () => {
     let response: () => Promise<Response> = () => Promise.reject(new Error("offline"));
     const office = new InboxStore(officeDir, {
       peers: () => [{ id: "xyp", name: "xyp", url: "http://peer.test", token: "t" }],
-      fetch: ((input: string | URL | Request, init?: RequestInit) => response()) as typeof fetch,
+      fetch: ((_input: string | URL | Request, _init?: RequestInit) => response()) as typeof fetch,
     });
     await office.syncPeers();
     const remote = new InboxStore(dir());
@@ -290,5 +291,63 @@ describe("inbox HTTP routes and notification preferences", () => {
     expect((await call(store, "/api/inbox/reports?type=spam")).status).toBe(400);
     expect((await call(store, "/api/inbox/reports", "POST", { machine: "PC" })).status).toBe(400);
     expect((await call(store, "/api/inbox/sync?after=-1")).status).toBe(400);
+  });
+});
+
+
+describe("notification center open items, priority and structured fields", () => {
+  it("keeps read-but-unhandled in pending and moves handled to history", () => {
+    const store = new InboxStore(dir());
+    const posted = store.post(report({ id: "pending-0001", type: "delivery", body: "报告已生成" }));
+    if (!posted.ok) throw new Error("expected delivery");
+    expect(store.list({ view: "pending" }).reports.map((item) => item.id)).toEqual(["pending-0001"]);
+    store.mark("pending-0001", { read: true });
+    expect(store.list({ view: "pending" }).reports.map((item) => item.id)).toEqual(["pending-0001"]);
+    store.mark("pending-0001", { handled: true });
+    expect(store.list({ view: "pending" }).reports).toHaveLength(0);
+    expect(store.list({ view: "all" }).reports.map((item) => item.id)).toEqual(["pending-0001"]);
+    expect(store.summary()).toMatchObject({ unread: 0, pending: 0, needs_action: 0 });
+  });
+
+  it("sorts pending action and important delivery ahead of ordinary history", () => {
+    const store = new InboxStore(dir());
+    store.post(report({ id: "ordinary-01", type: "delivery", body: "done" }));
+    store.post(report({ id: "artifact-01", type: "delivery", body: "报告", links: [{ label: "打开报告", url: "https://example.test/report" }] }));
+    store.post(report({ id: "review-0001", type: "decision", action: true, body: "PR #7 已就绪" }));
+    expect(store.list({ view: "pending" }).reports.map((item) => item.id)).toEqual(["review-0001", "artifact-01", "ordinary-01"]);
+  });
+
+  it("stores next_step and real links outside the 100-char summary and rejects bad links", () => {
+    const store = new InboxStore(dir());
+    const body = "字".repeat(REPORT_MAX_CHARS - visibleLength(""));
+    const posted = store.post(report({
+      body, type: "decision", action: true,
+      next_step: "先检查测试结果和代码变更",
+      links: [{ label: "查看 PR", url: "https://github.com/Yyu-ang/ovis/pull/1" }],
+    }));
+    expect(posted.ok).toBe(true);
+    if (!posted.ok) return;
+    expect(posted.report.next_step).toBe("先检查测试结果和代码变更");
+    expect(posted.report.links).toEqual([{ label: "查看 PR", url: "https://github.com/Yyu-ang/ovis/pull/1" }]);
+    expect(reportVisibleLength(posted.report)).toBe(REPORT_MAX_CHARS);
+
+    expect(store.post(report({ body: "bad link", links: [{ label: "x", url: "javascript:alert(1)" }] })).ok).toBe(false);
+    expect(store.post(report({ body: "too long next", next_step: "字".repeat(81) })).ok).toBe(false);
+    expect(store.post(report({ body: "too many links", links: Array.from({ length: 6 }, (_, i) => ({ label: "l", url: `https://example.test/${i}` })) })).ok).toBe(false);
+  });
+
+  it("notifies for explicit action reports by default but not ordinary delivery or progress", () => {
+    const store = new InboxStore(dir());
+    store.post(report({ id: "quiet-del-1", type: "delivery", body: "ordinary" }));
+    store.post(report({ id: "quiet-prog1", type: "progress", body: "step" }));
+    store.post(report({ id: "notify-act1", type: "delivery", action: true, body: "PR #9 已就绪" }));
+    expect(store.notificationsSince(0).reports.map((item) => item.id)).toEqual(["notify-act1"]);
+  });
+
+  it("reports delivered items to the team link callback", () => {
+    const seen: string[] = [];
+    const store = new InboxStore(dir(), { onReport: (item) => seen.push(item.id) });
+    store.post(report({ id: "callback-01", requirement_id: "REQ-abcd1234" }));
+    expect(seen).toEqual(["callback-01"]);
   });
 });
