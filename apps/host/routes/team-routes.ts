@@ -40,8 +40,12 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     });
     return jsonResponse(result, result.ok ? 200 : 409);
   }
-  const teamMatch = /^\/api\/team\/teams\/([^/]+)$/.exec(pathname);
-  if (teamMatch !== null && request.method === "DELETE") { setRequestRoute("/api/team/teams/:id"); return answer(store.deleteTeam(decodeURIComponent(teamMatch[1]!))); }
+  const teamPrefix = "/api/team/teams/";
+  const teamId = pathname.startsWith(teamPrefix) ? pathname.slice(teamPrefix.length) : "";
+  if (teamId !== "" && !teamId.includes("/") && request.method === "DELETE") {
+    setRequestRoute("/api/team/teams/:id");
+    return answer(store.deleteTeam(decodeURIComponent(teamId)));
+  }
   if (pathname === "/api/team/teams" && request.method === "POST") {
     const value = await body();
     if (value === null) return badRequest("invalid_team", "Expected a team object");
@@ -55,10 +59,14 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const references = Array.isArray(value.references) ? value.references.filter((item): item is string => typeof item === "string") : [];
     return answer(store.createTask(value.team_id, value.requirement, references));
   }
-  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
-  if (match !== null) {
-    const id = decodeURIComponent(match[1]!);
-    const action = match[2];
+  const taskPrefix = "/api/team/tasks/";
+  const taskRest = pathname.startsWith(taskPrefix) ? pathname.slice(taskPrefix.length) : null;
+  const taskParts = taskRest === null ? [] : taskRest.split("/");
+  const idPart = taskParts[0] ?? "";
+  const action = taskParts.length === 2 ? taskParts[1] : undefined;
+  const knownAction = action === undefined || (action !== undefined && Object.prototype.hasOwnProperty.call(TASK_ACTION_PATHS, action));
+  if (taskParts.length >= 1 && taskParts.length <= 2 && idPart !== "" && knownAction) {
+    const id = decodeURIComponent(idPart);
     setRequestRoute(action === undefined ? "/api/team/tasks/:id" : TASK_ACTION_PATHS[action] ?? "/api/team/tasks/:id");
     if (action === undefined && request.method === "GET") {
       const task = store.getTask(id);

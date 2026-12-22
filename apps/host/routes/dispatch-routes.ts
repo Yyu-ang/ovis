@@ -50,7 +50,9 @@ export const DISPATCH_MUTATIONS = {
 } as const;
 
 export function dispatchMutationRegistered(method: string, pathname: string): boolean {
-  const row = pathname.replace(/^\/api\/devices\/[0-9a-f]{16}$/, "/api/devices/:id");
+  const devicePrefix = "/api/devices/";
+  const deviceId = pathname.startsWith(devicePrefix) ? pathname.slice(devicePrefix.length) : "";
+  const row = /^[0-9a-f]{16}$/.test(deviceId) ? "/api/devices/:id" : pathname;
   return Object.entries(DISPATCH_MUTATIONS).some(([verb, paths]) => verb === method && paths.some(path => path === row));
 }
 
