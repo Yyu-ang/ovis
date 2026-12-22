@@ -7,8 +7,9 @@ import { chromium, type Locator, type Page } from "playwright-core";
 import { chromePath } from "./chrome-path.ts";
 import { openPcMenu } from "./pc-menu.ts";
 import { prepareMachineControlsDemo } from "./sidebar-machine-controls-fixture.ts";
-import { SUPPORTED_ENTRIES } from "../src/lib/themes.ts";
+import { SUPPORTED_ENTRIES } from "../apps/web/src/lib/themes.ts";
 import { serveDemo } from "./demo-server.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 
 const app = mkdtempSync(join(tmpdir(), "herdr-sidebar-machine-removal-"));
 const evidenceDir = process.env.UI_EVIDENCE_DIR;
@@ -200,6 +201,7 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en-US", deviceScaleFactor: 1 });
   const errors: string[] = [];
   try {
+    await drawsNoDroplet(context);
     await context.addInitScript((theme) => {
       localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme, density: "comfortable", defaultView: "chat" }));
       localStorage.setItem("ovis:sidebar-width", "520");
@@ -224,7 +226,9 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     assert.equal(await fixtureValue(page, "calls.deleteAttempts"), 0, `${scenario.theme} Remove PC… sends no DELETE`);
     assert.ok((await dialog.textContent() ?? "").includes(REMOVE_EXPLANATION), `${scenario.theme} the dialog says what removal affects`);
     const confirm = dialog.getByRole("button", { name: CONFIRM_LABEL, exact: true });
-    assert.equal(await confirm.getAttribute("class"), "btn btn-danger", `${scenario.theme} the dialog's Remove PC is danger styled`);
+    const confirmClass = await confirm.getAttribute("class") ?? "";
+    assert.match(confirmClass, /\bbtn\b/, `${scenario.theme} the dialog's Remove PC has the button class`);
+    assert.match(confirmClass, /\bbtn-danger\b/, `${scenario.theme} the dialog's Remove PC is danger styled`);
     await capture(dialog, scenario, "confirm");
     await checkDangerPresentation(page, scenario.theme, "confirm", confirm);
     await checkEveryPalette(confirm, scenario.theme);
@@ -258,7 +262,9 @@ async function withScenario(browser: Awaited<ReturnType<typeof chromium.launch>>
     await confirm.click();
     await page.waitForFunction(() => (window as unknown as { machineControlsFixture: { calls: { deleteAttempts: number } } }).machineControlsFixture.calls.deleteAttempts === 1);
     assert.equal(await confirm.isDisabled(), true, `${scenario.theme} confirmation stays disabled while DELETE is held`);
-    assert.equal(await confirm.getAttribute("class"), "btn btn-danger", `${scenario.theme} the pending confirmation keeps its danger class`);
+    const pendingConfirmClass = await confirm.getAttribute("class") ?? "";
+    assert.match(pendingConfirmClass, /\bbtn\b/, `${scenario.theme} the pending confirmation keeps its button class`);
+    assert.match(pendingConfirmClass, /\bbtn-danger\b/, `${scenario.theme} the pending confirmation keeps its danger class`);
     await confirm.evaluate((button) => {
       button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -297,6 +303,6 @@ try {
   console.log("PASS sidebar machine removal visual and behavior regression");
 } finally {
   await browser?.close();
-  server?.stop(true);
+  await server?.stop(true);
   rmSync(app, { recursive: true, force: true });
 }

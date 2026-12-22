@@ -1,14 +1,14 @@
-// Explores the real PendingInputs class (server/pending-input.ts): every order of the steps its callers take and
-// of the events around them, up to the bounds of a Config. SKILL.md says what is real code here and what is a
+// Explores the real PendingInputs class (apps/host/panes/pending-input.ts): every order of the steps its callers take and
+// of the events around them, up to the bounds of a Config. README.md says what is real code here and what is a
 // description of the callers and of herdr; the comments below name the code each step stands for.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const ROOT = resolve(import.meta.dir, "../../..");
-const SOURCE = join(ROOT, "server/pending-input.ts");
+const SOURCE = join(ROOT, "apps", "host", "panes", "pending-input.ts");
 
-export const RULES = ["QueueWaitsForTurnEvidence", "NoAutomaticEnterIntoQueuedTurn"] as const;
+export const RULES = ["QueueWaitsForTurnEvidence", "NoAutomaticEnterIntoQueuedTurn", "NativeQueuePreservesOrder"] as const;
 export type Rule = (typeof RULES)[number];
 
 type St = "working" | "idle" | "done" | "blocked" | "unknown";
@@ -32,16 +32,18 @@ interface Inst {
   mark(paneId: string): number;
   current(paneId: string): St | undefined;
   status(paneId: string, status: St): void;
-  observe(paneId: string, status: St, mark: number): void;
+  observe(paneId: string, status: St, mark: number, source?: "snapshot" | "dialog"): void;
   baseline(paneId: string, status: St, askedAt: number): void;
   typedAtOnce(paneId: string, steeringWorkingTurn: boolean): void;
   awaitTurn(paneId: string): object;
   turnOver(paneId: string, wait: object, told: boolean): void;
   resend(paneId: string, id: string, fingerprint: string, task: () => Promise<Reply>, generation?: number): Promise<Reply>;
-  waiting(paneId: string): boolean;
+  waiting(paneId: string, queue?: "next-turn" | "native"): boolean;
   forget(paneId: string): void;
+  replaced(revoke: (paneId: string, fault: Fault) => void): void;
   hold(owner: string, paneId?: string, fault?: Fault): void;
   holdPane(paneId: string, fault: Fault): void;
+  holdQueued(paneId: string, fault: Fault): void;
   move(from: string, to: string, fault: Fault): void;
   expire(): string[];
 }
@@ -49,19 +51,19 @@ type InstClass = new (changed: () => void, now: () => number, startTimeoutMs: nu
 
 export interface Config {
   name: string;
-  /** which agent's keys the callers press: only Codex gets the Escape of server/codex-steering.ts */
+  /** which agent's keys the callers press: only Codex gets the Escape of apps/host/agents/codex/codex-steering.ts */
   agent: "claude" | "codex";
   /** how many messages are sent to the queue in one run */
   messages: number;
   owners: string[];
   /**
    * no description of the agent or of herdr: any status may be applied at any time and any read may say any status.
-   * Only QueueWaitsForTurnEvidence can be asked then; the fields below that describe the agent and herdr are not used.
+   * The queue's ordering and turn evidence can be checked without describing the agent or herdr.
    */
   free: boolean;
   /** what herdr calls the agent at rest: `done` for a finish nobody saw, else `idle` */
   rest: "idle" | "done";
-  /** a snapshot may answer ahead of status events herdr sent before it (server/collector.ts REPLAY_SETTLE_MS) */
+  /** a snapshot may answer ahead of status events herdr sent before it (apps/host/herdr-host/collector.ts REPLAY_SETTLE_MS) */
   overtake: boolean;
   /** an Enter that lands during a turn may wait in the agent's own queue past that turn's end, and run as a turn of its own */
   ownQueue: boolean;
@@ -78,7 +80,7 @@ export interface Config {
   /** the agent or herdr may change between an Enter's `committing` and the Enter reaching the agent */
   slowEnter: boolean;
   /**
-   * Codex is on the server Ovis started for it (server/approvals/codex.ts), which a send asks before it types: at rest it
+   * Codex is on the server Ovis started for it (apps/host/approvals/codex.ts), which a send asks before it types: at rest it
    * takes a message as a turn and tells that turn's end, on a turn it takes nothing and tells that turn's end, and it can
    * lose its connection at any time. Where it answers neither, the message is typed as in every other run
    */
@@ -101,7 +103,7 @@ export interface Config {
   expect: "holds" | Rule;
 }
 
-/** Broken copies of server/pending-input.ts: one edit each, of text that must be there exactly once. */
+/** Broken copies of apps/host/panes/pending-input.ts: one edit each, of text that must be there exactly once. */
 export const VARIANTS: Record<string, { what: string; find: string; put: string }> = {
   "claim-replaces-wait": {
     what: "claim() starts a new gate over a committed one, so a refused Send now ends the wait",
@@ -150,8 +152,13 @@ export const VARIANTS: Record<string, { what: string; find: string; put: string 
   },
   "told-wait-not-counted": {
     what: "waiting() does not count a turn whose end the agent itself tells, so a message sent to the queue is typed at once into it",
-    find: "    return this.gates.get(paneId)?.committed === true || this.turns.has(paneId)\n",
-    put: "    return this.gates.get(paneId)?.committed === true\n",
+    find: '    return (queue === "next-turn" && this.gates.get(paneId)?.committed === true) || this.turns.has(paneId)\n',
+    put: '    return (queue === "next-turn" && this.gates.get(paneId)?.committed === true)\n',
+  },
+  "native-overtakes": {
+    what: "a native submission bypasses unsent messages as well as the committed turn",
+    find: '    return (queue === "next-turn" && this.gates.get(paneId)?.committed === true)',
+    put: '    if (queue === "native") return false;\n    return (queue === "next-turn" && this.gates.get(paneId)?.committed === true)',
   },
   "lost-end-ends-wait": {
     what: "turnOver() ends the Enter's wait when the turn's end can no longer be told, though no status showed that turn to finish",
@@ -168,17 +175,17 @@ export async function loadClass(variant?: string): Promise<InstClass> {
   const edit = VARIANTS[variant];
   if (!edit) throw new Error(`no variant named ${variant}`);
   const source = readFileSync(SOURCE, "utf8");
-  if (source.split(edit.find).length !== 2) throw new Error(`variant ${variant}: its text is not in server/pending-input.ts exactly once. The code changed: bring the variant up to date (SKILL.md, "When you change the covered code on purpose")`);
+  if (source.split(edit.find).length !== 2) throw new Error(`variant ${variant}: its text is not in apps/host/panes/pending-input.ts exactly once. The code changed: bring the variant up to date (README.md beside this file, "When you change the covered code on purpose")`);
   if (scratch === null) { mkdirSync(tmpdir(), { recursive: true }); scratch = mkdtempSync(join(tmpdir(), "verify-turn-gate-")); }
   const file = join(scratch, `${variant}.ts`);
-  writeFileSync(file, source.replace(edit.find, edit.put).replace(/from "\.\.\/shared\/([^"]*)"/g, (_all, rest: string) => `from ${JSON.stringify(join(ROOT, "shared", rest))}`));
+  writeFileSync(file, source.replace(edit.find, edit.put).replace(/from "(\.\.?\/[^"]+)"/g, (_all, path: string) => `from ${JSON.stringify(resolve(dirname(SOURCE), path))}`));
   return ((await import(file)) as { PendingInputs: InstClass }).PendingInputs;
 }
 
 // ---- the saved state ----------------------------------------------------------------------------------------
 
 interface Task {
-  /** the pane id the task was started for: its lane (server/core/input.ts serialize), and the id its calls name */
+  /** the pane id the task was started for: its lane (apps/host/core/input.ts serialize), and the id its calls name */
   lane: string;
   kind: "auto" | "steer" | "submit";
   id: string;
@@ -243,6 +250,41 @@ const F = (code: string): Fault => ({ code, message: code });
 class Violation extends Error { constructor(readonly rule: Rule, readonly why: string) { super(why); } }
 
 export interface Result { config: Config; states: number; ms: number; /** breaks whose path lacked the `via` steps */ passed: number; broken: null | { rule: Rule; why: string; steps: { label: string; after: string }[] } }
+
+/**
+ * The 64-bit hashes of the states seen, in typed arrays (two 32-bit halves a slot, linear probing): about 12 bytes a
+ * hash, where a Set of bigints holds an object and an entry for each. The same hashes as before, so the same states.
+ */
+class HashSet {
+  private hi = new Uint32Array(1 << 20);
+  private lo = new Uint32Array(1 << 20);
+  private used = new Uint8Array(1 << 20);
+  private count = 0;
+
+  /** adds `hash`, an unsigned 64-bit Bun.hash value; false when it was already there. Its key is the value mod 2^64, so `7` and
+   * `7n` are one key here: fine for Bun.hash, which returns one form for one value, not for a caller that mixes them */
+  add(hash: number | bigint): boolean {
+    const value = BigInt.asUintN(64, BigInt(hash));
+    const hi = Number(value >> 32n), lo = Number(value & 0xffff_ffffn);
+    if (!this.put(hi, lo)) return false;
+    if (++this.count * 4 > this.used.length * 3) this.grow();
+    return true;
+  }
+
+  private put(hi: number, lo: number): boolean {
+    const mask = this.used.length - 1;
+    for (let slot = (lo ^ Math.imul(hi, 0x9e37_79b1)) & mask; ; slot = (slot + 1) & mask) {
+      if (this.used[slot] === 0) { this.used[slot] = 1; this.hi[slot] = hi; this.lo[slot] = lo; return true; }
+      if (this.hi[slot] === hi && this.lo[slot] === lo) return false;
+    }
+  }
+
+  private grow(): void {
+    const { hi, lo, used } = this;
+    this.hi = new Uint32Array(used.length * 2); this.lo = new Uint32Array(used.length * 2); this.used = new Uint8Array(used.length * 2);
+    for (let slot = 0; slot < used.length; slot++) if (used[slot] === 1) this.put(hi[slot]!, lo[slot]!);
+  }
+}
 
 export async function explore(config: Config, limit = 60_000_000): Promise<Result> {
   const started = performance.now();
@@ -397,8 +439,15 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
     else if (w.turn === null || inQueue) w.aq.push(task.id);
     else w.turn = "queue";
   };
+  // pending-dispatch.ts keeps the original pane id across the await, even when the row itself has moved.
+  const holdSteer = (w: World, inst: Inst, task: Task): void => {
+    inst.holdQueued(task.lane, F("pending_target_changed"));
+    inst.settle(item(inst, task.id), F("pending_target_changed"), false, false);
+    if (task.pc === "rpc_wait" && task.lane === w.pane) handOver(w, inst);
+    end(w, task);
+  };
   const uncertain = (w: World, inst: Inst, task: Task): void => {
-    // pending.ts dispatchPendingText: once `wrote` is set every failure is submit_changed, which dispatchPending settles uncertain
+    // dispatchPending settles submit_changed as uncertain when the write may have reached the agent.
     inst.settle(item(inst, task.id), F("submit_changed"), true, false);
     end(w, task);
   };
@@ -452,7 +501,7 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
         // ready reading of it. (One that reads the agent at work re-tells what the tracker last recorded: not described.)
         if (config.baseline && w0.base === null && w0.baselines < 1) out.push([`a reconcile reads the pane ${w0.h}`, (w) => { w.base = { s: w.h, at: ++w.seq, p: w.pane }; w.baselines++; }]);
       }
-      // server/core/status.ts reportStatus: pending.status(paneId, ...), then drainPending
+      // apps/host/core/status.ts reportStatus: pending.status(paneId, ...), then drainPending
       if (w0.q.length > 0) out.push([`status event applied: ${w0.q[0]!.s}`, (w, inst) => { const event = w.q.shift()!; applied(w, inst, event.s, event.at, event.p); }]);
       if (w0.base !== null) out.push([`the reconcile's reading is told to the queue as its baseline: ${w0.base.s}`, (w, inst) => {
         const base = w.base!;
@@ -461,7 +510,7 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
         // asked for before any commit of the class's clock (gates are saved as committed at 0) and after no reading the class
         // keeps (readAt is not saved): the class takes it as the pane's status under an open wait, and as a snapshot read
         // with none. Its other cases (asked after the Enter, or before a later reading) are the unit tests' of
-        // server/core/pending-turn-gate.test.ts
+        // apps/host/core/pending-turn-gate.test.ts
         if (resting(base.s) && !base.stale) inst.baseline(base.p, base.s, -1);
       }]);
     }
@@ -471,7 +520,7 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
     if (w0.dialog !== null) out.push(["the dialog has closed: read as before the refusal (observe at its mark)", (w, inst) => {
       const { id, lane, mark, before } = w.dialog!;
       w.dialog = null;
-      if (inst.records.get(id)?.message.state === "queued" && inst.mark(lane) === mark && inst.current(lane) === "blocked") inst.observe(lane, before, mark);
+      if (inst.records.get(id)?.message.state === "queued" && inst.mark(lane) === mark && inst.current(lane) === "blocked") inst.observe(lane, before, mark, "dialog");
     }]);
 
     // ---- Codex's own server tells the awaited turn's end, or can no longer: pending.ts behindCodexTurn, then drainPending ----
@@ -494,6 +543,12 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
       // status.ts paneGone: holdPendingPane, then pending.forget
       inst.holdPane(w.pane, F("pane_not_found")); inst.forget(w.pane);
       w.gone = true; w.told = null; for (const task of w.tasks) task.lost = true;
+      handOver(w, inst);
+    }]);
+    if (config.gone && live) out.push(["herdr is replaced: retire the old pane's input and leases", (w, inst) => {
+      inst.replaced((pane, fault) => inst.holdPane(pane, fault));
+      w.gone = true; w.told = null; w.base = null; w.q = [];
+      for (const task of w.tasks) task.lost = true;
       handOver(w, inst);
     }]);
     if (config.moves && live && !w0.moved) out.push(["herdr moves the pane under a new id", (w, inst) => {
@@ -592,19 +647,43 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
           // pendingContext: Codex with its question queue collapsed counts as at work, whatever herdr reads
           if (!t0.lost && config.agent === "codex") add(`Codex's questions are collapsed: accepted to ${t0.hold ? "hold" : "queue"} (observe blocked, enqueue)`, accept);
         }
-        else if (resting(t0.ctx) && !t0.hold && !inst0.waiting(t0.lane)) add("nothing waits and the agent is at rest: typed at once, its Enter lands", (w, inst, task) => {
-          if (config.atOnce && checks("NoAutomaticEnterIntoQueuedTurn") && w.waits.length > 0 && (w.turn === "queue" || w.aq.length > 0)) {
-            throw new Violation("NoAutomaticEnterIntoQueuedTurn", `${task.id}, sent to the queue, was typed at once while the agent ${w.turn === "queue" ? "is on" : "has yet to begin"} the turn of ${w.waits[0]!.by}, whose wait is still open`);
-          }
-          // pending.ts: its committing, as a queued message's: PendingInputs.typedAtOnce
-          atOnceBehindToldTurn(w, task);
-          inst.typedAtOnce(task.lane, false);
-          enterLands(w, null, false);
-          end(w, task);
-        });
+        else if (resting(t0.ctx) && !t0.hold && !inst0.waiting(t0.lane)) {
+          add("nothing waits and the agent is at rest: typed at once, its Enter lands", (w, inst, task) => {
+            if (config.atOnce && checks("NoAutomaticEnterIntoQueuedTurn") && w.waits.length > 0 && (w.turn === "queue" || w.aq.length > 0)) {
+              throw new Violation("NoAutomaticEnterIntoQueuedTurn", `${task.id}, sent to the queue, was typed at once while the agent ${w.turn === "queue" ? "is on" : "has yet to begin"} the turn of ${w.waits[0]!.by}, whose wait is still open`);
+            }
+            // pending.ts: its committing, as a queued message's: PendingInputs.typedAtOnce
+            atOnceBehindToldTurn(w, task);
+            inst.typedAtOnce(task.lane, false);
+            enterLands(w, null, false);
+            end(w, task);
+          });
+          // pending.ts: a drawn waiting card or active card wait at rest holds back typing at once and accepts the row held (never auto-drained into a post-card turn)
+          add("waiting card holds back typing at once: accepted held (observe, enqueue held)", (w, inst, task) => {
+            observe(w, inst, task, task.ctx!);
+            nextId = task.id;
+            try { inst.enqueue(task.owner, task.lane, NAMES.indexOf(task.id) + 1, task.id, null, IDENTITY, true); } catch { /* refused: pending_uncertain */ }
+            end(w, task);
+          });
+        }
         else add(`accepted to ${t0.hold ? "hold" : "queue"} (observe ${t0.ctx}, enqueue)`, accept);
+        // pending-frames.ts: pendingFrames.submit with queue_agent.
+        if (config.free && checks("NativeQueuePreservesOrder") && !t0.lost && !t0.hold
+          && t0.ctx !== "blocked" && !inst0.waiting(t0.lane, "native")) {
+          add("submit to the agent's own queue", (w, inst, task) => {
+            atOnceBehindToldTurn(w, task);
+            for (const row of inst.records.values()) {
+              if (row.paneId === task.lane && (row.inFlight || row.message.state === "queued" || (row.message.state === "uncertain" && !inst.reviewOnly.has(row)))) {
+                throw new Violation("NativeQueuePreservesOrder", `${task.id} reached the agent before ${row.message.id} was settled`);
+              }
+            }
+            inst.typedAtOnce(task.lane, task.ctx === "working");
+            end(w, task);
+          });
+        }
         // pending.ts: a send typed at once asks Codex's own server first (sendCodexTextAsData)
         if (config.served && !t0.lost && resting(t0.ctx) && !t0.hold && !inst0.waiting(t0.lane)) {
+          add("Codex no longer proves the target thread: refused before turn/start", (w, _inst, task) => end(w, task));
           if (serverAtRest(w0)) add("nothing waits: typed at once as a turn, the request reaches Codex's server, at rest", (w, inst, task) => {
             if (config.atOnce && checks("NoAutomaticEnterIntoQueuedTurn") && w.waits.length > 0 && (w.turn === "queue" || w.aq.length > 0)) {
               throw new Violation("NoAutomaticEnterIntoQueuedTurn", `${task.id}, sent to the queue, was sent at once while the agent ${w.turn === "queue" ? "is on" : "has yet to begin"} the turn of ${w.waits[0]!.by}, whose wait is still open`);
@@ -649,7 +728,8 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
         else if (t0.ctx === "blocked") add("the agent waits for an answer: put off (observe blocked)", putOff("agent_blocked", "blocked"));
         else {
           add("pasted", (_w, _inst, task) => { task.pc = "pasted"; });
-          add("refused before the paste: held", (w, inst, task) => { inst.settle(item(inst, task.id), F("target_changed"), false, false); end(w, task); });
+          // Includes sendCodexTextAsData losing the target before turn/start.
+          add("refused before the paste: held", (w, inst, task) => { inst.settle(item(inst, task.id), F("pending_target_changed"), false, false); end(w, task); });
           add("a prompt is on the screen: put off (observe blocked)", putOff("agent_blocked", "blocked"));
           // composer.ts refuseClaudeDialog: Claude's record names a dialog (ClaudeDialogRefusal), and its record is read again later
           if (config.agent === "claude") add("Claude's record names a dialog: put off (observe blocked), its record read again later", (w, inst, task) => {
@@ -721,12 +801,7 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
       }
       if (t0.kind === "steer" && t0.pc === "rpc_loaded") {
         add("refused before Codex's steer: held", (w, inst, task) => { inst.settle(item(inst, task.id), F("submit_timeout"), false, false); end(w, task); });
-        add("Codex's loaded threads changed: held, with what waits behind it", (w, inst, task) => {
-          const it = item(inst, task.id);
-          inst.holdPane(it.paneId, F("pending_target_changed"));
-          inst.settle(it, F("pending_target_changed"), false, false);
-          end(w, task);
-        });
+        add("Codex's loaded threads changed: held, with what waits behind it", holdSteer);
         if (!t0.lost) {
           add("Codex's app server leaves the send to the terminal", (_w, _inst, task) => { task.rpcTried = true; task.enterMark = -2; task.pc = "sclaimed"; });
           if (config.free || config.lateEvents || w0.q.length === 0) {
@@ -742,12 +817,17 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
                 task.pc = "rpc_sent";
               });
             }
-            add("committing (steering via Codex's app server); steer fails: uncertain", (w, inst, task) => {
+            add("committing (steering via Codex's app server); waiting for Codex's reply without delivery", (w, inst, task) => {
               commitRpc(w, inst, task);
-              uncertain(w, inst, task);
+              task.pc = "rpc_wait";
             });
           }
         }
+        return;
+      }
+      if (t0.kind === "steer" && t0.pc === "rpc_wait") {
+        add("Codex refuses the steer: held, with what waits behind it", holdSteer);
+        add("Codex's app server reply is lost: uncertain", uncertain);
         return;
       }
       if (t0.kind === "steer" && t0.pc === "rpc_sent") {
@@ -802,6 +882,9 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
         if (t0.pc === "escaped") add("the restart is not confirmed: uncertain, its turn kept", unconfirmed);
         else if (!loops) add(rereads ? "Codex reads at rest after the Enter: sent" : "sent", (w, inst, task) => { inst.settle(item(inst, task.id)); end(w, task); });
         if (rereads) add("Codex reads at work after the Enter: uncertain, its turn kept", unconfirmed);
+        // codex-steering.ts interruptCodexSteering answers "queued" for a Send now to an agy at work that shows no queued
+        // row of the message to send now (alt+m): its Enter went, and dispatchPending settles it as it does "unconfirmed"
+        if (t0.pc === "entered" && t0.steering && t0.kind === "steer" && config.agent !== "codex") add("agy shows no queued row of it to send now: uncertain, its turn kept", unconfirmed);
         add(loops ? "Codex's immediate delivery is not confirmed in time: uncertain" : "the send's outcome is not known: uncertain", uncertain);
         // codex-steering.ts interruptCodexSteering: read, and Escape once the steering panel shows the message
         if (loops) add("Send now reads the pane for Codex's steering panel", (_w, inst, task) => { task.statusAtRead = inst.current(task.lane) ?? "none"; task.reading = true; task.pc = "loop"; });
@@ -872,12 +955,28 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
   let passed = 0;
   const stepsOf = (from: string): Step[] => { const w = JSON.parse(from) as World; return steps(w, restore(w.c)); };
   // a state is known by a 64-bit hash of its text; the queue keeps the text until the state has been expanded
-  const seen = new Set<number | bigint>();
-  const parent: number[] = [];
-  const via: string[] = [];
-  const queue: string[] = [];
+  const seen = new HashSet();
+  // for each state, the state it was reached from and the step that reached it, as its place in `stepNames`, in typed
+  // columns: read only to rebuild the path to a break
+  let parent = new Int32Array(1 << 20), via = new Int32Array(1 << 20), states = 0;
+  const reached = (from: number, step: number): void => {
+    if (states === parent.length) {
+      const grownParent = new Int32Array(states * 2), grownVia = new Int32Array(states * 2);
+      grownParent.set(parent); grownVia.set(via); parent = grownParent; via = grownVia;
+    }
+    parent[states] = from; via[states] = step; states++;
+  };
+  const stepNames: string[] = [""];
+  const stepIndex = new Map<string, number>([["", 0]]);
+  const stepNumber = (label: string): number => {
+    let index = stepIndex.get(label);
+    if (index === undefined) { index = stepNames.push(label) - 1; stepIndex.set(label, index); }
+    return index;
+  };
+  // the texts of the states not yet expanded: state `first` and every later one
+  let queue: string[] = [], first = 0;
   const start = JSON.stringify(init);
-  seen.add(Bun.hash(start)); parent.push(-1); via.push(""); queue.push(start);
+  seen.add(Bun.hash(start)); reached(-1, 0); queue.push(start);
   let broken: Result["broken"] = null;
   // VTG_STEPS=1 lists how often each kind of step was taken: a kind that never is has become unreachable
   const kinds = process.env["VTG_STEPS"] ? new Map<string, number>() : null;
@@ -893,9 +992,11 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
       ...(w.told ? [`the queue waits for a turn's end Codex's server tells${w.told.over ? ", which the agent has ended" : ""}`] : []),
     ].join("; ");
   };
-  for (let at = 0; at < queue.length && broken === null; at++) {
-    const from = queue[at]!;
-    queue[at] = "";
+  for (let at = 0; at < states && broken === null; at++) {
+    const from = queue[at - first]!;
+    queue[at - first] = "";
+    // drop the slots of the states already expanded
+    if (at - first >= 1 << 20) { queue = queue.slice(at - first + 1); first = at + 1; }
     for (const step of stepsOf(from)) {
       let next: World;
       try { next = await take(from, step); }
@@ -903,7 +1004,7 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
         if (!(error instanceof Violation)) throw error;
         if (taken((JSON.parse(from) as World).via, step[0]) < needles.length) { passed++; continue; }
         const labels: string[] = [step[0]];
-        for (let up = at; parent[up]! >= 0; up = parent[up]!) labels.unshift(via[up]!);
+        for (let up = at; parent[up]! >= 0; up = parent[up]!) labels.unshift(stepNames[via[up]!]!);
         const path: { label: string; after: string }[] = [];
         let state = start;
         for (const label of labels.slice(0, -1)) {
@@ -918,12 +1019,12 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
       if (kinds) { const kind = step[0].replace(/\b[XYZW]\b/g, "M").replace(/\b[ab]\b/g, "page"); kinds.set(kind, (kinds.get(kind) ?? 0) + 1); }
       const text = JSON.stringify(next);
       const hash = Bun.hash(text);
-      if (seen.has(hash)) continue;
-      seen.add(hash); parent.push(at); via.push(step[0]); queue.push(text);
-      if (process.env["VTG_PROGRESS"] && parent.length % 100_000 === 0) console.error(`${config.name}: ${parent.length} states, ${queue.length - at} to go, ${Math.round((performance.now() - started) / 1000)} s`);
-      if (parent.length > limit) throw new Error(`${config.name}: more than ${limit} states; the bounds grew`);
+      if (!seen.add(hash)) continue;
+      reached(at, stepNumber(step[0])); queue.push(text);
+      if (process.env["VTG_PROGRESS"] && states % 100_000 === 0) console.error(`${config.name}: ${states} states, ${states - at} to go, ${Math.round((performance.now() - started) / 1000)} s`);
+      if (states > limit) throw new Error(`${config.name}: more than ${limit} states; the bounds grew`);
     }
   }
   if (kinds) for (const [kind, count] of [...kinds].sort(([a], [b]) => a.localeCompare(b))) console.error(`${String(count).padStart(9)}  ${kind}`);
-  return { config, states: parent.length, ms: Math.round(performance.now() - started), passed, broken };
+  return { config, states, ms: Math.round(performance.now() - started), passed, broken };
 }

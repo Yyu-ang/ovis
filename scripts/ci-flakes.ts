@@ -8,6 +8,29 @@ export interface LaneFailure {
   readonly message: string | null;
 }
 
+/** Distinct timed-out scripts in one browser job attempt at or above which the attempt counts as runner/host overload rather than individual script flakes. */
+export const OVERLOADED_TIMEOUT_SCRIPTS = 4;
+
+export const isTimeoutFailure = (failure: Pick<LaneFailure, "message">): boolean =>
+  failure.message !== null && (/^Timed out\b/.test(failure.message) || /\bTimeoutError:/.test(failure.message));
+
+export const overloadedTimeoutCount = (failures: readonly LaneFailure[]): number =>
+  new Set(failures.filter(isTimeoutFailure).map((failure) => failure.script)).size;
+
+export const isOverloadedJob = (failures: readonly LaneFailure[]): boolean =>
+  overloadedTimeoutCount(failures) >= OVERLOADED_TIMEOUT_SCRIPTS;
+
+export interface OverloadedJob {
+  readonly runId: number;
+  readonly jobId: number;
+  readonly jobName: string;
+  readonly branch: string;
+  readonly main: boolean;
+  readonly createdAt: string;
+  readonly timeouts: number;
+  readonly scripts: number;
+}
+
 function timedOut(header: string): string | null {
   const said = header.match(/Timed out after \d+s/)?.[0];
   if (said !== undefined) return said;
@@ -131,20 +154,38 @@ async function flaggedFlaky(repo: string, job: Job): Promise<boolean | "unread">
 interface Annotation { readonly title: string | null }
 const isFlakyWarning = (annotation: Annotation): boolean => annotation.title?.startsWith("Flaky browser script") === true;
 
-/** GraphQL's answer to SUITE_QUERY: one entry per check suite asked for, each check run (a job of any attempt) with its first annotations. */
-export interface SuiteAnswer {
-  readonly data: { readonly nodes: readonly ({ readonly checkRuns?: { readonly nodes: readonly { readonly databaseId: number; readonly annotations: { readonly totalCount: number; readonly nodes: readonly Annotation[] } }[] } } | null)[] };
+interface CheckRunAnswer { readonly databaseId: number; readonly annotations: { readonly totalCount: number; readonly nodes: readonly Annotation[] } }
+
+/** GraphQL's answer to suitePageQuery: by alias `s<i>`, one page of the i-th check suite's check runs (jobs of any attempt) with their first annotations. */
+interface SuitePagesAnswer {
+  readonly data: Readonly<Record<string, { readonly checkRuns?: { readonly pageInfo?: { readonly hasNextPage: boolean; readonly endCursor?: string | null } | null; readonly nodes: readonly CheckRunAnswer[] } } | null>>;
 }
-// checkType ALL: without it a suite lists only its latest attempt's check runs, and the scan reads every attempt
-const SUITE_QUERY = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on CheckSuite { checkRuns(first: 100, filterBy: {checkType: ALL}) { nodes { databaseId annotations(first: 15) { totalCount nodes { title } } } } } } }";
 
 /**
- * Whether each check run in the answer carries the flaky warning, by job id (a check run's id is its job's). A run with
- * more annotations than the answer holds, none of them the warning, is left out: its annotations are read through REST.
+ * GitHub refuses a query whose nested connections ask for too many nodes ("Resource limits for this query exceeded"):
+ * 20 suites x 100 check runs x 15 annotations did on run 48888165593. A query asks for at most SUITES_PER_QUERY x
+ * RUNS_PER_PAGE x (1 + ANNOTATIONS_PER_RUN) = 1,600 nodes however many runs and jobs a day has, and pages on by cursor.
  */
-export function flaggedJobs(answer: SuiteAnswer): Map<number, boolean> {
+const SUITES_PER_QUERY = 4;
+const RUNS_PER_PAGE = 25;
+const ANNOTATIONS_PER_RUN = 15;
+
+// checkType ALL: without it a suite lists only its latest attempt's check runs, and the scan reads every attempt
+const suitePageQuery = (suites: number): string => {
+  const indexes = Array.from({ length: suites }, (_, index) => index);
+  const variables = indexes.map((index) => `$id${index}: ID!, $after${index}: String`).join(", ");
+  const fields = indexes.map((index) =>
+    `s${index}: node(id: $id${index}) { ... on CheckSuite { checkRuns(first: ${RUNS_PER_PAGE}, after: $after${index}, filterBy: {checkType: ALL}) { pageInfo { hasNextPage endCursor } nodes { databaseId annotations(first: ${ANNOTATIONS_PER_RUN}) { totalCount nodes { title } } } } } }`);
+  return `query(${variables}) { ${fields.join(" ")} }`;
+};
+
+/**
+ * Whether each check run carries the flaky warning, by job id (a check run's id is its job's). A run with more
+ * annotations than the answer holds, none of them the warning, is left out: its annotations are read through REST.
+ */
+function flaggedJobs(runs: readonly CheckRunAnswer[]): Map<number, boolean> {
   const flagged = new Map<number, boolean>();
-  for (const run of answer.data.nodes.flatMap((suite) => suite?.checkRuns?.nodes ?? [])) {
+  for (const run of runs) {
     const flaky = run.annotations.nodes.some(isFlakyWarning);
     if (flaky || run.annotations.totalCount <= run.annotations.nodes.length) flagged.set(run.databaseId, flaky);
   }
@@ -152,22 +193,31 @@ export function flaggedJobs(answer: SuiteAnswer): Map<number, boolean> {
 }
 
 /**
- * The flaky warnings of these runs' jobs, 20 check suites a GraphQL query: one REST request per passed job would spend
- * most of the Actions token's 1,000 REST requests an hour on a day's scan. A job missing from the map (a suite past 100
- * check runs, or a query a server error or GraphQL's rate limit kept from us) has its annotations read through REST as
- * before.
+ * The flaky warnings of the jobs of these check suites, read a page of several suites at a time through GraphQL: one
+ * REST request per passed job would spend most of the Actions token's 1,000 REST requests an hour on a day's scan. A
+ * job missing from the map (one whose page a server error or GraphQL's rate limit kept from us, or past a page that
+ * gave no new cursor to go on from) has its annotations read through REST as before.
  */
-async function flaggedBySuite(runs: readonly Run[]): Promise<Map<number, boolean>> {
+export async function flaggedBySuite(suites: readonly string[], api: typeof gh = gh): Promise<Map<number, boolean>> {
   const flagged = new Map<number, boolean>();
-  for (let start = 0; start < runs.length; start += 20) {
-    const ids = runs.slice(start, start + 20).flatMap((run) => ["-f", `ids[]=${run.check_suite_node_id}`]);
+  const pages: { readonly suite: string; readonly after: string | null; readonly seen: ReadonlySet<string> }[] = suites.map((suite) => ({ suite, after: null, seen: new Set() }));
+  while (pages.length > 0) {
+    const batch = pages.splice(0, SUITES_PER_QUERY);
+    const variables = batch.flatMap(({ suite, after }, index) => ["-f", `id${index}=${suite}`, ...(after === null ? [] : ["-f", `after${index}=${after}`])]);
     let text: string;
-    try { text = await gh(["api", "graphql", "-f", `query=${SUITE_QUERY}`, ...ids]); }
+    try { text = await api(["api", "graphql", "-f", `query=${suitePageQuery(batch.length)}`, ...variables]); }
     catch (error) {
       if (error instanceof GhError && /HTTP 5\d\d\b|rate limit/i.test(error.message)) continue;
       throw error;
     }
-    for (const [job, flaky] of flaggedJobs(JSON.parse(text))) flagged.set(job, flaky);
+    const answer: SuitePagesAnswer = JSON.parse(text);
+    batch.forEach(({ suite, seen }, index) => {
+      const runs = answer.data[`s${index}`]?.checkRuns;
+      if (runs === undefined) return;
+      for (const [job, flaky] of flaggedJobs(runs.nodes)) flagged.set(job, flaky);
+      const next = runs.pageInfo?.hasNextPage === true ? runs.pageInfo.endCursor : null;
+      if (typeof next === "string" && !seen.has(next)) pages.push({ suite, after: next, seen: new Set([...seen, next]) });
+    });
   }
   return flagged;
 }
@@ -177,6 +227,7 @@ export interface ScanStats {
   jobs: number;
   jobsSkipped: number;
   jobsClean: number;
+  jobsOverloaded: number;
   logsRead: number;
   runsUnread: number;
   logsUnread: number;
@@ -189,6 +240,14 @@ export interface Scan {
   readonly until: string;
   readonly stats: ScanStats;
   readonly rows: readonly RankedFailure[];
+  readonly overloaded: readonly OverloadedJob[];
+}
+
+export function sortOverloadedJobs(jobs: readonly OverloadedJob[]): OverloadedJob[] {
+  return [...jobs].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt) ||
+    b.runId - a.runId ||
+    a.jobId - b.jobId);
 }
 
 export async function scan(hours: number, repoName?: string): Promise<Scan> {
@@ -201,7 +260,7 @@ export async function scan(hours: number, repoName?: string): Promise<Scan> {
   ]));
   const runs = runPages.flatMap((page) => page.workflow_runs);
   const defaultBranch = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
-  const stats: ScanStats = { runs: runs.length, jobs: 0, jobsSkipped: 0, jobsClean: 0, logsRead: 0, runsUnread: 0, logsUnread: 0 };
+  const stats: ScanStats = { runs: runs.length, jobs: 0, jobsSkipped: 0, jobsClean: 0, jobsOverloaded: 0, logsRead: 0, runsUnread: 0, logsUnread: 0 };
   const groups = await pooled(runs, async (run) => {
     const jobs: { run: Run; job: Job }[] = [];
     for (let attempt = 1; attempt <= run.run_attempt; attempt++) {
@@ -224,8 +283,9 @@ export async function scan(hours: number, repoName?: string): Promise<Scan> {
     return jobs;
   });
   const passed = groups.flat().filter(({ job }) => job.conclusion === "success");
-  const suites = await flaggedBySuite([...new Set(passed.map(({ run }) => run))]);
+  const suites = await flaggedBySuite([...new Set(passed.map(({ run }) => run.check_suite_node_id))]);
   let allowEscapes = true;
+  const overloaded: OverloadedJob[] = [];
   const observations = await pooled(groups.flat(), async ({ run, job }) => {
     const flagged = job.conclusion === "success" ? suites.get(job.id) ?? await flaggedFlaky(repo, job) : true;
     if (flagged === false) {
@@ -254,23 +314,40 @@ export async function scan(hours: number, repoName?: string): Promise<Scan> {
       return [];
     }
     stats.logsRead++;
-    return parseLaneLog(log).map((failure) => ({
-      ...failure, main: isMainRun(run, defaultBranch), runId: run.id, branch: run.head_branch, createdAt: run.created_at,
+    const parsed = parseLaneLog(log);
+    const main = isMainRun(run, defaultBranch);
+    if (isOverloadedJob(parsed)) {
+      stats.jobsOverloaded++;
+      overloaded.push({
+        runId: run.id,
+        jobId: job.id,
+        jobName: job.name,
+        branch: run.head_branch,
+        main,
+        createdAt: run.created_at,
+        timeouts: overloadedTimeoutCount(parsed),
+        scripts: new Set(parsed.map((failure) => failure.script)).size,
+      });
+      return [];
+    }
+    return parsed.map((failure) => ({
+      ...failure, main, runId: run.id, branch: run.head_branch, createdAt: run.created_at,
     }));
   });
-  return { repo, hours, since, until: until.toISOString(), stats, rows: aggregateFailures(observations.flat()) };
+  return { repo, hours, since, until: until.toISOString(), stats, rows: aggregateFailures(observations.flat()), overloaded: sortOverloadedJobs(overloaded) };
 }
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: { hours: { type: "string", default: "24" }, repo: { type: "string" }, json: { type: "boolean", default: false } },
   });
-  const { since, stats, rows } = await scan(Number(values.hours), values.repo);
+  const { since, stats, rows, overloaded } = await scan(Number(values.hours), values.repo);
   if (values.json) {
-    console.log(JSON.stringify({ ...stats, rows }, null, 2));
+    console.log(JSON.stringify({ ...stats, rows, overloaded }, null, 2));
     return;
   }
-  console.log(`${stats.runs} CI runs since ${since}; browser jobs: ${stats.jobs}, of which ${stats.jobsClean} passed with no second run, ${stats.logsRead} had their log read and ${stats.jobsSkipped} were skipped (running, skipped or without a log).`);
+  const overloadedNote = stats.jobsOverloaded > 0 ? `, ${stats.jobsOverloaded} overloaded` : "";
+  console.log(`${stats.runs} CI runs since ${since}; browser jobs: ${stats.jobs}, of which ${stats.jobsClean} passed with no second run, ${stats.logsRead} had their log read${overloadedNote} and ${stats.jobsSkipped} were skipped (running, skipped or without a log).`);
   if (stats.jobs === 0) {
     console.log(stats.runsUnread > 0 ? `Nothing was read: ${stats.runsUnread} run attempts' job lists answered a server error.` : "Nothing was read.");
     return;
@@ -278,11 +355,17 @@ async function main(): Promise<void> {
   const unread = stats.runsUnread + stats.logsUnread;
   if (unread > 0) console.log(`Not read for a server error: ${stats.runsUnread} run attempts' job lists and ${stats.logsUnread} jobs whose log or annotations could not be read.`);
   if (rows.length === 0) {
-    console.log(unread > 0 ? "No browser script failed or needed a second run in what could be read." : "No browser script failed or needed a second run.");
-    return;
+    const scope = overloaded.length > 0 ? " outside overloaded jobs" : "";
+    console.log(unread > 0 ? `No browser script failed or needed a second run${scope} in what could be read.` : `No browser script failed or needed a second run${scope}.`);
+  } else {
+    console.log("failed\tflaky\ton main\tscript\tsite\tmessage\tmost recent run\tbranch");
+    for (const row of rows) console.log([row.failed, row.flaky, row.main, row.script, row.site ?? "-", row.message ?? "-", row.runId, row.branch].join("\t"));
   }
-  console.log("failed\tflaky\ton main\tscript\tsite\tmessage\tmost recent run\tbranch");
-  for (const row of rows) console.log([row.failed, row.flaky, row.main, row.script, row.site ?? "-", row.message ?? "-", row.runId, row.branch].join("\t"));
+  if (overloaded.length > 0) {
+    console.log(`\noverloaded browser jobs (${OVERLOADED_TIMEOUT_SCRIPTS}+ timed-out scripts in one attempt, excluded from script counts):`);
+    console.log("timeouts\tscripts\ton main\tjob\trun\tbranch");
+    for (const item of overloaded) console.log([item.timeouts, item.scripts, item.main ? "yes" : "no", item.jobName, item.runId, item.branch].join("\t"));
+  }
 }
 
 if (import.meta.main) {

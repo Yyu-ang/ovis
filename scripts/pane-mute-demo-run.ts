@@ -4,25 +4,26 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, devices, type Browser, type BrowserContext, type Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import type { Machine } from "../shared/machines.ts";
-import { paneStorageId } from "../shared/machines.ts";
-import { preferencesConflict, type SharedPreferences } from "../shared/preferences.ts";
-import type { ServerMessage } from "../shared/protocol.ts";
-import { handlePreferencesRequest, PreferenceStore } from "../server/preferences.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import type { Machine } from "../packages/protocol/machines.ts";
+import { paneStorageId } from "../packages/protocol/machines.ts";
+import { preferencesConflict, type SharedPreferences } from "../packages/protocol/preferences.ts";
+import type { ServerMessage } from "../packages/protocol/protocol.ts";
+import { handlePreferencesRequest, PreferenceStore } from "../apps/host/services/preferences.ts";
 import { appContext } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
 import { contextMenuKey } from "./context-menu-key.ts";
+import { partUnits } from "./script-parts.ts";
 import { sheetRisen } from "./settings-page.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
 
 interface RosterPatch { secondPc?: "connected" | "disconnected" | null; longLabel?: { paneId: string; label: string } | null; empty?: boolean; loading?: boolean }
 declare global {
   interface Window {
     muteFixture: {
       documents: SharedPreferences[];
-      spies: { notifications: { title: string; body?: string; tag?: string }[]; oscillators: number };
+      spies: { notifications: { title: string; body?: string | undefined; tag?: string | undefined }[]; oscillators: number };
       frame(machineId: string, message: ServerMessage): void;
       roster(patch: RosterPatch): Promise<void>;
       hide(hidden: boolean): void;
@@ -32,10 +33,26 @@ declare global {
 
 function installMuteFixture(): void {
   const watch = new URLSearchParams(location.search).get("mute-fixture") === "watch";
-  const spies = { notifications: [] as { title: string; body?: string; tag?: string }[], oscillators: 0 };
+  const spies = { notifications: [] as { title: string; body?: string | undefined; tag?: string | undefined }[], oscillators: 0 };
   const documents: SharedPreferences[] = [];
   const patch: RosterPatch = {};
-  const patched = (machines: Machine[]): Machine[] => {
+  // the pane statuses this fixture told the page, kept in every roster it serves as a real server's roster keeps
+  // what it pushed: a roster read after a frame (pane-exited schedules one) must not take the status back
+  const told = new Map<string, Extract<ServerMessage, { type: "pane-status" }>>();
+  const withTold = (machines: Machine[]): Machine[] => machines.map((machine) => {
+    if (!machine.snapshot) return machine;
+    const statusOf = (paneId: string | null | undefined) => paneId ? told.get(`${machine.id}\u0000${paneId}`) : undefined;
+    return { ...machine, snapshot: { ...machine.snapshot,
+      panes: machine.snapshot.panes.map((pane) => {
+        const status = statusOf(pane.pane_id);
+        return status ? { ...pane, agent_status: status.agent_status, ...(status.finish_id === undefined ? {} : { finish_id: status.finish_id }) } : pane;
+      }),
+      agents: machine.snapshot.agents.map((agent) => {
+        const status = statusOf(agent.pane_id);
+        return status ? { ...agent, agent_status: status.agent_status } : agent;
+      }) } };
+  });
+  const shaped = (machines: Machine[]): Machine[] => {
     const local = machines[0];
     if (!local?.snapshot) return machines;
     if (patch.loading) return [{ ...local, snapshot: null }];
@@ -45,6 +62,7 @@ function installMuteFixture(): void {
     if (patch.secondPc) return [...machines, { ...structuredClone(local), id: "pc-2", name: "Laptop", state: patch.secondPc, error: null }];
     return machines;
   };
+  const patched = (machines: Machine[]): Machine[] => withTold(shaped(machines));
   const fetchDemo = window.fetch;
   window.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
@@ -85,7 +103,7 @@ function installMuteFixture(): void {
         set: (handler: (event: MessageEvent<string>) => void) => { handlers.set(this, handler); },
       });
     }
-    close(): void { handlers.delete(this); super.close(); }
+    override close(): void { handlers.delete(this); super.close(); }
   };
   const feed = new DemoSource("/fixture/preferences/events");
   feed.onmessage = (event: MessageEvent<string>) => {
@@ -120,7 +138,10 @@ function installMuteFixture(): void {
   window.muteFixture = {
     documents,
     spies,
-    frame(machineId, message) { inject({ type: "machine-message", machine_id: machineId, message }); },
+    frame(machineId, message) {
+      if (message.type === "pane-status") told.set(`${machineId}\u0000${message.pane_id}`, message);
+      inject({ type: "machine-message", machine_id: machineId, message });
+    },
     async roster(next) {
       Object.assign(patch, next);
       const { machines } = await (await window.fetch("/api/machines")).json();
@@ -202,7 +223,7 @@ async function openTab(context: BrowserContext, query = ""): Promise<Page> {
   await page.locator(".conn-live").waitFor({ state: "attached" });
   await row(page, "local", P).waitFor({ state: "attached" });
   await page.waitForFunction(() => window.muteFixture.documents.length > 0);
-  // the demo's own turn on the open pane ends 4.5 s after load (site/demo/transport.ts): every count and
+  // the demo's own turn on the open pane ends 4.5 s after load (apps/web/site/demo/transport.ts): every count and
   // every capture comes after it, so none races that finish
   await page.locator(`.pane-item:has(.pane-select[title^="${OPENED} —"]) [data-status="idle"]`).first().waitFor({ state: "attached", timeout: 10_000 });
   return page;
@@ -328,153 +349,158 @@ export async function runPaneMute(): Promise<void> { try {
     try {
       const key = paneStorageId("local", P);
       const checks: string[] = [];
+      const part = partUnits();
 
-      // the behaviour sections stay together and in this order: the finish and barrier counters run on from one to the next
-      openStore("pre-feature");
-      {
-        const context = await newContext(browser, false, {});
-        const page = await openTab(context);
-        assert.deepEqual(await getPreferences(page), { revision: 3, settings: {}, pins: [], muted_panes: [] }, "GET of a pre-feature document carries the empty list");
-        assert.deepEqual(await page.evaluate(() => window.muteFixture.documents[0]), { revision: 3, settings: {}, pins: [], muted_panes: [] }, "the stream's opening document carries the empty list");
-        await openMenu(page, false, "local", P);
-        assert.equal(await muteItem(page).getAttribute("aria-checked"), "false", "the row menu offers Mute alerts, unchecked");
-        await muteItem(page).click();
-        const saved = await storeHolds("the first mute", (document) => document.muted_panes?.includes(key) === true);
-        const { state_id: savedId, ...savedRest } = saved;
-        assert.match(savedId ?? "", /^[0-9a-f]{32}$/, "the first save names the state folder");
-        assert.deepEqual(savedRest, { revision: 4, settings: {}, pins: [], muted_panes: [key] }, "the first mute is saved over the pre-feature document");
-        await page.waitForFunction((revision) => window.muteFixture.documents.some((document) => document.revision === revision), saved.revision);
-        await row(page, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
-        assert.deepEqual(errorsOf(page), []);
-        await context.close();
-        checks.push("pre-feature document: GET and the opening stream say muted_panes: [], and the first mute is saved and broadcast");
-      }
-      openStore("fresh");
-      {
-        const context = await newContext(browser, false, {});
-        const page = await openTab(context);
-        assert.deepEqual(await getPreferences(page), { revision: 0, settings: {}, muted_panes: [] }, "GET of a fresh store carries the empty list");
-        // by keys alone: the context-menu key opens the row menu, ArrowDown reaches Mute alerts, Enter flips it
-        await row(page, "local", P).locator(".agent-select").focus();
-        await contextMenuKey(page);
-        await page.locator(".row-menu").waitFor();
-        await page.waitForFunction(() => document.activeElement?.closest(".row-menu") !== null);
-        await page.keyboard.press("ArrowDown");
-        await page.waitForFunction(() => document.activeElement?.getAttribute("role") === "menuitemcheckbox");
-        await page.keyboard.press("Enter");
-        await page.locator(".row-menu").waitFor({ state: "detached" });
-        const saved = await storeHolds("the first mute of a fresh store", (document) => document.muted_panes?.includes(key) === true);
-        const { state_id: savedId, ...savedRest } = saved;
-        assert.match(savedId ?? "", /^[0-9a-f]{32}$/, "the first save names the state folder");
-        assert.deepEqual(savedRest, { revision: 1, settings: {}, pins: [], muted_panes: [key] }, "the first mute is saved over the fresh store");
-        await context.close();
-        checks.push("fresh store: GET says muted_panes: [], and the first mute, made by keys alone, is saved as revision 1");
+      // the finish and barrier counters run on from the two tabs' section to the watching device's, the only sections that send frames: of two parts, both are the second's
+      if (part.next()) {
+        openStore("pre-feature");
+        {
+          const context = await newContext(browser, false, {});
+          const page = await openTab(context);
+          assert.deepEqual(await getPreferences(page), { revision: 3, settings: {}, pins: [], muted_panes: [] }, "GET of a pre-feature document carries the empty list");
+          assert.deepEqual(await page.evaluate(() => window.muteFixture.documents[0]), { revision: 3, settings: {}, pins: [], muted_panes: [] }, "the stream's opening document carries the empty list");
+          await openMenu(page, false, "local", P);
+          assert.equal(await muteItem(page).getAttribute("aria-checked"), "false", "the row menu offers Mute alerts, unchecked");
+          await muteItem(page).click();
+          const saved = await storeHolds("the first mute", (document) => document.muted_panes?.includes(key) === true);
+          const { state_id: savedId, ...savedRest } = saved;
+          assert.match(savedId ?? "", /^[0-9a-f]{32}$/, "the first save names the state folder");
+          assert.deepEqual(savedRest, { revision: 4, settings: {}, pins: [], muted_panes: [key] }, "the first mute is saved over the pre-feature document");
+          await page.waitForFunction((revision) => window.muteFixture.documents.some((document) => document.revision === revision), saved.revision);
+          await row(page, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
+          assert.deepEqual(errorsOf(page), []);
+          await context.close();
+          checks.push("pre-feature document: GET and the opening stream say muted_panes: [], and the first mute is saved and broadcast");
+        }
+        openStore("fresh");
+        {
+          const context = await newContext(browser, false, {});
+          const page = await openTab(context);
+          assert.deepEqual(await getPreferences(page), { revision: 0, settings: {}, muted_panes: [] }, "GET of a fresh store carries the empty list");
+          // by keys alone: the context-menu key opens the row menu, ArrowDown reaches Mute alerts, Enter flips it
+          await row(page, "local", P).locator(".agent-select").focus();
+          await contextMenuKey(page);
+          await page.locator(".row-menu").waitFor();
+          await page.waitForFunction(() => document.activeElement?.closest(".row-menu") !== null);
+          await page.keyboard.press("ArrowDown");
+          await page.waitForFunction(() => document.activeElement?.getAttribute("role") === "menuitemcheckbox");
+          await page.keyboard.press("Enter");
+          await page.locator(".row-menu").waitFor({ state: "detached" });
+          const saved = await storeHolds("the first mute of a fresh store", (document) => document.muted_panes?.includes(key) === true);
+          const { state_id: savedId, ...savedRest } = saved;
+          assert.match(savedId ?? "", /^[0-9a-f]{32}$/, "the first save names the state folder");
+          assert.deepEqual(savedRest, { revision: 1, settings: {}, pins: [], muted_panes: [key] }, "the first mute is saved over the fresh store");
+          await context.close();
+          checks.push("fresh store: GET says muted_panes: [], and the first mute, made by keys alone, is saved as revision 1");
+        }
       }
 
       openStore("fresh");
-      const context = await newContext(browser, false, {});
-      const a = await openTab(context);
-      const b = await openTab(context);
-      // a key was pressed on the page: its chimes may play from here (lib/alertSound.ts unlocks on a gesture)
-      await a.keyboard.press("Shift");
-      await toggleMute(a, false, "local", P);
-      const muted = await storeHolds("tab A's mute", (document) => document.muted_panes?.includes(key) === true);
-      assert.equal(muted.revision, 1);
-      await b.waitForFunction((revision) => window.muteFixture.documents.some((document) => document.revision === revision), muted.revision);
-      await row(b, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
-      await row(a, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
-      checks.push("tab B received tab A's mute as preference revision 1 and draws the indicator");
-      await a.evaluate(() => window.muteFixture.roster({ secondPc: "connected" }));
-      await row(a, "pc-2", P).waitFor({ state: "attached" });
-      await a.locator(".droplet").waitFor({ state: "detached" });
-      await statusFrame(a, "local", P, "working");
-      await statusFrame(a, "local", P, "blocked");
-      await status(a, "local", P, "blocked").waitFor({ state: "attached" });
-      await quiet(a, "muted pane blocked");
-      await statusFrame(a, "local", P, "done");
-      await status(a, "local", P, "done").waitFor({ state: "attached" });
-      await quiet(a, "muted pane done");
-      await endedFrame(a, "local", P);
-      await quiet(a, "muted pane ended");
-      checks.push("local P blocked, done and exited while muted: no droplet, no chime, no notification; its row still shows each status");
-      await statusFrame(a, "pc-2", P, "working");
-      await statusFrame(a, "pc-2", P, "blocked");
-      await droplet(a).waitFor({ state: "visible" });
-      assert.match(await droplet(a).getAttribute("aria-label") ?? "", /Plan the config file/);
-      assert.equal(await a.locator(".droplet").getAttribute("data-kind"), "blocked");
-      await capture(a, "dark", "en", "alert-blocked");
-      await a.waitForFunction(() => window.muteFixture.spies.oscillators >= 2);
-      await a.locator(".droplet").waitFor({ state: "detached" });
-      await statusFrame(a, "pc-2", P, "done");
-      await droplet(a).waitFor({ state: "visible" });
-      assert.equal(await a.locator(".droplet").getAttribute("data-kind"), "done");
-      await a.locator(".droplet").waitFor({ state: "detached" });
-      await endedFrame(a, "pc-2", P);
-      await droplet(a).waitFor({ state: "visible" });
-      assert.equal(await a.locator(".droplet").getAttribute("data-kind"), "ended");
-      await a.locator(".droplet").waitFor({ state: "detached" });
-      let seen = await spies(a);
-      assert.ok(seen.chimes >= 1, `the other PC's pane chimed: ${JSON.stringify(seen)}`);
-      assert.deepEqual(seen.notifications, [], "a visible tab shows no system notification");
-      checks.push("pc-2's same-named P: droplets for blocked, done and ended, and chimes, as before");
-      await a.evaluate(() => window.muteFixture.hide(true));
-      await statusFrame(a, "local", P, "working");
-      await statusFrame(a, "local", P, "blocked");
-      await status(a, "local", P, "blocked").waitFor({ state: "attached" });
-      await barrier(a);
-      seen = await spies(a);
-      assert.deepEqual(seen.notifications, [], "the muted pane raises no notification in a hidden tab");
-      await statusFrame(a, "pc-2", P, "working");
-      await statusFrame(a, "pc-2", P, "blocked");
-      await a.waitForFunction(() => window.muteFixture.spies.notifications.length > 0);
-      seen = await spies(a);
-      assert.equal(seen.notifications.length, 1);
-      assert.match(seen.notifications[0]!.title, /Laptop · Plan the config file/);
-      assert.equal(seen.notifications[0]!.body, "waiting for your input");
-      await a.evaluate(() => window.muteFixture.hide(false));
-      checks.push("hidden tab: no notification for muted local P, one for pc-2's P");
-      const chimesBefore = seen.chimes;
-      await toggleMute(a, false, "local", P);
-      await storeHolds("tab A's unmute", (document) => document.muted_panes?.length === 0);
-      await row(a, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "detached" });
-      await row(b, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "detached" });
-      await statusFrame(a, "local", P, "blocked");
-      await barrier(a);
-      assert.equal(await droplet(a).count(), 0, "the question that came while muted is not told by the unmute");
-      await statusFrame(a, "local", P, "working");
-      await statusFrame(a, "local", P, "blocked");
-      await droplet(a).waitFor({ state: "visible" });
-      assert.match(await droplet(a).getAttribute("aria-label") ?? "", /Plan the config file/);
-      await a.waitForFunction((before) => window.muteFixture.spies.oscillators / 2 > before, chimesBefore);
-      await a.locator(".droplet").waitFor({ state: "detached" });
-      checks.push("after the unmute only a new transition alerts");
-      const theirs = paneStorageId("pc-2", P);
-      await toggleMute(a, false, "pc-2", P);
-      await storeHolds("the other PC's mute", (document) => document.muted_panes?.includes(theirs) === true);
-      await a.evaluate(() => window.muteFixture.roster({ secondPc: null }));
-      await row(a, "pc-2", P).waitFor({ state: "detached" });
-      await toggleMute(a, false, "local", P);
-      let kept = await storeHolds("a mute made with the other PC missing", (document) => document.muted_panes?.includes(key) === true);
-      assert.deepEqual([...kept.muted_panes!].sort(), [theirs, key].sort(), "a PC missing from the roster keeps its mute");
-      await a.evaluate(() => window.muteFixture.roster({ secondPc: "disconnected" }));
-      await row(a, "pc-2", P).and(a.locator(".is-offline")).waitFor({ state: "attached" });
-      await toggleMute(a, false, "local", P);
-      kept = await storeHolds("an unmute made with the other PC away", (document) => document.muted_panes?.includes(key) === false);
-      assert.deepEqual(kept.muted_panes, [theirs], "a PC that is away keeps its mute");
-      await a.evaluate(() => window.muteFixture.roster({ secondPc: "connected" }));
-      await row(a, "pc-2", P).and(a.locator(":not(.is-offline)")).waitFor({ state: "attached" });
-      await row(a, "pc-2", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
-      await b.evaluate(() => window.muteFixture.roster({ secondPc: "connected" }));
-      await row(b, "pc-2", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
-      assert.deepEqual(errorsOf(a), []);
-      assert.deepEqual(errorsOf(b), []);
-      checks.push("a PC missing from the roster or away keeps its mute through this page's changes, and shows it again when back");
-      await context.close();
+      if (part.next()) {
+        const context = await newContext(browser, false, {});
+        const a = await openTab(context);
+        const b = await openTab(context);
+        // a key was pressed on the page: its chimes may play from here (lib/alertSound.ts unlocks on a gesture)
+        await a.keyboard.press("Shift");
+        await toggleMute(a, false, "local", P);
+        const muted = await storeHolds("tab A's mute", (document) => document.muted_panes?.includes(key) === true);
+        assert.equal(muted.revision, 1);
+        await b.waitForFunction((revision) => window.muteFixture.documents.some((document) => document.revision === revision), muted.revision);
+        await row(b, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
+        await row(a, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
+        checks.push("tab B received tab A's mute as preference revision 1 and draws the indicator");
+        await a.evaluate(() => window.muteFixture.roster({ secondPc: "connected" }));
+        await row(a, "pc-2", P).waitFor({ state: "attached" });
+        await a.locator(".droplet").waitFor({ state: "detached" });
+        await statusFrame(a, "local", P, "working");
+        await statusFrame(a, "local", P, "blocked");
+        await status(a, "local", P, "blocked").waitFor({ state: "attached" });
+        await quiet(a, "muted pane blocked");
+        await statusFrame(a, "local", P, "done");
+        await status(a, "local", P, "done").waitFor({ state: "attached" });
+        await quiet(a, "muted pane done");
+        await endedFrame(a, "local", P);
+        await quiet(a, "muted pane ended");
+        checks.push("local P blocked, done and exited while muted: no droplet, no chime, no notification; its row still shows each status");
+        await statusFrame(a, "pc-2", P, "working");
+        await statusFrame(a, "pc-2", P, "blocked");
+        await droplet(a).waitFor({ state: "visible" });
+        assert.match(await droplet(a).getAttribute("aria-label") ?? "", /Plan the config file/);
+        assert.equal(await a.locator(".droplet").getAttribute("data-kind"), "blocked");
+        await capture(a, "dark", "en", "alert-blocked");
+        await a.waitForFunction(() => window.muteFixture.spies.oscillators >= 2);
+        await a.locator(".droplet").waitFor({ state: "detached" });
+        await statusFrame(a, "pc-2", P, "done");
+        await droplet(a).waitFor({ state: "visible" });
+        assert.equal(await a.locator(".droplet").getAttribute("data-kind"), "done");
+        await a.locator(".droplet").waitFor({ state: "detached" });
+        await endedFrame(a, "pc-2", P);
+        await droplet(a).waitFor({ state: "visible" });
+        assert.equal(await a.locator(".droplet").getAttribute("data-kind"), "ended");
+        await a.locator(".droplet").waitFor({ state: "detached" });
+        let seen = await spies(a);
+        assert.ok(seen.chimes >= 1, `the other PC's pane chimed: ${JSON.stringify(seen)}`);
+        assert.deepEqual(seen.notifications, [], "a visible tab shows no system notification");
+        checks.push("pc-2's same-named P: droplets for blocked, done and ended, and chimes, as before");
+        await a.evaluate(() => window.muteFixture.hide(true));
+        await statusFrame(a, "local", P, "working");
+        await statusFrame(a, "local", P, "blocked");
+        await status(a, "local", P, "blocked").waitFor({ state: "attached" });
+        await barrier(a);
+        seen = await spies(a);
+        assert.deepEqual(seen.notifications, [], "the muted pane raises no notification in a hidden tab");
+        await statusFrame(a, "pc-2", P, "working");
+        await statusFrame(a, "pc-2", P, "blocked");
+        await a.waitForFunction(() => window.muteFixture.spies.notifications.length > 0);
+        seen = await spies(a);
+        assert.equal(seen.notifications.length, 1);
+        assert.match(seen.notifications[0]!.title, /Laptop · Plan the config file/);
+        assert.equal(seen.notifications[0]!.body, "waiting for your input");
+        await a.evaluate(() => window.muteFixture.hide(false));
+        checks.push("hidden tab: no notification for muted local P, one for pc-2's P");
+        const chimesBefore = seen.chimes;
+        await toggleMute(a, false, "local", P);
+        await storeHolds("tab A's unmute", (document) => document.muted_panes?.length === 0);
+        await row(a, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "detached" });
+        await row(b, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "detached" });
+        await statusFrame(a, "local", P, "blocked");
+        await barrier(a);
+        assert.equal(await droplet(a).count(), 0, "the question that came while muted is not told by the unmute");
+        await statusFrame(a, "local", P, "working");
+        await statusFrame(a, "local", P, "blocked");
+        await droplet(a).waitFor({ state: "visible" });
+        assert.match(await droplet(a).getAttribute("aria-label") ?? "", /Plan the config file/);
+        await a.waitForFunction((before) => window.muteFixture.spies.oscillators / 2 > before, chimesBefore);
+        await a.locator(".droplet").waitFor({ state: "detached" });
+        checks.push("after the unmute only a new transition alerts");
+        const theirs = paneStorageId("pc-2", P);
+        await toggleMute(a, false, "pc-2", P);
+        await storeHolds("the other PC's mute", (document) => document.muted_panes?.includes(theirs) === true);
+        await a.evaluate(() => window.muteFixture.roster({ secondPc: null }));
+        await row(a, "pc-2", P).waitFor({ state: "detached" });
+        await toggleMute(a, false, "local", P);
+        let kept = await storeHolds("a mute made with the other PC missing", (document) => document.muted_panes?.includes(key) === true);
+        assert.deepEqual([...kept.muted_panes!].sort(), [theirs, key].sort(), "a PC missing from the roster keeps its mute");
+        await a.evaluate(() => window.muteFixture.roster({ secondPc: "disconnected" }));
+        await row(a, "pc-2", P).and(a.locator(".is-offline")).waitFor({ state: "attached" });
+        await toggleMute(a, false, "local", P);
+        kept = await storeHolds("an unmute made with the other PC away", (document) => document.muted_panes?.includes(key) === false);
+        assert.deepEqual(kept.muted_panes, [theirs], "a PC that is away keeps its mute");
+        await a.evaluate(() => window.muteFixture.roster({ secondPc: "connected" }));
+        await row(a, "pc-2", P).and(a.locator(":not(.is-offline)")).waitFor({ state: "attached" });
+        await row(a, "pc-2", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
+        await b.evaluate(() => window.muteFixture.roster({ secondPc: "connected" }));
+        await row(b, "pc-2", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
+        assert.deepEqual(errorsOf(a), []);
+        assert.deepEqual(errorsOf(b), []);
+        checks.push("a PC missing from the roster or away keeps its mute through this page's changes, and shows it again when back");
+        await context.close();
+      }
 
       openStore("fresh");
       fixture.store.set({ settings: {}, pins: [] });
       fixture.old = true;
-      {
+      if (part.next()) {
         const context = await newContext(browser, false, {});
         const page = await openTab(context);
         assert.equal("muted_panes" in (await getPreferences(page)), false, "the older server's document has no list");
@@ -493,7 +519,7 @@ export async function runPaneMute(): Promise<void> { try {
       openStore("fresh");
       fixture.store.set({ settings: {}, muted_panes: [key] });
       fixture.watch = true;
-      {
+      if (part.next()) {
         const context = await newContext(browser, false, {});
         const page = await openTab(context, "&mute-fixture=watch");
         await row(page, "local", P).locator('[data-testid="alerts-muted"]').waitFor({ state: "attached" });
@@ -514,7 +540,7 @@ export async function runPaneMute(): Promise<void> { try {
 
       // ---- a Korean phone: the row's sheet by touch and by keys, and the roster's own lines ----
       openStore("fresh");
-      {
+      if (part.next()) {
         const ko = (name: string): string => { assert.ok(KO[name], `"${name}" has a Korean entry`); return KO[name]!; };
         const context = await newContext(browser, true, { language: "ko", theme: "light" });
         const page = await openTab(context);
@@ -570,7 +596,7 @@ export async function runPaneMute(): Promise<void> { try {
       }
       for (const check of checks) console.log(`PASS ${check}`);
     } finally { await browser.close(); }
-  } finally { server.stop(true); }
+  } finally { await server.stop(true); }
 } finally {
   rmSync(app, { recursive: true, force: true });
   rmSync(stateRoot, { recursive: true, force: true });

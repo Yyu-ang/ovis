@@ -4,10 +4,11 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluateValue } from "./workflow-expression.ts";
 
 const script = fileURLToPath(new URL("./ci-runner-route.sh", import.meta.url));
 const labels = '["self-hosted","linux","x64","herdr-ci"]';
-const repo = "devswha/ovis";
+const repo = "ovis-sh/ovis";
 
 const created: string[] = [];
 function tempDir(): string {
@@ -22,15 +23,20 @@ afterAll(() => {
 const bin = tempDir();
 writeFileSync(join(bin, "gh"), `#!/bin/sh
 echo "$*" >> "$FAKE_GH/calls"
-[ "$1" = api ] && [ "$2" = --paginate ] || exit 1
-case "$3" in
-  */jobs*) id=\${3#*/runs/}; f=jobs-\${id%%/*} ;;
-  *status=in_progress*) f=in_progress ;;
-  *status=queued*) f=queued ;;
+[ "$1" = api ] || exit 1
+# the lists and jobs are paged through; the newest runs unfiltered are one page
+if [ "$2" = --paginate ]; then p=$3; else p=$2; fi
+case "$p" in
+  */jobs*) [ "$2" = --paginate ] || exit 1; id=\${p#*/runs/}; f=jobs-\${id%%/*} ;;
+  *status=in_progress*) [ "$2" = --paginate ] || exit 1; f=in_progress ;;
+  *status=queued*) [ "$2" = --paginate ] || exit 1; f=queued ;;
+  */actions/runs?per_page=*) [ "$2" != --paginate ] || exit 1; f=recent ;;
   *) exit 1 ;;
 esac
 if [ -f "$FAKE_GH/refuse-$f" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
 if [ -f "$FAKE_GH/fail-$f" ]; then rm "$FAKE_GH/fail-$f"; cat "$FAKE_GH/$f.json"; echo "gh: Server Error (HTTP 502)" >&2; exit 1; fi
+# no newest-runs page written: GitHub's lists hold every live run
+if [ "$f" = recent ] && [ ! -f "$FAKE_GH/recent.json" ]; then echo '{"workflow_runs":[]}'; exit 0; fi
 cat "$FAKE_GH/$f.json"
 `);
 chmodSync(join(bin, "gh"), 0o755);
@@ -67,18 +73,20 @@ function lines(env: Record<string, string>): string[] {
   const result = route(env);
   expect(result.status).toBe(0);
   const lines = result.stdout.trimEnd().split("\n");
-  expect(lines.length).toBe(5);
+  expect(lines.length).toBe(7);
   expect(lines[0]).toStartWith("linux=");
   expect(lines[1]).toStartWith("fast=");
   expect(lines[2]).toStartWith("rust=");
   expect(lines[3]).toStartWith("integration=");
-  expect(lines[4]).toStartWith("windows=");
+  expect(lines[4]).toStartWith("hc=");
+  expect(lines[5]).toStartWith("hook=");
+  expect(lines[6]).toStartWith("windows=");
   return lines;
 }
 
-function allOutputs(env: Record<string, string>): { linux: unknown; fast: unknown; rust: unknown; integration: unknown; windows: unknown } {
-  const [linux, fast, rust, integration, windows] = lines(env).map((line) => JSON.parse(line.slice(line.indexOf("=") + 1)) as unknown);
-  return { linux, fast, rust, integration, windows };
+function allOutputs(env: Record<string, string>): { linux: unknown; fast: unknown; rust: unknown; integration: unknown; hc: unknown; hook: unknown; windows: unknown } {
+  const [linux, fast, rust, integration, hc, hook, windows] = lines(env).map((line) => JSON.parse(line.slice(line.indexOf("=") + 1)) as unknown);
+  return { linux, fast, rust, integration, hc, hook, windows };
 }
 
 function outputs(env: Record<string, string>): { linux: unknown; fast: unknown } {
@@ -242,6 +250,555 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
     });
   });
 
+  describe("the VM runners while the pool is busy (CI_VM_LABELS)", () => {
+    const vmLabels = ["self-hosted", "ovis-vm"];
+    const now = Math.floor(Date.now() / 1000);
+    const vm = { VM_LABELS: JSON.stringify(vmLabels), VM_SEEN: String(now - 30), ROUTE_NOW: String(now) };
+    const pr = { EVENT_NAME: "pull_request", HEAD_REPO: repo, ...vm };
+
+    it("takes a pull request's browser jobs once six pool jobs run or one has waited a minute, and leaves the rest on the pool's route", () => {
+      for (const state of [{ in_progress: { 1: running(6) } }, { in_progress: { 1: running(1) }, queued: { 2: waiting(1, 90) } }]) {
+        const result = route({ ...pr, FAKE_GH: actions(state) });
+        expect(result.stderr).toContain("the pool is busy");
+        const { linux, fast, integration } = allOutputs({ ...pr, FAKE_GH: actions(state) });
+        expect([linux, fast, integration]).toEqual([vmLabels, ovis, ovis]);
+      }
+      const long = allOutputs({ ...pr, FAKE_GH: actions({ in_progress: { 1: running(6) }, queued: { 2: waiting(1, 300) } }) });
+      expect([long.linux, long.fast, long.integration]).toEqual([vmLabels, "ubuntu-24.04", "ubuntu-24.04"]);
+      const p620 = '["self-hosted","self-hosted-ovis-p620"]';
+      const preferred = allOutputs({ ...pr, FAST_LABELS: p620, INTEGRATION_LABELS: p620, FAKE_GH: actions({ in_progress: { 1: running(6) } }) });
+      expect([preferred.linux, preferred.fast, preferred.integration]).toEqual([vmLabels, JSON.parse(p620), JSON.parse(p620)]);
+    });
+
+    it("leaves a quiet pool's run on the pool", () => {
+      expect(routed({ ...pr, FAKE_GH: actions({ in_progress: { 1: running(5) }, queued: { 2: waiting(1, 50) } }) })).toEqual(ovis);
+    });
+
+    it("keeps the pool's own rule while their heartbeat is not fresh or their queue is long", () => {
+      const busy = { in_progress: { 1: running(6) }, queued: { 2: waiting(1, 300) } };
+      for (const env of [{ VM_SEEN: "" }, { VM_SEEN: String(now - 400) }, { VM_SEEN: String(now + 400) }, { VM_LABELS: "" }, { VM_LABELS: '"ubuntu-24.04"' }]) {
+        expect(routed({ ...pr, ...env, FAKE_GH: actions(busy) })).toBe("ubuntu-24.04");
+      }
+      const full = { in_progress: { 1: [...running(6), ...running(3, vmLabels)] }, queued: { 2: waiting(1, 150, vmLabels) } };
+      expect(routed({ ...pr, FAKE_GH: actions(full) })).toEqual(ovis);
+      const offline = { in_progress: { 1: running(6) }, queued: { 2: waiting(1, 90, vmLabels) } };
+      expect(routed({ ...pr, FAKE_GH: actions(offline) })).toEqual(ovis);
+      const busyVms = { in_progress: { 1: [...running(6), ...running(8, vmLabels)] }, queued: { 2: waiting(1, 90, vmLabels) } };
+      expect(routed({ ...pr, FAKE_GH: actions(busyVms) })).toEqual(vmLabels);
+    });
+
+    it("never takes a fork's run, a push or a manual run", () => {
+      const state = actions({ in_progress: { 1: running(8) } });
+      expect(routed({ ...pr, HEAD_REPO: "someone/fork", FAKE_GH: state })).toBe("ubuntu-24.04");
+      expect(routed({ ...vm, EVENT_NAME: "push", REF: "refs/heads/topic", FAKE_GH: state })).toEqual(ovis);
+      expect(routed({ ...vm, EVENT_NAME: "workflow_dispatch", FAKE_GH: state })).toBe("ubuntu-24.04");
+    });
+  });
+
+  describe("a merge queue's run (CI_QUEUE_SELF_HOSTED)", () => {
+    const queue = { EVENT_NAME: "merge_group", REF: "refs/heads/gh-readonly-queue/main/pr-1-0123abc" };
+    const optIn = { ...queue, QUEUE_SELF_HOSTED: "true" };
+    const vmLabels = ["self-hosted", "ovis-vm"];
+    const linuxJobs = (env: Record<string, string>): unknown[] => {
+      const { linux, fast, integration } = allOutputs(env);
+      return [linux, fast, integration];
+    };
+
+    it("stays hosted unless the variable is exactly \"true\", and asks the API nothing then", () => {
+      for (const value of [undefined, "", "false", "TRUE", "1", " true"]) {
+        const state = actions({ in_progress: { 1: running(1) } });
+        expect(linuxJobs({ ...queue, FAKE_GH: state, ...(value === undefined ? {} : { QUEUE_SELF_HOSTED: value }) })).toEqual(["ubuntu-24.04", "ubuntu-24.04", "ubuntu-24.04"]);
+        expect(existsSync(join(state, "calls"))).toBe(false);
+      }
+    });
+
+    it("takes a same-repository pull request's route when it is", () => {
+      expect(linuxJobs({ ...optIn, FAKE_GH: actions({ in_progress: { 1: running(2) } }) })).toEqual([ovis, ovis, ovis]);
+      // hosted once a pool job has waited four minutes, and when the jobs cannot be read
+      expect(linuxJobs({ ...optIn, FAKE_GH: actions({ in_progress: { 1: running(2) }, queued: { 2: waiting(1, 300) } }) })).toEqual(["ubuntu-24.04", "ubuntu-24.04", "ubuntu-24.04"]);
+      expect(routed(optIn)).toBe("ubuntu-24.04");
+      // the VM runners take the browser jobs alone while the pool is busy
+      const now = Math.floor(Date.now() / 1000);
+      const vm = { VM_LABELS: JSON.stringify(vmLabels), VM_SEEN: String(now - 30), ROUTE_NOW: String(now) };
+      expect(linuxJobs({ ...optIn, ...vm, FAKE_GH: actions({ in_progress: { 1: running(6) } }) })).toEqual([vmLabels, ovis, ovis]);
+    });
+
+    it("sends the Rust PTY host to the Rust runners by a pull request's rule when opted in, and keeps it hosted without", () => {
+      const now = Math.floor(Date.now() / 1000);
+      const rustLabels = ["self-hosted", "self-hosted-ovis-rust"];
+      const rustOn = { RUST_SELF_HOSTED: "true", RUST_SEEN: String(now - 30), ROUTE_NOW: String(now) };
+      expect(rust({ ...optIn, ...rustOn, FAKE_GH: actions({}) })).toEqual(rustLabels);
+      // their queue long: hosted, as a pull request's
+      expect(rust({ ...optIn, ...rustOn, FAKE_GH: actions({ queued: { 1: waiting(1, 90, rustLabels) } }) })).toBe("ubuntu-24.04");
+      // without the queue opt-in, or without CI_RUST_SELF_HOSTED: hosted
+      expect(rust({ ...queue, ...rustOn, FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      expect(rust({ ...optIn, FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+    });
+
+    it("gives Fast checks and Integration tests the fastest machine's own labels as a pull request's, and not without the opt-in", () => {
+      const p620 = ["self-hosted", "self-hosted-ovis-p620"];
+      const preferred = { FAST_LABELS: JSON.stringify(p620), INTEGRATION_LABELS: JSON.stringify(p620) };
+      expect(linuxJobs({ ...optIn, ...preferred, FAKE_GH: actions({}) })).toEqual([ovis, p620, p620]);
+      expect(linuxJobs({ ...optIn, ...preferred, FAKE_GH: actions({ in_progress: { 1: running(1, p620) }, queued: { 2: waiting(1, 150, p620) } }) })).toEqual([ovis, ovis, ovis]);
+      expect(linuxJobs({ ...queue, ...preferred, FAKE_GH: actions({}) })).toEqual(["ubuntu-24.04", "ubuntu-24.04", "ubuntu-24.04"]);
+    });
+
+    it("keeps its Native Windows install hosted without its own opt-in, while its Rust PTY host takes the Rust runners like a pull request's", () => {
+      const now = Math.floor(Date.now() / 1000);
+      const ready = { RUST_SELF_HOSTED: "true", RUST_SEEN: String(now - 30), WINVM_READY: String(now - 5), FAKE_GH: actions({}) };
+      const out = allOutputs({ ...optIn, ...ready });
+      expect([out.rust, out.windows]).toEqual([["self-hosted", "self-hosted-ovis-rust"], "windows-latest"]);
+      expect(route({ ...optIn, ...ready }).stderr).toContain("Windows: windows-latest (a merge queue run, and CI_QUEUE_WINVM does not opt winvm in)");
+      expect(allOutputs({ ...optIn, ...ready, QUEUE_WINVM: "true" }).windows).toEqual(["self-hosted", "self-hosted-ovis-win"]);
+    });
+
+    it("follows hosted_only and CI_SELF_HOSTED_LABELS first, and is not moved by CI_LINUX_SELF_HOSTED_LABELS", () => {
+      expect(routed({ ...optIn, HOSTED_ONLY: "true", FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      expect(routed({ ...optIn, CONFIGURED_LABELS: '"ubuntu-24.04"', FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      // CI_SELF_HOSTED_LABELS naming runners decides before the opt-in is read, as for every event
+      expect(linuxJobs({ ...optIn, CONFIGURED_LABELS: labels, FAKE_GH: actions({ queued: { 1: waiting(1, 300) } }) })).toEqual([JSON.parse(labels), JSON.parse(labels), JSON.parse(labels)]);
+      expect(routed({ ...optIn, LINUX_LABELS: JSON.stringify(vmLabels), FAKE_GH: actions({}) })).toEqual(ovis);
+    });
+
+    it("moves no other event: a fork's pull request and a manual run stay hosted with the variable set", () => {
+      expect(routed({ EVENT_NAME: "pull_request", HEAD_REPO: "someone/fork", QUEUE_SELF_HOSTED: "true", FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      for (const event of ["workflow_dispatch", "workflow_run", "schedule"]) {
+        expect(routed({ EVENT_NAME: event, QUEUE_SELF_HOSTED: "true", FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      }
+    });
+  });
+
+  describe("the VM runners first (CI_VM_FIRST)", () => {
+    const vmLabels = ["self-hosted", "ovis-vm"];
+    const now = Math.floor(Date.now() / 1000);
+    // the heartbeat CI_VM_RUNNERS: ten VM runners online, all of them idle, seen 30 s ago
+    const runners = (online: number, idle: number, ago = 30) => `${now - ago} ${online} ${idle}`;
+    const vm = { VM_LABELS: JSON.stringify(vmLabels), VM_SEEN: String(now - 30), VM_RUNNERS: runners(10, 10), ROUTE_NOW: String(now) };
+    const pr = { EVENT_NAME: "pull_request", HEAD_REPO: repo, ...vm };
+    const first = { ...pr, VM_FIRST: "true" };
+    // the outputs that move: the browser jobs (linux), Fast checks, Integration tests and herdr-core live contract (hc)
+    const moved = (env: Record<string, string>): unknown[] => {
+      const { linux, fast, integration, hc } = allOutputs(env);
+      return [linux, fast, integration, hc];
+    };
+    const hosted = "ubuntu-24.04";
+    // VM jobs in flight: running ones and queued ones (the queued ones waited 30 s, well inside the VMs' queue limit)
+    const inFlight = (runningVm: number, queuedVm: number, pool = 0) => actions({ in_progress: { 1: [...running(pool), ...running(runningVm, vmLabels)] }, queued: { 2: waiting(queuedVm, 30, vmLabels) } });
+
+    it("sends a quiet pool's browser jobs to the VMs, and keeps Fast checks and Integration tests on the pool", () => {
+      // ten free: seven browser jobs leave three, too few for the live contract's three while two stay free
+      expect(moved({ ...first, FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, hosted]);
+      expect(route({ ...first, FAKE_GH: actions({}) }).stderr).toContain("CI_VM_FIRST: 10 VM runners free, 0 CI-only and 10 shared, 0 VM jobs running, 0 queued; 2 shared kept free");
+    });
+
+    it("sends the seven browser jobs only while nine VM runners are free, and herdr-core live contract's three jobs while five are, so two stay free for the lanes", () => {
+      // nine free: seven browser jobs leave two, the live contract goes hosted
+      expect(moved({ ...first, FAKE_GH: inFlight(1, 0) })).toEqual([vmLabels, ovis, ovis, hosted]);
+      // eight free: the browser jobs go GitHub-hosted (not to the pool), the live contract's three fit
+      expect(moved({ ...first, FAKE_GH: inFlight(1, 1) })).toEqual([hosted, ovis, ovis, vmLabels]);
+      // seven free: the same
+      expect(moved({ ...first, FAKE_GH: inFlight(2, 1) })).toEqual([hosted, ovis, ovis, vmLabels]);
+      // four free: neither fits
+      expect(moved({ ...first, FAKE_GH: inFlight(6, 0) })).toEqual([hosted, ovis, ovis, hosted]);
+      // two free: nothing more goes there
+      expect(moved({ ...first, FAKE_GH: inFlight(7, 1) })).toEqual([hosted, ovis, ovis, hosted]);
+      // a VM job running for more than an hour is a stale record, not a VM taken
+      expect(moved({ ...first, FAKE_GH: actions({ in_progress: { 1: running(3, vmLabels, 2 * 86_400) } }) })).toEqual([vmLabels, ovis, ovis, hosted]);
+    });
+
+    it("counts the VM runners the heartbeat saw listening and idle, not only the VM jobs: a VM a lane holds offers no runner", () => {
+      // seen 2026-12-06: no VM job queued or running, but five of ten runners idle; seven jobs went there and one was never taken
+      expect(moved({ ...first, VM_RUNNERS: runners(10, 5), FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, vmLabels]);
+      expect(route({ ...first, VM_RUNNERS: runners(10, 5), FAKE_GH: actions({}) }).stderr).toContain("CI_VM_FIRST: 5 VM runners free for 7 jobs and 2 kept free");
+      // three VMs held by lanes: seven online and idle
+      expect(moved({ ...first, VM_RUNNERS: runners(7, 7), FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, vmLabels]);
+      // the idle count is from up to a minute ago: VM jobs that started since take runners from the online ones
+      expect(moved({ ...first, VM_RUNNERS: runners(10, 10), FAKE_GH: inFlight(3, 0) })).toEqual([hosted, ovis, ovis, vmLabels]);
+      expect(moved({ ...first, VM_RUNNERS: runners(10, 9), FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, hosted]);
+    });
+
+    // a merge queue run, the only one that takes the CI-only runners
+    const queueFirst = { ...first, EVENT_NAME: "merge_group", REF: "refs/heads/gh-readonly-queue/main/pr-1-0123abc", QUEUE_SELF_HOSTED: "true" };
+    const ciLabels = ["self-hosted", "ovis-vm-ci"];
+
+    it("sends a merge queue run's batch the CI-only VMs (CI_VM_CI_LABELS) can take alone to their label, with no runner kept free, and any other batch to the shared VMs under the reserve", () => {
+      const ci = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels) };
+      // eight free, seven of them CI-only: the seven browser jobs go to the CI-only label; the live contract's three do not
+      // fit there any more, and the one shared VM is under the reserve
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({}) })).toEqual([ciLabels, ovis, ovis, hosted]);
+      expect(route({ ...ci, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({}) }).stderr).toContain("CI_VM_FIRST: 8 VM runners free, 7 CI-only and 1 shared, 0 VM jobs running, 0 queued");
+      // without CI_VM_CI_LABELS the seven CI-only runners still are not the shared VMs': one is free there, under the reserve
+      expect(moved({ ...first, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, hosted]);
+      // four free, all CI-only: the browser jobs do not fit, the live contract's three go to the CI-only label
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(4, 4)} 4`, FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, ciLabels]);
+      // eleven free, two CI-only: the browser jobs go to the nine shared, leaving the reserve; the live contract's three fit
+      // neither kind
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(11, 11)} 2`, FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, hosted]);
+      // a VM job queued for the shared label takes no CI-only runner: the seven CI-only stay free, the one shared is taken
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: inFlight(0, 1) })).toEqual([ciLabels, ovis, ovis, hosted]);
+      // a CI-only count above the idle one counts no more than the idle ones
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(10, 4)} 9`, FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, ciLabels]);
+      // no fourth count (an old heartbeat): none is CI-only, routing as without CI_VM_CI_LABELS
+      expect(moved({ ...ci, VM_RUNNERS: runners(10, 7), FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, vmLabels]);
+    });
+
+    it("sends a pull request's batches to the shared VMs alone, however many CI-only runners are free", () => {
+      const pr = { ...first, VM_CI_LABELS: JSON.stringify(ciLabels) };
+      // eight CI-only and two shared free: a queue run's seven browser jobs take the CI-only ones; a pull request's find
+      // only the two shared, the reserve: hosted, as is either live contract
+      expect(moved({ ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(10, 10)} 8`, FAKE_GH: actions({}) })).toEqual([ciLabels, ovis, ovis, hosted]);
+      expect(moved({ ...pr, VM_RUNNERS: `${runners(10, 10)} 8`, FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, hosted]);
+      expect(moved({ ...pr, VM_RUNNERS: `${runners(14, 14)} 12`, FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, hosted]);
+      // nine shared free beside eight CI-only: a pull request's browser jobs take the shared ones
+      expect(moved({ ...pr, VM_RUNNERS: `${runners(17, 17)} 8`, FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, hosted]);
+    });
+
+    it("counts a VM job started since the heartbeat counted the runners against its own label's runners", () => {
+      const ci = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels) };
+      // the heartbeat 30 s ago: eleven online, nine idle, seven of those CI-only. Two shared jobs that started 120 s ago run
+      // (the two it saw busy) and two more started 10 s ago, after it: those took the two idle shared runners
+      const since = actions({ in_progress: { 1: [...running(2, vmLabels), ...running(2, vmLabels, 10)] } });
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(11, 9)} 7`, FAKE_GH: since })).toEqual([ciLabels, ovis, ovis, hosted]);
+      // a pull request's find no shared runner left
+      expect(moved({ ...first, VM_CI_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(11, 9)} 7`, FAKE_GH: since })).toEqual([hosted, ovis, ovis, hosted]);
+      // two CI-only jobs started since: five CI-only are left, too few for the browser jobs; the two shared are the reserve
+      const swapped = actions({ in_progress: { 1: running(2, ciLabels, 10) } });
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(11, 9)} 7`, FAKE_GH: swapped })).toEqual([hosted, ovis, ovis, ciLabels]);
+    });
+
+    it("gives the CI-only runners back this run's own jobs there, which end before its batches start", () => {
+      const ci = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels) };
+      // this run's Detect changes started on a CI-only runner after the heartbeat counted seven idle there
+      const after = actions({ in_progress: { 5: running(1, ciLabels, 10) } });
+      expect(moved({ ...ci, GITHUB_RUN_ID: "5", VM_RUNNERS: `${runners(10, 9)} 7`, FAKE_GH: after })).toEqual([ciLabels, ovis, ovis, hosted]);
+      // another run's job: six are left
+      expect(moved({ ...ci, GITHUB_RUN_ID: "6", VM_RUNNERS: `${runners(10, 9)} 7`, FAKE_GH: after })).toEqual([hosted, ovis, ovis, ciLabels]);
+      // it started before the heartbeat, which saw it busy: six idle there, and it comes back
+      const before = actions({ in_progress: { 5: running(1, ciLabels, 120) } });
+      expect(moved({ ...ci, GITHUB_RUN_ID: "5", VM_RUNNERS: `${runners(10, 8)} 6`, FAKE_GH: before })).toEqual([ciLabels, ovis, ovis, hosted]);
+      expect(moved({ ...ci, GITHUB_RUN_ID: "6", VM_RUNNERS: `${runners(10, 8)} 6`, FAKE_GH: before })).toEqual([hosted, ovis, ovis, ciLabels]);
+    });
+
+    it("takes no shared runner off for a job queued for the CI-only label", () => {
+      // fifteen online, nine idle (none CI-only), six shared jobs running since before the heartbeat, three jobs queued
+      // for the CI-only label: the nine shared stay free, so a pull request's seven browser jobs leave the reserve there
+      const queuedCi = actions({ in_progress: { 1: running(6, vmLabels) }, queued: { 2: waiting(3, 30, ciLabels) } });
+      expect(moved({ ...first, VM_CI_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(15, 9)} 0`, FAKE_GH: queuedCi })).toEqual([vmLabels, ovis, ovis, hosted]);
+      // three queued for the shared label instead: six are left there, too few
+      const queuedShared = actions({ in_progress: { 1: running(6, vmLabels) }, queued: { 2: waiting(3, 30, vmLabels) } });
+      expect(moved({ ...first, VM_CI_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(15, 9)} 0`, FAKE_GH: queuedShared })).toEqual([hosted, ovis, ovis, vmLabels]);
+    });
+
+    it("closes each VM kind on its own queue alone", () => {
+      const ci = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels) };
+      // a shared job waits 200 s (two shared runners busy): the seven CI-only runners still take the queue's browser jobs
+      const sharedWaits = actions({ in_progress: { 1: running(2, vmLabels) }, queued: { 2: waiting(1, 200, vmLabels) } });
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(9, 7)} 7`, FAKE_GH: sharedWaits })).toEqual([ciLabels, ovis, ovis, hosted]);
+      // a CI-only job waits 200 s: the CI-only runners are closed, the nine shared take the browser jobs
+      // (eight CI-only idle less the one queued leave seven, enough but for the wait)
+      const ciWaits = actions({ in_progress: { 1: running(2, ciLabels) }, queued: { 2: waiting(1, 200, ciLabels) } });
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(19, 17)} 8`, FAKE_GH: ciWaits })).toEqual([vmLabels, ovis, ovis, hosted]);
+      const ciShort = actions({ in_progress: { 1: running(2, ciLabels) }, queued: { 2: waiting(1, 30, ciLabels) } });
+      // a short CI-only wait closes nothing: the browser jobs take the CI-only runners, the live contract the shared ones
+      expect(moved({ ...ci, VM_RUNNERS: `${runners(19, 17)} 8`, FAKE_GH: ciShort })).toEqual([ciLabels, ovis, ovis, vmLabels]);
+    });
+
+    it("reads every run's jobs while the CI-only runners may take a batch, though the pool and the shared VMs wait long", () => {
+      const ci = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels) };
+      // run 1: a pool job and a shared VM job have waited 300 s (past both limits, where the scan used to stop); run 2: a CI-only job started after the heartbeat counted
+      // seven idle there. Six are left: the browser jobs go hosted, the live contract's three to the CI-only label. Run 2
+      // missed, the seven would take the browser jobs.
+      const late = actions({ in_progress: { 1: running(2, vmLabels), 2: running(1, ciLabels, 10) }, queued: { 1: [...waiting(1, 300), ...waiting(1, 300, vmLabels)] } });
+      const lateEnv = { ...ci, VM_RUNNERS: `${runners(10, 9)} 7`, FAKE_GH: late };
+      const [linux, , , hc] = moved(lateEnv);
+      expect([linux, hc]).toEqual([hosted, ciLabels]);
+      // the six counted, less the live contract's three
+      expect(route(lateEnv).stderr).toContain("herdr-core live contract: self-hosted [\"self-hosted\",\"ovis-vm-ci\"] (CI_VM_FIRST, 8 VM runners free after this run's browser jobs, 3 CI-only and 0 shared, for its 3 jobs)");
+    });
+
+    it("keeps the common route when a job has waited on a different pool", () => {
+      const linuxLabels = ["self-hosted", "ovis-linux"];
+      const common = { ...first, VM_CI_LABELS: JSON.stringify(ciLabels), LINUX_COMMON_LABELS: JSON.stringify(linuxLabels) };
+      // two shared and no CI-only free, a pool job waiting 300 s: the browser jobs, the live contract and the pool's jobs
+      // would all go hosted; with the common label they all wait for any Linux runner
+      const busy = actions({ queued: { 2: waiting(1, 300) } });
+      expect(moved({ ...first, VM_CI_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(10, 2)} 0`, FAKE_GH: busy })).toEqual([hosted, hosted, hosted, hosted]);
+      expect(moved({ ...common, VM_RUNNERS: `${runners(10, 2)} 0`, FAKE_GH: busy })).toEqual([linuxLabels, linuxLabels, linuxLabels, linuxLabels]);
+      // the preferred runners still come first: a merge queue run's batch on the free CI-only VMs, a pull request's on the
+      // shared ones under the reserve
+      expect(moved({ ...common, ...queueFirst, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({}) })).toEqual([ciLabels, linuxLabels, linuxLabels, linuxLabels]);
+      expect(moved({ ...common, VM_RUNNERS: `${runners(11, 11)} 2`, FAKE_GH: actions({}) })).toEqual([vmLabels, linuxLabels, linuxLabels, linuxLabels]);
+      // nothing known about the VMs (no heartbeat): the common label all the same
+      const noBeat = { ...common } as Record<string, string>;
+      delete noBeat["VM_RUNNERS"];
+      expect(moved({ ...noBeat, FAKE_GH: actions({}) })).toEqual([linuxLabels, linuxLabels, linuxLabels, linuxLabels]);
+    });
+
+    it("routes the VMs first under their reserve with CI_LINUX_COMMON_LABELS, whatever CI_VM_FIRST says", () => {
+      const linuxLabels = ["self-hosted", "ovis-linux"];
+      const noFirst = { ...pr, VM_CI_LABELS: JSON.stringify(ciLabels), LINUX_COMMON_LABELS: JSON.stringify(linuxLabels) };
+      // ten shared free: the browser jobs there, leaving the reserve; four free: the common label, not the busy-pool rule
+      expect(moved({ ...noFirst, VM_RUNNERS: `${runners(10, 10)} 0`, FAKE_GH: actions({}) })).toEqual([vmLabels, linuxLabels, linuxLabels, linuxLabels]);
+      expect(moved({ ...noFirst, VM_RUNNERS: `${runners(10, 4)} 0`, FAKE_GH: actions({ in_progress: { 1: running(6) } }) })).toEqual([linuxLabels, linuxLabels, linuxLabels, linuxLabels]);
+    });
+
+    it("counts jobs queued for, or started on, the common label against the CI-only runners", () => {
+      const linuxLabels = ["self-hosted", "ovis-linux"];
+      const queue = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels), LINUX_COMMON_LABELS: JSON.stringify(linuxLabels) };
+      // seven CI-only idle: a queue run's browser jobs take them; with one common job queued six are left, too few, so
+      // they wait on the common label, where they may take those six too: the live contract's three wait there as well
+      expect(moved({ ...queue, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({}) })).toEqual([ciLabels, linuxLabels, linuxLabels, linuxLabels]);
+      expect(moved({ ...queue, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({ queued: { 2: waiting(1, 30, linuxLabels) } }) })).toEqual([linuxLabels, linuxLabels, linuxLabels, linuxLabels]);
+      // one started on it since the heartbeat counts the same
+      expect(moved({ ...queue, VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({ in_progress: { 1: running(1, linuxLabels, 10) } }) })).toEqual([linuxLabels, linuxLabels, linuxLabels, linuxLabels]);
+      // twelve CI-only idle less one common queued: eleven, the browser jobs fit, and the live contract's three take the
+      // four left
+      expect(moved({ ...queue, VM_RUNNERS: `${runners(14, 13)} 12`, FAKE_GH: actions({ queued: { 2: waiting(1, 30, linuxLabels) } }) })).toEqual([ciLabels, linuxLabels, linuxLabels, ciLabels]);
+    });
+
+    it("sends Hook kill tests to a CI-only VM with CI_HOOK_VM_LABELS while one is free, before the run's other jobs count, else hosted", () => {
+      const linuxLabels = ["self-hosted", "ovis-linux"];
+      const queue = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels), LINUX_COMMON_LABELS: JSON.stringify(linuxLabels) };
+      const hook = (env: Record<string, string>) => allOutputs(env).hook;
+      expect(hook({ ...queue, HOOK_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(14, 13)} 12`, FAKE_GH: actions({}) })).toEqual(ciLabels);
+      expect(route({ ...queue, HOOK_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(14, 13)} 12`, FAKE_GH: actions({}) }).stderr).toContain("Hook kill tests: self-hosted");
+      // without the opt-in, or with another label set, hosted as before
+      expect(hook({ ...queue, VM_RUNNERS: `${runners(14, 13)} 12`, FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      for (const other of ['["self-hosted","ovis-linux"]', '["self-hosted","ovis-vm"]', '["self-hosted"]', "true"]) {
+        expect(hook({ ...queue, HOOK_LABELS: other, VM_RUNNERS: `${runners(14, 13)} 12`, FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      }
+      // one CI-only idle and none shared: the hook job takes it first; the browser jobs, which any Linux runner may take,
+      // go to the common label
+      expect(allOutputs({ ...queue, HOOK_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(10, 7)} 1`, FAKE_GH: actions({}) }))
+        .toMatchObject({ hook: ciLabels, linux: linuxLabels });
+      // the runner it took is no longer counted: with seven CI-only idle the browser jobs' batch no longer fits them
+      expect(allOutputs({ ...queue, VM_RUNNERS: `${runners(10, 7)} 7`, FAKE_GH: actions({}) }).linux).toEqual(ciLabels);
+      expect(allOutputs({ ...queue, HOOK_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(10, 7)} 7`, FAKE_GH: actions({}) }).linux).toEqual(linuxLabels);
+      // none CI-only idle: hosted
+      expect(hook({ ...queue, HOOK_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(10, 7)} 0`, FAKE_GH: actions({}) })).toBe("ubuntu-24.04");
+      // without CI_VM_CI_LABELS the scan still reads on for the hook job: run 1's pool and shared VM jobs have waited past
+      // both limits (where the scan could stop), run 2's CI-only job 200 s, which closes the CI-only runners: hosted
+      const lateCi = actions({ in_progress: { 1: running(2, vmLabels), 2: running(1, ciLabels) }, queued: { 1: [...waiting(1, 300), ...waiting(1, 300, vmLabels)], 2: waiting(1, 200, ciLabels) } });
+      const noCi = { ...queueFirst, LINUX_COMMON_LABELS: JSON.stringify(linuxLabels), HOOK_LABELS: JSON.stringify(ciLabels) };
+      expect(hook({ ...noCi, VM_RUNNERS: `${runners(14, 10)} 8`, FAKE_GH: lateCi })).toBe("ubuntu-24.04");
+      // the same with run 2's CI-only job just queued: the hook job takes one
+      const lateShort = actions({ in_progress: { 1: running(2, vmLabels), 2: running(1, ciLabels) }, queued: { 1: [...waiting(1, 300), ...waiting(1, 300, vmLabels)], 2: waiting(1, 30, ciLabels) } });
+      expect(hook({ ...noCi, VM_RUNNERS: `${runners(14, 10)} 8`, FAKE_GH: lateShort })).toEqual(ciLabels);
+      // a push to main or a fork never asks
+      expect(hook({ EVENT_NAME: "push", REF: "refs/heads/main", HOOK_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(14, 13)} 12` })).toBe("ubuntu-24.04");
+      expect(hook({ EVENT_NAME: "pull_request", HEAD_REPO: "someone/fork", HOOK_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(14, 13)} 12` })).toBe("ubuntu-24.04");
+    });
+
+    it("takes no preferred label set for Fast checks or Integration tests with the common label: they wait on it", () => {
+      const linuxLabels = '["self-hosted","ovis-linux"]';
+      // a pool job has waited 300 s: no preferred VM or reserved label set is taken; they wait on the common label, whose
+      // VMs give the Codex app server cases the scrollback they test for (tmux-terminal.contract.test.ts)
+      const busy = actions({ queued: { 2: waiting(1, 300) } });
+      for (const preferred of [linuxLabels, '["self-hosted","ovis-vm-ci"]', '["self-hosted","self-hosted-ovis-main"]', '["self-hosted","self-hosted-ovis-dedicated"]']) {
+        const { fast, integration } = allOutputs({ ...first, LINUX_COMMON_LABELS: linuxLabels, FAST_LABELS: preferred, INTEGRATION_LABELS: preferred, FAKE_GH: busy });
+        expect([preferred, fast, integration]).toEqual([preferred, JSON.parse(linuxLabels), JSON.parse(linuxLabels)]);
+      }
+    });
+
+    it("sends a run whose jobs cannot be read to CI_LINUX_COMMON_LABELS, not GitHub-hosted", () => {
+      const linuxLabels = ["self-hosted", "ovis-linux"];
+      const refused = actions({ in_progress: { 1: running(1) } });
+      writeFileSync(join(refused, "refuse-jobs-1"), "");
+      expect(moved({ ...first, LINUX_COMMON_LABELS: JSON.stringify(linuxLabels), FAKE_GH: refused })).toEqual([linuxLabels, linuxLabels, linuxLabels, linuxLabels]);
+    });
+
+    it("takes CI_LINUX_COMMON_LABELS only as exactly the two labels, and never for a fork, a push or a manual run", () => {
+      const busy = actions({ queued: { 2: waiting(1, 300) } });
+      for (const labels of ['["OVIS-LINUX","Self-Hosted"]']) expect(moved({ ...first, LINUX_COMMON_LABELS: labels, VM_RUNNERS: runners(10, 2), FAKE_GH: busy })[0]).toEqual(["self-hosted", "ovis-linux"]);
+      for (const labels of ['["self-hosted","ovis-linux","x"]', '["ovis-linux"]', '["self-hosted","self-hosted-ovis"]', "not json", ""]) {
+        expect(moved({ ...first, LINUX_COMMON_LABELS: labels, VM_RUNNERS: runners(10, 2), FAKE_GH: busy })).toEqual([hosted, hosted, hosted, hosted]);
+      }
+      const set = { LINUX_COMMON_LABELS: '["self-hosted","ovis-linux"]', FAKE_GH: busy };
+      expect(routed({ ...vm, EVENT_NAME: "pull_request", HEAD_REPO: "someone/fork", ...set })).toBe("ubuntu-24.04");
+      expect(routed({ ...vm, EVENT_NAME: "workflow_dispatch", ...set })).toBe("ubuntu-24.04");
+      expect(routed({ ...vm, EVENT_NAME: "push", REF: "refs/heads/main", ...set })).toEqual(["self-hosted", "self-hosted-ovis"]);
+      // a push keeps Fast checks' and Integration tests' preferred labels and the live contract's route as without it
+      const dedicated = '["self-hosted","self-hosted-ovis-dedicated"]';
+      const pushEnv = { ...vm, EVENT_NAME: "push", REF: "refs/heads/main", FAST_LABELS: dedicated, INTEGRATION_LABELS: dedicated, FAKE_GH: actions({}) };
+      const without = allOutputs(pushEnv);
+      expect(allOutputs({ ...pushEnv, LINUX_COMMON_LABELS: '["self-hosted","ovis-linux"]' })).toEqual(without);
+      expect([without.fast, without.integration]).toEqual([JSON.parse(dedicated), JSON.parse(dedicated)]);
+      // so does a pull request or an opted-in merge queue run that CI_SELF_HOSTED_LABELS routes, off the common route
+      for (const event of [{ EVENT_NAME: "pull_request", HEAD_REPO: repo }, { EVENT_NAME: "merge_group", REF: "refs/heads/gh-readonly-queue/main/pr-1-0123abc", QUEUE_SELF_HOSTED: "true" }]) {
+        const configured = { ...vm, ...event, CONFIGURED_LABELS: '["self-hosted","self-hosted-ovis"]', FAST_LABELS: dedicated, INTEGRATION_LABELS: dedicated, FAKE_GH: actions({}) };
+        expect(allOutputs({ ...configured, LINUX_COMMON_LABELS: '["self-hosted","ovis-linux"]' })).toEqual(allOutputs(configured));
+      }
+      expect(routed({ ...vm, EVENT_NAME: "merge_group", REF: "refs/heads/gh-readonly-queue/main/pr-1-0123abc", ...set })).toBe("ubuntu-24.04");
+    });
+
+    it("takes a malformed fourth count as none without CI_VM_CI_LABELS, so it stops nothing", () => {
+      expect(moved({ ...first, VM_RUNNERS: `${runners(10, 10)} junk`, FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, hosted]);
+    });
+
+    it("takes CI_VM_CI_LABELS in any case or order", () => {
+      expect(moved({ ...queueFirst, VM_CI_LABELS: '["OVIS-VM-CI","Self-Hosted"]', VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({}) })).toEqual([ciLabels, ovis, ovis, hosted]);
+    });
+
+    it("takes no CI_VM_CI_LABELS without a label beyond the pool's and the VM runners'", () => {
+      for (const labels of [["self-hosted", "ovis-vm"], ["self-hosted", "self-hosted-ovis"], ["SELF-HOSTED", "OVIS-VM", "Linux"], ["self-hosted", "ovis-vm", "typo"], ["self-hosted", "ovis-vm-ci", "typo"], ["self-hosted", "ovis-vm-ci", "self-hosted-ovis"], ["self-hosted", "ovis-vm-ci", "ovis-vm"], ["self-hosted", "ovis-vm-ci", "ovis-vm-ci"], ["ovis-vm-ci"], "not json"]) {
+        // a merge queue run would take the seven CI-only runners; without the label it finds one shared
+        const env = { ...queueFirst, VM_CI_LABELS: typeof labels === "string" ? labels : JSON.stringify(labels), VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: actions({}) };
+        expect(moved(env)).toEqual([hosted, ovis, ovis, hosted]);
+      }
+    });
+
+    it("counts the jobs queued for the CI-only label as VM jobs", () => {
+      const queued = actions({ queued: { 2: waiting(2, 30, ciLabels) } });
+      // eight free less two queued: six; the CI-only seven less two are five, too few for the seven browser jobs (the
+      // seven alone would take them), and the one shared is the reserve
+      const ciQueued = { ...queueFirst, VM_CI_LABELS: JSON.stringify(ciLabels), VM_RUNNERS: `${runners(10, 8)} 7`, FAKE_GH: queued };
+      expect(moved(ciQueued)).toEqual([hosted, ovis, ovis, ciLabels]);
+      expect(route(ciQueued).stderr).toContain("CI_VM_FIRST: 6 VM runners free for 7 jobs and 2 kept free; CI_VM_RUNNERS ");
+      expect(route(ciQueued).stderr).toContain("0 VM jobs running, 2 queued");
+      // with CI_VM_CI_LABELS unset since and no fourth count, the jobs still queued there count too: nine free less two
+      // leave seven, too few for the seven browser jobs with two kept (the nine alone would take them), enough for the
+      // live contract's three
+      expect(moved({ ...first, VM_RUNNERS: runners(10, 9), FAKE_GH: queued })).toEqual([hosted, ovis, ovis, vmLabels]);
+      expect(route({ ...first, VM_RUNNERS: runners(10, 9), FAKE_GH: queued }).stderr).toContain("CI_VM_FIRST: 7 VM runners free for 7 jobs and 2 kept free; CI_VM_RUNNERS ");
+      expect(moved({ ...first, VM_RUNNERS: runners(10, 9), FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, hosted]);
+    });
+
+    it("sends nothing there without a fresh, whole CI_VM_RUNNERS", () => {
+      for (const value of [undefined, "", "soon", `${now - 30} 10`, `${now - 30} ten 10`, `${runners(10, 10)} four`, runners(10, 10, 400), runners(10, 10, -200)]) {
+        // a malformed fourth count is refused only where it is read: with CI_VM_CI_LABELS
+        const env = { ...first, VM_CI_LABELS: '["self-hosted","ovis-vm-ci"]', FAKE_GH: actions({}) } as Record<string, string>;
+        if (value === undefined) delete env["VM_RUNNERS"];
+        else env["VM_RUNNERS"] = value;
+        expect(moved(env)).toEqual([hosted, ovis, ovis, hosted]);
+        expect(route(env).stderr).toContain("CI_VM_FIRST: unknown VM runners free");
+      }
+    });
+
+    it("counts a live run that the lists filtered by status leave out, from the newest runs unfiltered", () => {
+      // a merge queue run whose six VM jobs run, missing from status=in_progress (seen live) but in the newest runs
+      const lagging = actions({ in_progress: { 3: running(6, vmLabels) } });
+      writeFileSync(join(lagging, "recent.json"), readFileSync(join(lagging, "in_progress.json"), "utf8").replace(/"updated_at"/g, '"status":"in_progress","updated_at"'));
+      writeFileSync(join(lagging, "in_progress.json"), JSON.stringify({ workflow_runs: [] }));
+      // six counted: four free, so neither the browser jobs nor the live contract's three go there
+      expect(moved({ ...first, FAKE_GH: lagging })).toEqual([hosted, ovis, ovis, hosted]);
+      // a run in both is read once, and a finished run of the newest page is not read
+      const both = actions({ in_progress: { 3: running(1, vmLabels) } });
+      writeFileSync(join(both, "recent.json"), JSON.stringify({ workflow_runs: [{ id: 3, status: "in_progress", updated_at: ago(30) }, { id: 4, status: "completed", updated_at: ago(30) }] }));
+      expect(moved({ ...first, FAKE_GH: both })).toEqual([vmLabels, ovis, ovis, hosted]);
+      const calls = readFileSync(join(both, "calls"), "utf8");
+      expect(calls.match(/\/runs\/3\/jobs/g)).toHaveLength(1);
+      expect(calls).not.toContain("/runs/4/jobs");
+      expect(calls).toContain("api repos/ovis-sh/ovis/actions/runs?per_page=100\n");
+    });
+
+    it("reads the newest runs page as it reads the lists: asked again after a server error, GitHub-hosted when refused", () => {
+      const flaky = actions({});
+      writeFileSync(join(flaky, "recent.json"), JSON.stringify({ workflow_runs: [] }));
+      writeFileSync(join(flaky, "fail-recent"), "");
+      // ten free: seven browser jobs leave three, too few for the live contract's three
+      expect(moved({ ...first, FAKE_GH: flaky })).toEqual([vmLabels, ovis, ovis, hosted]);
+      const refused = actions({});
+      writeFileSync(join(refused, "refuse-recent"), "");
+      expect(moved({ ...first, FAKE_GH: refused })).toEqual([hosted, hosted, hosted, hosted]);
+    });
+
+    it("sends the browser jobs GitHub-hosted, never to the pool, when too few VM runners are free, rather than queue them there", () => {
+      // the pool quiet or busy: the pool's host keeps Fast checks and Integration tests only
+      for (const pool of [0, 6]) {
+        expect(moved({ ...first, FAKE_GH: inFlight(8, 0, pool) })).toEqual([hosted, ovis, ovis, hosted]);
+      }
+      expect(route({ ...first, FAKE_GH: inFlight(8, 0) }).stderr).toContain("Browser regression: ubuntu-24.04 (CI_VM_FIRST: 2 VM runners free for 7 jobs and 2 kept free;");
+      // six VM runners free: too few for the browser jobs, enough for the live contract's three
+      const busy = actions({ in_progress: { 1: [...running(6), ...running(4, vmLabels)] }, queued: { 2: waiting(1, 300) } });
+      expect(moved({ ...first, FAKE_GH: busy })).toEqual([hosted, hosted, hosted, vmLabels]);
+      expect(moved({ ...pr, FAKE_GH: busy })).toEqual([vmLabels, hosted, hosted, hosted]);
+    });
+
+    it("sends what the VMs cannot take to CI_OVERFLOW_SELF_HOSTED_LABELS before GitHub-hosted, while its own queue is short", () => {
+      const last = ["self-hosted", "self-hosted-ovis-last"];
+      const over = { ...first, OVERFLOW_LABELS: JSON.stringify(last) };
+      // two VM runners free: the browser jobs and the live contract go to the last tier, not GitHub-hosted
+      expect(moved({ ...over, FAKE_GH: inFlight(8, 0) })).toEqual([last, ovis, ovis, last]);
+      expect(route({ ...over, FAKE_GH: inFlight(8, 0) }).stderr).toContain(
+        `Browser regression: self-hosted ${JSON.stringify(last)} (CI_OVERFLOW_SELF_HOSTED_LABELS, the last self-hosted tier: 2 VM runners free for 7 jobs and 2 kept free; its longest wait 0s)`,
+      );
+      // seven free: the browser jobs to the last tier, the live contract's three still to the VMs first
+      expect(moved({ ...over, FAKE_GH: inFlight(2, 1) })).toEqual([last, ovis, ovis, vmLabels]);
+      // ten free: the browser jobs to the VMs, the live contract (too few left for it) to the last tier
+      expect(moved({ ...over, FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, last]);
+      // one of its jobs running and one waiting 90 s: still open
+      const open = actions({ in_progress: { 1: [...running(8, vmLabels), ...running(1, last)] }, queued: { 2: waiting(1, 90, last) } });
+      expect(moved({ ...over, FAKE_GH: open })).toEqual([last, ovis, ovis, last]);
+      // a job of its waited past two minutes, or 90 s with none of its running: GitHub-hosted as before
+      const closed: [Parameters<typeof actions>[0], RegExp][] = [
+        [{ in_progress: { 1: [...running(8, vmLabels), ...running(1, last)] }, queued: { 2: waiting(1, 150, last) } }, /last tier: a job of CI_OVERFLOW_SELF_HOSTED_LABELS has waited 15\ds\)/],
+        [{ in_progress: { 1: running(8, vmLabels) }, queued: { 2: waiting(1, 90, last) } }, /last tier: a job of CI_OVERFLOW_SELF_HOSTED_LABELS has waited 9\ds and none of theirs is running\)/],
+      ];
+      for (const [state, why] of closed) {
+        expect(moved({ ...over, FAKE_GH: actions(state) })).toEqual([hosted, ovis, ovis, hosted]);
+        expect(route({ ...over, FAKE_GH: actions(state) }).stderr).toMatch(why);
+      }
+      // a fork, hosted_only and a push to main never go there, and the variable unset changes nothing
+      for (const env of [{ ...over, HEAD_REPO: "someone/fork" }, { ...over, HOSTED_ONLY: "true" }, { ...over, EVENT_NAME: "push", REF: "refs/heads/main" }]) {
+        const { hc } = allOutputs({ ...env, FAKE_GH: inFlight(8, 0) });
+        expect(hc).toBe(hosted);
+      }
+      expect(moved({ ...first, FAKE_GH: inFlight(8, 0) })).toEqual([hosted, ovis, ovis, hosted]);
+    });
+
+    it("takes no CI_OVERFLOW_SELF_HOSTED_LABELS without a label of its own, in any case or order: never the shared pool, never the VM runners' labels", () => {
+      for (const own of [ovis, ["self-hosted-ovis", "self-hosted"], ["Self-Hosted", "SELF-HOSTED-OVIS", "linux", "x64"], vmLabels, ["self-hosted", "OVIS-VM", "self-hosted-ovis-last"], ["self-hosted", "ovis-vm-ci"], ["self-hosted", "OVIS-VM-CI", "self-hosted-ovis-last"]]) {
+        // two VM runners free: the browser jobs and the live contract would take the tier
+        expect(moved({ ...first, OVERFLOW_LABELS: JSON.stringify(own), FAKE_GH: inFlight(8, 0) })).toEqual([hosted, ovis, ovis, hosted]);
+        // without CI_VM_FIRST the live contract would take it
+        expect(allOutputs({ ...pr, OVERFLOW_LABELS: JSON.stringify(own), FAKE_GH: actions({}) }).hc).toBe(hosted);
+      }
+      // the VM runners' own label stays refused while CI_VM_LABELS is unset: their runners still carry it
+      expect(moved({ ...first, VM_LABELS: "", OVERFLOW_LABELS: JSON.stringify(vmLabels), FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, hosted]);
+    });
+
+    it("reads no further for CI_OVERFLOW_SELF_HOSTED_LABELS on a push to main, which never takes it", () => {
+      // the first run settles the Linux route (a pool job waited 300 s) and the Windows one (a job of winvm's label queued)
+      const settled = actions({ queued: { 1: [...waiting(1, 300), ...waiting(1, 30, ["self-hosted", "self-hosted-ovis-win"])] }, in_progress: { 2: running(1) } });
+      const env = { EVENT_NAME: "push", REF: "refs/heads/main", WINVM_READY: String(now - 5), OVERFLOW_LABELS: JSON.stringify(["self-hosted", "self-hosted-ovis-last"]) };
+      expect(allOutputs({ ...env, FAKE_GH: settled }).windows).toBe("windows-latest");
+      expect(route({ ...env, FAKE_GH: settled }).stderr).toContain("job(s) of winvm's label already queued or running");
+      expect(readFileSync(join(settled, "calls"), "utf8")).not.toContain("/runs/2/jobs");
+    });
+
+    it("sends nothing there while their heartbeat is not fresh, their queue is long or none of them runs: the browser jobs go GitHub-hosted, not to the pool", () => {
+      for (const env of [{ VM_SEEN: "" }, { VM_SEEN: String(now - 400) }, { VM_LABELS: "" }]) {
+        expect(moved({ ...first, ...env, FAKE_GH: actions({}) })).toEqual([hosted, ovis, ovis, hosted]);
+      }
+      expect(moved({ ...first, FAKE_GH: actions({ in_progress: { 1: running(1, vmLabels) }, queued: { 2: waiting(1, 150, vmLabels) } }) })).toEqual([hosted, ovis, ovis, hosted]);
+      expect(moved({ ...first, FAKE_GH: actions({ queued: { 2: waiting(1, 90, vmLabels) } }) })).toEqual([hosted, ovis, ovis, hosted]);
+    });
+
+    const states: [string, Parameters<typeof actions>[0]][] = [
+      ["a quiet pool", {}],
+      ["six pool jobs running", { in_progress: { 1: running(6) } }],
+      ["a pool job waiting", { in_progress: { 1: running(1) }, queued: { 2: waiting(1, 90) } }],
+      ["VM jobs running", { in_progress: { 1: [...running(6), ...running(3, vmLabels)] } }],
+    ];
+    for (const [name, state] of states) {
+      it(`changes nothing unless the variable is exactly "true": ${name}`, () => {
+        const without = route({ ...pr, FAKE_GH: actions(state) }).stdout;
+        expect(without).toContain('\nhc="ubuntu-24.04"\n');
+        for (const value of ["", "false", "TRUE", " true"]) expect(route({ ...pr, VM_FIRST: value, FAKE_GH: actions(state) }).stdout).toBe(without);
+      });
+    }
+
+    it("takes an opted-in merge queue run as a pull request, and never a fork's run, a push, a manual run or a queue run without the opt-in", () => {
+      const queue = { ...vm, VM_FIRST: "true", EVENT_NAME: "merge_group", REF: "refs/heads/gh-readonly-queue/main/pr-1-0123abc" };
+      expect(moved({ ...queue, QUEUE_SELF_HOSTED: "true", FAKE_GH: actions({}) })).toEqual([vmLabels, ovis, ovis, hosted]);
+      expect(moved({ ...queue, FAKE_GH: actions({}) })).toEqual([hosted, hosted, hosted, hosted]);
+      expect(moved({ ...first, HEAD_REPO: "someone/fork", FAKE_GH: actions({}) })).toEqual([hosted, hosted, hosted, hosted]);
+      expect(moved({ ...first, HOSTED_ONLY: "true", FAKE_GH: actions({}) })).toEqual([hosted, hosted, hosted, hosted]);
+      expect(moved({ ...vm, VM_FIRST: "true", EVENT_NAME: "push", REF: "refs/heads/topic", FAKE_GH: actions({}) })).toEqual([ovis, ovis, ovis, hosted]);
+      expect(moved({ ...vm, VM_FIRST: "true", EVENT_NAME: "workflow_dispatch", FAKE_GH: actions({}) })).toEqual([hosted, hosted, hosted, hosted]);
+    });
+  });
+
   describe("Fast checks", () => {
     const vm = '["self-hosted","ovis-vm"]';
     const pc = '["self-hosted","self-hosted-ovis"]';
@@ -389,6 +946,37 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
       expect(both({ ...push, FAKE_GH: actions({ queued: { 1: waiting(3, 200) } }) })).toEqual({ fast: p620, integration: p620 });
     });
 
+    it("take herdr-core live contract too, and once they fall back, the VM runners or GitHub-hosted, never the pool", () => {
+      expect(allOutputs({ ...pr, FAKE_GH: actions({}) }).hc).toEqual(p620);
+      const busy = () => actions({ in_progress: { 1: running(1, p620) }, queued: { 2: waiting(1, 150, p620) } });
+      expect(allOutputs({ ...pr, FAKE_GH: busy() }).hc).toBe("ubuntu-24.04");
+      expect(route({ ...pr, FAKE_GH: busy() }).stderr).toContain(`herdr-core live contract: "ubuntu-24.04" (not the fastest machines' labels, and never the shared pool)`);
+      // their runners all busy with nothing queued yet: Integration tests still go there, the live contract does not
+      const full = actions({ in_progress: { 1: running(7, p620) } });
+      expect(allOutputs({ ...pr, FAKE_GH: full })).toMatchObject({ integration: p620, hc: "ubuntu-24.04" });
+      expect(route({ ...pr, FAKE_GH: actions({ in_progress: { 1: running(7, p620) } }) }).stderr).toContain("herdr-core live contract: the fastest machines' labels are in use (0 queued, 7 running)");
+      // a job of theirs queued a moment ago (no wait yet) or with no time keeps it off them too, while Integration tests go
+      for (const queuedJob of [waiting(1, 0, p620), waiting(1, 0, p620).map((job) => ({ ...job, created_at: undefined }))]) {
+        expect(allOutputs({ ...pr, FAKE_GH: actions({ queued: { 1: queuedJob } }) })).toMatchObject({ integration: p620, hc: "ubuntu-24.04" });
+      }
+      // a fork, hosted_only and main's reserved runners never send it there
+      for (const env of [
+        { ...pr, HEAD_REPO: "someone/fork" },
+        { ...pr, HOSTED_ONLY: "true" },
+        { EVENT_NAME: "push", REF: "refs/heads/main", MAIN_LABELS: '["self-hosted","self-hosted-ovis-main"]', ...preferred },
+      ]) expect(allOutputs({ ...env, FAKE_GH: actions({}) }).hc).toBe("ubuntu-24.04");
+      // twelve free VM runners: the browser jobs' six and the live contract's three leave three
+      const vmLabels = ["self-hosted", "ovis-vm"];
+      const now = Math.floor(Date.now() / 1000);
+      const vm = { VM_LABELS: JSON.stringify(vmLabels), VM_SEEN: String(now - 30), VM_RUNNERS: `${now - 30} 12 12`, ROUTE_NOW: String(now), VM_FIRST: "true" };
+      expect(allOutputs({ ...pr, ...vm, FAKE_GH: actions({}) }).hc).toEqual(p620);
+      expect(allOutputs({ ...pr, ...vm, FAKE_GH: busy() }).hc).toEqual(vmLabels);
+      // only running there, with the VMs free: the live contract goes to the VMs
+      expect(allOutputs({ ...pr, ...vm, FAKE_GH: actions({ in_progress: { 1: running(1, p620) } }) }).hc).toEqual(vmLabels);
+      // without the variable, as before: the VM runners or GitHub-hosted
+      expect(allOutputs({ EVENT_NAME: "pull_request", HEAD_REPO: repo, FAKE_GH: actions({}) }).hc).toBe("ubuntu-24.04");
+    });
+
     it("read past the run that settles the Linux route, while they are still open", () => {
       const state = actions({ queued: { 1: waiting(1, 300), 2: waiting(1, 150, p620) } });
       expect(both({ ...push, FAKE_GH: state })).toEqual({ fast: ovis, integration: ovis });
@@ -506,37 +1094,46 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
     const readyAgo = (seconds: number): string => String(Math.floor(Date.now() / 1000) - seconds);
     const windows = (env: Record<string, string>): unknown => allOutputs({ FAKE_GH: actions({}), ...env }).windows;
     const pr = { EVENT_NAME: "pull_request", HEAD_REPO: repo };
+    // a merge queue run that opted in: the one winvm is kept for
+    const mq = { EVENT_NAME: "merge_group", REF: "refs/heads/gh-readonly-queue/main/pr-1-0123abc", QUEUE_WINVM: "true" };
 
     it("goes to winvm while its runner said within three minutes that it waits for a job", () => {
-      for (const env of [pr, { EVENT_NAME: "push", REF: "refs/heads/main" }, { EVENT_NAME: "push", REF: "refs/heads/topic" }]) {
+      for (const env of [mq, { EVENT_NAME: "push", REF: "refs/heads/main" }, { EVENT_NAME: "push", REF: "refs/heads/topic" }]) {
         expect(windows({ ...env, WINVM_READY: readyAgo(5) })).toEqual(winvm);
         expect(windows({ ...env, WINVM_READY: readyAgo(170) })).toEqual(winvm);
       }
-      expect(route({ ...pr, FAKE_GH: actions({}), WINVM_READY: readyAgo(5) }).stderr).toMatch(/Windows: self-hosted .*said it was waiting \ds ago/);
+      expect(route({ ...mq, FAKE_GH: actions({}), WINVM_READY: readyAgo(5) }).stderr).toMatch(/Windows: self-hosted .*said it was waiting \ds ago/);
     });
 
     it("takes windows-latest when the mark is missing, 0, stale, from the future or not a time", () => {
       for (const ready of ["", " ", "0", readyAgo(200), readyAgo(86_400), readyAgo(-120), "soon", "1e9", "-5", "12345678901234"]) {
-        expect(windows({ ...pr, WINVM_READY: ready })).toBe("windows-latest");
+        expect(windows({ ...mq, WINVM_READY: ready })).toBe("windows-latest");
       }
-      expect(route({ ...pr, FAKE_GH: actions({}), WINVM_READY: "0" }).stderr).toContain("Windows: windows-latest (winvm's runner is not waiting for a job (CI_WINVM_READY 0))");
+      expect(route({ ...mq, FAKE_GH: actions({}), WINVM_READY: "0" }).stderr).toContain("Windows: windows-latest (winvm's runner is not waiting for a job (CI_WINVM_READY 0))");
     });
 
     it("takes windows-latest while a job of winvm's label is queued or running, or the jobs cannot be read", () => {
       const ready = readyAgo(5);
-      expect(windows({ ...pr, WINVM_READY: ready, FAKE_GH: actions({ queued: { 1: waiting(1, 10, winvm) } }) })).toBe("windows-latest");
-      expect(windows({ ...pr, WINVM_READY: ready, FAKE_GH: actions({ in_progress: { 1: running(1, winvm) } }) })).toBe("windows-latest");
-      const result = route({ ...pr, WINVM_READY: ready, FAKE_GH: actions({ in_progress: { 1: [...running(1, winvm), ...waiting(1, 10, winvm)] } }) });
+      expect(windows({ ...mq, WINVM_READY: ready, FAKE_GH: actions({ queued: { 1: waiting(1, 10, winvm) } }) })).toBe("windows-latest");
+      expect(windows({ ...mq, WINVM_READY: ready, FAKE_GH: actions({ in_progress: { 1: running(1, winvm) } }) })).toBe("windows-latest");
+      const result = route({ ...mq, WINVM_READY: ready, FAKE_GH: actions({ in_progress: { 1: [...running(1, winvm), ...waiting(1, 10, winvm)] } }) });
       expect(result.stderr).toContain("Windows: windows-latest (2 job(s) of winvm's label already queued or running)");
-      expect(windows({ ...pr, WINVM_READY: ready, FAKE_GH: tempDir() })).toBe("windows-latest");
+      expect(windows({ ...mq, WINVM_READY: ready, FAKE_GH: tempDir() })).toBe("windows-latest");
       // a record "in progress" for more than an hour, another runner's jobs and a finished winvm job leave it free
       const free = [...running(1, winvm, 2 * 3600), ...running(2), ...waiting(1, 10, ["self-hosted", "self-hosted-ovis-mac"]), { status: "completed", labels: winvm, created_at: ago(600), started_at: ago(500) }];
-      expect(windows({ ...pr, WINVM_READY: ready, FAKE_GH: actions({ in_progress: { 1: free } }) })).toEqual(winvm);
+      expect(windows({ ...mq, WINVM_READY: ready, FAKE_GH: actions({ in_progress: { 1: free } }) })).toEqual(winvm);
     });
 
-    it("keeps a fork pull request, another event and hosted_only on windows-latest whatever the mark says", () => {
+    it("keeps every pull request, a queue run without the opt-in, another event and hosted_only on windows-latest whatever the mark says", () => {
       const ready = readyAgo(5);
       for (const env of [
+        pr,
+        { ...pr, PR_DRAFT: "false" },
+        { EVENT_NAME: "merge_group", REF: mq.REF },
+        // the Linux jobs' opt-in alone does not send the queue's Windows install to winvm
+        { EVENT_NAME: "merge_group", REF: mq.REF, QUEUE_SELF_HOSTED: "true" },
+        { ...mq, QUEUE_WINVM: "yes" },
+        { ...mq, HOSTED_ONLY: "true" },
         { EVENT_NAME: "pull_request", HEAD_REPO: "someone/fork" },
         { EVENT_NAME: "pull_request" },
         { EVENT_NAME: "pull_request_target", HEAD_REPO: "someone/fork" },
@@ -549,21 +1146,14 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
       ]) {
         expect(windows({ ...env, WINVM_READY: ready })).toBe("windows-latest");
       }
-    });
-
-    it("keeps a draft pull request on windows-latest: its job fails at its first step and would spend winvm's round", () => {
-      const ready = readyAgo(5);
-      expect(windows({ ...pr, WINVM_READY: ready, PR_DRAFT: "true" })).toBe("windows-latest");
-      expect(route({ ...pr, FAKE_GH: actions({}), WINVM_READY: ready, PR_DRAFT: "true" }).stderr).toContain("Windows: windows-latest (a draft pull request, whose job runs no test)");
-      for (const draft of ["false", ""]) expect(windows({ ...pr, WINVM_READY: ready, PR_DRAFT: draft })).toEqual(winvm);
-      expect(windows({ EVENT_NAME: "push", REF: "refs/heads/main", WINVM_READY: ready, PR_DRAFT: "" })).toEqual(winvm);
+      expect(route({ ...pr, FAKE_GH: actions({}), WINVM_READY: ready }).stderr).toContain("Windows: windows-latest (a pull request: winvm is kept for the merge queue)");
     });
 
     it("reads the Actions API once for the Linux, Rust and Windows routes", () => {
       const state = actions({ in_progress: { 1: running(2) }, queued: { 2: waiting(1, 30, ["self-hosted", "self-hosted-ovis-rust"]) } });
       const now = Math.floor(Date.now() / 1000);
-      expect(allOutputs({ ...pr, FAKE_GH: state, WINVM_READY: readyAgo(5), RUST_SELF_HOSTED: "true", RUST_SEEN: String(now) }))
-        .toEqual({ linux: ovis, fast: ovis, rust: ["self-hosted", "self-hosted-ovis-rust"], integration: ovis, windows: winvm });
+      expect(allOutputs({ ...mq, QUEUE_SELF_HOSTED: "true", FAKE_GH: state, WINVM_READY: readyAgo(5), RUST_SELF_HOSTED: "true", RUST_SEEN: String(now) }))
+        .toEqual({ linux: ovis, fast: ovis, rust: ["self-hosted", "self-hosted-ovis-rust"], integration: ovis, hc: "ubuntu-24.04", hook: "ubuntu-24.04", windows: winvm });
       const calls = readFileSync(join(state, "calls"), "utf8").trim().split("\n");
       for (const read of ["status=in_progress", "status=queued", "/runs/1/jobs", "/runs/2/jobs"]) {
         expect(calls.filter((call) => call.includes(read))).toHaveLength(1);
@@ -572,9 +1162,10 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
 
     it("reads past the run that sends the Linux jobs hosted until it knows whether winvm is taken", () => {
       const state = actions({ queued: { 1: waiting(1, 300), 2: waiting(1, 10, winvm) } });
-      expect(allOutputs({ ...pr, FAKE_GH: state, WINVM_READY: readyAgo(5) })).toMatchObject({ linux: "ubuntu-24.04", windows: "windows-latest" });
+      expect(allOutputs({ ...mq, FAKE_GH: state, WINVM_READY: readyAgo(5) })).toMatchObject({ linux: "ubuntu-24.04", windows: "windows-latest" });
+      expect(readFileSync(join(state, "calls"), "utf8")).toContain("/runs/2/jobs");
       const free = actions({ queued: { 1: [...waiting(1, 300), ...waiting(1, 10, winvm)], 2: waiting(1, 10) } });
-      expect(allOutputs({ ...pr, FAKE_GH: free, WINVM_READY: readyAgo(5) })).toMatchObject({ linux: "ubuntu-24.04", windows: "windows-latest" });
+      expect(allOutputs({ ...mq, FAKE_GH: free, WINVM_READY: readyAgo(5) })).toMatchObject({ linux: "ubuntu-24.04", windows: "windows-latest" });
       expect(readFileSync(join(free, "calls"), "utf8")).not.toContain("/runs/2/jobs");
     });
 
@@ -584,8 +1175,8 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
       const base = Math.floor(Date.now() / 1000);
       writeFileSync(join(clock, "date"), `#!/bin/sh\nn=$(cat "$FAKE_CLOCK/n" 2>/dev/null || echo 0)\necho $((n + 1)) > "$FAKE_CLOCK/n"\necho $((${base} + n * 100))\n`);
       chmodSync(join(clock, "date"), 0o755);
-      const result = route({ ...pr, FAKE_GH: actions({}), WINVM_READY: String(base - 100), PATH: `${clock}:${bin}:${process.env.PATH ?? ""}`, FAKE_CLOCK: clock });
-      expect(result.stdout.split("\n")[4]).toBe('windows="windows-latest"');
+      const result = route({ ...mq, FAKE_GH: actions({}), WINVM_READY: String(base - 100), PATH: `${clock}:${bin}:${process.env.PATH ?? ""}`, FAKE_CLOCK: clock });
+      expect(result.stdout.split("\n")[6]).toBe('windows="windows-latest"');
       expect(result.stderr).toMatch(/Windows: windows-latest \(winvm's runner last said it was waiting [2-9]00s ago\)/);
     });
 
@@ -596,19 +1187,19 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
         env: { PATH: `${bin}:${process.env.PATH ?? ""}`, REPOSITORY: repo, EVENT_NAME: "push", REF: "refs/heads/main", WINVM_READY: readyAgo(5), FAKE_GH: actions({ queued: { 1: waiting(1, 10, winvm) } }) },
       });
       expect(result.status).toBe(0);
-      expect(result.stdout.split("\n")[4]).toBe('windows="windows-latest"');
+      expect(result.stdout.split("\n")[6]).toBe('windows="windows-latest"');
     });
 
     it("is not kept off winvm by a job of another runner whose times are missing", () => {
       const odd: Job[] = [{ status: "queued", labels: ["self-hosted", "self-hosted-ovis-mac"], created_at: null as unknown as string }];
       expect(windows({ EVENT_NAME: "push", REF: "refs/heads/main", WINVM_READY: readyAgo(5), FAKE_GH: actions({ queued: { 1: odd } }) })).toEqual(winvm);
       const busy: Job[] = [{ status: "in_progress", labels: winvm, created_at: ago(30), started_at: null as unknown as string }];
-      expect(windows({ ...pr, WINVM_READY: readyAgo(5), FAKE_GH: actions({ in_progress: { 1: busy } }) })).toBe("windows-latest");
+      expect(windows({ ...mq, WINVM_READY: readyAgo(5), FAKE_GH: actions({ in_progress: { 1: busy } }) })).toBe("windows-latest");
     });
 
     it("does not follow the Linux jobs' route", () => {
-      expect(allOutputs({ ...pr, FAKE_GH: actions({ queued: { 1: waiting(1, 300) } }), WINVM_READY: readyAgo(5) })).toEqual({ linux: "ubuntu-24.04", fast: "ubuntu-24.04", rust: "ubuntu-24.04", integration: "ubuntu-24.04", windows: winvm });
-      expect(allOutputs({ EVENT_NAME: "push", CONFIGURED_LABELS: labels })).toEqual({ linux: JSON.parse(labels), fast: JSON.parse(labels), rust: "ubuntu-24.04", integration: JSON.parse(labels), windows: "windows-latest" });
+      expect(allOutputs({ ...mq, FAKE_GH: actions({ queued: { 1: waiting(1, 300) } }), WINVM_READY: readyAgo(5) })).toEqual({ linux: "ubuntu-24.04", fast: "ubuntu-24.04", rust: "ubuntu-24.04", integration: "ubuntu-24.04", hc: "ubuntu-24.04", hook: "ubuntu-24.04", windows: winvm });
+      expect(allOutputs({ EVENT_NAME: "push", CONFIGURED_LABELS: labels })).toEqual({ linux: JSON.parse(labels), fast: JSON.parse(labels), rust: "ubuntu-24.04", integration: JSON.parse(labels), hc: "ubuntu-24.04", hook: "ubuntu-24.04", windows: "windows-latest" });
     });
   });
 
@@ -718,7 +1309,7 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
     it("routes as before when no temporary file can be made", () => {
       const result = route({ EVENT_NAME: "push", TMPDIR: "/nonexistent/for-this-test" });
       expect(result.status).toBe(0);
-      expect(result.stdout).toBe('linux=["self-hosted","self-hosted-ovis"]\nfast=["self-hosted","self-hosted-ovis"]\nrust="ubuntu-24.04"\nintegration=["self-hosted","self-hosted-ovis"]\nwindows="windows-latest"\n');
+      expect(result.stdout).toBe('linux=["self-hosted","self-hosted-ovis"]\nfast=["self-hosted","self-hosted-ovis"]\nrust="ubuntu-24.04"\nintegration=["self-hosted","self-hosted-ovis"]\nhc="ubuntu-24.04"\nhook="ubuntu-24.04"\nwindows="windows-latest"\n');
     });
 
     it("refuses any other CI_RUST_SELF_HOSTED, and never lets it pass the rules that keep the job hosted", () => {
@@ -741,7 +1332,7 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
   });
 
   describe("Browser regression (other scripts)'s parts", () => {
-    type CiJob = { "runs-on"?: unknown; strategy?: { matrix?: { shard?: string } } };
+    type CiJob = { "runs-on"?: string; outputs?: Record<string, string>; strategy?: { matrix?: { shard?: string } } };
     const ci = Bun.YAML.parse(readFileSync(fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)), "utf8")) as { jobs: Record<string, CiJob> };
     const shard = ci.jobs["browser-other"]!.strategy!.matrix!.shard!;
     const branches = [...shard.matchAll(/contains\(needs\.changes\.outputs\.linux, '([^']+)'\) && '(\[[\d,]*\])'/g)].map((match) => ({ label: match[1]!, parts: match[2]! }));
@@ -756,6 +1347,59 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
       expect(`\${{ fromJSON(${branches.map(({ label, parts }) => `contains(needs.changes.outputs.linux, '${label}') && '${parts}' || `).join("")}'${otherwise}') }}`).toBe(shard);
     });
 
+    const common = ["self-hosted", "ovis-linux"];
+    const sameRepo = { EVENT_NAME: "pull_request", HEAD_REPO: repo, LINUX_COMMON_LABELS: JSON.stringify(common) };
+    const ubuntu = "ubuntu-24.04";
+    const split = (env: Record<string, string>) => {
+      const result = route(env);
+      expect(result.status, result.stderr).toBe(0);
+      const routeOutputs = Object.fromEntries(result.stdout.trim().split("\n").map((s) => s.split("=")));
+      const values = Object.fromEntries(Object.entries(ci.jobs["changes"]!.outputs!).map(([key, expression]) =>
+        [key, evaluateValue(expression, { steps: { route: { outputs: routeOutputs } } })]));
+      const runner = (job: string, part = 1) => evaluateValue(ci.jobs[job]!["runs-on"]!, {
+        inputs: { hosted_only: env["HOSTED_ONLY"] === "true" }, needs: { changes: { outputs: values } }, matrix: { shard: part },
+      });
+      return {
+        fast: runner("fast"), integration: runner("integration"), main: runner("browser-main"),
+        browser: (evaluateValue(shard, { needs: { changes: { outputs: values } } }) as number[]).map((part) => runner("browser-other", part)),
+      };
+    };
+
+    it("moves Fast checks and four of nine browser parts when eight shared jobs have waited two minutes", () => {
+      const busy = actions({ in_progress: { 1: waiting(4, 180, common) }, queued: { 2: waiting(4, 180, ["OVIS-LINUX", "SELF-HOSTED"]) } });
+      for (const event of [sameRepo, { ...sameRepo, EVENT_NAME: "merge_group", QUEUE_SELF_HOSTED: "true" }]) {
+        expect(split({ ...event, FAKE_GH: busy })).toEqual({
+          fast: ubuntu, integration: common, main: common, browser: [...Array(4).fill(ubuntu), ...Array(5).fill(common)],
+        });
+      }
+    });
+
+    it("leaves short queues, stale jobs, other labels, hosted congestion and unreadable queues on the common route", () => {
+      const refused = actions({ queued: { 1: waiting(8, 180, common), 2: [] } });
+      writeFileSync(join(refused, "refuse-jobs-2"), "");
+      for (const state of [
+        actions({ queued: { 1: [...waiting(7, 180, common), ...waiting(20, 30, common), ...waiting(1, 90000, common), ...waiting(1, 180)] } }),
+        actions({ queued: { 1: waiting(12, 180, common), 2: waiting(1, 180, [ubuntu]) } }),
+        refused,
+      ]) {
+        expect(split({ ...sameRepo, FAKE_GH: state })).toEqual({ fast: common, integration: common, main: common, browser: Array(9).fill(common) });
+      }
+    });
+
+    it("preserves explicit routes, hosted-only calls, forks and preferred VMs during congestion", () => {
+      const busy = { ...sameRepo, FAKE_GH: actions({ queued: { 1: waiting(20, 180, common) } }) };
+      const hosted = { fast: ubuntu, integration: ubuntu, main: ubuntu, browser: Array(4).fill(ubuntu) };
+      expect(split({ ...busy, HEAD_REPO: "someone/fork" })).toEqual(hosted);
+      expect(split({ ...busy, HOSTED_ONLY: "true" })).toEqual(hosted);
+      expect(split({ ...busy, EVENT_NAME: "merge_group", QUEUE_SELF_HOSTED: "false" })).toEqual(hosted);
+      expect(split({ ...busy, EVENT_NAME: "push", REF: "refs/heads/main", MAIN_LABELS: JSON.stringify(common) }))
+        .toEqual({ fast: common, integration: common, main: common, browser: Array(9).fill(common) });
+      const vm = ["self-hosted", "ovis-vm"];
+      const now = Math.floor(Date.now() / 1000);
+      expect(split({ ...busy, VM_LABELS: JSON.stringify(vm), VM_RUNNERS: `${now} 10 10 0`, VM_SEEN: String(now) }))
+        .toEqual({ fast: common, integration: common, main: vm, browser: Array(6).fill(vm) });
+    });
+
     it("are the four hosted shards for a fork pull request, whatever the variables say", () => {
       const vm = '["self-hosted","ovis-vm"]';
       for (const env of [
@@ -767,12 +1411,16 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
       }
     });
 
-    it("are three on the self-hosted PC, four hosted and five on the VM runners", () => {
+    it("are three on the self-hosted PC, four hosted, six on the VM runners and nine on the Linux runners' common pool", () => {
       expect(parts({ EVENT_NAME: "pull_request", HEAD_REPO: repo, FAKE_GH: actions({}) })).toEqual([1, 2, 3]);
       expect(parts({ EVENT_NAME: "push", REF: "refs/heads/main", MAIN_LABELS: '["self-hosted","self-hosted-ovis-main"]' })).toEqual([1, 2, 3]);
       expect(parts({ EVENT_NAME: "pull_request", HEAD_REPO: repo, FAKE_GH: actions({ queued: { 1: waiting(1, 300) } }) })).toEqual([1, 2, 3, 4]);
-      expect(parts({ EVENT_NAME: "push", REF: "refs/heads/topic", LINUX_LABELS: '["self-hosted","ovis-vm"]' })).toEqual([1, 2, 3, 4, 5]);
+      expect(parts({ EVENT_NAME: "push", REF: "refs/heads/topic", LINUX_LABELS: '["self-hosted","ovis-vm"]' })).toEqual([1, 2, 3, 4, 5, 6]);
+      const vmSeen = String(Math.floor(Date.now() / 1000));
+      const busy = actions({ in_progress: { 1: running(6) } });
+      expect(parts({ EVENT_NAME: "pull_request", HEAD_REPO: repo, VM_LABELS: '["self-hosted","ovis-vm"]', VM_SEEN: vmSeen, FAKE_GH: busy })).toEqual([1, 2, 3, 4, 5, 6]);
       expect(parts({ EVENT_NAME: "push", REF: "refs/heads/main", MAIN_LABELS: '["self-hosted","self-hosted-ovis-main"]', HOSTED_ONLY: "true" })).toEqual([1, 2, 3, 4]);
+      expect(parts({ EVENT_NAME: "pull_request", HEAD_REPO: repo, VM_FIRST: "true", VM_LABELS: '["self-hosted","ovis-vm"]', LINUX_COMMON_LABELS: '["self-hosted","ovis-linux"]', FAKE_GH: actions({ queued: { 1: waiting(1, 300) } }) })).toEqual(Array.from({ length: 9 }, (_, index) => index + 1));
     });
   });
 });

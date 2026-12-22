@@ -3,18 +3,19 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { appContext } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
+import { partUnits } from "./script-parts.ts";
 import { openSettingsFolds, openSettingsPage, pressInSettings, sheetRisen, themeSide } from "./settings-page.ts";
 import { PAGES, SETTINGS, closeSettings, dialogOf, historyHolds, openSettings } from "./settings-pages-harness.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
-import { JA } from "../src/lib/i18n.ja.ts";
-import { ZH } from "../src/lib/i18n.zh.ts";
-import { terminalTheme, VOICE_LANGUAGE_STORAGE_KEY } from "../src/lib/settings.ts";
-import { rowFor, THEME_IDS, type ThemeId } from "../src/lib/themes.ts";
-import baseline from "../src/lib/themes.legacy-baseline.json";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
+import { JA } from "../apps/web/src/lib/i18n.ja.ts";
+import { ZH } from "../apps/web/src/lib/i18n.zh.ts";
+import { terminalTheme, VOICE_LANGUAGE_STORAGE_KEY } from "../apps/web/src/lib/settings.ts";
+import { rowFor, THEME_IDS, type ThemeId } from "../apps/web/src/lib/themes.ts";
+import baseline from "../apps/web/src/lib/themes.legacy-baseline.json";
 import { comboKey, LEGACY_COMBOS } from "./theme-baseline.ts";
 import { openLens } from "./header-lens.ts";
 import { checkChromeTmpdir } from "./chrome-path.ts";
@@ -40,6 +41,41 @@ const cutOff = (page: Page): Promise<string[]> => page.locator(".settings-body:n
   return body.scrollWidth > body.clientWidth ? [`the page scrolls sideways (${body.scrollWidth} > ${body.clientWidth})`, ...out] : out;
 });
 
+async function checkThemeSwipes(page: Page): Promise<void> {
+  const strip = page.locator(".theme-cards");
+  await strip.scrollIntoViewIfNeeded();
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const distance = 121;
+    for (const part of [".theme-card-art", ".theme-card-name"]) {
+      const start = await strip.evaluate(async (el, { part, distance }) => {
+        // the strip flings and snaps after the finger lifts: its scroll is read, and the next step taken, once it ends
+        const scrollEnd = (): Promise<void> => new Promise((done) => { el.addEventListener("scrollend", () => done(), { once: true }); setTimeout(done, 2000); });
+        if (el.scrollLeft !== 0) { const reset = scrollEnd(); el.scrollLeft = 0; await reset; }
+        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        const edge = el.getBoundingClientRect();
+        for (const node of el.querySelectorAll(part)) {
+          const box = node.getBoundingClientRect();
+          const x = Math.round(box.left + box.width / 2), y = Math.round(box.top + box.height / 2);
+          if (x - distance <= edge.left || box.right >= edge.right || !node.contains(document.elementFromPoint(x, y))) continue;
+          (el as HTMLElement & { settled?: Promise<void> }).settled = scrollEnd();
+          return { x, y, offset: el.scrollLeft };
+        }
+        throw new Error(`No visible ${part} with room for a swipe`);
+      }, { part, distance });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: start.x, y: start.y }] });
+      for (let step = 1; step <= 11; step++) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: start.x - distance * step / 11, y: start.y }] });
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      const after = await strip.evaluate((el) => (el as HTMLElement & { settled?: Promise<void> }).settled!.then(() => el.scrollLeft));
+      assert.ok(after > start.offset + 50, `swiping from ${part} should scroll the theme strip, got ${start.offset} to ${after}`);
+    }
+  } finally {
+    await cdp.detach();
+  }
+}
+
 interface HeldSteps { holdSteps: (timers?: boolean) => void; releaseSteps: () => void; releaseTimers: () => void; heldSteps: () => number; landed: number }
 
 /**
@@ -64,11 +100,11 @@ async function lateCloseStep(browser: import("playwright-core").Browser, url: st
           timers.set(--heldId, args);
           return heldId;
         }) as typeof setTimeout;
-        window.clearTimeout = (id?: number) => {
+        window.clearTimeout = ((id?: number) => {
           const timer = id === undefined ? undefined : timers.get(id);
           if (timer === undefined) clearTimer(id);
           else { timers.delete(id!); if (typeof timer === "number") clearTimer(timer); }
-        };
+        }) as typeof clearTimeout;
         const steps = window as unknown as HeldSteps;
         steps.holdSteps = (timers = true) => { holding = true; holdingTimers = timers; };
         steps.releaseSteps = () => { holding = false; for (const step of held.splice(0)) step(); };
@@ -180,7 +216,8 @@ try {
     checkChromeTmpdir();
     const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox"] });
     try {
-      for (const [width, language] of [[390, "en"], [320, "en"], [320, "ko"], [320, "ja"], [320, "zh"]] as const) {
+      const part = partUnits();
+      for (const [width, language] of part.own([[390, "en"], [320, "en"], [320, "ko"], [320, "ja"], [320, "zh"]] as const)) {
         const started = performance.now();
         const strings: Record<string, string> = language === "ko" ? KO : language === "ja" ? JA : language === "zh" ? ZH : {};
         const label = (name: string): string => strings[name] ?? name;
@@ -210,6 +247,9 @@ try {
             await page.waitForFunction((loading) => ![...document.querySelectorAll(".settings-body [role='status']")].some((node) => loading.includes(node.textContent?.trim() ?? "")),
               [label("Loading…")]);
             if (name === "Appearance" && process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `select-arrows-${width}-${language}.png`), animations: "disabled" });
+            // Until a Models row's model list is read (GET /api/agents/models) it is a box to type in; the list makes it a
+            // select, which the arrow check and the picking below both need
+            if (name === "Models") await page.locator(".settings-body:not([hidden]) [data-section='agent-models'] select#settings-claude-launch-model").waitFor();
             await checkSelectArrows(page);
             // the accounts no agent signs in to are Usage's (Other accounts); an agent's own are in its row on Agents
             if (name === "Usage") await page.locator(".usage-accounts-row").first().waitFor();
@@ -254,9 +294,9 @@ try {
               await page.evaluate(() => {
                 const passing = window.fetch;
                 (window as unknown as { restoreCatalog: () => void }).restoreCatalog = () => { window.fetch = passing; };
-                window.fetch = (input, init) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname === "/api/agent-catalog"
+                window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname === "/api/agent-catalog"
                   ? Promise.resolve(Response.json({ error: { code: "fixture", message: "The catalog check failed (fixture)." } }, { status: 500 }))
-                  : passing(input, init);
+                  : passing(input, init)) as typeof fetch;
               });
               await body.getByRole("button", { name: label("Check again"), exact: true }).tap();
               await body.locator("[data-section='agents-installed'] [role='alert']").filter({ hasText: "The catalog check failed (fixture)." }).waitFor();
@@ -293,6 +333,7 @@ try {
               assert.equal(await body.getByLabel(`Codex · ${label("Effort")}`, { exact: true }).count(), 1, "and the effort New tab fills in for Codex");
             }
             if (name === "Appearance" && language === "en") {
+              if (width === 390) await checkThemeSwipes(page);
               // The build minifies colors (rgba() to #rrggbbaa), so both sides are compared as the browser
               // computes them on a probe: a color, a box-shadow, or a border for `2px solid <color>`
               const themes = page.getByRole("group", { name: "Theme", exact: true });
@@ -333,6 +374,9 @@ try {
                 return out;
               }, expected);
               const combos: Record<string, { resolved: Record<string, string> }> = baseline.combos;
+              // Primary button tokens intentionally moved from chromatic accent to neutral high-contrast ink;
+              // all 24 themes are checked by themes.restraint.test.ts and themes.contrast.test.ts.
+              const restrainedPrimary = new Set(["--primary", "--primary-hover", "--primary-text", "--primary-tint"]);
               for (const { palette: id, mode } of LEGACY_COMBOS) {
                 const key = comboKey(id, mode);
                 await themes.getByRole("button", { name: mode === "dark" ? "Dark" : "Light", exact: true }).tap();
@@ -340,7 +384,8 @@ try {
                 await drawn(mode, id);
                 await checkSelectArrows(page);
                 assert.equal((await stored()).palette, id);
-                assert.deepEqual(await drift([...Object.entries(combos[key]!.resolved), ...xtermTokens(mode, id)]), [], `${key}: the page computes the frozen colors, and --term-* as the theme xterm is given`);
+                const frozenEntries = Object.entries(combos[key]!.resolved).filter(([name]) => !restrainedPrimary.has(name));
+                assert.deepEqual(await drift([...frozenEntries, ...xtermTokens(mode, id)]), [], `${key}: the page computes the frozen colors, and --term-* as the theme xterm is given`);
                 if (key === "catppuccin/dark" && process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `catppuccin-palette-${width}.png`), fullPage: true });
               }
               await themes.getByRole("button", { name: "Dark", exact: true }).tap();
@@ -399,7 +444,7 @@ try {
               const active = menu?.querySelector('[aria-selected="true"]');
               if (!menu || !active) return false;
               const box = menu.getBoundingClientRect(), row = active.getBoundingClientRect();
-              return active === [...menu.querySelectorAll('[role="option"]')].at(-1) && active.textContent?.includes("terminal-setup") && row.top >= box.top && row.bottom <= box.bottom;
+              return active === [...menu.querySelectorAll('[role="option"]')].at(-1) && active.textContent?.includes("vim") && row.top >= box.top && row.bottom <= box.bottom;
             });
             await page.evaluate(async () => {
               const box = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
@@ -431,8 +476,8 @@ try {
             await page.evaluate(() => dispatchEvent(new Event("release-frames")));
             await page.keyboard.type("b");
             assert.equal(await composer.inputValue(), "/pr-comments ab");
-            await composer.fill("/rln");
-            await menu.getByRole("option").filter({ hasText: "release-notes" }).waitFor();
+            await composer.fill("/lgo");
+            await menu.getByRole("option").filter({ hasText: "logout" }).waitFor();
             assert.equal(await menu.getByRole("option").count(), 1);
             await composer.fill("");
             console.log(`PASS fuzzy commands and offscreen keyboard selection (${width}px)`);
@@ -443,134 +488,136 @@ try {
         }
       }
 
-      const phone = await appContext(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-      try {
-        await phone.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
-        await phone.addInitScript(() => {
-          const trace: string[] = [];
-          (window as unknown as { historyTrace: string[] }).historyTrace = trace;
-          const note = (what: string): void => { trace.push(`${Math.round(performance.now())}ms ${what} ${JSON.stringify(history.state)} ${location.search}`); };
-          for (const method of ["go", "back", "pushState", "replaceState"] as const) {
-            const call = (history[method] as (...args: unknown[]) => void).bind(history);
-            (history as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => { note(`before ${method}(${method === "go" ? String(args[0]) : ""})`); call(...args); note(`after ${method}`); };
-          }
-          addEventListener("popstate", () => note("popstate"), true);
-          note("loaded");
-        });
-        await phone.addInitScript(() => {
-          if (sessionStorage.getItem("hold-steps-back") !== "1") return;
-          sessionStorage.removeItem("hold-steps-back");
-          const page = window as unknown as { releaseStepsBack: () => void; settingsShown: boolean };
-          const go = history.go.bind(history);
-          const held: Array<() => void> = [];
-          history.go = (delta?: number) => { held.push(() => go(delta)); };
-          page.releaseStepsBack = () => { history.go = go; for (const step of held.splice(0)) step(); };
-          page.settingsShown = false;
-          new MutationObserver(() => { if (document.querySelector(".settings-dialog") !== null) page.settingsShown = true; }).observe(document, { childList: true, subtree: true });
-        });
-        const page = await phone.newPage();
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.goto(url);
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        const dialog = dialogOf(page);
-        const list = dialog.getByRole("tablist");
+      if (part.next()) {
+        const phone = await appContext(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+        try {
+          await phone.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
+          await phone.addInitScript(() => {
+            const trace: string[] = [];
+            (window as unknown as { historyTrace: string[] }).historyTrace = trace;
+            const note = (what: string): void => { trace.push(`${Math.round(performance.now())}ms ${what} ${JSON.stringify(history.state)} ${location.search}`); };
+            for (const method of ["go", "back", "pushState", "replaceState"] as const) {
+              const call = (history[method] as (...args: unknown[]) => void).bind(history);
+              (history as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => { note(`before ${method}(${method === "go" ? String(args[0]) : ""})`); call(...args); note(`after ${method}`); };
+            }
+            addEventListener("popstate", () => note("popstate"), true);
+            note("loaded");
+          });
+          await phone.addInitScript(() => {
+            if (sessionStorage.getItem("hold-steps-back") !== "1") return;
+            sessionStorage.removeItem("hold-steps-back");
+            const page = window as unknown as { releaseStepsBack: () => void; settingsShown: boolean };
+            const go = history.go.bind(history);
+            const held: Array<() => void> = [];
+            history.go = (delta?: number) => { held.push(() => go(delta)); };
+            page.releaseStepsBack = () => { history.go = go; for (const step of held.splice(0)) step(); };
+            page.settingsShown = false;
+            new MutationObserver(() => { if (document.querySelector(".settings-dialog") !== null) page.settingsShown = true; }).observe(document, { childList: true, subtree: true });
+          });
+          const page = await phone.newPage();
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          await page.goto(url);
+          await page.locator(".conn-live").waitFor({ state: "attached" });
+          const dialog = dialogOf(page);
+          const list = dialog.getByRole("tablist");
 
-        await page.waitForFunction(() => new URLSearchParams(window.location.search).has("pane"));
-        const before = page.url();
-        await openSettings(page);
-        assert.deepEqual(await entryOf(page), { page: null, keyBar: false, depth: 1 });
-        await openSettingsPage(page, "Terminal");
-        await dialog.getByRole("button", { name: "Edit key bar", exact: true }).tap();
-        await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
-        assert.deepEqual(await entryOf(page), { page: "terminal", keyBar: true, depth: 3 });
-        await page.goBack();
-        await dialog.getByRole("tabpanel", { name: "Terminal", exact: true }).waitFor();
-        assert.equal(await page.locator(".key-bar-settings").count(), 0);
-        await page.goBack();
-        await list.waitFor();
-        assert.equal(await dialog.getByRole("tabpanel").count(), 0, "Back from a page shows the list again");
-        await page.goBack();
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        assert.equal(await entryOf(page), null);
-        assert.equal(page.url(), before, "the last Back closes Settings and leaves the app where it was");
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        console.log("PASS Back on a phone leaves the key bar editor, then the page, then the list, and stays in the app");
+          await page.waitForFunction(() => new URLSearchParams(window.location.search).has("pane"));
+          const before = page.url();
+          await openSettings(page);
+          assert.deepEqual(await entryOf(page), { page: null, keyBar: false, depth: 1 });
+          await openSettingsPage(page, "Terminal");
+          await dialog.getByRole("button", { name: "Edit key bar", exact: true }).tap();
+          await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
+          assert.deepEqual(await entryOf(page), { page: "terminal", keyBar: true, depth: 3 });
+          await page.goBack();
+          await dialog.getByRole("tabpanel", { name: "Terminal", exact: true }).waitFor();
+          assert.equal(await page.locator(".key-bar-settings").count(), 0);
+          await page.goBack();
+          await list.waitFor();
+          assert.equal(await dialog.getByRole("tabpanel").count(), 0, "Back from a page shows the list again");
+          await page.goBack();
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          assert.equal(await entryOf(page), null);
+          assert.equal(page.url(), before, "the last Back closes Settings and leaves the app where it was");
+          await page.locator(".conn-live").waitFor({ state: "attached" });
+          console.log("PASS Back on a phone leaves the key bar editor, then the page, then the list, and stays in the app");
 
-        await openSettings(page);
-        await openSettingsPage(page, "Chat");
-        await dialog.getByRole("button", { name: "Back to settings", exact: true }).tap();
-        await list.waitFor();
-        await historyHolds(page, "the Back control to the list", () => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 1);
-        await page.goBack();
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        console.log("PASS the Back control in the dialog and the system Back button share one history");
+          await openSettings(page);
+          await openSettingsPage(page, "Chat");
+          await dialog.getByRole("button", { name: "Back to settings", exact: true }).tap();
+          await list.waitFor();
+          await historyHolds(page, "the Back control to the list", () => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 1);
+          await page.goBack();
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          console.log("PASS the Back control in the dialog and the system Back button share one history");
 
-        await openSettings(page);
-        await openSettingsPage(page, "Terminal");
-        await dialog.getByRole("button", { name: "Edit key bar", exact: true }).tap();
-        await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
-        await sheetRisen(page);
-        await page.getByRole("button", { name: "Close settings", exact: true }).tap();
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        await historyHolds(page, "the X from the key bar editor", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
-        await openSettings(page);
-        await list.waitFor();
-        await historyHolds(page, "a new opening", () => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 1);
-        // a reload keeps the history but not the dialog: its entries are stepped out of. The step lands
-        // when the browser gets to it, which on a slow device is after the app has drawn itself from an
-        // address that still names Settings: held back until then here, it must not show the dialog
-        await openSettingsPage(page, "Alerts");
-        await page.waitForFunction(() => new URLSearchParams(window.location.search).get("settings") === "alerts");
-        await page.evaluate(() => sessionStorage.setItem("hold-steps-back", "1"));
-        await page.reload();
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        await page.evaluate(() => (window as unknown as { releaseStepsBack: () => void }).releaseStepsBack());
-        await historyHolds(page, "the reload", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
-        assert.equal(await page.locator(".settings-dialog").count(), 0, "a reload does not reopen Settings");
-        assert.equal(await page.evaluate(() => (window as unknown as { settingsShown: boolean }).settingsShown), false, "a reload never shows Settings, however late its step back lands");
-        assert.deepEqual(errors, []);
-        console.log("PASS the X from the key bar editor and a reload leave no Settings entry in the history");
+          await openSettings(page);
+          await openSettingsPage(page, "Terminal");
+          await dialog.getByRole("button", { name: "Edit key bar", exact: true }).tap();
+          await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
+          await sheetRisen(page);
+          await page.getByRole("button", { name: "Close settings", exact: true }).tap();
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          await historyHolds(page, "the X from the key bar editor", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
+          await openSettings(page);
+          await list.waitFor();
+          await historyHolds(page, "a new opening", () => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 1);
+          // a reload keeps the history but not the dialog: its entries are stepped out of. The step lands
+          // when the browser gets to it, which on a slow device is after the app has drawn itself from an
+          // address that still names Settings: held back until then here, it must not show the dialog
+          await openSettingsPage(page, "Alerts");
+          await page.waitForFunction(() => new URLSearchParams(window.location.search).get("settings") === "alerts");
+          await page.evaluate(() => sessionStorage.setItem("hold-steps-back", "1"));
+          await page.reload();
+          await page.locator(".conn-live").waitFor({ state: "attached" });
+          await page.evaluate(() => (window as unknown as { releaseStepsBack: () => void }).releaseStepsBack());
+          await historyHolds(page, "the reload", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
+          assert.equal(await page.locator(".settings-dialog").count(), 0, "a reload does not reopen Settings");
+          assert.equal(await page.evaluate(() => (window as unknown as { settingsShown: boolean }).settingsShown), false, "a reload never shows Settings, however late its step back lands");
+          assert.deepEqual(errors, []);
+          console.log("PASS the X from the key bar editor and a reload leave no Settings entry in the history");
 
-        await page.goto(`${url}?settings=about`);
-        await dialog.getByRole("tabpanel", { name: "About", exact: true }).waitFor();
-        await historyHolds(page, "a link to Settings", () => (history.state as Record<string, { page: string; depth: number }> | null)?.["ovis:settings"]?.page === "about");
-        await page.reload();
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        await historyHolds(page, "the reload on a linked Settings", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined && !new URLSearchParams(window.location.search).has("settings"));
-        assert.equal(await page.locator(".settings-dialog").count(), 0, "a reload closes the Settings a link opened");
-        assert.deepEqual(errors, []);
-        console.log("PASS a link to Settings opens it, and a reload there closes it");
+          await page.goto(`${url}?settings=about`);
+          await dialog.getByRole("tabpanel", { name: "About", exact: true }).waitFor();
+          await historyHolds(page, "a link to Settings", () => (history.state as Record<string, { page: string; depth: number }> | null)?.["ovis:settings"]?.page === "about");
+          await page.reload();
+          await page.locator(".conn-live").waitFor({ state: "attached" });
+          await historyHolds(page, "the reload on a linked Settings", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined && !new URLSearchParams(window.location.search).has("settings"));
+          assert.equal(await page.locator(".settings-dialog").count(), 0, "a reload closes the Settings a link opened");
+          assert.deepEqual(errors, []);
+          console.log("PASS a link to Settings opens it, and a reload there closes it");
 
-        await page.goto(url);
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        await openSettings(page);
-        await openSettingsPage(page, "Terminal");
-        await dialog.getByRole("button", { name: "Edit key bar", exact: true }).tap();
-        await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
-        await historyHolds(page, "the key bar editor", () => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 3);
-        await page.evaluate(() => { history.pushState({ route: "markerless" }, ""); history.pushState({ route: "after-markerless" }, ""); });
-        await page.goBack();
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        await page.evaluate(() => {
-          const seen = window as unknown as { settingsShown: boolean };
-          seen.settingsShown = false;
-          new MutationObserver(() => { if (document.querySelector(".settings-dialog") !== null) seen.settingsShown = true; }).observe(document, { childList: true, subtree: true });
-        });
-        await page.goBack();
-        await historyHolds(page, "Back over the buried entries", () => {
-          const state = history.state as Record<string, unknown> | null;
-          return state?.["ovis:settings"] === undefined && state?.["route"] === undefined;
-        });
-        assert.equal(await page.locator(".settings-dialog").count(), 0, "Back under an unrelated entry does not reopen Settings");
-        assert.equal(await page.evaluate(() => (window as unknown as { settingsShown: boolean }).settingsShown), false, "the buried entries are stepped over without showing Settings");
-        assert.deepEqual(errors, []);
-        console.log("PASS Back past an unrelated entry steps over the Settings entries it buried");
-      } finally {
-        await phone.close();
+          await page.goto(url);
+          await page.locator(".conn-live").waitFor({ state: "attached" });
+          await openSettings(page);
+          await openSettingsPage(page, "Terminal");
+          await dialog.getByRole("button", { name: "Edit key bar", exact: true }).tap();
+          await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
+          await historyHolds(page, "the key bar editor", () => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 3);
+          await page.evaluate(() => { history.pushState({ route: "markerless" }, ""); history.pushState({ route: "after-markerless" }, ""); });
+          await page.goBack();
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          await page.evaluate(() => {
+            const seen = window as unknown as { settingsShown: boolean };
+            seen.settingsShown = false;
+            new MutationObserver(() => { if (document.querySelector(".settings-dialog") !== null) seen.settingsShown = true; }).observe(document, { childList: true, subtree: true });
+          });
+          await page.goBack();
+          await historyHolds(page, "Back over the buried entries", () => {
+            const state = history.state as Record<string, unknown> | null;
+            return state?.["ovis:settings"] === undefined && state?.["route"] === undefined;
+          });
+          assert.equal(await page.locator(".settings-dialog").count(), 0, "Back under an unrelated entry does not reopen Settings");
+          assert.equal(await page.evaluate(() => (window as unknown as { settingsShown: boolean }).settingsShown), false, "the buried entries are stepped over without showing Settings");
+          assert.deepEqual(errors, []);
+          console.log("PASS Back past an unrelated entry steps over the Settings entries it buried");
+        } finally {
+          await phone.close();
+        }
       }
 
-      if (process.env.UI_EVIDENCE_DIR) {
+      if (part.next() && process.env.UI_EVIDENCE_DIR) {
         for (const width of [1280, 390]) {
           const context = await appContext(browser, {
             viewport: { width, height: width === 390 ? 844 : 800 },
@@ -595,143 +642,145 @@ try {
         }
       }
 
-      const desktop = await appContext(browser, { viewport: { width: 1280, height: 800 } });
-      try {
-        await desktop.addInitScript((settings) => {
-          if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings);
-        }, JSON.stringify(SETTINGS));
-        const page = await desktop.newPage();
-        const errors: string[] = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.goto(url);
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        await openSettings(page);
-        await openSettingsPage(page, "Appearance");
-        await checkSelectArrows(page);
-        if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "select-arrows-desktop.png"), animations: "disabled" });
-        const themePicker = page.getByLabel("Interface font", { exact: true });
-        await themePicker.focus();
-        await page.keyboard.press("ArrowDown");
-        assert.notEqual(await themePicker.inputValue(), "default", "the native select keeps keyboard selection");
-        await themePicker.selectOption("default");
-        await page.emulateMedia({ forcedColors: "active" });
-        assert.equal(await themePicker.evaluate((select) => getComputedStyle(select).appearance), "auto", "forced colors restores the native indicator");
-        assert.equal(await themePicker.locator("..").locator("svg").evaluate((arrow) => getComputedStyle(arrow).display), "none");
-        await page.emulateMedia({ forcedColors: "none" });
-        await checkSelectArrows(page);
-        // A row's help can take Escape first. Use Close for the theme cases and let its history step land before reopening.
-        await closeSettings(page);
-        for (const id of ["dracula", "nord", "vesper", "black"]) {
+      if (part.next()) {
+        const desktop = await appContext(browser, { viewport: { width: 1280, height: 800 } });
+        try {
+          await desktop.addInitScript((settings) => {
+            if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", settings);
+          }, JSON.stringify(SETTINGS));
+          const page = await desktop.newPage();
+          const errors: string[] = [];
+          page.on("pageerror", (error) => errors.push(error.message));
+          await page.goto(url);
+          await page.locator(".conn-live").waitFor({ state: "attached" });
           await openSettings(page);
           await openSettingsPage(page, "Appearance");
-          await pressInSettings(page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: "Dark", exact: true }));
-          await themeSide(page, "dark").selectOption(id);
-          await page.waitForFunction((id) => document.documentElement.dataset.palette === id && document.documentElement.dataset.theme === "dark", id);
-          assert.equal(await themeSide(page, "light").inputValue(), "amber", `${id} has no sibling pre-fill`);
-          const surfaces = await page.evaluate(() => {
-            const style = getComputedStyle(document.documentElement);
-            return ["--border", "--bg-elevated", "--bg-input"].map((role) => style.getPropertyValue(role).trim());
-          });
-          assert.notEqual(surfaces[0], surfaces[1], `${id} border differs from elevated surface`);
-          assert.notEqual(surfaces[0], surfaces[2], `${id} border differs from input surface`);
           await checkSelectArrows(page);
-          if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `${id}-appearance-1280.png`), animations: "disabled" });
+          if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "select-arrows-desktop.png"), animations: "disabled" });
+          const themePicker = page.getByLabel("Interface font", { exact: true });
+          await themePicker.focus();
+          await page.keyboard.press("ArrowDown");
+          assert.notEqual(await themePicker.inputValue(), "default", "the native select keeps keyboard selection");
+          await themePicker.selectOption("default");
+          await page.emulateMedia({ forcedColors: "active" });
+          assert.equal(await themePicker.evaluate((select) => getComputedStyle(select).appearance), "auto", "forced colors restores the native indicator");
+          assert.equal(await themePicker.locator("..").locator("svg").evaluate((arrow) => getComputedStyle(arrow).display), "none");
+          await page.emulateMedia({ forcedColors: "none" });
+          await checkSelectArrows(page);
+          // A row's help can take Escape first. Use Close for the theme cases and let its history step land before reopening.
           await closeSettings(page);
-          await page.locator(".composer-text").waitFor();
-          if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `${id}-chat-1280.png`), animations: "disabled" });
+          for (const id of ["dracula", "nord", "vesper", "black"]) {
+            await openSettings(page);
+            await openSettingsPage(page, "Appearance");
+            await pressInSettings(page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: "Dark", exact: true }));
+            await themeSide(page, "dark").selectOption(id);
+            await page.waitForFunction((id) => document.documentElement.dataset.palette === id && document.documentElement.dataset.theme === "dark", id);
+            assert.equal(await themeSide(page, "light").inputValue(), "amber", `${id} has no sibling pre-fill`);
+            const surfaces = await page.evaluate(() => {
+              const style = getComputedStyle(document.documentElement);
+              return ["--border", "--bg-elevated", "--bg-input"].map((role) => style.getPropertyValue(role).trim());
+            });
+            assert.notEqual(surfaces[0], surfaces[1], `${id} border differs from elevated surface`);
+            assert.notEqual(surfaces[0], surfaces[2], `${id} border differs from input surface`);
+            await checkSelectArrows(page);
+            if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `${id}-appearance-1280.png`), animations: "disabled" });
+            await closeSettings(page);
+            await page.locator(".composer-text").waitFor();
+            if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, `${id}-chat-1280.png`), animations: "disabled" });
+          }
+          await openSettings(page);
+          await openSettingsPage(page, "Appearance");
+          await themeSide(page, "light").selectOption("dracula");
+          await pressInSettings(page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: "Light", exact: true }));
+          await page.waitForFunction(() => document.documentElement.dataset.palette === "dracula" && document.documentElement.dataset.theme === "dark" && getComputedStyle(document.documentElement).colorScheme === "dark");
+          assert.equal(await page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: "Light", exact: true }).getAttribute("aria-pressed"), "true");
+          assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("ovis:settings")!).theme), "light");
+          if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "dracula-light-side-1280.png"), animations: "disabled" });
+          await page.evaluate(() => {
+            const settings = JSON.parse(localStorage.getItem("ovis:settings")!);
+            localStorage.setItem("ovis:settings", JSON.stringify({ ...settings, theme: "light", lightTheme: "not-a-theme" }));
+            localStorage.setItem("ovis:themes", JSON.stringify({ darkTheme: "vesper", lightTheme: "not-a-theme" }));
+          });
+          await page.reload();
+          await page.locator(".conn-live").waitFor({ state: "attached" });
+          await page.waitForFunction(() => document.documentElement.dataset.palette === "codex" && document.documentElement.dataset.theme === "light" && getComputedStyle(document.documentElement).colorScheme === "light");
+          if (process.env.UI_EVIDENCE_DIR) writeFileSync(join(process.env.UI_EVIDENCE_DIR, "any-side.txt"), "PASS Light mode with lightTheme=dracula draws data-theme=dark, data-palette=dracula, color-scheme=dark.\nPASS injected lightTheme=not-a-theme reloads codex light, the default.\nPASS Dracula, Nord and Vesper do not pre-fill a sibling.\n");
+          console.log("PASS dark-only themes on either side, distinct borders, no siblings, and unknown-id reload");
+          await historyHolds(page, "the reload with Settings open", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
+          await openSettings(page);
+          for (const name of ["Chat", "Shortcuts", "About"]) await openSettingsPage(page, name);
+          await page.waitForFunction(() => (history.state as Record<string, { page: string; depth: number }> | null)?.["ovis:settings"]?.page === "about");
+          assert.equal((await entryOf(page))?.depth, 1);
+          await page.goBack();
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          await page.goForward();
+          await dialogOf(page).getByRole("tabpanel", { name: "About", exact: true }).waitFor();
+          const close = dialogOf(page).getByRole("button", { name: "Close settings", exact: true });
+          await close.hover({ force: true });
+          await close.focus();
+          await page.locator(".settings-help, .settings-row-sentence").waitFor({ state: "hidden" });
+          await page.keyboard.press("Escape");
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          await page.waitForFunction(() => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
+          assert.deepEqual(errors, []);
+          console.log("PASS on a desktop Back closes Settings in one step, Forward reopens its page, Escape takes the entry off");
+
+          await openSettings(page);
+          await openSettingsPage(page, "Terminal");
+          await page.setViewportSize({ width: 390, height: 844 });
+          await page.waitForFunction(() => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 2);
+          await page.goBack();
+          await dialogOf(page).getByRole("tablist").waitFor();
+          assert.equal(await dialogOf(page).getByRole("tabpanel").count(), 0, "narrowed, Back from the page shows the list");
+          await page.goBack();
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          await openSettings(page);
+          await openSettingsPage(page, "Terminal");
+          await dialogOf(page).getByRole("button", { name: "Edit key bar", exact: true }).click();
+          await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
+          await page.setViewportSize({ width: 1280, height: 800 });
+          await page.waitForFunction(() => { const entry = (history.state as Record<string, { page: string; keyBar: boolean; depth: number }> | null)?.["ovis:settings"]; return entry?.depth === 2 && entry.page === "terminal" && entry.keyBar === true; });
+          await page.goBack();
+          await dialogOf(page).getByRole("tabpanel", { name: "Terminal", exact: true }).waitFor();
+          assert.equal(await page.locator(".key-bar-settings").count(), 0, "widened, Back from the editor shows the Terminal page");
+          await page.goBack();
+          await page.locator(".settings-dialog").waitFor({ state: "detached" });
+          await page.waitForFunction(() => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
+          assert.deepEqual(errors, []);
+          console.log("PASS a window that changes width with Settings open keeps Back to the steps it shows");
+
+          const infra = panes.omp;
+          await page.goto(`${url}?ws=${infra.split(":")[0]}&pane=${encodeURIComponent(infra)}&file=README.md&settings=about`);
+          await dialogOf(page).getByRole("tabpanel", { name: "About", exact: true }).waitFor();
+          await page.locator("aside.file-panel .file-viewer").waitFor();
+          await historyHolds(page, "a link to a file and Settings", () => (history.state as Record<string, unknown> | null)?.["ovis:file-preview"] !== undefined);
+          await page.reload();
+          await page.locator(".conn-live").waitFor({ state: "attached" });
+          await page.locator("aside.file-panel .file-viewer").waitFor();
+          await historyHolds(page, "the reload on a preview over Settings", () => {
+            const address = new URLSearchParams(window.location.search);
+            return address.get("file") === "README.md" && !address.has("settings") && (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined;
+          });
+          assert.equal(await page.locator(".settings-dialog").count(), 0, "a reload on a preview over Settings closes Settings");
+          assert.equal(await page.locator("aside.file-panel .file-viewer").count(), 1, "a reload on a preview over Settings keeps the file open");
+          await page.goBack();
+          await page.locator("aside.file-panel .file-viewer").waitFor({ state: "detached" });
+          await historyHolds(page, "Back from the reloaded preview", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
+          assert.equal(await page.locator(".settings-dialog").count(), 0, "Back from the reloaded preview does not reopen Settings");
+          assert.deepEqual(errors, []);
+          console.log("PASS a reload on a preview opened over Settings closes Settings and keeps the file");
+        } finally {
+          await desktop.close();
         }
-        await openSettings(page);
-        await openSettingsPage(page, "Appearance");
-        await themeSide(page, "light").selectOption("dracula");
-        await pressInSettings(page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: "Light", exact: true }));
-        await page.waitForFunction(() => document.documentElement.dataset.palette === "dracula" && document.documentElement.dataset.theme === "dark" && getComputedStyle(document.documentElement).colorScheme === "dark");
-        assert.equal(await page.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { name: "Light", exact: true }).getAttribute("aria-pressed"), "true");
-        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("ovis:settings")!).theme), "light");
-        if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "dracula-light-side-1280.png"), animations: "disabled" });
-        await page.evaluate(() => {
-          const settings = JSON.parse(localStorage.getItem("ovis:settings")!);
-          localStorage.setItem("ovis:settings", JSON.stringify({ ...settings, theme: "light", lightTheme: "not-a-theme" }));
-          localStorage.setItem("ovis:themes", JSON.stringify({ darkTheme: "vesper", lightTheme: "not-a-theme" }));
-        });
-        await page.reload();
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        await page.waitForFunction(() => document.documentElement.dataset.palette === "codex" && document.documentElement.dataset.theme === "light" && getComputedStyle(document.documentElement).colorScheme === "light");
-        if (process.env.UI_EVIDENCE_DIR) writeFileSync(join(process.env.UI_EVIDENCE_DIR, "any-side.txt"), "PASS Light mode with lightTheme=dracula draws data-theme=dark, data-palette=dracula, color-scheme=dark.\nPASS injected lightTheme=not-a-theme reloads codex light, the default.\nPASS Dracula, Nord and Vesper do not pre-fill a sibling.\n");
-        console.log("PASS dark-only themes on either side, distinct borders, no siblings, and unknown-id reload");
-        await historyHolds(page, "the reload with Settings open", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
-        await openSettings(page);
-        for (const name of ["Chat", "Shortcuts", "About"]) await openSettingsPage(page, name);
-        await page.waitForFunction(() => (history.state as Record<string, { page: string; depth: number }> | null)?.["ovis:settings"]?.page === "about");
-        assert.equal((await entryOf(page))?.depth, 1);
-        await page.goBack();
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        await page.goForward();
-        await dialogOf(page).getByRole("tabpanel", { name: "About", exact: true }).waitFor();
-        const close = dialogOf(page).getByRole("button", { name: "Close settings", exact: true });
-        await close.hover({ force: true });
-        await close.focus();
-        await page.locator(".settings-help, .settings-row-sentence").waitFor({ state: "hidden" });
-        await page.keyboard.press("Escape");
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        await page.waitForFunction(() => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
-        assert.deepEqual(errors, []);
-        console.log("PASS on a desktop Back closes Settings in one step, Forward reopens its page, Escape takes the entry off");
-
-        await openSettings(page);
-        await openSettingsPage(page, "Terminal");
-        await page.setViewportSize({ width: 390, height: 844 });
-        await page.waitForFunction(() => (history.state as Record<string, { depth: number }> | null)?.["ovis:settings"]?.depth === 2);
-        await page.goBack();
-        await dialogOf(page).getByRole("tablist").waitFor();
-        assert.equal(await dialogOf(page).getByRole("tabpanel").count(), 0, "narrowed, Back from the page shows the list");
-        await page.goBack();
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        await openSettings(page);
-        await openSettingsPage(page, "Terminal");
-        await dialogOf(page).getByRole("button", { name: "Edit key bar", exact: true }).click();
-        await page.getByRole("dialog", { name: "Key bar", exact: true }).waitFor();
-        await page.setViewportSize({ width: 1280, height: 800 });
-        await page.waitForFunction(() => { const entry = (history.state as Record<string, { page: string; keyBar: boolean; depth: number }> | null)?.["ovis:settings"]; return entry?.depth === 2 && entry.page === "terminal" && entry.keyBar === true; });
-        await page.goBack();
-        await dialogOf(page).getByRole("tabpanel", { name: "Terminal", exact: true }).waitFor();
-        assert.equal(await page.locator(".key-bar-settings").count(), 0, "widened, Back from the editor shows the Terminal page");
-        await page.goBack();
-        await page.locator(".settings-dialog").waitFor({ state: "detached" });
-        await page.waitForFunction(() => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
-        assert.deepEqual(errors, []);
-        console.log("PASS a window that changes width with Settings open keeps Back to the steps it shows");
-
-        const infra = panes.omp;
-        await page.goto(`${url}?ws=${infra.split(":")[0]}&pane=${encodeURIComponent(infra)}&file=README.md&settings=about`);
-        await dialogOf(page).getByRole("tabpanel", { name: "About", exact: true }).waitFor();
-        await page.locator("aside.file-panel .file-viewer").waitFor();
-        await historyHolds(page, "a link to a file and Settings", () => (history.state as Record<string, unknown> | null)?.["ovis:file-preview"] !== undefined);
-        await page.reload();
-        await page.locator(".conn-live").waitFor({ state: "attached" });
-        await page.locator("aside.file-panel .file-viewer").waitFor();
-        await historyHolds(page, "the reload on a preview over Settings", () => {
-          const address = new URLSearchParams(window.location.search);
-          return address.get("file") === "README.md" && !address.has("settings") && (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined;
-        });
-        assert.equal(await page.locator(".settings-dialog").count(), 0, "a reload on a preview over Settings closes Settings");
-        assert.equal(await page.locator("aside.file-panel .file-viewer").count(), 1, "a reload on a preview over Settings keeps the file open");
-        await page.goBack();
-        await page.locator("aside.file-panel .file-viewer").waitFor({ state: "detached" });
-        await historyHolds(page, "Back from the reloaded preview", () => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
-        assert.equal(await page.locator(".settings-dialog").count(), 0, "Back from the reloaded preview does not reopen Settings");
-        assert.deepEqual(errors, []);
-        console.log("PASS a reload on a preview opened over Settings closes Settings and keeps the file");
-      } finally {
-        await desktop.close();
       }
 
-      await lateCloseStep(browser, url);
+      if (part.next()) await lateCloseStep(browser, url);
     } finally {
       await browser.close();
       console.log("CLEANUP browser closed");
     }
   } finally {
-    server.stop(true);
+    await server.stop(true);
     console.log("CLEANUP loopback demo server stopped");
   }
 } finally {

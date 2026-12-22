@@ -10,26 +10,19 @@
 # the install with `ovis add`, and -Account <id> names the account, so nothing is asked and a script or an agent can run
 # it: the installer then fails when the PC was not added. Each also has a variable, for `irm | iex`, which takes no
 # arguments: OVIS_ADD=1, OVIS_ADD_ACCOUNT=<id>, OVIS_NO_SERVICE=1, OVIS_HEADLESS=1 (-Headless: with nobody of this account
-# signed in at this PC, start herdr without a desktop). Or, with an invite line you already have (one line, ovis-join:1:...;
-# the Ovis apps no longer make invites), the PC joins the account with no sign-in here: -JoinFile <path> (or the line in
-# OVIS_JOIN; -Join <line> too, though a command line that holds it shows in the process list) ends the install with
-# `ovis join`, given the line in its environment, never on a command line; -Account then names the account the invite
-# must be for, and the installer fails
-# unless the PC joined. -Help lists them.
+# signed in at this PC, start herdr without a desktop). -Help lists them.
 param(
     [string]$Ref = $(if ($env:OVIS_REF) { $env:OVIS_REF } else { $env:HERDR_WEB_UI_REF }),
     [switch]$Add,
     [string]$Account = $env:OVIS_ADD_ACCOUNT,
     [switch]$NoService,
     [switch]$Headless,
-    [string]$Join,
-    [string]$JoinFile,
     [switch]$Help
 )
 
 & {
 $ErrorActionPreference = 'Stop'
-$usage = 'usage: & ([scriptblock]::Create((irm https://ovis.sh/install.ps1))) [-Add | -JoinFile <path>] [-Account <id>] [-NoService] [-Headless] [-Help]'
+$usage = 'usage: & ([scriptblock]::Create((irm https://ovis.sh/install.ps1))) [-Add] [-Account <id>] [-NoService] [-Headless] [-Help]'
 if ($Help) {
     Write-Host $usage
     Write-Host @'
@@ -38,18 +31,14 @@ Installs Ovis for this Windows account (and herdr where it is missing), and leav
 
   -Add               end with `ovis add`: this PC signs in to your Ovis account, at a terminal you answer at
   -Account <id>      your Ovis account's id (ovis status on a PC already in it shows it): the add asks nothing
-                     (alone, it means -Add), and a join checks the invite is for that account
-  -JoinFile <path>   join your Ovis account with an invite line you already have (the Ovis apps no longer make
-                     them): a file holding it (ovis-join:1:...). Nothing is signed in to on this PC
-  -Join <line>       the same with the line itself: a command line that holds it shows in the process list to
-                     every user of this PC, so use -JoinFile or OVIS_JOIN instead
+                     (alone, it means -Add)
   -NoService         where herdr is not running, start it once and set up no sign-in start
   -Headless          with nobody of this account signed in at this PC, start herdr without a desktop
   -Help              this text
 
 irm https://ovis.sh/install.ps1 | iex passes no arguments: set the variables instead, OVIS_ADD=1,
-OVIS_ADD_ACCOUNT=<id>, OVIS_JOIN=<line> (taken out of this session once read), OVIS_NO_SERVICE=1,
-OVIS_HEADLESS=1, OVIS_REF=<branch or tag>. More: https://github.com/devswha/ovis/blob/main/INSTALL.md
+OVIS_ADD_ACCOUNT=<id>, OVIS_NO_SERVICE=1,
+OVIS_HEADLESS=1, OVIS_REF=<branch or tag>. More: https://github.com/ovis-sh/ovis/blob/main/INSTALL.md
 '@
     return
 }
@@ -57,48 +46,15 @@ if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
     throw 'Ovis supports Windows x64. Use install.sh on Linux or macOS.'
 }
 # before anything is installed: a misspelt account must not install without the add it asked for. The shape is the one
-# `ovis add --account` takes (scripts/plugin-link.ts, ACCOUNT_SHAPE), never starting with '-', as install.sh refuses it
+# `ovis add --account` takes (apps/cli/plugin-link.ts, ACCOUNT_SHAPE), never starting with '-', as install.sh refuses it
 if ($Account -and $Account -cnotmatch '^(?!-)[A-Za-z0-9_-]{1,64}\z') {
     throw "-Account (or OVIS_ADD_ACCOUNT) takes your Ovis account's id: ovis status on a PC already in it shows it. $usage"
 }
 # Whether someone can answer at this console: a script's or an agent's run has its input or output redirected, or CI set
 function Test-Terminal { -not ($env:CI -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) }
-# An invite's line (-JoinFile, -Join, or OVIS_JOIN where neither is given), as install.sh reads it: trimmed as `ovis join`
-# trims it, and refused before anything is installed unless it has a join line's shape (shared/pc-invite.ts: its
-# prefix, then base64url, at most 1024 characters). Never printed, nor a path that may be the line put where a path goes:
-# it holds the invite's key. Once the line passes, OVIS_JOIN leaves this session, so nothing the installer starts (herdr,
-# and every terminal in it) is given it; a run refused here leaves it for the run that follows.
-$joinGiven = ''
-$joinLine = ''
-$joinPath = ''
-$noFile = "-JoinFile names no file you can read (a file holding the invite's line). Nothing was installed. $usage"
-if ($Join -and $JoinFile) { throw "Give the invite one way only: -JoinFile <path>, OVIS_JOIN, or -Join <line>. $usage" }
-if ($JoinFile) { $joinGiven = 'file' }
-elseif ($Join) { $joinGiven = 'argument'; $joinLine = $Join }
-elseif ($env:OVIS_JOIN) { $joinGiven = 'env'; $joinLine = $env:OVIS_JOIN }
-if ($joinGiven -and ($Add -or $env:OVIS_ADD -eq '1')) { throw "A join adds this PC with an invite, and -Add (OVIS_ADD=1) with a sign-in: give one of them. $usage" }
-if ($joinGiven -eq 'file') {
-    $joinPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($JoinFile)
-    $joinItem = Get-Item -LiteralPath $joinPath -Force -ErrorAction SilentlyContinue
-    if (-not $joinItem -or $joinItem.PSIsContainer) { throw $noFile }
-    # read whole only when it can be a line: anything longer is refused below as no invite
-    try { $joinLine = if ($joinItem.Length -gt 4096) { 'not a line' } else { [IO.File]::ReadAllText($joinPath) } } catch { throw $noFile }
-}
-if ($joinGiven) {
-    $joinLine = @("$joinLine" -split "`n" | ForEach-Object { $_.Trim([char[]]" `t`r") } | Where-Object { $_ }) -join "`n"
-    if ($joinLine.Length -gt 1024 -or $joinLine -cnotmatch '^ovis-join:1:[A-Za-z0-9_-]+\z') {
-        throw "That is not an Ovis invite: an invite is one line that starts with ovis-join:1:. Nothing was installed. $usage"
-    }
-    # with no account named, the person at this terminal confirms the invite's account: where nobody can answer, the join
-    # is refused now, not after the install
-    if (-not $Account -and (-not (Test-Terminal) -or $env:OVIS_NO_OPEN -or $env:HERDR_WEB_NO_OPEN)) {
-        throw "A join where nobody can answer needs the account the invite is for: add -Account <id> (Settings -> Manage account in Ovis shows it, or ovis status --json on a PC already in it; OVIS_ADD_ACCOUNT=<id> for irm | iex). Nothing was installed. $usage"
-    }
-}
-Remove-Item Env:\OVIS_JOIN -ErrorAction SilentlyContinue
-# the account named is the add asked for, or with an invite, the account the invite must be for
+# the account named is the add asked for
 $addAccount = $Account
-$wantAdd = $Add -or $env:OVIS_ADD -eq '1' -or ([bool]$addAccount -and -not $joinGiven)
+$wantAdd = $Add -or $env:OVIS_ADD -eq '1' -or [bool]$addAccount
 $skipService = $NoService -or $env:OVIS_NO_SERVICE -eq '1'
 $allowHeadless = $Headless -or $env:OVIS_HEADLESS -eq '1'
 # what the add step needs, set by whichever install below runs: the Ovis command line, whether it runs now, the command a
@@ -109,7 +65,6 @@ $ovisCommand = ''
 $addCommand = ''
 $takesAccount = $false
 $readsAnswers = $false
-$takesJoin = $false
 
 function Run-Tool([string]$Tool, [string[]]$Arguments) {
     & $Tool @Arguments
@@ -134,7 +89,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 # manifest and signature it was checked against), and plugin\ is the herdr plugin that runs it.
 $ovisHome = Join-Path $env:LOCALAPPDATA 'ovis'
 # Ovis on herdr-core (hc, the core the Herdr app runs on), with no herdr, as install.sh runs it on Linux and macOS: its
-# settings and state dirs, the ones scripts/plugin.ts takes when herdr hands it none (pluginConfigDir, ownDir), named to
+# settings and state dirs, the ones apps/cli/plugin.ts takes when herdr hands it none (pluginConfigDir, ownDir), named to
 # it all the same, so a herdr plugin's settings found later are not read in their place. $coreMarker says the install is
 # of this kind, so a rerun keeps it.
 function Get-OwnDir([string]$Parent) {
@@ -147,18 +102,23 @@ $coreMarker = Join-Path $ovisHome 'runtime'
 # its start at this account's sign-in: a value of its own under HKCU's Run key, beside herdr's (Ovis), which starts herdr
 # only for a plugin, so the two never stand in for each other
 $coreSignInName = 'Ovis on herdr-core'
-# One setting from a folder's env and .env, .env winning, as scripts/plugin-settings.ts reads them; '' where neither sets it
+# One setting from a folder's env and .env, .env winning, as apps/cli/plugin-settings.ts reads them; '' where neither sets it
+# The first of $Names the files set (`.env` over `env`): a name from before the rename comes after its new one, as
+# apps/cli/plugin.ts reads them, where the new one wins (apps/host/platform/legacy-env.ts)
 function Get-Setting([string]$Dir, [string[]]$Names) {
-    $value = ''
-    if (-not $Dir) { return $value }
-    foreach ($file in 'env', '.env') {
-        $path = Join-Path $Dir $file
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-        foreach ($line in [IO.File]::ReadAllLines($path)) {
-            if ($line -match '^\s*([^=#\s][^=]*?)\s*=(.*)$' -and $Matches[1] -in $Names) { $value = $Matches[2].Trim().Trim('"', "'") }
+    if (-not $Dir) { return '' }
+    foreach ($name in $Names) {
+        $value = ''
+        foreach ($file in 'env', '.env') {
+            $path = Join-Path $Dir $file
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            foreach ($line in [IO.File]::ReadAllLines($path)) {
+                if ($line -match '^\s*([^=#\s][^=]*?)\s*=(.*)$' -and $Matches[1] -eq $name) { $value = $Matches[2].Trim().Trim('"', "'") }
+            }
         }
+        if ($value) { return $value }
     }
-    $value
+    ''
 }
 # Whether $Path is herdr-core: it exits 0 from --version within 5 s and its first line is `hc <version>`, as install.sh's
 # is_core asks it. Only --version is run: any other hc command starts a core, and other programs are called hc too.
@@ -176,7 +136,7 @@ function Test-Core([string]$Path) {
     }
     $process.ExitCode -eq 0 -and "$($first.Result)" -match '^hc \d+\.\d+\.\d+'
 }
-# herdr-core where Ovis looks for it (server/herdr-core/discovery.ts): one named (OVIS_HC_BIN, the one an earlier run saved,
+# herdr-core where Ovis looks for it (apps/host/herdr-core/discovery.ts): one named (OVIS_HC_BIN, the one an earlier run saved,
 # $Named), then the Herdr app's folder and Cargo's, then PATH. One found, not named, is taken only inside the user's
 # profile, as the server takes it (insideProfile): it is saved as OVIS_HC_BIN, which the server runs unchecked.
 function Find-Core([string[]]$Named = @()) {
@@ -192,10 +152,11 @@ function Find-Core([string[]]$Named = @()) {
 # it or where herdr-core answers and herdr is not installed; a herdr plugin that runs on herdr-core already (Settings >
 # About > Terminals) is moved to it once herdr's plugins are listed below. '' is undecided.
 $core = $null
+$coreInstalled = "$(Get-Content -Raw -LiteralPath $coreMarker -ErrorAction SilentlyContinue)".Trim() -eq 'herdr-core'
 $runtime = switch ("$env:OVIS_RUNTIME") {
     'herdr' { 'herdr' }
     'herdr-core' { 'herdr-core' }
-    '' { if ("$(Get-Content -Raw -LiteralPath $coreMarker -ErrorAction SilentlyContinue)".Trim() -eq 'herdr-core') { 'herdr-core' } else { '' } }
+    '' { if ($coreInstalled) { 'herdr-core' } else { '' } }
     default { throw "OVIS_RUNTIME=$env:OVIS_RUNTIME is not a runtime Ovis knows: use herdr or herdr-core" }
 }
 if (-not $runtime -and -not (Get-Command herdr -ErrorAction SilentlyContinue)) {
@@ -241,18 +202,23 @@ function Find-Plugin([string]$Id = $pluginId) {
         Where-Object { $_.plugin_id -eq $Id } | Select-Object -First 1
 }
 # The runtime the installed plugin runs on: OVIS_RUNTIME in its settings, else the one Settings > About > Terminals saved
-# (server/herdr-core/runtime-file.ts: runtime-<port>.json in Ovis's state dir, the OVIS_STATE_DIR its settings name, else
-# ~\.config\ovis, for the port the plugin serves on: PORT in its settings, else scripts/plugin.ts's plugin-port there)
+# (apps/host/herdr-core/runtime-file.ts: runtime-<port>.json in Ovis's state dir, the OVIS_STATE_DIR its settings name, else
+# ~\.config\ovis, for the port the plugin serves on: PORT in its settings, else apps/cli/plugin.ts's plugin-port there)
+function Get-AppLocation([string]$ConfigDir) {
+    $state = Get-Setting $ConfigDir 'OVIS_STATE_DIR', 'HERDR_WEB_STATE_DIR'
+    if (-not $state) { $state = $env:OVIS_STATE_DIR }
+    if (-not $state) { $state = if ($env:XDG_CONFIG_HOME) { Get-OwnDir $env:XDG_CONFIG_HOME } else { $coreSettings } }
+    $port = Get-Setting $ConfigDir 'PORT'
+    if (-not $port) { $port = "$(Get-Content -Raw -LiteralPath (Join-Path $state 'plugin-port') -ErrorAction SilentlyContinue)".Trim() }
+    $port = if ($port -match '^\d{1,5}$' -and [int]$port -gt 0 -and [int]$port -le 65535) { [int]$port } else { 7317 }
+    @{ State = $state; Port = $port }
+}
 function Get-PluginRuntime([string]$Id) {
     $dir = try { Run-Tool herdr @('plugin', 'config-dir', $Id) } catch { '' }
     $set = Get-Setting $dir 'OVIS_RUNTIME', 'HERDR_WEB_RUNTIME'
     if ($set) { return $set }
-    $state = Get-Setting $dir 'OVIS_STATE_DIR', 'HERDR_WEB_STATE_DIR'
-    if (-not $state) { $state = $coreSettings }
-    $port = Get-Setting $dir 'PORT'
-    if (-not $port) { $port = "$(Get-Content -Raw -LiteralPath (Join-Path $state 'plugin-port') -ErrorAction SilentlyContinue)".Trim() }
-    $port = if ($port -match '^\d{1,5}$') { [int]$port } else { 7317 }
-    try { "$((Get-Content -Raw -LiteralPath (Join-Path $state "runtime-$port.json") -ErrorAction Stop | ConvertFrom-Json).runtime)" } catch { '' }
+    $location = Get-AppLocation $dir
+    try { "$((Get-Content -Raw -LiteralPath (Join-Path $location.State "runtime-$($location.Port).json") -ErrorAction Stop | ConvertFrom-Json).runtime)" } catch { '' }
 }
 # herdr's plugins of Ovis, under either id, that a run on herdr-core moves
 $corePlugins = @()
@@ -270,11 +236,9 @@ if (-not $runtime) { $runtime = 'herdr' }
 if ($runtime -eq 'herdr-core' -and ($env:OVIS_FROM_SOURCE -eq '1' -or ($Ref -and $Ref -cnotmatch '^v\d+\.\d+\.\d+$'))) {
     throw "Ovis on herdr-core installs a release on Windows, not a branch or its sources (OVIS_REF, OVIS_FROM_SOURCE), so nothing was changed. To install those, run this with OVIS_RUNTIME=herdr, as a herdr plugin."
 }
-if ($runtime -eq 'herdr' -and "$(Get-Content -Raw -LiteralPath $coreMarker -ErrorAction SilentlyContinue)".Trim() -eq 'herdr-core') {
-    Write-Host "Ovis also runs on herdr-core from $ovisHome (an earlier install); to keep only the plugin, stop that one (ovis stop), remove the value '$coreSignInName' under HKCU\Software\Microsoft\Windows\CurrentVersion\Run, and delete $coreMarker"
-}
+$leavingCore = $runtime -eq 'herdr' -and $coreInstalled
 function Get-LatestRef {
-    $latest = Run-Tool git @('ls-remote', '--tags', '--refs', 'https://github.com/devswha/ovis.git', 'v*') |
+    $latest = Run-Tool git @('ls-remote', '--tags', '--refs', 'https://github.com/ovis-sh/ovis.git', 'v*') |
         ForEach-Object { if ($_ -match 'refs/tags/(v\d+\.\d+\.\d+)$') { $Matches[1] } } |
         Sort-Object { [version]$_.Substring(1) } | Select-Object -Last 1
     if (-not $latest) { throw 'Could not find the latest app release on GitHub. Check your connection and run this again.' }
@@ -375,7 +339,7 @@ function Test-Ed25519([byte[]]$PublicKey, [byte[]]$Message, [byte[]]$Signature) 
 
 # Where releases come from: OVIS_RELEASES_URL (https://, or a file:// folder for tests), else GitHub's downloads.
 function Get-ReleasesBase {
-    $base = if ($env:OVIS_RELEASES_URL) { $env:OVIS_RELEASES_URL.TrimEnd('/') } else { 'https://github.com/devswha/ovis/releases/download' }
+    $base = if ($env:OVIS_RELEASES_URL) { $env:OVIS_RELEASES_URL.TrimEnd('/') } else { 'https://github.com/ovis-sh/ovis/releases/download' }
     if ($base -notmatch '^https://[^/]' -and $base -notmatch '^file:///') {
         throw "OVIS_RELEASES_URL must be an https:// address or a file:// folder (file:///C:/path); $base is neither"
     }
@@ -505,7 +469,7 @@ function Test-OvisLauncher([string]$Path) {
 }
 # The Ovis launcher (plugin start runs it in place of the Bun launcher), optional: kept in $Release\bin only when its
 # own signed ovis-launcher-server.json names it for this very ovis-server.json and version, as install.sh and
-# scripts/install-keeper.ts check it. Any problem leaves it out and says so; the server installs as before.
+# scripts/install-launcher.ts check it. Any problem leaves it out and says so; the server installs as before.
 function Install-OvisLauncher([string]$At, [string]$Release, [string]$Version) {
     $name = 'ovis-launcher-server.json'
     $without = 'the plugin keeps Ovis running with its Bun launcher'
@@ -555,7 +519,7 @@ function Install-OvisLauncher([string]$At, [string]$Release, [string]$Version) {
         if (-not (Test-OvisLauncher $target)) { throw 'it does not run on this PC' }
         [IO.File]::WriteAllText("$target.json", $record, (New-Object Text.UTF8Encoding $false))
         New-Item -ItemType Directory -Force -Path $bin | Out-Null
-        # the record first: a launcher left without its own record is never run (server/native-binary.ts)
+        # the record first: a launcher left without its own record is never run (apps/host/platform/native-binary.ts)
         Move-Item -LiteralPath "$target.json" -Destination "$installed.json" -Force
         Move-Item -LiteralPath $target -Destination $installed -Force
         Write-Host "Ovis: the Ovis launcher checked against $name"
@@ -616,7 +580,8 @@ function Install-OvisBinaryLocked([string]$Version) {
         Remove-Item -LiteralPath $archive
         Install-OvisLauncher $at $stage $Version
         # checked: the server the old release runs is stopped, since Windows keeps a running program's folder in place
-        if (Test-Path -LiteralPath $exe) { try { & $exe plugin stop *> $null } catch { } }
+        if ($leavingCore) { Stop-CompiledOvis $coreSettings $coreState }
+        elseif (Test-Path -LiteralPath $exe) { try { & $exe plugin stop *> $null } catch { } }
         $aside = 'bin.old-' + [IO.Path]::GetRandomFileName().Replace('.', '')
         if (Test-Path -LiteralPath $bin) { Rename-Item -LiteralPath $bin -NewName $aside }
         try { Move-Item -LiteralPath $stage -Destination $bin }
@@ -706,7 +671,7 @@ command = ["herdr", "plugin", "pane", "open", "--plugin", "$pluginId", "--entryp
 }
 
 # herdr's start at this account's sign-in, Windows' counterpart of the LaunchAgent install.sh sets up on a Mac: the value
-# Ovis under HKCU's Run key, the one the Ovis app sets (app/windows/src/LoginItem.cs), so there is one start whichever of
+# Ovis under HKCU's Run key, the one the Ovis app sets (apps/mobile/windows/src/LoginItem.cs), so there is one start whichever of
 # the two wrote it. It needs no administrator, runs inside the signed-in desktop, so herdr's terminals have it, and shows
 # in Task Manager's Startup apps, where it can be turned off. Ours runs start-herdr.ps1 (Write-HerdrLauncher) in a hidden
 # Windows PowerShell; the app's runs Ovis.exe --start, which does the same with no console, and is left as it is.
@@ -800,7 +765,7 @@ function Get-HerdrStartPlace {
 # herdr in this account's signed-in desktop session, out of this process's tree and of any job it is in (an SSH session
 # ends its processes with it, and an agent's tool may end what its command started): a task of this account's, with its
 # ordinary rights and its interactive token (no password kept), runs the launcher once and is removed, as Ovis's SSH setup
-# starts herdr (server/windows-herdr-start.ts); removing it leaves what it started running. 'started', 'refused' (Task
+# starts herdr (apps/host/herdr-host/windows-herdr-start.ts); removing it leaves what it started running. 'started', 'refused' (Task
 # Scheduler did not take or start it, so nothing ran) or 'silent' (herdr did not answer).
 function Start-HerdrInDesktop([string]$Herdr) {
     try { Write-HerdrLauncher $Herdr }
@@ -815,7 +780,7 @@ function Start-InDesktop([string]$Launcher, [string]$What, [scriptblock]$Ready) 
     $task = "Ovis $What start " + [Guid]::NewGuid().ToString('N').Substring(0, 12)
     try {
         $action = New-ScheduledTaskAction -Execute $windowsPowerShell -Argument (Get-LauncherArguments $Launcher)
-        # by SID, which every account has, as server/windows-herdr-start.ts registers its task; Priority 4 is normal (a
+        # by SID, which every account has, as apps/host/herdr-host/windows-herdr-start.ts registers its task; Priority 4 is normal (a
         # task's default, 7, would run herdr and all it starts below normal)
         $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
@@ -839,7 +804,7 @@ function Start-HerdrHere([string]$Herdr) {
     Wait-Herdr
 }
 # -Headless, with nobody of this account signed in: herdr through WMI, outside the session's job, in no desktop, as Ovis's
-# SSH setup starts it on a "Start without Windows sign-in" (server/windows-herdr-start.ts), with this run's environment
+# SSH setup starts it on a "Start without Windows sign-in" (apps/host/herdr-host/windows-herdr-start.ts), with this run's environment
 function Start-HerdrHeadless([string]$Herdr) { Start-Headless "`"$Herdr`" server" 'herdr' { Wait-Herdr } }
 function Start-Headless([string]$CommandLine, [string]$What, [scriptblock]$Ready) {
     $environment = [string[]]@(Get-ChildItem Env: | Where-Object { $_.Name -notmatch '[=\r\n\0]' -and "$($_.Value)" -notmatch '[\r\n\0]' } | ForEach-Object { "$($_.Name)=$($_.Value)" })
@@ -851,7 +816,7 @@ function Start-Headless([string]$CommandLine, [string]$What, [scriptblock]$Ready
     }
     & $Ready
 }
-# herdr, running for Ovis, as install.sh leaves it on Linux and macOS (INSTALL.md, method C): a herdr that runs is left as
+# herdr, running for Ovis, as install.sh leaves it on Linux and macOS: a herdr that runs is left as
 # it is (-NoService takes away only the sign-in start an earlier run wrote). Where none runs, the sign-in start is set up
 # (none with -NoService), and herdr's server is started with no window in this account's desktop, or with nobody signed
 # in, given -Headless, without one; the plugin's startup hook then starts Ovis. Started: '' (herdr ran already), 'desktop',
@@ -882,6 +847,26 @@ function Start-HerdrForOvis {
     $result.Wait = 60
     $result
 }
+# Starts the plugin's app in herdr (a herdr started just now does it itself) and waits for it: Get-OvisStatus's line
+function Start-OvisPluginAndWait($Herdr, [switch]$IncludePluginLog) {
+    if (-not $Herdr.Started) { Run-Tool herdr @('plugin', 'action', 'invoke', "$pluginId.start-windows") | Out-Null }
+    for ($attempt = 0; $attempt -lt $Herdr.Wait; $attempt++) {
+        $status = Get-OvisStatus
+        if ($status) { return $status }
+        Start-Sleep -Seconds 1
+    }
+    $why = ''
+    if ($IncludePluginLog) {
+        # The start ran inside herdr, so what it said is in herdr's plugin log, not on this terminal.
+        try {
+            $failed = (& herdr plugin log list | ConvertFrom-Json).result.logs |
+                Where-Object { $_.plugin_id -eq $pluginId -and $_.stderr } | Select-Object -Last 1
+            if ($failed) { $why = "`n" + $failed.stderr.Trim() }
+        } catch { $why = '' }
+    }
+    throw "The app did not start within $($Herdr.Wait) seconds.$why`nSee: herdr plugin log list"
+}
+
 # What runs now and what starts herdr again, as install.sh's closing lines say it; $Ovis is the command that runs Ovis
 function Write-HerdrLines($Herdr, [string]$Ovis) {
     $signIn = switch ($Herdr.SignIn) {
@@ -925,18 +910,25 @@ $tokenWhere = 'put OVIS_TOKEN=<token> in the file env in the folder `herdr plugi
 # put on the user's PATH once. The shim names the server relative to itself (%~dp0), so a user folder outside ASCII
 # stays intact, and it replaces only a shim of its own: an `ovis.cmd` it did not write, or a link, stays as it is. On
 # herdr-core (-Core) it names the settings and state dirs, under %USERPROFILE%, as the sign-in start does.
-function Write-OvisCommand([switch]$Core) {
+function Write-OvisCommand([switch]$Core, [switch]$Remove) {
     $dir = Join-Path $ovisHome 'cmd'
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $shim = Join-Path $dir 'ovis.cmd'
     $dirs = if ($Core) { "setlocal`r`nset `"HERDR_PLUGIN_CONFIG_DIR=%USERPROFILE%\.config\$(Split-Path -Leaf $coreSettings)`"`r`nset `"HERDR_PLUGIN_STATE_DIR=%USERPROFILE%\.local\state\$(Split-Path -Leaf $coreState)`"`r`n" } else { '' }
     $text = "@echo off`r`n$dirs`"%~dp0..\bin\ovis-server.exe`" plugin %*`r`n"
     $existing = Get-Item -LiteralPath $shim -Force -ErrorAction SilentlyContinue
+    if ($Remove) {
+        if ($existing -and -not $existing.PSIsContainer -and -not ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            [IO.File]::ReadAllText($shim).Replace("`r`n", "`n").TrimEnd("`n") -ceq $text.Replace("`r`n", "`n").TrimEnd("`n")) {
+            Remove-Item -LiteralPath $shim -Force
+        }
+        return
+    }
     if ($existing -and (($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         [IO.File]::ReadAllText($shim) -notmatch '^@echo off\r?\n(?:setlocal\r?\n(?:set "HERDR_PLUGIN_(?:CONFIG|STATE)_DIR=[^"\r\n]*"\r?\n){2})?"[^"\r\n]*\\bin\\ovis-server\.exe" plugin %\*\r?\n?$')) {
         Write-Host "Ovis: $shim is not Ovis's own command, so it was left as it is"
         return
     }
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $staged = Join-Path $dir ([IO.Path]::GetRandomFileName())
     [IO.File]::WriteAllText($staged, $text, [Text.Encoding]::ASCII)
     try {
@@ -963,33 +955,46 @@ function Write-OvisCommand([switch]$Core) {
     } finally { $key.Dispose() }
 }
 
-# herdr's state dir, as scripts/plugin-state.ts finds it: under it, each plugin's (plugins\<id>)
+# herdr's state dir, as apps/cli/plugin-state.ts finds it: under it, each plugin's (plugins\<id>)
 $herdrState = if ($null -ne $env:XDG_STATE_HOME) { [IO.Path]::Combine($env:XDG_STATE_HOME, 'herdr') }
     elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'herdr' }
     else { Join-Path $env:USERPROFILE 'AppData\Local\herdr' }
 # A server a start of this plugin recorded that still runs, read without the checkout's packages: its pid in server.pid
-# and the creation time Windows gave it in server.owner (scripts/plugin.ts writes both, and its stop reads them), in the
+# and the creation time Windows gave it in server.owner (apps/cli/plugin.ts writes both, and its stop reads them), in the
 # state dir herdr gives the plugin under either id, or in ~\.local\state when it was started by hand (ByHand: by any
 # checkout). Each record of a live pid is given back with its file: Reused where that process has another creation time
 # (it is not the server, but a stop that cannot verify it fails on it), unverified where none could be compared (no
 # server.owner, or none read now).
-function Get-RecordedServer {
+function Get-RecordedServer([string]$OnlyDir) {
     $handDirs = @('ovis', 'herdr-web-ui' | ForEach-Object { Join-Path $env:USERPROFILE ".local\state\$_" })
     $dirs = @($env:HERDR_PLUGIN_STATE_DIR) + @($pluginId, $legacyId | ForEach-Object { Join-Path $herdrState "plugins\$_" }) + $handDirs
+    if ($OnlyDir) { $dirs = @($OnlyDir) }
     foreach ($dir in $dirs | Where-Object { $_ }) {
         $file = Join-Path $dir 'server.pid'
         $recorded = "$(Get-Content -Raw -LiteralPath $file -ErrorAction SilentlyContinue)".Trim()
         if ($recorded -notmatch '^\d+$' -or -not (Get-Process -Id $recorded -ErrorAction SilentlyContinue)) { continue }
         $owner = try { Get-Content -Raw -LiteralPath (Join-Path $dir 'server.owner') -ErrorAction Stop | ConvertFrom-Json } catch { $null }
-        $verified = $false; $reused = $false
+        $verified = $false; $reused = $false; $birth = $null
         if ($owner -and "$($owner.pid)" -eq $recorded -and $owner.birth.platform -eq 'win32') {
-            $process = Get-CimInstance Win32_Process -Filter "ProcessId=$recorded" -ErrorAction SilentlyContinue
-            if ($process.CreationDate) {
-                $reused = "$(([DateTimeOffset]$process.CreationDate).ToUnixTimeMilliseconds())" -ne "$($owner.birth.value)"
-                $verified = -not $reused
+            # the creation time through the process's handle, as apps/cli/plugin.ts records it since #6529 (StartTime keeps
+            # which of a repeated hour it is), then CIM's, as earlier versions recorded it, which can be an hour off the
+            # handle's as daylight saving time ends (apps/host/platform/process-owner.ts recordedBirthMatch): another process
+            # only where CIM's reading differs too, and nothing proved where it cannot be read
+            $handle = try { [DateTimeOffset]::new((Get-Process -Id $recorded -ErrorAction Stop).StartTime.ToUniversalTime()) } catch { $null }
+            $cim = $null
+            if (-not $handle -or "$($handle.ToUnixTimeMilliseconds())" -ne "$($owner.birth.value)") {
+                $process = Get-CimInstance Win32_Process -Filter "ProcessId=$recorded" -ErrorAction SilentlyContinue
+                if ($process.CreationDate) { $cim = [DateTimeOffset]$process.CreationDate }
             }
+            $birth = @($handle, $cim) | Where-Object { $_ -and "$($_.ToUnixTimeMilliseconds())" -eq "$($owner.birth.value)" } | Select-Object -First 1
+            $verified = [bool]$birth
+            # a handle time recorded and only CIM's read now (the process cannot be opened now) proves another process only
+            # more than an hour apart (recordedBirthMatch)
+            $unsure = $owner.birth.source -eq 'handle' -and -not $handle -and $cim -and [Math]::Abs($cim.ToUnixTimeMilliseconds() - [long]$owner.birth.value) -le 3600000
+            $reused = -not $verified -and [bool]$cim -and -not $unsure
+            if (-not $birth) { $birth = if ($handle) { $handle } else { $cim } }
         }
-        [pscustomobject]@{ Id = [int]$recorded; Verified = $verified; Reused = $reused; File = $file; ByHand = $dir -in $handDirs }
+        [pscustomobject]@{ Id = [int]$recorded; Verified = $verified; Reused = $reused; Birth = $birth; File = $file; ByHand = $dir -in $handDirs }
     }
 }
 # What a refusal says of one live record Get-RecordedServer found, by what is known of it: its process verified as the
@@ -1003,6 +1008,21 @@ function Get-RecordAdvice($Record) {
     if ($Record.Reused) { return "Its record $($Record.File) names process $id, whose creation time differs from the one recorded for the server, so it is not the server recorded there, whatever it is: delete that file, then run this again." }
     $whose = if ($Record.ByHand) { '; its command line names the checkout it runs from, which may be another than this one' } else { '' }
     "Its record $($Record.File) names process $id, which could not be verified as the Ovis server. Get-CimInstance Win32_Process -Filter 'ProcessId=$id' | Select-Object Name, CommandLine shows what it is: if it is Ovis (ovis-server, or bun running Ovis's server$whose), Stop-Process -Id $id stops it; if it is not, delete that file. Then run this again."
+}
+function Stop-CompiledOvis([string]$ConfigDir, [string]$StateDir) {
+    $oldExe = Join-Path $ovisHome 'bin\ovis-server.exe'
+    $givenConfig = $env:HERDR_PLUGIN_CONFIG_DIR
+    $givenState = $env:HERDR_PLUGIN_STATE_DIR
+    try {
+        $env:HERDR_PLUGIN_CONFIG_DIR = $ConfigDir
+        $env:HERDR_PLUGIN_STATE_DIR = $StateDir
+        if (Test-Path -LiteralPath $oldExe) { Run-Tool $oldExe @('plugin', 'stop') | Out-Null }
+    } finally {
+        $env:HERDR_PLUGIN_CONFIG_DIR = $givenConfig
+        $env:HERDR_PLUGIN_STATE_DIR = $givenState
+    }
+    $left = Get-RecordedServer $StateDir | Where-Object { -not $_.Reused } | Select-Object -First 1
+    if ($left) { throw "The previous Ovis server could not be stopped, so the installer did not switch modes. $(Get-RecordAdvice $left)" }
 }
 # Ovis on herdr-core's start (Write-CoreLauncher), its sign-in start, and what a move from herdr's plugin compares: a
 # folder's settings without the lines Write-CoreSettings writes
@@ -1020,14 +1040,26 @@ function Write-CoreLauncher {
 # Ovis on herdr-core, written by install.ps1 (and again on every run): run at this account's sign-in by the value
 # 'Ovis on herdr-core' under HKCU\Software\Microsoft\Windows\CurrentVersion\Run, and by the installer to start it now.
 # The start does nothing where Ovis answers already, and the server it starts runs on after this script ends.
+param([switch]$AtSignIn)
 $env:HERDR_PLUGIN_CONFIG_DIR = '__CONFIG__'
 $env:HERDR_PLUGIN_STATE_DIR = '__STATE__'
 $exe = Join-Path $PSScriptRoot 'bin\ovis-server.exe'
 if (-not (Test-Path -LiteralPath $exe)) { exit 0 }
-$child = Start-Process -FilePath $exe -ArgumentList 'plugin', 'start' -WindowStyle Hidden -PassThru
-$null = $child.Handle
-$child.WaitForExit()
-exit $child.ExitCode
+# At sign-in the first health check can time out on a cold desktop. Let each start do its own health and locking checks.
+$delays = if ($AtSignIn) { 0, 10, 20 } else { 0 }
+foreach ($delay in $delays) {
+    if ($delay) { Start-Sleep -Seconds $delay }
+    $code = 1
+    $child = $null
+    try {
+        $child = Start-Process -FilePath $exe -ArgumentList 'plugin', 'start' -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $null = $child.Handle
+        $child.WaitForExit()
+        $code = $child.ExitCode
+    } catch {} finally { if ($child) { $child.Dispose() } }
+    if ($code -eq 0) { exit 0 }
+}
+exit $code
 '@.Replace('__CONFIG__', [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($coreSettings)).Replace('__STATE__', [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($coreState))
     $staged = "$coreLauncher.new"
     [IO.File]::WriteAllText($staged, $text.Replace("`r`n", "`n").Replace("`n", "`r`n"), (New-Object Text.UTF8Encoding $true))
@@ -1038,7 +1070,7 @@ exit $child.ExitCode
 function Get-CoreSignInStart {
     $value = (Get-ItemProperty -Path $runKey -Name $coreSignInName -ErrorAction SilentlyContinue).$coreSignInName
     if ($null -eq $value) { 'none' }
-    elseif ("$value" -match '(?i)[\\/]powershell\.exe" .*-File "[^"]*[\\/]ovis[\\/]start-ovis\.ps1"$') { 'ours' }
+    elseif ("$value" -match '(?i)[\\/]powershell\.exe" .*-File "[^"]*[\\/]ovis[\\/]start-ovis\.ps1"(?: -AtSignIn)?$') { 'ours' }
     else { 'other' }
 }
 # Ovis's start at this account's sign-in, install.sh's user service on Windows: per user, with no administrator, once per
@@ -1058,7 +1090,7 @@ function Set-CoreSignInStart {
     if ($kind -eq 'other') { return $kind }
     try {
         if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
-        Set-ItemProperty -Path $runKey -Name $coreSignInName -Value "`"$windowsPowerShell`" $(Get-LauncherArguments $coreLauncher)" -ErrorAction Stop
+        Set-ItemProperty -Path $runKey -Name $coreSignInName -Value "`"$windowsPowerShell`" $(Get-LauncherArguments $coreLauncher) -AtSignIn" -ErrorAction Stop
         'ours'
     } catch {
         Write-Host "Ovis: could not set Ovis to start at your sign-in: $($_.Exception.Message)"
@@ -1120,7 +1152,7 @@ function Move-PluginToCore($Plugins, [string]$From) {
     try {
         foreach ($plugin in $Plugins) {
             $env:HERDR_PLUGIN_STATE_DIR = Join-Path $herdrState "plugins\$($plugin.plugin_id)"
-            $null = & $ovisCli[0] $ovisCli[1] stop
+            Run-Tool $ovisCli[0] @($ovisCli[1], 'stop') | Out-Null
         }
     } finally { $env:HERDR_PLUGIN_STATE_DIR = $givenState }
     $left = @(Get-RecordedServer | Where-Object { -not $_.ByHand -and -not $_.Reused })[0]
@@ -1143,7 +1175,33 @@ function Move-PluginToCore($Plugins, [string]$From) {
     }
     Write-Host "Ovis: moved from herdr's plugin to herdr-core: its settings are in $coreSettings now, and herdr no longer runs it"
 }
-function Get-OvisStatus { @(& $ovisCli[0] $ovisCli[1] status) | Where-Object { $_ -match '^running ' } | Select-Object -First 1 }
+function Invoke-HandoffOvis([string]$Command) {
+    $givenConfig = $env:HERDR_PLUGIN_CONFIG_DIR
+    $givenState = $env:HERDR_PLUGIN_STATE_DIR
+    try {
+        if ($handoffState) {
+            $env:HERDR_PLUGIN_CONFIG_DIR = $handoffConfig
+            $env:HERDR_PLUGIN_STATE_DIR = $handoffState
+        }
+        Run-Tool $ovisCli[0] @($ovisCli[1], $Command)
+    } finally {
+        $env:HERDR_PLUGIN_CONFIG_DIR = $givenConfig
+        $env:HERDR_PLUGIN_STATE_DIR = $givenState
+    }
+}
+# The CLI reads the same PID file whether our server or another copy answers the port. Only take
+# a record written for this start, whose owner matches the creation time of that live process.
+function Get-HandoffOwner {
+    Get-RecordedServer $handoffState | Where-Object {
+        $_.Verified -and $_.Birth -ge $handoffSince -and
+            (Get-Item -LiteralPath $_.File -ErrorAction SilentlyContinue).LastWriteTimeUtc -ge $handoffSince.UtcDateTime
+    } | Select-Object -First 1
+}
+function Get-OvisStatus {
+    $line = Invoke-HandoffOvis 'status' | Where-Object { $_ -match '^running ' } | Select-Object -First 1
+    if (-not $handoffState -or ($line -match ' \(pid (\d+)\)$' -and
+        [int]$Matches[1] -eq (Get-HandoffOwner).Id)) { $line }
+}
 function Wait-Ovis {
     for ($second = 0; $second -lt 60; $second++) {
         if (Get-OvisStatus) { return $true }
@@ -1169,6 +1227,27 @@ function Start-OvisOnCore {
     if (-not $allowHeadless) { return 'nobody' }
     if (Start-Headless "`"$windowsPowerShell`" $(Get-LauncherArguments $coreLauncher)" 'Ovis' { Wait-Ovis }) { 'headless' } else { 'failed' }
 }
+function Restore-CoreAfterSourceFailure([bool]$StoppedCore, [bool]$WasRunning) {
+    if ($StoppedCore -and (Get-HandoffOwner)) {
+        try { Invoke-HandoffOvis 'stop' | Out-Null }
+        catch { Write-Warning "Ovis: could not stop the new plugin server during rollback: $($_.Exception.Message)" }
+    }
+    # only a plugin this run registered is taken back
+    $registeredHere = $newInstall
+    if ($registeredHere) {
+        try { Run-Tool herdr @('plugin', 'uninstall', $pluginId) | Out-Null }
+        catch { Write-Warning "Ovis: could not unregister the new plugin during rollback: $($_.Exception.Message)" }
+    }
+    if (-not ($StoppedCore -and $WasRunning)) { return }
+    $ovisCli = @((Join-Path $ovisHome 'bin\ovis-server.exe'), 'plugin')
+    $handoffConfig = $coreSettings
+    $handoffState = $coreState
+    $handoffSince = [DateTimeOffset]::UtcNow
+    # Restore a server that already ran, even if there was no signed-in desktop.
+    $allowHeadless = $true
+    if ((Start-OvisOnCore) -eq 'failed') { throw "The previous Ovis could not be restarted. See $coreState\server.log or run ovis start." }
+    Write-Host 'Ovis: restarted the previous herdr-core server'
+}
 # What runs now and what starts Ovis again, as Write-HerdrLines says it for herdr
 function Write-CoreLines([string]$Started, [string]$SignIn) {
     $atSignIn = "it starts at your sign-in ('$coreSignInName' in Task Manager's Startup apps), with no herdr"
@@ -1193,10 +1272,78 @@ function Write-CoreLines([string]$Started, [string]$SignIn) {
 
 $newInstall = $false
 $binaryDone = $false
+$handoffState = $null
+$handoffConfig = $null
 $ovisPlugin = Join-Path $ovisHome 'plugin'
+function Test-CompiledPlugin($Plugin) {
+    $Plugin.plugin_root -and [IO.Path]::GetFullPath($Plugin.plugin_root).TrimEnd('\') -ieq [IO.Path]::GetFullPath($ovisPlugin).TrimEnd('\')
+}
+# The launcher follows only the pointer for this checkout and port, while its source revision
+# still matches HEAD and the release belongs to that pointer's own updates directory.
+function Get-PluginReleaseRoot([string]$Root, $Location) {
+    $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $key = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("${rootPath}:$($Location.Port)")))).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+    } finally { $sha.Dispose() }
+    $updates = [IO.Path]::GetFullPath((Join-Path $Location.State "updates\$key"))
+    try {
+        $current = Get-Content -Raw -LiteralPath (Join-Path $updates 'current.json') -ErrorAction Stop | ConvertFrom-Json
+        if ($current.source_revision -cmatch '^[0-9a-f]{40,64}$' -and [IO.Path]::IsPathRooted($current.directory)) {
+            $directory = [IO.Path]::GetFullPath($current.directory).TrimEnd('\', '/')
+            if ((Split-Path $directory) -ieq $updates -and (Split-Path -Leaf $directory) -clike 'release-*') {
+                $paths = @($directory, (Join-Path $directory 'scripts'), (Join-Path $directory 'scripts\plugin.ts'))
+                $owned = @(Get-Item -LiteralPath $paths -ErrorAction Stop | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+                if ($owned.Count -eq $paths.Count -and -not $owned[-1].PSIsContainer) {
+                    $head = & git -C $rootPath rev-parse HEAD 2>$null
+                    if ($LASTEXITCODE -eq 0 -and "$head".Trim() -ceq $current.source_revision) { return $directory }
+                }
+            }
+        }
+    } catch { }
+    $Root
+}
 $listed = if ($runtime -ne 'herdr-core') { Find-Plugin }
+$installed = @((@($listed) + $corePlugins) | Where-Object { $_ })
+function Write-PreservedInstall([string]$Reason) {
+    if ($skipService) {
+        if ($installed -and (Clear-SignInStart) -eq 'removed') { Write-Host 'Ovis: removed the herdr sign-in start (-NoService)' }
+        if ($coreInstalled -and (Set-CoreSignInStart) -eq 'removed') { Write-Host 'Ovis: removed the herdr-core sign-in start (-NoService)' }
+    }
+    if ($wantAdd) { throw "$Reason This PC was not added." }
+    Write-Host "Ovis: $Reason"
+}
+# A plain rerun must not replace a source beta with a stable release, even if the plugin now uses herdr-core.
+if (-not $Ref) {
+    $installs = @(foreach ($item in $installed) {
+        $config = Run-Tool herdr @('plugin', 'config-dir', $item.plugin_id)
+        @{ Plugin = $item; Config = $config; Location = Get-AppLocation $config }
+    })
+    if ($coreInstalled) { $installs += @{ Config = $coreSettings; Location = Get-AppLocation $coreSettings } }
+    $installedVersions = @(foreach ($install in $installs) {
+        $item = $install.Plugin
+        if (-not $item.plugin_root -or (Test-CompiledPlugin $item)) { continue }
+        $activeRoot = Get-PluginReleaseRoot $item.plugin_root $install.Location
+        foreach ($file in 'dist\build.json', 'package.json') {
+            $build = try { (Get-Content -Raw -LiteralPath (Join-Path $activeRoot $file) -ErrorAction Stop | ConvertFrom-Json).version } catch { $null }
+            if ($build) { $build; break }
+        }
+    })
+    if ($coreInstalled -or ($installed | Where-Object { Test-CompiledPlugin $_ })) {
+        $installedVersions += try { (Get-Content -Raw -LiteralPath (Join-Path $ovisHome 'bin\ovis-server.json') -ErrorAction Stop | ConvertFrom-Json).version } catch { $null }
+    }
+    $beta = foreach ($install in $installs) {
+        $channel = Get-Setting $install.Config 'OVIS_UPDATE_CHANNEL'
+        if ($channel -notin 'stable', 'beta') { $channel = "$(Get-Content -Raw -LiteralPath (Join-Path $install.Location.State 'update-channel') -ErrorAction SilentlyContinue)".Trim() }
+        if ($channel -eq 'beta') { $true }
+    }
+    if ($beta -or ($installedVersions -match '^\d+\.\d+\.\d+-beta\.\d+$')) {
+        Write-PreservedInstall 'The existing Ovis beta install was left unchanged. Use Settings > Updates, or specify the release you want with OVIS_REF.'
+        return
+    }
+}
 $fromSource = $runtime -ne 'herdr-core' -and ($env:OVIS_FROM_SOURCE -eq '1' -or (Find-Plugin $legacyId) -or
-    ($listed -and -not ($listed.plugin_root -and [IO.Path]::GetFullPath($listed.plugin_root).TrimEnd('\') -ieq [IO.Path]::GetFullPath($ovisPlugin).TrimEnd('\'))))
+    ($listed -and -not (Test-CompiledPlugin $listed)))
 if (-not $fromSource) {
     $releases = Get-ReleasesBase
     $wanted = $Ref
@@ -1206,6 +1353,10 @@ if (-not $fromSource) {
     } elseif (-not $wanted) { $wanted = Get-LatestRef }
     if ($wanted -match '^v(\d+\.\d+\.\d+)$') {
         $version = $Matches[1]
+        if (-not $Ref -and ($installedVersions | Where-Object { $_ -match '^\d+\.\d+\.\d+$' -and [version]$_ -gt [version]$version })) {
+            Write-PreservedInstall "The installed Ovis is newer than $wanted and was left unchanged. To install $wanted explicitly, set OVIS_REF=$wanted."
+            return
+        }
         $probe = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
         try {
             $shipped = Save-ReleaseFile "$releases/$wanted/ovis-server.json" $probe 65536 'ovis-server.json'
@@ -1240,14 +1391,15 @@ if (-not $fromSource) {
             [IO.File]::WriteAllText($coreMarker, "herdr-core`n", $utf8)
             $env:HERDR_PLUGIN_CONFIG_DIR = $coreSettings
             $env:HERDR_PLUGIN_STATE_DIR = $coreState
+            if ($corePlugins) { $handoffState = $coreState; $handoffConfig = $coreSettings }
             Write-CoreLauncher
             Write-OvisCommand -Core
             $ovisCommand = 'ovis'
             $addCommand = 'ovis add'
             $takesAccount = [version]$version -ge [version]'0.5.10'
             $readsAnswers = $true
-            $takesJoin = [version]$version -ge [version]'0.5.10'
             $signIn = Set-CoreSignInStart
+            $handoffSince = [DateTimeOffset]::UtcNow
             $started = Start-OvisOnCore
             $status = Get-OvisStatus
             if ($status) {
@@ -1262,31 +1414,27 @@ if (-not $fromSource) {
             $binaryDone = $true
         } elseif ($shipped) {
             $changed = Install-OvisBinary $version
+            if ($leavingCore) {
+                if (-not $changed) { Stop-CompiledOvis $coreSettings $coreState }
+                $handoffState = Join-Path $herdrState "plugins\$pluginId"
+            }
             Write-OvisPlugin $version
             Write-OvisCommand
             if (-not (Find-Plugin)) {
                 Run-Tool herdr @('plugin', 'link', $ovisPlugin) | Out-Null
                 $newInstall = $true
             }
+            if ($handoffState) { $handoffConfig = Run-Tool herdr @('plugin', 'config-dir', $pluginId) }
             $exe = Join-Path $ovisHome 'bin\ovis-server.exe'
             $ovisCli = @($exe, 'plugin')
             $ovisCommand = 'ovis'
             $addCommand = 'ovis add'
             $takesAccount = [version]$version -ge [version]'0.5.10'
             $readsAnswers = $true
-            # the release's `ovis join` (scripts/plugin-join.ts) came with 0.5.10
-            $takesJoin = [version]$version -ge [version]'0.5.10'
+            $handoffSince = [DateTimeOffset]::UtcNow
             $herdrNow = Start-HerdrForOvis
             if ($herdrNow.Running) {
-                # a herdr started just now starts the app itself (the plugin's startup hook)
-                if (-not $herdrNow.Started) { Run-Tool herdr @('plugin', 'action', 'invoke', "$pluginId.start-windows") | Out-Null }
-                $status = $null
-                for ($attempt = 0; $attempt -lt $herdrNow.Wait; $attempt++) {
-                    $status = & $ovisCli[0] $ovisCli[1] status | Where-Object { $_ -match '^running ' } | Select-Object -First 1
-                    if ($status) { break }
-                    Start-Sleep -Seconds 1
-                }
-                if (-not $status) { throw "The app did not start within $($herdrNow.Wait) seconds.`nSee: herdr plugin log list" }
+                $status = Start-OvisPluginAndWait $herdrNow
                 $ovisRunning = $true
                 Write-Host $status
                 if ($newInstall -and $status) { Write-Host "Ovis: open $([regex]::Match($status, '^running (\S+)').Groups[1].Value) in your browser and click Install in the address bar" }
@@ -1323,7 +1471,7 @@ $move = $true
 if (-not (Find-Plugin)) {
     if (-not $Ref) { $Ref = Get-LatestRef }
     $refId = try {
-        $manifest = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "https://raw.githubusercontent.com/devswha/ovis/$Ref/herdr-plugin.toml").Content
+        $manifest = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "https://raw.githubusercontent.com/ovis-sh/ovis/$Ref/herdr-plugin.toml").Content
         if ($manifest -match '(?m)^id\s*=\s*"([^"]+)"') { $Matches[1] }
     } catch { $null }
     # raw.githubusercontent.com can be blocked where github.com is not: a release tag's version tells it too
@@ -1371,20 +1519,41 @@ function Test-WindowsPlugin($Plugin) {
 }
 $plugin = Find-Plugin $pluginId
 $newInstall = $false
+if ($leavingCore) {
+    $handoffState = Join-Path $herdrState "plugins\$pluginId"
+}
+# the compiled plugin a source install replaces: linked and started again when that install fails, rather than
+# leaving no Ovis at all (herdr holds one plugin per id, so the old one goes before the new one is fetched)
+$replacedCompiled = $null
 if ($plugin -and -not (Test-WindowsPlugin $plugin)) {
-    Write-Host 'Ovis: replacing an installed copy that has no Windows support'
+    if (Test-CompiledPlugin $plugin) {
+        $handoffState = Join-Path $herdrState "plugins\$pluginId"
+        $handoffConfig = Run-Tool herdr @('plugin', 'config-dir', $pluginId)
+        Stop-CompiledOvis $handoffConfig $handoffState
+        $replacedCompiled = $plugin.plugin_root
+        Write-Host 'Ovis: replacing the compiled plugin with a source install'
+    } else { Write-Host 'Ovis: replacing an installed copy that has no Windows support' }
     Run-Tool herdr @('plugin', 'uninstall', $pluginId) | Out-Null
     $plugin = $null
+}
+function Restore-ReplacedCompiled {
+    if (-not $replacedCompiled -or (Find-Plugin $pluginId)) { return }
+    try {
+        Run-Tool herdr @('plugin', 'link', $replacedCompiled) | Out-Null
+        Run-Tool herdr @('plugin', 'action', 'invoke', "$pluginId.start-windows") | Out-Null
+        Write-Host 'Ovis: the source install failed, so the compiled plugin it was to replace runs again'
+    } catch { Write-Warning "Ovis: the compiled plugin could not be put back: $($_.Exception.Message). herdr plugin link $replacedCompiled restores it." }
 }
 if (-not $plugin) {
     if (-not $Ref) { $Ref = Get-LatestRef }
     Write-Host "Ovis: installing the plugin at $Ref"
-    # a branch builds its own sources, as install.sh has it: the plugin's launcher (scripts/plugin-launch.ts) would
+    # a branch builds its own sources, as install.sh has it: the plugin's launcher (apps/cli/plugin-launch.ts) would
     # otherwise run the release binary of the branch's package.json version, and the status read below would find a
     # checkout without its packages; a release tag takes its binary, or its sources without one
     $givenSource = $env:OVIS_FROM_SOURCE
     if ($Ref -cnotmatch '^v\d+\.\d+\.\d+$') { $env:OVIS_FROM_SOURCE = '1' }
-    try { Run-Tool herdr @('plugin', 'install', 'devswha/ovis', '--ref', $Ref, '--yes') }
+    try { Run-Tool herdr @('plugin', 'install', 'ovis-sh/ovis', '--ref', $Ref, '--yes') }
+    catch { Restore-ReplacedCompiled; throw }
     finally { $env:OVIS_FROM_SOURCE = $givenSource }
     $newInstall = $true
     $plugin = Find-Plugin $pluginId
@@ -1399,7 +1568,7 @@ if (-not $plugin) {
     Write-Host 'Ovis: already installed; Settings > Updates keeps it current'
     $launcherScript = Join-Path $plugin.plugin_root 'scripts\plugin-launch.ts'
     $repairing = $false
-    # The installed checkout's commit, by what git answers, by the rule scripts/plugin-launch.ts (checkoutCommit) and
+    # The installed checkout's commit, by what git answers, by the rule apps/cli/plugin-launch.ts (checkoutCommit) and
     # install.sh (ref_not_moved) read it by: at a checkout's top level its commit; none in a folder inside another
     # repository (--show-prefix names its path there: git would read that repository's commit, not the plugin's) or one
     # git says is no repository (a plugin linked from such a folder); anything else is git failing ($gitFailed: what it
@@ -1460,7 +1629,7 @@ if (-not $plugin) {
             $objects = if ($commitId) { @(& git -C $plugin.plugin_root rev-parse "--disambiguate=$($Ref.ToLowerInvariant())") } else { @() }
             if ($installedCommit -notin $objects) {
                 # an annotated tag lists its tag object under its name and its commit under <name>^{}
-                $listed = & git ls-remote 'https://github.com/devswha/ovis.git' -- $Ref "$Ref^{}"
+                $listed = & git ls-remote 'https://github.com/ovis-sh/ovis.git' -- $Ref "$Ref^{}"
                 if ($LASTEXITCODE -ne 0) { throw "Could not ask GitHub which commit $Ref is, so $unchanged. Check your connection and run this again." }
                 $refs = @{}
                 foreach ($line in $listed) { $commit, $name = "$line" -split "`t"; $refs[$name] = $commit }
@@ -1468,7 +1637,7 @@ if (-not $plugin) {
                 $tips = @(@($refs["refs/heads/$Ref"], $tag) | Where-Object { $_ })
                 if ($installedCommit -notin $tips) {
                     $at = if ($tips) { "and $Ref is at $($tips[0].Substring(0, 12))" } elseif ($commitId) { "not $Ref" } else { "and GitHub has no branch or tag $Ref" }
-                    throw "The installed plugin is at commit $($installedCommit.Substring(0, 12)), $at. This installer does not move an installed plugin to another branch or commit, or to where its branch has moved since, so $unchanged. To install $Ref, stop Ovis (herdr plugin action invoke $pluginId.stop-windows), run `$env:OVIS_FROM_SOURCE = '1'; herdr plugin install devswha/ovis --ref $Ref --yes (INSTALL.md, Update: it replaces the checkout), then run this again."
+                    throw "The installed plugin is at commit $($installedCommit.Substring(0, 12)), $at. This installer does not move an installed plugin to another branch or commit, or to where its branch has moved since, so $unchanged. To install $Ref, stop Ovis (herdr plugin action invoke $pluginId.stop-windows), run `$env:OVIS_FROM_SOURCE = '1'; herdr plugin install ovis-sh/ovis --ref $Ref --yes (it replaces the checkout), then run this again."
                 }
             }
             $kept = Join-Path $plugin.plugin_root '.ovis\server\bin'
@@ -1503,13 +1672,13 @@ if (-not $plugin) {
             try {
                 # a marker a build cut off left would send the stop below to the sources it never built
                 Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
-                # Succeeded is not stopped: scripts/plugin.ts's stop says "stopped Ovis (pid N)" for a server it stopped,
+                # Succeeded is not stopped: apps/cli/plugin.ts's stop says "stopped Ovis (pid N)" for a server it stopped,
                 # and also exits 0 for none.
                 $stopped = $null
                 $stoppedOne = $false
                 if ($keptBinary -or (Test-Path -LiteralPath (Join-Path $plugin.plugin_root 'node_modules'))) {
                     $env:OVIS_FROM_SOURCE = if ($keptBinary) { $null } else { '1' }
-                    # told herdr's state dir for the plugin, as herdr's own stop is: run by hand without it, scripts/plugin.ts takes
+                    # told herdr's state dir for the plugin, as herdr's own stop is: run by hand without it, apps/cli/plugin.ts takes
                     # a live record in ~\.local\state first, and would stop a server started by hand, of any checkout.
                     $givenState = $env:HERDR_PLUGIN_STATE_DIR
                     if (-not $givenState) { $env:HERDR_PLUGIN_STATE_DIR = Join-Path $herdrState "plugins\$pluginId" }
@@ -1605,6 +1774,7 @@ if ($legacy) {
 }
 
 $script = Join-Path $plugin.plugin_root 'scripts\plugin.ts'
+if ($handoffState) { $handoffConfig = Run-Tool herdr @('plugin', 'config-dir', $pluginId) }
 $ovisCli = @('bun', $script)
 $ovisCommand = "bun '$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($script))'"
 $addCommand = "$ovisCommand add"
@@ -1612,31 +1782,33 @@ $addCommand = "$ovisCommand add"
 $linkScript = Join-Path $plugin.plugin_root 'scripts\plugin-link.ts'
 $takesAccount = [bool](Select-String -LiteralPath $linkScript -SimpleMatch '"--account"' -Quiet -ErrorAction SilentlyContinue)
 $readsAnswers = [bool](Select-String -LiteralPath $linkScript -SimpleMatch 'export function answerOf' -Quiet -ErrorAction SilentlyContinue)
-# the checkout's own script runs `ovis join`: one from before it has no scripts/plugin-join.ts
-$takesJoin = Test-Path -LiteralPath (Join-Path $plugin.plugin_root 'scripts\plugin-join.ts')
-$herdrNow = Start-HerdrForOvis
+$stoppedCore = $false
+$coreWasRunning = $false
+try {
+    if ($leavingCore) {
+        # herdr's install has downloaded and built the plugin. Hold the old server until we can start its replacement.
+        $coreWasRunning = [bool](Get-RecordedServer $coreState | Where-Object { -not $_.Reused })
+        Stop-CompiledOvis $coreSettings $coreState
+        $stoppedCore = $true
+    }
+    $handoffSince = [DateTimeOffset]::UtcNow
+    $herdrNow = Start-HerdrForOvis
+    if ($leavingCore -and -not $herdrNow.Running) { throw 'herdr is not running, so the source plugin could not start.' }
+    if ($herdrNow.Running) {
+        $status = Start-OvisPluginAndWait $herdrNow -IncludePluginLog
+    }
+} catch {
+    $startFailure = $_
+    if ($leavingCore) {
+        try { Restore-CoreAfterSourceFailure $stoppedCore $coreWasRunning }
+        catch { throw "$startFailure`n$($_.Exception.Message)" }
+    }
+    throw $startFailure
+}
 if ($herdrNow.Running) {
-    # a herdr started just now starts the app itself (the plugin's startup hook)
-    if (-not $herdrNow.Started) { Run-Tool herdr @('plugin', 'action', 'invoke', "$pluginId.start-windows") | Out-Null }
-    $ready = $false
-    for ($attempt = 0; $attempt -lt $herdrNow.Wait; $attempt++) {
-        $status = Run-Tool bun @($script, 'status')
-        if ($status -match '^running ') { $ready = $true; break }
-        Start-Sleep -Seconds 1
-    }
-    if (-not $ready) {
-        # The start ran inside herdr, so what it said is in herdr's plugin log, not on this terminal.
-        $why = ''
-        try {
-            $failed = (& herdr plugin log list | ConvertFrom-Json).result.logs |
-                Where-Object { $_.plugin_id -eq $pluginId -and $_.stderr } | Select-Object -Last 1
-            if ($failed) { $why = "`n" + $failed.stderr.Trim() }
-        } catch { $why = '' }
-        throw "The app did not start within $($herdrNow.Wait) seconds.$why`nSee: herdr plugin log list"
-    }
     $ovisRunning = $true
-    Write-Host ($status | Where-Object { $_ -match '^running ' })
-    $origin = [regex]::Match(($status | Where-Object { $_ -match '^running ' } | Select-Object -First 1), '^running (\S+)').Groups[1].Value
+    Write-Host $status
+    $origin = [regex]::Match($status, '^running (\S+)').Groups[1].Value
     $opened = $false
     if ($newInstall -and $origin -match '^https?://(127\.0\.0\.1|localhost)(:\d+)?(?:/|$)' -and
         -not $env:CI -and -not $env:OVIS_NO_OPEN -and -not $env:HERDR_WEB_NO_OPEN -and -not $env:SSH_CONNECTION -and
@@ -1665,6 +1837,12 @@ if ($herdrNow.Running) {
 }
 Write-HerdrLines $herdrNow "bun '$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($script))'"
 Write-Host 'Ovis: open Phone setup in herdr for phone access.'
+}
+if ($leavingCore) {
+    # Do not let the old launcher take the port again at the next sign-in.
+    if ((Get-CoreSignInStart) -eq 'ours') { Remove-ItemProperty -Path $runKey -Name $coreSignInName }
+    Remove-Item -LiteralPath $coreMarker -Force
+    if (-not $binaryDone) { Write-OvisCommand -Core -Remove }
 }
 
 # One gh api call: gh's exit code and the HTTP status GitHub answered with, or nothing when gh is
@@ -1898,13 +2076,13 @@ function Read-Answer {
 }
 # The add, with the account named (-Account): run with no terminal and an empty input, as install.sh runs it, only where
 # the add of the release that runs checks that account (an older one would not); at a terminal without it, `ovis add`
-# itself, whose answers are read only once its question shows (scripts/plugin-link.ts, askLine); anywhere else, the
+# itself, whose answers are read only once its question shows (apps/cli/plugin-link-answers.ts, askLine); anywhere else, the
 # command to run. $addResult: done, failed, old (a release whose add does not do it), waits (Ovis is not running), the
 # terminal it lacks (terminal), or other: the add said done, yet the PC is in another account than -Account names (the
 # add refuses that itself since `ovis join`'s release; `ovis status --json` is asked once more where it answers, and a
 # release without it, answering plain lines, is taken at the add's word).
 $addResult = 'none'
-$tokenLine = "Ovis: on a PC other people sign in to, set OVIS_TOKEN first, where Ovis reads it at every start: without it any local user counts as this PC (https://github.com/devswha/ovis/blob/main/docs/relay.md#a-pc-with-no-screen); $tokenWhere"
+$tokenLine = "Ovis: on a PC other people sign in to, set OVIS_TOKEN first, where Ovis reads it at every start: without it any local user counts as this PC (https://github.com/ovis-sh/ovis/blob/main/docs/relay.md#a-pc-with-no-screen); $tokenWhere"
 if ($wantAdd) {
     if (-not $ovisRunning) { $addResult = 'waits' }
     elseif ($addAccount) {
@@ -1915,7 +2093,7 @@ if ($wantAdd) {
             @() | & $ovisCli[0] $ovisCli[1] add --account $addAccount
             $addResult = if ($LASTEXITCODE -eq 0) { 'done' } else { 'failed' }
             $inAccount = if ($addResult -eq 'done') { try { @(& $ovisCli[0] $ovisCli[1] status --json 2>$null) | Select-Object -Last 1 | ConvertFrom-Json } catch { $null } }
-            # an id as `ovis add --account` takes it (scripts/plugin-link.ts, pins): the whole id, or its start of 12 or more
+            # an id as `ovis add --account` takes it (apps/cli/plugin-link.ts, pins): the whole id, or its start of 12 or more
             if ($inAccount.account_known -eq $true -and $inAccount.account -is [string] -and -not ($inAccount.account -ceq $addAccount -or
                 ($addAccount.Length -ge 12 -and $inAccount.account.StartsWith($addAccount, [StringComparison]::Ordinal)))) {
                 $addResult = 'other'
@@ -1945,72 +2123,20 @@ if ($wantAdd) {
     }
 }
 
-# The join (an invite's line: -JoinFile, OVIS_JOIN or -Join), once Ovis runs, as install.sh runs it: `ovis join` lists this
-# PC in the invite's account on its own key's proof, with no sign-in here, and it alone is given the line, in its
-# environment (OVIS_INVITE), never on a command line. Whoever handed the invite over chose the account, so it is confirmed
-# first: with -Account (OVIS_ADD_ACCOUNT) and an empty, closed input, as a script or an agent runs it; or at a terminal,
-# where `ovis join` asks for yes once what was typed while the installer worked is flushed (where nobody can answer, the
-# join was refused before the install). $joinResult: none, old (a release without it), waits (Ovis is not running), or the
-# exit code of `ovis join` (scripts/plugin-join.ts, JOIN_EXIT).
-$joinResult = 'none'
-if ($joinGiven) {
-    $joinFrom = if ($joinGiven -eq 'file') { "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($joinPath))'" } else { '<a file holding the invite>' }
-    $joinRetry = "$ovisCommand join --invite-file $joinFrom$(if ($addAccount) { " --account $addAccount" })"
-    $joinArguments = @('join')
-    if ($addAccount) { $joinArguments += @('--account', $addAccount) }
-    if (-not $takesJoin) { $joinResult = 'old' }
-    elseif (-not $ovisRunning) { $joinResult = 'waits' }
-    else {
-        Write-Host ''
-        Write-Host $tokenLine
-        $givenInvite = $env:OVIS_INVITE
-        $env:OVIS_INVITE = $joinLine
-        try {
-            if ($addAccount) { @() | & $ovisCli[0] $ovisCli[1] @joinArguments }
-            else {
-                # what was typed while the installer worked answers nothing
-                try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
-                & $ovisCli[0] $ovisCli[1] @joinArguments
-            }
-            $joinResult = "$LASTEXITCODE"
-        } finally {
-            if ($null -eq $givenInvite) { Remove-Item Env:\OVIS_INVITE -ErrorAction SilentlyContinue } else { $env:OVIS_INVITE = $givenInvite }
-        }
-    }
-    $joinSaid = switch ("$joinResult") {
-        'old' { "this Ovis release has no ovis join (it came in 0.5.10), so this PC did not join your Ovis account. Update Ovis in Settings -> Updates, then run on this PC: $joinRetry" }
-        'waits' { "the app is not running, so this PC did not join your Ovis account. Once it runs, run on this PC: $joinRetry" }
-        '0' { "this PC is in the Ovis account the invite is for. Check: $ovisCommand status --json" }
-        '3' { 'the invite did not work: it is mistyped, used or expired (an invite works once, for 15 minutes), or for another account service. Add this PC with -Add -Account <id> instead (the Ovis apps no longer make invites)' }
-        '4' { 'the account the invite is for was not confirmed, so this PC did not join it, and the invite was not used' }
-        '5' { 'the invite is for another Ovis account than -Account names, so this PC did not join it, and the invite was not used' }
-        '6' { "this PC is in another Ovis account, so it did not join the invite's, and the invite was not used. To move it: $ovisCommand logout, then run on this PC: $joinRetry" }
-        '7' { 'the account service asks this PC to wait, so it did not join your Ovis account yet; what ovis join said is above' }
-        '8' { 'your Ovis account has added as many PCs as it may for now, so this PC did not join it, and the invite was not used; what ovis join said is above' }
-        '9' { 'your Ovis account holds as many PCs as it can, so this PC did not join it: remove one in the Ovis app, then add this PC with -Add -Account <id>' }
-        '10' { "the account service did not answer, so this PC did not join your Ovis account. Try again in a moment (the invite works for 15 minutes): $joinRetry" }
-        '12' { 'the relay or the account service is off on this PC, so it did not join your Ovis account; what ovis join said is above' }
-        '13' { "the app stopped running, so this PC did not join your Ovis account. Once it runs, run on this PC: $joinRetry" }
-        '14' { 'nobody pressed Add for this PC while its card showed, so it did not join your Ovis account. Add this PC with -Add -Account <id> instead (the Ovis apps no longer make invites)' }
-        default { 'this PC did not join your Ovis account; what ovis join said is above' }
-    }
-    Write-Host "Ovis: $joinSaid"
-}
-
 if ($givenDirs) { $env:HERDR_PLUGIN_CONFIG_DIR, $env:HERDR_PLUGIN_STATE_DIR = $givenDirs }
 # Once, on the first install, and not to an account that already starred (204). It asks only when
 # GitHub says the account has not (404), only at a terminal, and stars only on "y".
 if ($newInstall) {
     try {
-        $starred = Invoke-GhApi 'user/starred/devswha/ovis'
+        $starred = Invoke-GhApi 'user/starred/ovis-sh/ovis'
         if (-not $starred -or $starred.status -ne '204') {
             Write-Host ''
-            Write-Host 'Ovis: if it helps you, a GitHub star helps other herdr users find it: https://github.com/devswha/ovis'
+            Write-Host 'Ovis: if it helps you, a GitHub star helps other herdr users find it: https://github.com/ovis-sh/ovis'
             if ($starred -and $starred.status -eq '404' -and (Test-Terminal)) {
                 Write-Host -NoNewline 'Ovis: star it now with the GitHub account gh is signed in to? [y/N] '
                 $answer = Read-Answer
                 if ("$answer".Trim() -match '^(y|yes)$') {
-                    $given = Invoke-GhApi '--method PUT user/starred/devswha/ovis'
+                    $given = Invoke-GhApi '--method PUT user/starred/ovis-sh/ovis'
                     if ($given -and $given.code -eq 0) { Write-Host 'Ovis: starred. Thank you!' }
                     else { Write-Host 'Ovis: gh could not star it; the page above can' }
                 }
@@ -2018,8 +2144,7 @@ if ($newInstall) {
         }
     } catch { }
 }
-# -Account is a script's add, or an agent's, and a join was asked for with a key: the installer fails, as install.sh exits
-# 1, when this PC was not added, or did not join (a throw, not exit, which would close the PowerShell that ran irm | iex)
-if ($joinGiven -and "$joinResult" -ne '0') { throw "This PC did not join your Ovis account: the lines above say why." }
-if ($addAccount -and -not $joinGiven -and $addResult -ne 'done') { throw "This PC was not added to your Ovis account: the lines above say why." }
+# -Account is a script's add, or an agent's: the installer fails, as install.sh exits
+# 1, when this PC was not added (a throw, not exit, which would close the PowerShell that ran irm | iex)
+if ($addAccount -and $addResult -ne 'done') { throw "This PC was not added to your Ovis account: the lines above say why." }
 }

@@ -1,9 +1,9 @@
 # ovis.sh
 
-The website of Ovis, the phone, desktop and browser client for herdr: the home page, the privacy
-policy (`/privacy/`) and the support page (`/support/`) the App Store and Google Play ask for, and
-the beta page (`/beta/`) that links the iPhone app on the App Store and the Android app on Google
-Play, and offers the iPhone TestFlight test for upcoming builds.
+The website of Ovis, which puts your coding agents on desktop, phone and browser: the home page, the
+privacy policy (`/privacy/`) and the support page (`/support/`) the App Store and Google Play ask
+for, and the beta page (`/beta/`) that links the iPhone app on the App Store and the Android app on
+Google Play, and offers the iPhone TestFlight test for upcoming builds.
 It is plain HTML with no build, so edit the files and the next deploy serves them.
 
 - The home page (`index.html`) carries its own styles and scripts. It is English as written;
@@ -84,9 +84,9 @@ A preview deploy serves it too, so a pull request can check `/demo/` on its prev
   from Google's Partner Marketing Hub, unmodified), with a quarter of its height clear around it
   and Google's trademark line under the page, as Google's badge guidelines ask. Its Mac tile downloads the desktop app's beta
   (`Ovis-mac-arm64.dmg` of the `desktop-beta` prerelease, Apple silicon only, as
-  `.github/workflows/beta.yml` builds it). Its Windows tile downloads the older
-  `Ovis.exe`, the app the page's setup steps are written for, with the install command as a second
-  way; the home page's download button (`assets/platform.js`) gives the desktop app instead.
+  `.github/workflows/beta.yml` builds it). Its Windows tile downloads the desktop app
+  (`Ovis-win-x64.exe`), with the install command as a second way; the home page's download button
+  (`assets/platform.js`) gives the desktop app as well.
   On a Mac and on Linux that button downloads the desktop app for the visitor's CPU
   (`Ovis-mac-<arm64|x64>.dmg`, `Ovis-linux-<x64|arm64>.deb`), handed to the newest release by
   `_redirects`; the `.dl-alt` line under each download row offers the other build (the Intel
@@ -105,7 +105,7 @@ A preview deploy serves it too, so a pull request can check `/demo/` on its prev
   Play icon is the Android robot, not Google Play's own logo, which Google's brand rules keep out
   of marketing.
 - The support page names app labels (**Scan QR code**, **Forget**, **Change PC**) and Ovis server
-  settings (**Settings → Phone & devices**, **Settings → About**); keep them matching the app.
+  settings (**Settings → PCs & devices**, **Settings → About**); keep them matching the app.
 - The screenshots in `assets/demo/` come from the demo build (`bun scripts/demo-build.ts <dir>`),
   never from a real session: English, light and dark theme, desktop at 1440×900 and phone at
   390×844, both at 2× (`chat`: the checkout-api chat, `approve`: the Codex approval, `terminal`:
@@ -117,4 +117,4 @@ A preview deploy serves it too, so a pull request can check `/demo/` on its prev
 - `assets/og-icon.png` is the link preview every page names (1200×630 PNG: the app icon, large, above
   the name, like an app's store page, so it still reads at a phone's card size). Remake it when the hero or the screenshots change.
 - The Geist font in `assets/fonts/` is under the SIL Open Font License (`assets/fonts/LICENSE`).
-- The icon and logo are the app's (`app/assets/`, `app/web/ovis-logo.png`).
+- The icon and logo are the app's (`apps/desktop/assets/`, `apps/mobile/web/ovis-logo.png`).

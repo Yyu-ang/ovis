@@ -1,34 +1,70 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { lastAttemptArtifacts } from "./ci-browser-timings.ts";
-import { CHECK_ARTIFACT, fileSeconds, testQueue } from "./ci-test-timings.ts";
+import { CHECK_ARTIFACT, suiteTestFiles, testFiles } from "./ci-test-timings.ts";
 
-describe("test timings", () => {
-  const sizes: Record<string, number> = { "a.test.ts": 900, "b.test.ts": 500, "c.test.ts": 300, "new-small.test.ts": 10, "new-large.test.ts": 2_000 };
-  const size = (file: string) => sizes[file]!;
+const repo = join(import.meta.dir, "..");
+// The desktop app's tests run in its own workflow (desktop-check.yml runs `bun test` in apps/desktop).
+const DESKTOP = "apps/desktop/";
 
-  it("starts the longest file first, a file without an entry before all, and the larger of the same seconds", () => {
-    expect(testQueue(Object.keys(sizes), { "a.test.ts": 2, "b.test.ts": 40, "c.test.ts": 2, "gone.test.ts": 99 }, size))
-      .toEqual(["new-large.test.ts", "new-small.test.ts", "b.test.ts", "a.test.ts", "c.test.ts"]);
+const made: string[] = [];
+afterEach(() => { for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+describe("the unit and integration file list", () => {
+  it("holds every tracked test file but the desktop app's, so a new or moved folder runs in CI", () => {
+    const git = Bun.spawnSync(["git", "ls-files", "-z", "--", "*.test.ts", "*.test.tsx"], { cwd: repo });
+    expect(git.exitCode).toBe(0);
+    const tracked = git.stdout.toString().split("\0").filter(Boolean);
+    expect(tracked.length).toBeGreaterThan(1000);
+    const listed = new Set(testFiles());
+    expect(tracked.filter((file) => !file.startsWith(DESKTOP) && !listed.has(file)),
+      "Add these files' folder to the roots of testFiles() in scripts/ci-test-timings.ts: CI's unit and integration runs read only those folders.").toEqual([]);
   });
 
-  it("keeps the size order without a table", () => {
-    expect(testQueue(Object.keys(sizes), {}, size)).toEqual(["new-large.test.ts", "a.test.ts", "b.test.ts", "c.test.ts", "new-small.test.ts"]);
+  it("reads the workspace packages", () => {
+    const root = mkdtempSync(join(tmpdir(), "ci-test-files-"));
+    made.push(root);
+    for (const file of ["packages/fap-link/link.test.ts", "packages/protocol/src/frames.test.tsx", "packages/fap-link/link.ts"]) {
+      mkdirSync(dirname(join(root, file)), { recursive: true });
+      writeFileSync(join(root, file), "");
+    }
+    expect(testFiles(root)).toEqual(["packages/fap-link/link.test.ts", "packages/protocol/src/frames.test.tsx"]);
   });
 
-  it("reads the seconds of each file that passed, from a unit or an integration log", () => {
-    expect(fileSeconds([
-      "unit: 3 test files",
-      "--- src/lib/ws.test.ts (worker-9, 0.2s, exit 0)",
-      "(pass) a test [73.60ms]",
-      "--- server/broken.test.ts (worker-2, 12.0s, exit 1)",
-      "[integration] --- server/relay/service.contract.test.ts (check-8b9513-4, 5.5s, exit 0)",
-      "--- src/components/Dialog.test.tsx (worker-6, 21s, exit 0)",
-      "unit: 3 pass, 1 fail, 0 skip in 3 files, 12 at a time, 189.7s",
-    ].join("\n"))).toEqual({ "src/lib/ws.test.ts": 0.2, "server/relay/service.contract.test.ts": 5.5, "src/components/Dialog.test.tsx": 21 });
+  it("balances measured integration files across shards without mixing in unit tests", () => {
+    const files = ["scripts/unit.test.ts", "tui/short.contract.test.ts", "tui/medium.contract.test.ts", "tui/long.contract.test.ts"];
+    const timings = { "tui/short.contract.test.ts": 2, "tui/medium.contract.test.ts": 8, "tui/long.contract.test.ts": 10 };
+    expect(suiteTestFiles(files, "integration", { timings, shard: "1/2" })).toEqual(["tui/long.contract.test.ts"]);
+    expect(suiteTestFiles(files, "integration", { timings, shard: "2/2" })).toEqual(["tui/short.contract.test.ts", "tui/medium.contract.test.ts"]);
   });
 
-  it("reads each check job's logs of a run's last attempt only", () => {
-    expect(lastAttemptArtifacts(["check-fast-7-1", "check-fast-7-2", "integration-logs-7-1", "browser-main-7-1", "dist-shell"], CHECK_ARTIFACT))
-      .toEqual(["check-fast-7-2", "integration-logs-7-1"]);
+  it("leaves the longest unit files to the shards without a build and keeps every shard populated", () => {
+    const timings = { "long.test.ts": 100, "medium.test.ts": 70, "short.test.ts": 10 };
+    const files = Object.keys(timings);
+    const parts = [1, 2, 3].map((i) => suiteTestFiles(files, "unit", { timings, shard: `${i}/3` }));
+    expect(parts[0]).toEqual(["short.test.ts"]);
+    expect(parts.flat().sort()).toEqual(files.toSorted());
+    expect(parts.every((part) => part.length > 0)).toBe(true);
+    expect(suiteTestFiles(files, "unit", { timings })).toEqual(files);
   });
+
+  it("deals the unit file that type-checks the whole checkout to a part other than the first, which runs typecheck and lint", () => {
+    // short enough that the first part, the least loaded, would take it
+    const timings = { "long.test.ts": 100, "medium.test.ts": 70, "scripts/typecheck.test.ts": 10 };
+    const files = Object.keys(timings);
+    expect([1, 2, 3].map((i) => suiteTestFiles(files, "unit", { timings, shard: `${i}/3` })))
+      .toEqual([[], ["long.test.ts"], ["medium.test.ts", "scripts/typecheck.test.ts"]]);
+    expect(suiteTestFiles(files, "unit", { timings, shard: "1/1" })).toEqual(files);
+  });
+});
+
+it("refreshes file timings from every shard's latest attempt and from older unsharded runs", () => {
+  expect(lastAttemptArtifacts([
+    "check-fast-22-1", "integration-logs-22-1", "integration-logs-1-23-1",
+    "integration-logs-1-23-2", "integration-logs-2-23-1", "browser-other-1-23-1",
+  ], CHECK_ARTIFACT)).toEqual([
+    "check-fast-22-1", "integration-logs-1-23-2", "integration-logs-2-23-1", "integration-logs-22-1",
+  ]);
 });

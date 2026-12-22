@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
-import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
+import { herdrRpc, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
 
 export async function checkDroplet(browser: Browser, origin: string): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "ovis-droplet-"));
@@ -50,7 +50,7 @@ export async function checkDroplet(browser: Browser, origin: string): Promise<vo
 
     await block(otherPane);
     await card.waitFor({ state: "visible" });
-    assert.match((await card.getAttribute("aria-label")) ?? "", /\bINPUT\b/);
+    assert.match((await card.getAttribute("aria-label")) ?? "", /\bNeeds you\b/);
     assert.equal(await droplet.getAttribute("data-kind"), "blocked");
     await Bun.sleep(1_000);
     const box = (await card.boundingBox())!;

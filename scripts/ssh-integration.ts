@@ -7,16 +7,21 @@ import { createServer as tcpServer } from "node:net";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createServer } from "../server/index.ts";
-import { herdrRpc } from "../server/herdr/client.ts";
-import type { Machine, MachineForwardResponse, SetupJob, SetupRequest } from "../shared/machines.ts";
-import type { ServerMessage, SessionSnapshot, WorkspaceCreated } from "../shared/protocol.ts";
-import { shellQuote } from "../server/machine-security.ts";
+import { createServer } from "../apps/host/index.ts";
+import { herdrRpc } from "../apps/host/herdr/client.ts";
+import { BROWSER_PANELS_PATH, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened } from "../packages/protocol/browser-panel.ts";
+import type { Machine, MachineForwardResponse, SetupJob, SetupRequest } from "../packages/protocol/machines.ts";
+import type { ServerMessage, SessionSnapshot, WorkspaceCreated } from "../packages/protocol/protocol.ts";
+import { shellQuote } from "../apps/host/services/access/machine-security.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-ssh-qa-"));
 const remoteHome = join(root, "remote");
 const state = join(root, "manager");
 mkdirSync(join(remoteHome, ".ssh"), { recursive: true });
+const sample = "ovis-ssh-files.txt", sampleText = `isolated remote file: ${root}\n`;
+const project = join(remoteHome, "project");
+mkdirSync(project);
+writeFileSync(join(project, sample), sampleText);
 writeFileSync(join(remoteHome, ".zshrc"), "# isolated SSH test session\n");
 const passwordMode = process.env["SSH_TEST_PASSWORD"] === "1";
 const password = "herdr-fixture-secret-only";
@@ -155,7 +160,7 @@ try {
   const secondPath = `/api/machines/${second.machine_id}`;
   const secondCreated = await api<WorkspaceCreated>(secondPath + "/workspace/create", "POST", { cwd: remoteHome, label: "ovis-test-ssh-second" });
   const path = `/api/machines/${machineId}`;
-  const created = await api<WorkspaceCreated>(path + "/workspace/create", "POST", { cwd: remoteHome, label: "ovis-test-ssh" });
+  const created = await api<WorkspaceCreated>(path + "/workspace/create", "POST", { cwd: project, label: "ovis-test-ssh" });
   const paneId = created.pane_id;
   assert.equal(secondCreated.pane_id, paneId, "independent daemons intentionally produce equal pane IDs");
   const { ws, frames } = await connectWs(machineId);
@@ -173,12 +178,34 @@ try {
   assert.ok(image.path.startsWith(remoteHome)); assert.ok(remoteExists(image.path));
   assert.ok((await api<{ snapshot: SessionSnapshot }>(path + "/session")).snapshot.panes.some((p) => p.pane_id === paneId));
   await api(path + `/pane/conversation?pane_id=${encodeURIComponent(paneId)}`);
-  await api(path + `/pane/files?pane_id=${encodeURIComponent(paneId)}&q=`);
+  const files = await api<{ files: string[] }>(path + `/pane/files?pane_id=${encodeURIComponent(paneId)}&q=`);
+  assert.ok(files.files.includes(sample), `remote file absent: ${JSON.stringify(files.files)}`);
+  const file = await api<{ text: string }>(path + `/fs/text?${new URLSearchParams({ pane_id: paneId, path: sample })}`);
+  assert.equal(file.text, sampleText);
+  console.log("PASS remote pane file listed and exact contents read through the SSH bridge");
   await api(path + `/pane/prompt?pane_id=${encodeURIComponent(paneId)}`);
   await api(path + "/pane/rename", "POST", { pane_id: paneId, label: "SSH verified" });
   const other = await api<{ read: { text: string } }>(secondPath + `/pane/read?pane_id=${encodeURIComponent(paneId)}&source=recent&format=text`);
   assert.ok(!other.read.text.includes("ssh-bridge-input-ok"), "equal pane IDs must not mix input");
   console.log("PASS equal pane ID isolation, remote terminal, observe, resize, input, image, conversation, files and prompts");
+  // A browser panel of the SSH PC: the page it serves on its own localhost is framed through a forward opened for the
+  // panel, and that forward has ended when the close of its last owner answers. Ten rounds leave no ssh running for it.
+  {
+    using web = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => new Response(new URL(request.url).pathname) });
+    const forwarding = (): string[] => Bun.spawnSync(["ps", "-A", "-o", "args="]).stdout.toString().split("\n").filter((line) => /\bssh\b/.test(line) && line.includes(`localhost:${web.port}`));
+    for (let round = 0; round < 10; round++) {
+      const { panel } = await api<BrowserPanelOpened>(BROWSER_PANELS_PATH, "POST", { machine_id: machineId, pane_id: paneId, url: `http://localhost:${web.port}/app` });
+      assert.deepEqual([panel.machine_id, panel.runs_in, panel.profile, panel.owners.map((owner) => owner.pane_id)], [machineId, "viewer", "viewer", [paneId]]);
+      const shown = await api<BrowserPanelDisplay>(`${BROWSER_PANELS_PATH}/${panel.id}/display`, "POST");
+      assert.notEqual(Number(new URL(shown.url).port), web.port, "the page is framed at the forward, not at the PC's own port");
+      assert.equal(await (await fetch(shown.url, { signal: AbortSignal.timeout(5_000) })).text(), "/app");
+      assert.deepEqual(await api<BrowserPanelClosed>(`${BROWSER_PANELS_PATH}/${panel.id}`, "DELETE"), { panel: null });
+      await assert.rejects(fetch(shown.url, { signal: AbortSignal.timeout(5_000) }), `round ${round + 1}: the forward still listens after its panel was closed`);
+      assert.deepEqual(forwarding(), [], `round ${round + 1}: an ssh still forwards the closed panel's port`);
+    }
+    assert.deepEqual(await api<BrowserPanelList>(BROWSER_PANELS_PATH), { panels: [] });
+  }
+  console.log("PASS a browser panel of the SSH PC is framed through a forward of its own, and ten opens and closes leave no forward");
   const slow = new WebSocket(`ws://127.0.0.1:${server.port}/ws?machine_id=${machineId}`); sockets.push(slow);
   let slowCode = 0; let slowBytes = 0;
   slow.onmessage = (e) => { const m = JSON.parse(String(e.data)); if (m.type === "pty-data") slowBytes += Buffer.byteLength(m.data); };
@@ -201,7 +228,7 @@ try {
   await api(path, "PATCH", { enabled: true });
   await until(async () => api<{ machines: Machine[] }>("/api/machines"), (r) => r.machines.some((m) => m.id === machineId && m.state === "connected"), "key-only reconnect");
   assert.ok((await api<{ snapshot: SessionSnapshot }>(path + "/session")).snapshot.panes.some((p) => p.pane_id === paneId), "remote work survives disconnect");
-  server.stop(); server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state });
+  await server.stop(); server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state });
   await until(async () => api<{ machines: Machine[] }>("/api/machines"), (r) => r.machines.some((m) => m.id === machineId && m.state === "connected"), "server restart reconnect");
   console.log("PASS isolated local failure, disconnect/reconnect and server restart recovery");
 
@@ -246,16 +273,17 @@ try {
   console.log("PASS remove registration and private key cleanup");
 } finally {
   for (const socket of sockets) socket.close();
-  server?.stop();
+  // A failed stop still lets the rest of the cleanup run, and is thrown once it has.
+  const stopped = await server?.stop().then(() => undefined, (error: unknown) => ({ error }));
   // Stop only daemons created under this test's HOME; never use the user's socket.
   for (const name of ["ssh-qa", "ssh-cancel", "ssh-second"]) {
     const socket = join(remoteHome, ".config/herdr/sessions", name, "herdr.sock");
     try { await herdrRpc("server.stop", {}, socket, 1000); } catch {}
   }
-  const descriptors = join(remoteHome, ".config/herdr-web-ui/bridges");
-  if (!passwordMode && existsSync(descriptors)) for (const file of readdirSync(descriptors).filter((f) => f.endsWith(".json"))) { try { const d = JSON.parse(readFileSync(join(descriptors, file), "utf8")); if (passwordMode) command(["sudo", "-n", "kill", String(d.pid)]); else process.kill(d.pid, "SIGTERM"); } catch {} }
+  for (const descriptors of [join(remoteHome, ".ovis/bridges"), join(remoteHome, ".config/herdr-web-ui/bridges")]) if (!passwordMode && existsSync(descriptors)) for (const file of readdirSync(descriptors).filter((f) => f.endsWith(".json"))) { try { const d = JSON.parse(readFileSync(join(descriptors, file), "utf8")); if (passwordMode) command(["sudo", "-n", "kill", String(d.pid)]); else process.kill(d.pid, "SIGTERM"); } catch {} }
   await stopSshd();
   if (passwordMode) { Bun.spawnSync(["sudo", "-n", "pkill", "-u", username]); Bun.spawnSync(["sudo", "-n", "userdel", username]); }
   if (initialSocket === undefined) delete process.env["HERDR_SOCKET"]; else process.env["HERDR_SOCKET"] = initialSocket;
   if (passwordMode) Bun.spawnSync(["sudo", "-n", "rm", "-rf", root]); else rmSync(root, { recursive: true, force: true });
+  if (stopped) throw stopped.error;
 }

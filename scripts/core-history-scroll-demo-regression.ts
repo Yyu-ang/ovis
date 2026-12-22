@@ -7,11 +7,11 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { appFaces } from "./app-faces.ts";
-import { CLEAR_HISTORY } from "../server/herdr-core/attach-session.ts";
-import { SUPPORTED_ENTRIES } from "../src/lib/themes.generated.ts";
+import { CLEAR_HISTORY } from "../apps/host/herdr-core/attach-session.ts";
+import { SUPPORTED_ENTRIES } from "../apps/web/src/lib/themes.generated.ts";
 import { openLens } from "./header-lens.ts";
 
 interface Frame { type: string; pane_id?: string; data?: string; features?: string[] }
@@ -135,6 +135,96 @@ const holdTouch = async (page: Page): Promise<void> => {
 };
 
 await withDemoBrowser({ tempPrefix: "herdr-core-history-demo-", afterTransport: `\n<script>(${installHistoryFixture.toString()})(${JSON.stringify(CLEAR_HISTORY)})</script>` }, async ({ newContext, baseUrl }) => {
+  {
+    const context = await newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    try {
+      await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "terminal", terminalInputMode: "direct" })));
+      const page = await context.newPage();
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal&server=core`);
+      await appFaces(page);
+      await showsNewest(page);
+      const scroller = page.locator(".pane-frame.is-current .pane-terminal[data-native-scroll] .ghostty-text");
+      const box = await scroller.boundingBox();
+      assert.ok(box, "local history uses the native scroller on a phone");
+      const point = { x: box.x + box.width / 2, y: box.y + box.height / 3 };
+      const input = page.locator(".pane-frame.is-current .xterm-helper-textarea");
+      await input.evaluate((node: HTMLTextAreaElement) => {
+        node.focus();
+        const focus = node.focus.bind(node);
+        node.dataset["testRefocus"] = "0";
+        node.dataset["testHandledEnds"] = "0";
+        node.focus = (options) => {
+          node.dataset["testRefocus"] = String(Number(node.dataset["testRefocus"]) + 1);
+          focus(options);
+        };
+        const prevent = TouchEvent.prototype.preventDefault;
+        TouchEvent.prototype.preventDefault = function (this: TouchEvent) {
+          if (this.type === "touchend") node.dataset["testHandledEnds"] = String(Number(node.dataset["testHandledEnds"]) + 1);
+          prevent.call(this);
+        };
+      });
+      const cdp = await context.newCDPSession(page);
+      const down = () => cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      const up = () => cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      // Deliver the last compositor offset just before the stopping touch reaches the scroller.
+      await scroller.evaluate((node) => {
+        node.addEventListener("touchstart", () => {
+          node.scrollTop -= 80;
+          node.dispatchEvent(new Event("scroll"));
+        }, { capture: true, once: true });
+      });
+      await down();
+      await up();
+      await settled(page);
+      assert.equal(await input.getAttribute("data-test-refocus"), "0", "a tap that stops native scrolling on contact must not refocus the hidden input");
+      assert.equal(await input.getAttribute("data-test-handled-ends"), "0", "the fling-stopping tap still leaves touchend to the browser");
+
+      await input.evaluate((node) => node.blur());
+      await down();
+      await up();
+      assert.equal(await input.evaluate((node) => document.activeElement === node), true, "a plain tap after history settles still focuses the input");
+      console.log("PASS a tap over a moving native scroller does not reopen terminal input");
+
+      // A second swipe begun while the first one still glides scrolls as well: its touch was once taken as
+      // the stop of the glide and the stroke scrolled nothing, so every other swipe of a quick series died.
+      const scrollTop = () => scroller.evaluate((node) => node.scrollTop);
+      const swipe = async () => {
+        const at = Date.now() / 1000;
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point], timestamp: at });
+        for (let step = 1; step <= 8; step++) {
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: point.x, y: point.y + step * 30 }], timestamp: at + step * 0.012 });
+        }
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp: at + 0.1 });
+      };
+      await input.evaluate((node) => node.focus());
+      await swipe();
+      const lifted = await scrollTop();
+      await page.waitForFunction((from) => (document.querySelector(".pane-frame.is-current .pane-terminal[data-native-scroll] .ghostty-text") as HTMLElement).scrollTop !== from, lifted, { timeout: 5000 });
+      // Where the second touch lands (the glide moves on until it does) and where its stroke comes to rest: the
+      // scrollend after its touchend, not the one of the glide that the touch stops. The listeners are in place
+      // before that touch is sent: the touch does not wait for a script still on its way to the page.
+      await scroller.evaluate((node) => {
+        node.addEventListener("touchstart", () => {
+          node.dataset["testTouchedAt"] = String(node.scrollTop);
+          node.addEventListener("touchend", () => {
+            node.addEventListener("scrollend", () => { node.dataset["testRestedAt"] = String(node.scrollTop); }, { once: true });
+          }, { capture: true, once: true });
+        }, { capture: true, once: true });
+      });
+      await swipe();
+      await page.waitForFunction(() => document.querySelector<HTMLElement>(".pane-frame.is-current .pane-terminal[data-native-scroll] .ghostty-text")?.dataset["testRestedAt"] !== undefined, null, { timeout: 10000 }).catch(async (cause: unknown) => {
+        const seen = await scroller.evaluate((node) => ({ touchedAt: node.dataset["testTouchedAt"] ?? null, scrollTop: node.scrollTop }));
+        throw new Error(`a swipe during the last one's glide did not come to rest: ${JSON.stringify(seen)}`, { cause });
+      });
+      const touchedAt = Number(await scroller.getAttribute("data-test-touched-at"));
+      const second = touchedAt - Number(await scroller.getAttribute("data-test-rested-at"));
+      assert.ok(second > 150, `a swipe during the last one's glide scrolls the history (it moved ${second}px from ${touchedAt})`);
+      assert.equal(await input.evaluate((node) => document.activeElement === node), true, "a swipe that stops a glide keeps the input's focus (a hardware keyboard types on)");
+      console.log(`PASS a second swipe during a glide scrolls ${second}px`);
+    } finally {
+      await context.close();
+    }
+  }
   for (const kind of ["core", "herdr"] as const) {
     const context = await newContext({ viewport: { width: 1280, height: 900 }, hasTouch: true });
     try {
@@ -312,13 +402,34 @@ await withDemoBrowser({ tempPrefix: "herdr-core-history-demo-", afterTransport: 
         const wide = await page.locator(".pane-frame.is-current .ghostty-row", { hasText: "HIST-299 한글ABC" }).evaluate((row) => {
           const rect = row.getBoundingClientRect();
           const width = Number.parseFloat(getComputedStyle(row).getPropertyValue("--ghostty-cw"));
-          return { x: rect.left + 10.5 * width, y: rect.top + rect.height / 2 };
+          return { x: rect.left + 9.5 * width, y: rect.top + rect.height / 2 };
         });
         await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [wide] });
         await holdTouch(page);
         await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-        await page.waitForFunction(async () => await navigator.clipboard.readText() === "한", undefined, { timeout: 5000 });
-        console.log("PASS a phone long press highlights terminal cells and copies exactly those cells on release");
+        await page.waitForFunction(async () => await navigator.clipboard.readText() === "한글ABC", undefined, { timeout: 5000 });
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "한글ABC");
+        await page.locator(".pane-frame.is-current .terminal-surface").getByRole("button", { name: "Copy", exact: true }).waitFor();
+        // Stopped a fraction of a row above bottom, a long press still maps to the visually shifted row under the finger.
+        await page.evaluate(() => {
+          const scroller = document.querySelector<HTMLElement>(".pane-frame.is-current .ghostty-text")!;
+          const rowH = Number.parseFloat(getComputedStyle(scroller).getPropertyValue("--ghostty-ch")) || 17;
+          scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - Math.round(rowH * 0.65));
+          scroller.dispatchEvent(new Event("scroll"));
+        });
+        await settled(page);
+        await page.evaluate(() => navigator.clipboard.writeText("not fractional"));
+        const shiftedWide = await page.locator(".pane-frame.is-current .ghostty-row", { hasText: "HIST-299 한글ABC" }).evaluate((row) => {
+          const rect = row.getBoundingClientRect();
+          const width = Number.parseFloat(getComputedStyle(row).getPropertyValue("--ghostty-cw"));
+          return { x: rect.left + 10.5 * width, y: rect.top + rect.height / 2 };
+        });
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [shiftedWide] });
+        await holdTouch(page);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await page.waitForFunction(async () => await navigator.clipboard.readText() === "한글ABC", undefined, { timeout: 5000 });
+        assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "한글ABC");
+        console.log("PASS a phone long press on either half of a wide cell copies the word, even between rows");
       }
       assert.deepEqual(errors, [], `${kind}: no page errors`);
       console.log(`PASS ${kind}: ${kind === "core" ? "wheel, swipe and a replay keep the browser's history" : "no local history"}`);
@@ -331,26 +442,236 @@ await withDemoBrowser({ tempPrefix: "herdr-core-history-demo-", afterTransport: 
     try {
       await context.grantPermissions(["clipboard-read", "clipboard-write"]);
       const page = await context.newPage();
+      await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({
+        language: "en", terminalInputMode: "direct", keyBarItems: [{ type: "control", control: "paste" }],
+      })));
       await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal&server=core&copy=off`);
       await page.locator(".conn-live").waitFor();
       await appFaces(page);
       await showsNewest(page);
       const row = await page.locator(".pane-frame.is-current .ghostty-row", { hasText: "HIST-300" }).boundingBox();
       assert.ok(row);
-      const point = { x: row.x + 5, y: row.y + row.height / 2 };
+      const point = { x: row.x + 25, y: row.y + row.height / 2 };
       const cdp = await context.newCDPSession(page);
+      const holdWord = async (at = point) => {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
+        await holdTouch(page);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      };
       await page.evaluate(() => navigator.clipboard.writeText("keep this"));
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
-      await holdTouch(page);
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: point.x + 85, y: point.y }] });
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await holdWord();
       const copy = page.locator(".pane-frame.is-current").getByRole("button", { name: "Copy", exact: true });
       await copy.waitFor({ timeout: 5000 });
+      const startHandle = page.locator(".pane-frame.is-current .terminal-selection-handle.is-start");
+      const endHandle = page.locator(".pane-frame.is-current .terminal-selection-handle.is-end");
+      await startHandle.waitFor({ timeout: 5000 });
+      await endHandle.waitFor({ timeout: 5000 });
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "keep this", "copy_on_select off keeps the clipboard until Copy is tapped");
+      const strip = page.locator(".pane-frame.is-current .terminal-surface").getByRole("group", { name: "Select text", exact: true });
+      const menu = await strip.boundingBox({ timeout: 5000 });
+      const surface = await page.locator(".pane-frame.is-current .terminal-surface").boundingBox();
+      assert.ok(menu && surface && menu.y >= surface.y && menu.y + menu.height <= row.y, "the menu floats above the selected word in its pane");
+      assert.ok(menu.x >= surface.x && menu.x + menu.width <= surface.x + surface.width, "all actions fit the phone viewport");
       if (evidence) await page.screenshot({ path: join(evidence, "terminal-touch-selection-copy-action.png") });
       await copy.tap();
       await page.waitForFunction(async () => await navigator.clipboard.readText() === "HIST-300", undefined, { timeout: 5000 });
-      console.log("PASS copy_on_select off offers Copy without overwriting the clipboard on release");
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "HIST-300");
+      await page.evaluate(() => navigator.clipboard.writeText("paste-from-selection"));
+      const menuPaste = strip.getByRole("button", { name: "Paste", exact: true });
+      assert.match(await menuPaste.innerText(), /Terminal/);
+      await menuPaste.tap();
+      await page.waitForFunction(() => JSON.stringify(window.historyFixture.inputs).includes("paste-from-selection"), undefined, { timeout: 5000 });
+      await strip.waitFor({ state: "detached" });
+      await holdWord();
+      await copy.waitFor();
+      // Drag the end handle leftward to shrink the selection from "HIST-300" to "HIST"
+      const endBox = await endHandle.boundingBox();
+      assert.ok(endBox);
+      const shrinkTo = await page.locator(".pane-frame.is-current .ghostty-row", { hasText: "HIST-300" }).evaluate((el) => {
+        const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode()!;
+        const range = document.createRange();
+        range.setStart(text, 3);
+        range.setEnd(text, 4);
+        const bounds = range.getBoundingClientRect();
+        return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+      });
+      await page.mouse.move(endBox.x + endBox.width / 2, endBox.y + endBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(shrinkTo.x, shrinkTo.y, { steps: 4 });
+      await page.mouse.up();
+      await copy.tap();
+      await page.waitForFunction(async () => await navigator.clipboard.readText() === "HIST", undefined, { timeout: 5000 });
+      // A finger drags the end handle far to the right and back: the stroke is the selection's, never the drawer's
+      const drawerShut = () => page.evaluate(() => {
+        const drawer = document.getElementById("workspace-drawer");
+        return drawer?.getAttribute("aria-modal") !== "true" && (drawer?.getBoundingClientRect().right ?? 0) <= 0.5;
+      });
+      const growFrom = await endHandle.boundingBox();
+      assert.ok(growFrom);
+      const growTo = await page.locator(".pane-frame.is-current .ghostty-row", { hasText: "HIST-300" }).evaluate((el) => {
+        // the selected cells are drawn as a text node of their own: find the node holding the row's 8th character
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let offset = 7;
+        let text = walker.nextNode()!;
+        while ((text.textContent ?? "").length <= offset) {
+          offset -= (text.textContent ?? "").length;
+          text = walker.nextNode()!;
+        }
+        const range = document.createRange();
+        range.setStart(text, offset);
+        range.setEnd(text, offset + 1);
+        const bounds = range.getBoundingClientRect();
+        return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+      });
+      const handleAt = { x: growFrom.x + growFrom.width / 2, y: growFrom.y + growFrom.height / 2 };
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [handleAt] });
+      for (let step = 1; step <= 8; step++) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: handleAt.x + step * 20, y: handleAt.y }] });
+      }
+      await settled(page);
+      const shutWhileDragging = await drawerShut();
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [growTo] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+      assert.ok(shutWhileDragging, "a handle dragged to the right does not pull the drawer open");
+      assert.ok(await drawerShut(), "the drawer stays closed after the handle is let go");
+      await copy.tap();
+      await page.waitForFunction(async () => await navigator.clipboard.readText() === "HIST-300", undefined, { timeout: 5000 });
+      // Open the frozen native browser selection overlay and verify OS-style DOM selection + Copy
+      const selectText = page.locator(".pane-frame.is-current").getByRole("button", { name: "Select text", exact: true });
+      const pasteKey = page.locator('.pane-frame.is-current .key-bar [data-key="paste"]');
+      assert.ok(await pasteKey.isEnabled(), "the live pane accepts a paste before the sheet opens");
+      await selectText.tap();
+      const overlay = page.locator(".pane-frame.is-current .terminal-select-overlay");
+      await overlay.waitFor({ timeout: 5000 });
+      assert.ok(await pasteKey.isDisabled(), "the read-only selection sheet disables the terminal paste key");
+      const selectable = await overlay.locator(".terminal-select-text").evaluate((el) => ({
+        userSelect: getComputedStyle(el).userSelect,
+        hasRow: (el.textContent ?? "").includes("HIST-300"),
+      }));
+      assert.equal(selectable.userSelect, "text", "native selection overlay enables browser user-select: text");
+      assert.ok(selectable.hasRow, "native selection overlay contains the frozen terminal rows");
+      await overlay.getByRole("button", { name: "Copy all", exact: true }).waitFor({ timeout: 5000 });
+      await overlay.locator(".terminal-select-text").evaluate((el) => {
+        const node = el.firstChild!;
+        const content = node.textContent ?? "";
+        const at = content.indexOf("HIST-300");
+        const range = document.createRange();
+        range.setStart(node, at);
+        range.setEnd(node, at + "HIST-300".length);
+        const selection = window.getSelection()!;
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      const overlayCopy = overlay.getByRole("button", { name: "Copy", exact: true });
+      await overlayCopy.waitFor({ timeout: 5000 });
+      await overlayCopy.tap();
+      await page.waitForFunction(async () => await navigator.clipboard.readText() === "HIST-300", undefined, { timeout: 5000 });
+      await overlay.getByRole("button", { name: "Done", exact: true }).tap();
+      await overlay.waitFor({ state: "detached", timeout: 5000 });
+      await page.evaluate(() => window.historyFixture.output("\x1b[?2004l"));
+      await settled(page);
+      await page.evaluate(() => navigator.clipboard.writeText("review-this\n"));
+      await pasteKey.tap();
+      const review = page.getByRole("alertdialog", { name: "Paste text with line breaks?" });
+      await review.waitFor({ timeout: 5000 });
+      await page.evaluate(() => window.historyFixture.output("\x1b[?2004h\x1b[6;1Hrollback"));
+      const upper = page.locator(".pane-frame.is-current .ghostty-row", { hasText: "rollback" });
+      const upperBox = await upper.boundingBox({ timeout: 5000 });
+      assert.ok(upperBox);
+      await review.getByRole("button", { name: "Paste", exact: true }).tap();
+      const warning = page.locator(".terminal-banners .terminal-banner", { hasText: "Not pasted" });
+      await warning.waitFor({ timeout: 5000 });
+      assert.ok(!JSON.stringify(await inputs(page)).includes("review-this"), "a paste cannot outlive a change in bracketed paste mode");
+      await holdWord({ x: upperBox.x + 25, y: upperBox.y + upperBox.height / 2 });
+      await copy.waitFor({ timeout: 5000 });
+      const notice = await warning.boundingBox();
+      const actions = await strip.boundingBox();
+      assert.ok(notice && actions && actions.y >= notice.y + notice.height, "the paste warning leaves the selection menu clear");
+      await copy.tap({ timeout: 5000 });
+      await page.waitForFunction(async () => await navigator.clipboard.readText() === "rollback", undefined, { timeout: 5000 });
+      await warning.getByRole("button").tap();
+      await page.evaluate(() => window.historyFixture.output("\x1b[?2004l"));
+      await settled(page);
+      // with no long press first, the same flat stroke across the terminal still opens the drawer
+      const swipeFrom = { x: row.x + 80, y: row.y + row.height / 2 };
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [swipeFrom] });
+      for (let step = 1; step <= 8; step++) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: swipeFrom.x + step * 20, y: swipeFrom.y }] });
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await page.waitForFunction(() => document.getElementById("workspace-drawer")?.getAttribute("aria-modal") === "true", undefined, { timeout: 5000 });
+      console.log("PASS copy_on_select off offers draggable handles, Copy, and native browser Select text overlay");
+    } finally {
+      await context.close();
+    }
+  }
+  {
+    const context = await newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    try {
+      const page = await context.newPage();
+      await page.addInitScript(() => {
+        localStorage.setItem("ovis:terminal-double-tap-paste", "true");
+        localStorage.setItem("ovis:settings", JSON.stringify({ terminalInputMode: "direct", keyBarItems: [{ type: "control", control: "paste" }] }));
+        const reads: string[] = [];
+        Object.assign(window, {
+          nativeClipboardReads: reads,
+          Capacitor: {
+            isNativePlatform: () => true, getPlatform: () => "android",
+            PluginHeaders: [{ name: "OvisClipboard", methods: [{ name: "readText" }, { name: "read" }] }],
+            nativePromise: async (plugin: string, method: string) => {
+              if (plugin === "OvisClipboard") reads.push(method);
+              return { text: "gesture-fixture" };
+            },
+          },
+        });
+      });
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal&server=core`);
+      await showsNewest(page);
+      const reads = () => page.evaluate(() => Reflect.get(window, "nativeClipboardReads") as string[]);
+      await page.evaluate(() => window.historyFixture.output("\x1b]52;c;?\x07"));
+      await settled(page);
+      assert.deepEqual(await reads(), [], "mount and terminal clipboard queries never read");
+      await page.locator('.pane-frame.is-current [data-key="paste"]').tap();
+      assert.deepEqual(await reads(), ["readText"]);
+      const row = await page.locator(".pane-frame.is-current .ghostty-row", { hasText: "HIST-300" }).boundingBox();
+      assert.ok(row);
+      await page.touchscreen.tap(row.x + 10, row.y + row.height / 2);
+      assert.deepEqual(await reads(), ["readText"], "a single terminal tap does not paste");
+      await page.touchscreen.tap(row.x + 10, row.y + row.height / 2);
+      assert.deepEqual(await reads(), ["readText", "readText"], "the completed double-tap reads once");
+      console.log("PASS only Paste and the completed terminal double-tap reach the native clipboard reader");
+    } finally {
+      await context.close();
+    }
+  }
+  {
+    // a phone browser's own clipboard behind the key bar's Paste: read in the tap; a refusal is a passing note, not a banner over the output
+    const context = await newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    try {
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      const page = await context.newPage();
+      await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({
+        language: "en", terminalInputMode: "direct", keyBarItems: [{ type: "control", control: "paste" }],
+      })));
+      await page.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal&server=core`);
+      await page.locator(".conn-live").waitFor();
+      await showsNewest(page);
+      const pasteKey = page.locator('.pane-frame.is-current [data-key="paste"]');
+      await page.evaluate(() => navigator.clipboard.writeText("web-paste-fixture"));
+      await pasteKey.tap();
+      await page.waitForFunction(() => JSON.stringify(window.historyFixture.inputs).includes("web-paste-fixture"), undefined, { timeout: 5000 });
+      await context.clearPermissions();
+      const sent = (await inputs(page)).length;
+      await pasteKey.tap();
+      const note = page.locator(".pane-frame.is-current .terminal-banners .terminal-banner", { hasText: /keyboard's own paste|this site's settings/ });
+      await note.waitFor({ timeout: 5000 });
+      assert.equal(await note.locator("button").count(), 0, "a refused read asks for no tap to go away");
+      assert.equal(await note.evaluate((el) => getComputedStyle(el).pointerEvents), "none", "a tap on the terminal under the note reaches the terminal");
+      await note.waitFor({ state: "detached", timeout: 5000 });
+      assert.equal((await inputs(page)).length, sent, "a refused read types nothing");
+      console.log("PASS the key bar's Paste reads a phone browser's clipboard in the tap, and a refused read only passes a note");
     } finally {
       await context.close();
     }

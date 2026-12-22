@@ -5,7 +5,7 @@
 (* message of a create request ("F").                                       *)
 (*                                                                          *)
 (* Every action is one stretch of code that runs without an `await` on      *)
-(* I/O. Each names the code it stands for. SKILL.md beside this file lists  *)
+(* I/O. Each names the code it stands for. README.md beside this file lists *)
 (* what is covered, what is left out and how to read a result.              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
@@ -14,6 +14,10 @@ CONSTANTS
   Clients,       \* the connections (Client objects); a reconnect is another one
   Sender,        \* the connection that sends Q
   \* Broken variants. All FALSE is the code as it is.
+  BreakDropOnClose,        \* a transport close still holds an accepted follow-up
+  BreakKeepHostLease,      \* an automatic send ignores revocation of its host lease
+  BreakStaleWriteGuard,     \* reuse authorization checked before the optional confirmation await
+  BreakIgnoreConfirmation,  \* write even though the connected confirmation refused
   BreakKeepAuthority,     \* holdPending keeps the authority
   BreakRetryAfterTyping,  \* a send that failed after its paste is queued again
   BreakKeepRequester,     \* holdRequested keeps the page as the first message's typist
@@ -25,16 +29,16 @@ CONSTANTS
   BreakNoWaitForTurn        \* the queue does not go behind the turn its message became (no pending.awaitTurn)
 
 VARIABLES
-  \* server/core/terminals.ts and terminal-process.ts: the pane's attachment
+  \* apps/host/core/terminals.ts and terminal-process.ts: the pane's attachment
   att,        \* attachments.has(pane)
   alive,      \* attachment.process has not ended
   ready,      \* attachment.ready
   held,       \* attachment.held: another bridge has the terminal
   members,    \* attachment.clients (a member also has the pane in client.data.attached)
-  \* server/core/connections.ts
+  \* apps/host/core/connections.ts
   conn,       \* "open", "revoked" (ended, its close event not yet handled), "closed"
   mode,       \* "interact" or "observe"
-  \* server/core/pending.ts and server/pending-input.ts
+  \* apps/host/core/pending.ts and apps/host/panes/pending-input.ts
   st,         \* the message's state; "none": not accepted; "asked": a first message's request has come and
               \* it is not listed yet; "lost": typed with no record kept
   fl,         \* PendingRecord.inFlight
@@ -51,17 +55,18 @@ VARIABLES
   turnWait,   \* PendingInputs.turns has the pane: its queue waits for a turn's end the agent itself tells (awaitTurn)
   toldTurn,   \* the agent runs a turn whose end it will tell, and can still tell it: what turnWait should know of
   \* what the rules are stated on; no code reads these
-  armed,      \* the sender has not left since it queued Q
+  armed,      \* Q is still authorized by the sender, or by its handoff on transport close
+  dropped,    \* an accepted automatic Q lost its place or its host lease on transport close
   pageOk,     \* the page has not left since its request
   laneIntact, \* who types in the lane has not left since the send was asked for
   reqIntact,  \* who sent the waiting frame has not left since
   pastes, enters,
-  typedAfterLoss, firstWithoutPage,
+  typedAfterLoss, firstWithoutPage, wroteUnconfirmed,
   behindTurn  \* the queue itself wrote while a turn's end was awaited
 
 terminal == <<att, alive, ready, held, members>>
 leases == <<lease, laneLease, reqLease>>
-counts == <<pastes, enters, typedAfterLoss, firstWithoutPage, behindTurn>>
+counts == <<pastes, enters, typedAfterLoss, firstWithoutPage, behindTurn, wroteUnconfirmed, dropped>>
 first == <<page, requester, askLeft, askFault>>
 vars == <<terminal, conn, mode, st, fl, leases, order, first, lane, req, turnWait, toldTurn,
           armed, pageOk, laneIntact, reqIntact, counts>>
@@ -72,6 +77,8 @@ Msgs == {"Q", "F"}
 (* the pane's (a), its process is still the one seen (p), the authority is still the connection's (k). A        *)
 (* connection's leases share one authority (pendingAuthorities), made when it has none, so a new lease is Fresh  *)
 (* and deleting the authority ends every lease the connection took before.                                       *)
+\* The host lease authorizes only the original automatic Q. It is independent of the old socket and attachment.
+Host == [host |-> TRUE]
 Fresh == [a |-> TRUE, p |-> TRUE, k |-> TRUE]
 Dead == [a |-> FALSE, p |-> FALSE, k |-> FALSE]
 NoLane == [m |-> "none"]
@@ -87,10 +94,9 @@ Present(c) == conn[c] = "open"
 FactsNow(c) == att /\ c \in members /\ ready
 \* pending.ts authorizePending(owner, pane, lease), for the connection the lease was taken for
 Authorized(c, l) ==
-  /\ SocketOk(c) /\ Present(c)
-  /\ l.k
   /\ ~held
-  /\ att /\ l.a /\ l.p /\ c \in members /\ ready
+  /\ IF l = Host THEN TRUE
+     ELSE SocketOk(c) /\ Present(c) /\ l.k /\ att /\ l.a /\ l.p /\ c \in members /\ ready
 \* pending.ts pendingLease(owner, pane) succeeds
 CanLease(c) == SocketOk(c) /\ Present(c) /\ ~held /\ FactsNow(c)
 \* whether a first message's failed lease check is one its page may try again (FIRST_MESSAGE_RETRY_CODES)
@@ -102,7 +108,7 @@ LeaseFailRetries(c, l) ==
   ELSE IF held THEN FALSE                    \* attach_held
   ELSE TRUE                                  \* input_not_ready
 
-\* pending-input.ts next(pane), without the agent's status and the turn gate of statuses (see SKILL.md): of what holds
+\* pending-input.ts next(pane), without the agent's status and the turn gate of statuses (see README.md): of what holds
 \* the queue for a turn, only the wait for an end the agent itself tells is here (turnWait)
 Queued == SelectSeq(order, LAMBDA m : st[m] = "queued")
 \* "review": uncertain, kept for review alone (pending-input.ts reviewOnly): it does not stop the queue (blocksQueue)
@@ -116,11 +122,16 @@ CanClaim(m, automatic) ==
 \* pending-input.ts hold(owner, pane) on the messages in `ms`
 Hold(s, ms) == [m \in Msgs |-> IF m \in ms /\ (s[m] = "queued" \/ fl[m])
                                  THEN (IF fl[m] THEN "uncertain" ELSE "held") ELSE s[m]]
-OwnedBy(S) == IF Sender \in S THEN {"Q"} ELSE {}
+\* A recovered Send now takes the current connection's lease at claim, on the same record.
+QOwner == IF fl["Q"] /\ ~lane.auto THEN lane.by ELSE Sender
+OwnedBy(S) == IF QOwner \in S THEN {"Q"} ELSE {}
+
+\* The rules observe the acceptance boundary independently of the transfer and write checks.
+ShouldTransfer == conn[Sender] = "open" /\ conn'[Sender] = "closed" /\ armed /\ st["Q"] = "queued"
 
 \* The connections in S lost the pane or the right to type. `left`: they are no longer attached to it.
 Lose(S, left) ==
-  /\ armed' = (armed /\ Sender \notin S)
+  /\ armed' = (armed /\ (Sender \notin S \/ ShouldTransfer))
   /\ pageOk' = (pageOk /\ ~(left /\ page \in S))
   /\ laneIntact' = (laneIntact /\ ~(lane.m # "none" /\ lane.by \in S))
   /\ reqIntact' = (reqIntact /\ ~(req.kind # "none" /\ req.c \in S))
@@ -128,16 +139,20 @@ NoLoss == UNCHANGED <<armed, pageOk, laneIntact, reqIntact>>
 
 \* What the leases taken before answer after this step: the attachment closed, a new attach process started,
 \* or the connections in S lost their authority (pendingAuthorities.delete)
-Age(closed, restarted, S) ==
-  LET aged(l, c) == [a |-> l.a /\ ~closed, p |-> l.p /\ ~closed /\ ~restarted, k |-> l.k /\ c \notin S]
-  IN /\ lease' = aged(lease, Sender)
+AgeLeases(closed, restarted, S, transfer) ==
+  LET aged(l, c) ==
+        IF l = Host THEN (IF Sender \in S THEN Dead ELSE Host)
+        ELSE [a |-> l.a /\ ~closed, p |-> l.p /\ ~closed /\ ~restarted, k |-> l.k /\ c \notin S]
+  IN /\ lease' = IF transfer THEN Host ELSE aged(lease, QOwner)
      /\ laneLease' = IF lane.m # "none" THEN aged(laneLease, lane.by) ELSE laneLease
      /\ reqLease' = IF req.kind # "none" THEN aged(reqLease, req.c) ELSE reqLease
+Age(closed, restarted, S) == AgeLeases(closed, restarted, S, FALSE)
 Unauthorize(S) == IF BreakKeepAuthority THEN {} ELSE S
 
-\* pending.ts holdPending(owner, pane) for each connection in S, with its holdRequested
-HoldPending(S) ==
-  /\ LET s1 == Hold(st, OwnedBy(S))
+\* pending.ts holdPending(owner, pane) for each connection in S, with its holdRequested (also from terminals.ts
+\* retireFit, fitHeld and fitPane when a native Windows terminal's control passes to another viewer or is retired)
+HoldPending(S, transfer) ==
+  /\ LET s1 == IF transfer THEN st ELSE Hold(st, OwnedBy(S))
          leaves == requester \in S
      IN st' = [s1 EXCEPT !["F"] = IF leaves /\ ~BreakNoHoldOnLeave /\ ~fl["F"] /\ @ = "queued" THEN "held" ELSE @]
   /\ requester' = IF requester \in S /\ ~BreakKeepRequester THEN "none" ELSE requester
@@ -161,13 +176,13 @@ Init ==
   /\ lane = NoLane /\ req = NoReq /\ turnWait = FALSE /\ toldTurn = FALSE
   /\ armed = FALSE /\ laneIntact = FALSE /\ reqIntact = FALSE
   /\ pastes = [m \in Msgs |-> 0] /\ enters = [m \in Msgs |-> 0]
-  /\ typedAfterLoss = FALSE /\ firstWithoutPage = FALSE /\ behindTurn = FALSE
+  /\ dropped = FALSE /\ typedAfterLoss = FALSE /\ firstWithoutPage = FALSE /\ behindTurn = FALSE /\ wroteUnconfirmed = FALSE
 
 ----------------------------------------------------------------------------
 (* The terminal: terminals.ts terminalFrames.attach, detach, closeAttachment; *)
 (* terminal-process.ts took, ended, again                                      *)
 
-\* attach: the connection joins the pane's attachment, made first when there is none
+\* attach: the connection joins the pane's attachment, made first when there is none (terminal-process.ts spawnAttachment)
 Attach(c) ==
   /\ conn[c] = "open" /\ c \notin members
   /\ IF ~att
@@ -179,22 +194,22 @@ Attach(c) ==
   /\ NoLoss
 
 \* detach(pane, client): holdPending, then the membership, then closeAttachment when it was the last
-Leave(c) ==
-  /\ HoldPending({c})
+Leave(c, transfer) ==
+  /\ HoldPending({c}, transfer)
   /\ IF members = {c} THEN NoAttachment
      ELSE members' = members \ {c} /\ UNCHANGED <<att, alive, ready, held>>
-  /\ Age(members = {c}, FALSE, Unauthorize({c}))
+  /\ AgeLeases(members = {c}, FALSE, Unauthorize({c}), transfer)
 
 Detach(c) ==
   /\ conn[c] = "open" /\ c \in members
-  /\ Leave(c)
+  /\ Leave(c, FALSE)
   /\ UNCHANGED <<conn, mode, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
   /\ Lose({c}, TRUE)
 
 \* closeAttachment: the pty or the mirror ended for good, the pane ended or moved, or the server stops
 CloseAttachment ==
   /\ att
-  /\ HoldPending(members)
+  /\ HoldPending(members, FALSE)
   /\ NoAttachment
   /\ Age(TRUE, FALSE, Unauthorize(members))
   /\ UNCHANGED <<conn, mode, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
@@ -214,11 +229,11 @@ Ended ==
   /\ \E h \in {held, TRUE} : held' = h
   /\ IF ready
        THEN /\ st' = Hold(st, Msgs)
-            /\ Age(FALSE, FALSE, {c \in Clients : conn[c] = "open"})
+            /\ Age(FALSE, FALSE, Clients)
             /\ askFault' = (askFault \/ st["F"] = "asked")
        ELSE UNCHANGED <<st, leases, askFault>>
   /\ UNCHANGED <<att, members, conn, mode, fl, order, page, requester, askLeft, lane, req, counts, turnWait, toldTurn>>
-  /\ Lose(members, FALSE)
+  /\ Lose(IF ready /\ lease = Host THEN members \cup {Sender} ELSE members, FALSE)
 
 \* again() or relookup(): a new attach process for the same attachment
 Restart ==
@@ -234,7 +249,7 @@ Restart ==
 \* role observe: holdPending(client) for every pane, then the mode
 Observe(c) ==
   /\ conn[c] = "open" /\ mode[c] = "interact"
-  /\ HoldPending({c})
+  /\ HoldPending({c}, FALSE)
   /\ Age(FALSE, FALSE, Unauthorize({c}))
   /\ mode' = [mode EXCEPT ![c] = "observe"]
   /\ UNCHANGED <<terminal, conn, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
@@ -246,25 +261,40 @@ Interact(c) ==
   /\ UNCHANGED <<terminal, conn, st, fl, leases, order, first, lane, req, counts, turnWait, toldTurn>>
   /\ NoLoss
 
-\* end(client, "closed" or "stalled"): closeConnection (pending.close and holdRequested), then detachClaimed
+\* closeConnection, then detachClaimed. Transfer only a waiting automatic record, before tearing down its
+\* client's authority. The frame in the lane and the request waiting for it always lose their own leases.
+Transfer(c) ==
+  /\ c = Sender /\ st["Q"] = "queued" /\ ~fl["Q"]
+  /\ Authorized(c, lease) /\ ~BreakDropOnClose
 Close(c) ==
   /\ conn[c] \in {"open", "revoked"}
   /\ conn' = [conn EXCEPT ![c] = "closed"]
-  /\ IF c \in members THEN Leave(c)
+  /\ IF c \in members THEN Leave(c, Transfer(c))
      ELSE /\ st' = [Hold(st, OwnedBy({c})) EXCEPT !["F"] =
                       IF requester = c /\ ~BreakNoHoldOnLeave /\ ~fl["F"] /\ @ = "queued" THEN "held" ELSE @]
           /\ requester' = IF requester = c /\ ~BreakKeepRequester THEN "none" ELSE requester
           /\ askLeft' = (askLeft \/ (st["F"] = "asked" /\ page = c))
           /\ UNCHANGED <<terminal, leases>>
   /\ mode' = [mode EXCEPT ![c] = "interact"]   \* nothing reads the mode of a connection that ended
-  /\ UNCHANGED <<fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
+  /\ dropped' = (dropped \/ (ShouldTransfer /\ (st'["Q"] # "queued" \/ lease' # Host)))
+  /\ UNCHANGED <<fl, order, page, askFault, lane, req, turnWait, toldTurn, pastes, enters, typedAfterLoss,
+                 firstWithoutPage, behindTurn, wroteUnconfirmed>>
   /\ Lose({c}, TRUE)
 
-\* end(client, "revoked" or "gated"): no closeConnection, only detachClaimed; its close event comes later (Close)
+\* The device or gate is revoked, the host locks, or the original target is lost while the browser is away.
+\* pending.hold marks a claimed row uncertain. The guard must stop even a write already awaiting confirmation.
+RevokeHost ==
+  /\ lease = Host /\ st["Q"] \in {"queued", "sending"}
+  /\ st' = Hold(st, {"Q"})
+  /\ Age(FALSE, FALSE, IF BreakKeepHostLease THEN {} ELSE {Sender})
+  /\ UNCHANGED <<terminal, conn, mode, fl, order, first, lane, req, counts, turnWait, toldTurn>>
+  /\ Lose({Sender}, FALSE)
+
+\* end(client, "revoked" or "gated"), also from untilLock: no closeConnection, only detachClaimed; its close event comes later (Close)
 Revoke(c) ==
   /\ conn[c] = "open"
   /\ conn' = [conn EXCEPT ![c] = "revoked"]
-  /\ IF c \in members THEN Leave(c)
+  /\ IF c \in members THEN Leave(c, FALSE)
      ELSE UNCHANGED <<st, requester, askLeft, terminal, leases>>
   /\ mode' = [mode EXCEPT ![c] = "interact"]
   /\ UNCHANGED <<fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
@@ -273,12 +303,14 @@ Revoke(c) ==
 ----------------------------------------------------------------------------
 (* pending.ts queueFirstMessage, after the workspace was made and the agent launched: its lane task awaits herdr *)
 (* (currentIdentity) and then lists the message. Held when its page is gone or left since the request (the      *)
-(* request's `left`), or when the pane's terminal restarted since (its `fault`); else queued for that page       *)
+(* request's `left`), when the terminal restarted, or when the launch target cannot be verified. The latter  *)
+(* is decided by the same identity read, before the message is listed.                                      *)
 
 FirstListed ==
   /\ st["F"] = "asked" /\ lane = NoLane
   /\ LET gone == ~Present(page) \/ (askLeft /\ ~BreakListAfterLeave)
-     IN /\ st' = [st EXCEPT !["F"] = IF gone \/ askFault THEN "held" ELSE "queued"]
+     IN /\ \E unverified \in BOOLEAN :
+              st' = [st EXCEPT !["F"] = IF gone \/ askFault \/ unverified THEN "held" ELSE "queued"]
         /\ requester' = IF gone THEN "none" ELSE page
   /\ order' = Append(order, "F")
   /\ askLeft' = FALSE /\ askFault' = FALSE
@@ -286,7 +318,7 @@ FirstListed ==
 
 ----------------------------------------------------------------------------
 (* Frames that take a lease when they arrive and then wait for the lane: *)
-(* pending.ts pendingFrames.submit (queue, hold) and pending-action (steer) *)
+(* pending-frames.ts pendingFrames.submit (queue, hold) and pending-action (steer) *)
 
 TakeRequest(kind, m, c) ==
   /\ req = NoReq /\ CanLease(c)
@@ -302,7 +334,8 @@ Submit(kind) == st["Q"] = "none" /\ st["F"] # "asked" /\ lane.m # "Q" /\ TakeReq
 \* Send now on a row: its own message, or the pane's first message from any attached connection
 SendNow(m, c) ==
   /\ st[m] \notin Gone
-  /\ (m = "Q" => c = Sender) /\ (m = "F" => c \in members)
+  \* A second connection can stand for the same authenticated device and browser resuming its row.
+  /\ (m = "Q" => c = Sender \/ lease = Host) /\ (m = "F" => c \in members)
   /\ TakeRequest("steer", m, c)
 
 \* the frame's task starts in the lane and awaits pendingContext
@@ -324,12 +357,14 @@ AcceptRefused ==
   /\ lane.m # "none" /\ lane.pc \in {"queue", "hold"}
   /\ Free /\ Still /\ UNCHANGED <<st, fl, lease, order, armed>>
 
-\* pending.enqueue, with the authorizePending right after it passing
+\* pending.enqueue, with the authorizePending right after it passing. A queue request accepted over a waiting card
+\* while herdr reports the agent at rest is also held (`holdRow`), never auto-drained.
 AcceptEnqueue ==
   /\ lane.m # "none" /\ lane.pc \in {"queue", "hold"} /\ Authorized(lane.by, laneLease)
-  /\ st' = [st EXCEPT !["Q"] = IF lane.pc = "queue" THEN "queued" ELSE "held"]
+  /\ \E row \in IF lane.pc = "queue" THEN {"queued", "held"} ELSE {"held"} :
+       /\ st' = [st EXCEPT !["Q"] = row]
+       /\ armed' = (row = "queued" /\ laneIntact)
   /\ lease' = laneLease /\ Accepted
-  /\ armed' = (lane.pc = "queue" /\ laneIntact)
   /\ Free /\ Still /\ UNCHANGED fl
 
 \* pending.enqueue after the lease was lost during the awaits since pendingContext's check (pinPiSession, a send put
@@ -365,7 +400,7 @@ SteerClaim ==
   /\ Still /\ UNCHANGED <<laneLease, order, armed, laneIntact>>
 
 ----------------------------------------------------------------------------
-(* The queue: pending.ts drainPending, dispatchPending, dispatchPendingText *)
+(* The queue: pending.ts drainPending, dispatchPending, pending-dispatch.ts dispatchPendingText *)
 
 \* typists(pane): who could type a first message now
 Typist(c) == Present(c) /\ SocketOk(c) /\ FactsNow(c)
@@ -440,8 +475,7 @@ RefusedForGood ==
   /\ Typing
   /\ Settle("held") /\ Quiet
 
-\* a refusal before anything was typed that holds every message of the pane with it: Codex's own screen (unannounced)
-\* on an automatic send, or Codex's app server reporting changed loaded threads on a Send now
+\* Codex's own screen on an automatic send: settle, then holdPane (dispatchPending)
 RefusedHoldPane ==
   /\ Typing
   /\ LET s1 == [st EXCEPT ![lane.m] = IF lane.direct THEN "none" ELSE "held"]
@@ -457,26 +491,76 @@ LeaseFailed ==
 \* what a write is checked against: the sender, or who asked for this send, has not left since
 WriteRight == IF lane.auto /\ lane.m = "Q" THEN armed ELSE laneIntact
 PageRight == lane.auto /\ lane.m = "F" => pageOk /\ lane.by = page
-Write ==
+Write(confirmed) ==
+  /\ UNCHANGED dropped
   /\ typedAfterLoss' = (typedAfterLoss \/ ~WriteRight)
+  /\ wroteUnconfirmed' = (wroteUnconfirmed \/ ~confirmed)
   /\ firstWithoutPage' = (firstWithoutPage \/ ~PageRight)
   /\ behindTurn' = (behindTurn \/ (toldTurn /\ (lane.auto \/ lane.direct)))
 Wrote == UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact>>
 
-\* paneSendText with the guard `allowed`: the lease is asked at the write
-Paste ==
-  /\ Typing /\ Authorized(lane.by, laneLease)
+\* The connected writeRequest can optionally yield to confirm(). During that I/O the
+\* pane can be lost, held or reattached. A drain cannot start a second write in this phase.
+ConfirmPhase(pc) == CASE pc = "typing" -> "confirmPaste" [] pc = "pasted" -> "confirmEnter" [] pc = "entered" -> "confirmLater"
+BeginConfirmation ==
+  /\ lane.m # "none" /\ lane.pc \in {"typing", "pasted", "entered"}
+  /\ lane.pc = "entered" => (~lane.auto /\ ~lane.direct /\ ~lane.extra)
+  /\ ~BreakStaleWriteGuard \/ Authorized(lane.by, laneLease)
+  /\ lane' = [lane EXCEPT !.pc = ConfirmPhase(@)]
+  /\ Wrote /\ UNCHANGED counts
+
+\* Refusal/timeout/close during confirmation sends no complete frame. Once settled,
+\* no late confirm result can finish it. A failure after a paste is never retried.
+CancelConfirmation ==
+  /\ lane.m # "none" /\ lane.pc \in {"confirmPaste", "confirmEnter", "confirmLater"}
+  /\ \/ Settle("uncertain")   \* the connection failed after a partial frame
+     \/ /\ lane.pc = "confirmPaste"
+        /\ Settle(IF lane.m = "F" /\ ~Authorized(lane.by, laneLease) /\ LeaseFailRetries(lane.by, laneLease) THEN "retry" ELSE "held")
+  /\ Quiet
+
+\* No confirm: no yield between the synchronous guard and socket.write.
+\* With confirm: its result is not the lease; ask the synchronous guard *after* the await.
+SocketWrite(pc, ok) ==
+  /\ lane.m # "none"
+  /\ \/ /\ lane.pc = pc /\ ok /\ Authorized(lane.by, laneLease)
+     \/ /\ lane.pc = ConfirmPhase(pc)
+        /\ ok \/ BreakIgnoreConfirmation
+        /\ Authorized(lane.by, laneLease) \/ BreakStaleWriteGuard
+
+Paste(ok) ==
+  /\ SocketWrite("typing", ok)
   /\ pastes' = [pastes EXCEPT ![lane.m] = Min(@ + 1, 2)]
   /\ lane' = [lane EXCEPT !.pc = "pasted"]
-  /\ Write /\ Wrote /\ UNCHANGED enters
+  /\ Write(ok) /\ Wrote /\ UNCHANGED enters
 
-\* The agent's data channel is asked before anything is typed, once per send: ACP `child.client.submit`, Codex's
-\* app-server `turn/steer` (`writing`) or `turn/start` (sendCodexTextAsData `mayWrite`). It took nothing (no
-\* connection, another thread loaded, a question waiting): the message is typed as before
+\* No binding, or the thread is still proven but cannot take this request (a question or a completed turn).
 DataUnsent ==
   /\ Typing /\ lane.data = "untried"
   /\ lane' = [lane EXCEPT !.data = "unsent"]
   /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact, counts>>
+
+\* pending-dispatch.ts: holdQueued skips the in-flight row. dispatchPending settles that row held.
+HoldSteer ==
+  /\ LET queued == [m \in Msgs |-> IF ~fl[m] /\ st[m] = "queued" THEN "held" ELSE st[m]]
+     IN st' = [queued EXCEPT ![lane.m] = "held"]
+  /\ fl' = [fl EXCEPT ![lane.m] = FALSE]
+  /\ Free
+
+\* The server no longer proves the target before the write. A Send now at rest uses turn/start too.
+DataChanged ==
+  /\ Typing /\ lane.data = "untried"
+  /\ \/ Settle("held")
+     \/ (~lane.auto /\ ~lane.direct /\ HoldSteer)
+  /\ Quiet
+
+\* A written turn/steer was definitively refused. Keep the write checks, undo only its assumed delivery.
+DataRefused ==
+  /\ lane.m # "none" /\ lane.pc = "entered" /\ lane.data = "sent" /\ ~lane.auto /\ ~lane.direct /\ ~lane.extra
+  /\ HoldSteer
+  /\ pastes' = [pastes EXCEPT ![lane.m] = @ - 1]
+  /\ enters' = [enters EXCEPT ![lane.m] = @ - 1]
+  /\ UNCHANGED <<terminal, conn, mode, lease, reqLease, order, first, req, turnWait, toldTurn, armed, pageOk, reqIntact,
+                 typedAfterLoss, firstWithoutPage, behindTurn, wroteUnconfirmed, dropped>>
 
 \* The message goes as data, in one step with `authorizePending` right before the socket write. It counts as its paste
 \* and its Enter: once it went, nothing of it is typed
@@ -485,7 +569,7 @@ SubmitAsData ==
   /\ pastes' = [pastes EXCEPT ![lane.m] = Min(@ + 1, 2)]
   /\ enters' = [enters EXCEPT ![lane.m] = Min(@ + 1, 2)]
   /\ lane' = [lane EXCEPT !.pc = "entered", !.data = "sent"]
-  /\ Write /\ Wrote
+  /\ Write(TRUE) /\ Wrote
 
 \* Codex's own server says its thread runs a turn, before anything went (Connection.startTurn "running"): the queue's
 \* send goes behind that turn's own end (pending.awaitTurn) and is put off; a queue request that was to be typed at once
@@ -507,19 +591,19 @@ FailedAfterPaste ==
   /\ lane.m # "none" /\ lane.pc \in {"pasted", "entered"}
   /\ Settle(IF BreakRetryAfterTyping /\ lane.pc = "pasted" /\ ~lane.direct THEN "retry" ELSE "uncertain") /\ Quiet
 
-\* paneSendKeys Enter with the guard `allowed`
-Enter ==
-  /\ lane.m # "none" /\ lane.pc = "pasted" /\ Authorized(lane.by, laneLease)
+\* paneSendKeys Enter with the guard `allowed`; a Claude Send now on a native Windows pane types its Ctrl+Enter key record
+\* with paneSendText under the same guard, the same step
+Enter(ok) ==
+  /\ SocketWrite("pasted", ok)
   /\ enters' = [enters EXCEPT ![lane.m] = Min(@ + 1, 2)]
   /\ lane' = [lane EXCEPT !.pc = "entered"]
-  /\ Write /\ Wrote /\ UNCHANGED pastes
+  /\ Write(ok) /\ Wrote /\ UNCHANGED pastes
 
 \* a Send now's later key with the same guard: Codex's Escape (interruptCodexSteering), Grok's second Enter
-LaterKey ==
-  /\ lane.m # "none" /\ lane.pc = "entered" /\ ~lane.auto /\ ~lane.direct /\ ~lane.extra
-  /\ Authorized(lane.by, laneLease)
-  /\ lane' = [lane EXCEPT !.extra = TRUE]
-  /\ Write /\ Wrote /\ UNCHANGED <<pastes, enters>>
+LaterKey(ok) ==
+  /\ SocketWrite("entered", ok) /\ ~lane.auto /\ ~lane.direct /\ ~lane.extra
+  /\ lane' = [lane EXCEPT !.pc = "entered", !.extra = TRUE]
+  /\ Write(ok) /\ Wrote /\ UNCHANGED <<pastes, enters>>
 
 Sent ==
   /\ lane.m # "none" /\ lane.pc = "entered"
@@ -563,13 +647,15 @@ Over ==
 
 Next ==
   \/ \E c \in Clients : Attach(c) \/ Detach(c) \/ Observe(c) \/ Interact(c) \/ Close(c) \/ Revoke(c)
-  \/ CloseAttachment \/ Took \/ Ended \/ Restart
+  \/ CloseAttachment \/ Took \/ Ended \/ Restart \/ RevokeHost
   \/ \E kind \in {"queue", "hold"} : Submit(kind)
   \/ \E m \in Msgs, c \in Clients : SendNow(m, c)
   \/ FirstListed \/ RequestRuns \/ AcceptRefused \/ AcceptEnqueue \/ AcceptHeld \/ AcceptTypeNow \/ SteerRefused \/ SteerClaim
   \/ DrainPick \/ DrainSkips \/ DrainClaim \/ DrainClaimNoLease
   \/ RefusedForNow \/ TypeNowWaits \/ RefusedForGood \/ RefusedHoldPane \/ LeaseFailed
-  \/ Paste \/ DataUnsent \/ SubmitAsData \/ DataBusy \/ FailedAfterPaste \/ DataUnanswered \/ Enter \/ LaterKey
+  \/ BeginConfirmation \/ CancelConfirmation
+  \/ \E ok \in BOOLEAN : Paste(ok) \/ Enter(ok) \/ LaterKey(ok)
+  \/ DataUnsent \/ DataChanged \/ SubmitAsData \/ DataBusy \/ FailedAfterPaste \/ DataUnanswered \/ DataRefused
   \/ Sent \/ SentAsTurn \/ SentUnconfirmed \/ TurnOver
   \/ Over
 
@@ -578,8 +664,9 @@ Spec == Init /\ [][Next]_vars
 ----------------------------------------------------------------------------
 (* The rules *)
 
-\* Nothing of a message is typed after the connection it waits on left the pane, closed, started to watch or lost the attach.
+\* No client write survives a loss. The host can type only an accepted Q whose handoff is still authorized.
 NoTypingAfterLeaseLoss == ~typedAfterLoss
+ConfirmationHonored == ~wroteUnconfirmed
 \* A first message is typed on its own only through the page that asked for it, and never once that page has left
 \* since its request came.
 FirstMessageOnlyByItsPage == ~firstWithoutPage
@@ -588,7 +675,9 @@ FirstMessageOnlyByItsPage == ~firstWithoutPage
 TypedAtMostOnce == \A m \in Msgs : pastes[m] <= 1 /\ enters[m] <= 1
 \* A first message whose page left is held, so the pane's queue is not stuck behind it.
 FirstMessageHeldOncePageLeft == st["F"] = "queued" => pageOk \/ conn[page] = "revoked"
-\* A queued message whose sender left is held: its row never says it still waits for the agent's turn.
+\* Closing a transport preserves an accepted automatic follow-up in its queue under a host lease.
+AcceptedQueueSurvivesClose == ~dropped
+\* A queued message whose authority ended is held. Only a transport close can pass that right to the host.
 LostLeaseStaysHeld == st["Q"] = "queued" => armed
 \* While the queue waits for a turn's end the agent itself tells, it types nothing on its own: no queued message, and
 \* none sent to the queue and typed at once. A Send now is the user's own.

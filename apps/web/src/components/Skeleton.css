@@ -1,0 +1,12 @@
+/* Default bar size and pulse animation kept in @layer legacy so unmigrated callers (RepoChanges, RepoDiffViewer) can override height/radius without colliding with Tailwind utilities or @keyframes pulse. */
+:where(.skeleton) {
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  animation: pulse var(--dur-pulse) var(--ease-pulse) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where(.skeleton) {
+    animation: none;
+  }
+}

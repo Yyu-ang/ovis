@@ -1,18 +1,20 @@
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium, type Browser } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { workspaceCreate, workspaceClose, paneSendText, paneSendKeys, paneRead } from "../server/herdr/client.ts";
+import { createServer } from "../apps/host/index.ts";
+import { workspaceCreate, workspaceClose, paneSendText, paneSendKeys, paneRead } from "../apps/host/herdr/client.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openLens } from "./header-lens.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
+await ensureBuiltClient("sticky-modifiers-regression");
+await import("./test-herdr.ts");
 const root = mkdtempSync(join(tmpdir(), "herdr-sticky-qa-"));
 const owned: string[] = [];
-const server = createServer({ port: 0, stateDir: join(root, "state"), token: "" });
+const server = createServer({ distDir: runClientDir(), port: 0, stateDir: join(root, "state"), token: "" });
 // launched inside the try: a missing Chrome must still stop the server and remove the temp directory
 let launched: Browser | undefined;
 const BRACKETED_PASTE_OFF = "\x1b[?2004l";
@@ -65,6 +67,9 @@ try {
       ? "Meta+Shift+Comma" : "Control+Shift+Comma";
     const ctrl = page.locator('[data-key="Control"]');
     await until(async () => !(await ctrl.isDisabled()), "terminal input ready");
+    // Wait for herdr's initial attach screen (which emits \x1b[?2004h ahead of the visible rows)
+    // to render before turning bracketed paste off, so it cannot re-enable it afterward.
+    await page.locator(".ghostty-text").filter({ hasText: `PROBE READY ${mode}` }).waitFor();
     // Herdr's screen stream enables bracketed paste; exercise xterm with it disabled too.
     ws!.send(JSON.stringify({ type: "pty-data", pane_id: pane, data: BRACKETED_PASTE_OFF }));
     const input = page.locator(".xterm-helper-textarea");
@@ -256,7 +261,7 @@ try {
   }
   assert.deepEqual(errors, []);
 } finally {
-  await launched?.close(); server.stop();
+  await launched?.close(); await server.stop();
   for (const id of owned) await workspaceClose(id);
   rmSync(root, { recursive: true, force: true });
 }

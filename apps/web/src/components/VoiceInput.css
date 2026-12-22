@@ -1,0 +1,43 @@
+/* Kept minimal in @layer legacy so unmigrated TerminalInput.css, KeyBarEditor.tsx, and Composer.css rules override cleanly. */
+.voice-mic-wrap {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+}
+
+.voice-mic {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-h);
+  height: var(--control-h);
+  padding: 0;
+  border: var(--hairline) solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.voice-mic svg {
+  width: var(--icon-size);
+  height: var(--icon-size);
+}
+
+@media (pointer: coarse) {
+  .voice-mic::before {
+    content: "";
+    position: absolute;
+    inset: min(0px, calc((100% - var(--touch-target)) / 2));
+  }
+}
+
+.voice-pill[data-align="start"] {
+  left: var(--space-2);
+}

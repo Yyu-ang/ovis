@@ -1,6 +1,6 @@
 /**
  * react-dom decides at load whether it runs in a browser (whether `input` events exist, among others), and
- * the app's components load it before any test can open a page (src/lib/page.fixture.ts). So whenever
+ * the app's components load it before any test can open a page (apps/web/src/lib/page.fixture.ts). So whenever
  * react-dom's client loads in a test process without a window, it loads with a happy-dom document in place,
  * removed again as soon as it has loaded: a text field's onChange then follows its input events whatever
  * file loads react-dom first, and no other test sees a window. Processes that never load react-dom pay nothing.
@@ -39,5 +39,15 @@ plugin({
       }
       return { exports: module.exports as Record<string, unknown>, loader: "object" };
     });
+    // @base-ui/utils and @floating-ui/react-dom decide at load whether a document exists, turning layout effects
+    // into no-ops when components import before openPage() installs happy-dom.
+    build.onLoad({ filter: /[\\/]@base-ui[\\/]utils[\\/]useIsoLayoutEffect\.m?js$/ }, () => ({
+      contents: `import * as React from "react"; export const useIsoLayoutEffect = React.useLayoutEffect;`,
+      loader: "js",
+    }));
+    build.onLoad({ filter: /[\\/]@floating-ui[\\/]react-dom[\\/]dist[\\/]floating-ui\.react-dom\.(mjs|esm\.js)$/ }, ({ path }) => ({
+      contents: readFileSync(path, "utf8").replace("var isClient = typeof document !== 'undefined';", "var isClient = true;"),
+      loader: "js",
+    }));
   },
 });

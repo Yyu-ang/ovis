@@ -146,7 +146,7 @@ describe("ovis.sh beta page", () => {
   });
 
   it("downloads the desktop app's beta on a Mac, not the older Mac app", () => {
-    const beta = "https://github.com/devswha/ovis/releases/download/desktop-beta/Ovis-mac-arm64.dmg";
+    const beta = "https://github.com/ovis-sh/ovis/releases/download/desktop-beta/Ovis-mac-arm64.dmg";
     fail(BETA_PAGES.filter((file) => !html(file).includes(`<a href="${beta}">`) || html(file).includes("https://ovis.sh/Ovis.dmg")),
       `The beta pages' Mac tile downloads the desktop app's beta (${beta}, the Mac build .github/workflows/beta.yml publishes), not the older Ovis.dmg:`);
   });
@@ -204,17 +204,17 @@ describe("ovis.sh structured data", () => {
         const entries = Object.entries(value);
         if (entries.length === 1 && entries[0]![0] === "@id" && !ids.has(entries[0]![1])) refs.push(`${path}: ${entries[0]![1]}`);
         for (const [key, child] of entries) { if (UNSTATED.includes(key)) unstated.push(`${path}.${key}`); walk(child, `${path}.${key}`); }
-      } else if (typeof value === "string" && value.includes("github.com/devswha/herdr-web-ui")) oldRepo.push(`${path}: ${value}`);
+      } else if (typeof value === "string" && /github\.com\/devswha\/(?:ovis|herdr-web-ui)\b/.test(value)) oldRepo.push(`${path}: ${value}`);
     };
     walk(graph(), "@graph");
     fail(refs, "Each {\"@id\": …} reference names a node of the same @graph:");
     fail(unstated, "Leave out ratings, reviews, versions, dates and download links: the repo states none of them, and a stale one is worse than none. Remove:");
-    fail(oldRepo, "Use https://github.com/devswha/ovis for the repository:");
+    fail(oldRepo, "Use https://github.com/ovis-sh/ovis for the repository:");
     const siteNames = [node("WebSite")?.["alternateName"] ?? []].flat() as string[];
     fail(siteNames.filter((name) => /herdr[ -]web[ -]ui/i.test(name)),
       "Google may show the WebSite node's alternateName as the site's name in results: keep the old name off it (\"ovis.sh\" is the fallback). The old name belongs only on the SoftwareApplication node. Remove:");
     const app = node("SoftwareApplication")!;
-    const license = "https://github.com/devswha/ovis/blob/main/LICENSE";
+    const license = "https://github.com/ovis-sh/ovis/blob/main/LICENSE";
     fail([
       app["offers"]?.["price"] !== "0" && `offers is ${JSON.stringify(app["offers"])}`,
       app["isAccessibleForFree"] !== true && `isAccessibleForFree is ${JSON.stringify(app["isAccessibleForFree"])}`,
@@ -294,11 +294,16 @@ describe("ovis-site/llms.txt", () => {
     fail(links.length > 5 ? [] : [`${links.length} links found`], "This test found almost no links in ovis-site/llms.txt: keep the docs as [name](https://…) Markdown links, or update the link pattern in this test:");
     const offenders = links.flatMap((url) => {
       if (url.startsWith(`${ORIGIN}/`) || url === ORIGIN) return served(url) ? [] : [`${url}: no file in ovis-site/, no rule in ovis-site/_redirects and no route in ovis-site/_routes.json`];
-      const blob = /^https:\/\/github\.com\/devswha\/ovis\/blob\/main\/(.+)$/.exec(url);
+      const blob = /^https:\/\/github\.com\/ovis-sh\/ovis\/blob\/main\/(.+)$/.exec(url);
       if (blob) return existsSync(join(repo, blob[1]!.split("#")[0]!)) ? [] : [`${url}: no ${blob[1]} in the repository`];
-      return url.includes("devswha/herdr-web-ui") ? [`${url}: the repository is https://github.com/devswha/ovis now`] : [];
+      return /github\.com\/devswha\/(?:ovis|herdr-web-ui)\b/.test(url) ? [`${url}: the repository is https://github.com/ovis-sh/ovis now`] : [];
     });
     fail(offenders, "Fix these links in ovis-site/llms.txt: an ovis.sh link names a file in ovis-site/ or a path ovis-site/_redirects hands on, a repository link names a file on main.");
+  });
+
+  it("links every desktop installer the site offers", () => {
+    fail((INSTALLERS as string[]).filter((name) => !links.includes(`${ORIGIN}/${name}`)),
+      "ovis-site/llms.txt names the desktop app first, as the README does: link each installer in INSTALLERS (ovis-site/assets/platform.js) as https://ovis.sh/<file>. Missing:");
   });
 
   it("names the herdr version the plugin requires", () => {
@@ -315,7 +320,7 @@ describe("ovis-site/_redirects", () => {
   it("hands guessed paths to repository files that exist and to home page sections that exist", () => {
     const ids = new Set([...html(HOME).matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id!));
     const offenders = rules.flatMap(([from, to]) => {
-      const blob = /^https:\/\/github\.com\/devswha\/ovis\/blob\/main\/([^#]+)/.exec(to ?? "");
+      const blob = /^https:\/\/github\.com\/ovis-sh\/ovis\/blob\/main\/([^#]+)/.exec(to ?? "");
       if (blob) return existsSync(join(repo, blob[1]!)) ? [] : [`${from} -> ${to}: no ${blob[1]} in the repository`];
       const section = /^\/#(.+)$/.exec(to ?? "");
       if (section) return ids.has(section[1]!) ? [] : [`${from} -> ${to}: no id="${section[1]}" in ${HOME}`];
@@ -329,8 +334,7 @@ describe("ovis.sh download links", () => {
   const desktopYml = read(".github/workflows/desktop.yml");
   const checked = /for name in (latest-linux\.yml [\s\S]*?); do/.exec(desktopYml)?.[1] ?? "";
   const desktop = checked.replace(/\\\n/g, " ").split(/\s+/).filter((name) => /^Ovis-[\w-]+\.(dmg|exe|deb|AppImage)$/.test(name));
-  const older = ["mac-dmg.yml", "windows-app.yml"].flatMap((file) => [...read(`.github/workflows/${file}`).matchAll(/\bOvis\.(?:dmg|exe)\b/g)].map(([name]) => name));
-  const released = new Set([...desktop, ...older]);
+  const released = new Set(desktop);
   const rules = new Map(read("ovis-site/_redirects").split("\n").filter((line) => line.trim() && !line.startsWith("#")).map((line) => line.trim().split(/\s+/) as [string, string]));
   const sources = [...PAGES, "ovis-site/assets/platform.js", "README.md", "README.ko.md", "README.ja.md", "README.zh-CN.md"];
   const linked = new Map<string, string>();
@@ -344,7 +348,7 @@ describe("ovis.sh download links", () => {
     const names = [...linked.keys()].flatMap((name) => name.includes("${") ? ["x64", "arm64"].map((cpu) => name.replace(/\$\{\w+\}/, cpu)) : [name]);
     fail(names.flatMap((name) => [
       ...(released.has(name) ? [] : [`${name} (${linked.get(name) ?? "platform.js"}): no release attaches it; .github/workflows/desktop.yml checks for ${desktop.join(", ")}`]),
-      ...(rules.get(`/${name}`) === `https://github.com/devswha/ovis/releases/latest/download/${name}` ? [] : [`${name}: no rule /${name} -> releases/latest/download/${name} in ovis-site/_redirects`]),
+      ...(rules.get(`/${name}`) === `https://github.com/ovis-sh/ovis/releases/latest/download/${name}` ? [] : [`${name}: no rule /${name} -> releases/latest/download/${name} in ovis-site/_redirects`]),
     ]), "Download links must name a file the release uploads, under the same name, through ovis-site/_redirects:");
   });
 
@@ -357,6 +361,15 @@ describe("ovis.sh download links", () => {
 
   it("offer every installer the desktop app ships", () => {
     fail(desktop.filter((name) => !rules.has(`/${name}`)).map((name) => `${name}: no rule in ovis-site/_redirects`), "Give each desktop installer the release uploads an ovis.sh address in ovis-site/_redirects:");
+  });
+
+  it("redirect legacy Ovis.dmg to the home page, which picks the Mac's build, and Ovis.exe to the Windows installer", () => {
+    const legacy: Array<[string, string]> = [
+      ["/Ovis.dmg", "/"],
+      ["/Ovis.exe", "https://github.com/ovis-sh/ovis/releases/latest/download/Ovis-win-x64.exe"],
+    ];
+    fail(legacy.filter(([from, to]) => rules.get(from) !== to).map(([from, to]) => `${from}: points at ${rules.get(from) ?? "nothing"}, not ${to}`),
+      "Keep legacy /Ovis.dmg on the home page (the old dmg ran on both Mac CPUs) and /Ovis.exe on the newest Windows installer in ovis-site/_redirects:");
   });
 });
 

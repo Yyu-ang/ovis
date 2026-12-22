@@ -4,11 +4,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { VOICE_DEFAULTS, type VoiceStatus } from "../shared/voice.ts";
-import type { HerdrUiConfig } from "../shared/protocol.ts";
+import { VOICE_DEFAULTS, type VoiceStatus } from "../packages/protocol/voice.ts";
+import type { HerdrUiConfig } from "../packages/protocol/protocol.ts";
 import type {} from "./chat-history-fixture.tsx";
-import { parseAgyTranscript } from "../server/agy.ts";
+import { parseAgyTranscript } from "../apps/host/agents/agy/agy.ts";
 import { chromePath } from "./chrome-path.ts";
+import { applyFixtureTailwindToCss, skipTailwindCssPlugin } from "./fixture-css.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-history-browser-"));
 let server: ReturnType<typeof Bun.serve> | undefined;
@@ -27,8 +28,9 @@ function nextRoute(name: string): Promise<void> {
 }
 try {
   // the app's own xterm, as Vite aliases it: the patched source, not the package's minified build
-  const build = await Bun.build({ entrypoints: ["scripts/chat-history-fixture.tsx"], outdir: root, target: "browser", define: { "process.env.NODE_ENV": '"development"' } });
+  const build = await Bun.build({ entrypoints: ["scripts/chat-history-fixture.tsx"], outdir: root, target: "browser", define: { "process.env.NODE_ENV": '"development"' }, plugins: [skipTailwindCssPlugin] });
   assert.ok(build.success, String(build.logs));
+  await applyFixtureTailwindToCss(join(root, "chat-history-fixture.css"), ["scripts/chat-history-fixture.tsx"]);
   server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === "/ws") return new Response(null, { status: 404 });
@@ -46,10 +48,10 @@ try {
     // ENOENT in this handler, and Bun ends the run with exit 1 after every check passed
     if (path === "/api/health") return new Response(null, { status: 404 });
     // a count asks the server whether counting is on; this fictional server has no telemetry, and a page not answered
-    // counts nothing (src/lib/usageCounters.ts). Served from the folder, it would throw ENOENT as above
+    // counts nothing (apps/web/src/lib/usageCounters.ts). Served from the folder, it would throw ENOENT as above
     if (path === "/api/telemetry") return new Response(null, { status: 404 });
     // the terminal's libghostty module, which the app fetches beside its own files
-    if (path === "/shared/ghostty/ghostty-vt.wasm") return new Response(Bun.file(join(import.meta.dir, "../shared/ghostty/ghostty-vt.wasm")));
+    if (path === "/packages/ghostty-wasm/ghostty-vt.wasm") return new Response(Bun.file(join(import.meta.dir, "../packages/ghostty-wasm/ghostty-vt.wasm")));
     return path === "/" ? new Response('<html><head><link rel="stylesheet" href="/chat-history-fixture.css"></head><body><div id="root"></div><script type="module" src="/chat-history-fixture.js"></script></body></html>', { headers: { "Content-Type": "text/html" } }) : new Response(Bun.file(join(root, path.slice(1))));
   } });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
@@ -501,6 +503,6 @@ try {
 } finally {
   releases.forEach((release) => release());
   await browser?.close();
-  server?.stop(true);
+  await server?.stop(true);
   rmSync(root, { recursive: true, force: true });
 }

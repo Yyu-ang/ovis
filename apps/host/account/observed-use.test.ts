@@ -1,0 +1,65 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ACCOUNT_DEVICES_FILE, AccountDeviceStore, type AccountRowPorts } from "./account-devices.ts";
+import { keyOf, listOrigins, SERVER, snapshotList } from "./account-devices.test-helpers.ts";
+
+const DAY = 24 * 60 * 60_000;
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+function machine() {
+  const dir = mkdtempSync(join(tmpdir(), "s2-28-"));
+  dirs.push(dir);
+  const clock = { now: Date.UTC(2026, 0, 1, 12) };
+  const events: string[] = [];
+  const guard = { admits: true };
+  const ports: AccountRowPorts = {
+    closeSessions: (rowId, reason) => { events.push(`close ${rowId} ${reason}`); },
+    heldByDevicesJson: () => false,
+    admits: () => guard.admits,
+    now: () => clock.now,
+    admitOrigin: listOrigins(),
+  };
+  const store = new AccountDeviceStore(dir, SERVER, ports);
+  const list = (names: readonly string[]) => snapshotList(names);
+  const live = (keys: readonly string[]) => {
+    store.commitList(list(keys));
+    for (const row of store.rows()) store.access(row.id);
+    events.length = 0;
+  };
+  const day = (id: string) => (JSON.parse(readFileSync(join(dir, ACCOUNT_DEVICES_FILE), "utf8")) as { devices: { id: string; last_signin_day: string | null; state: string }[] }).devices.find((row) => row.id === id);
+  return { clock, events, guard, store, list, live, day };
+}
+
+describe("S2-28 expiry by use this PC saw (T54, T55)", () => {
+  test("T54: only authenticated PC use moves the day, and elapsed days do not end a listed row", () => {
+    const pc = machine();
+    pc.live(["k-used", "k-idle"]);
+    const [used, idle] = pc.store.rows();
+    // an admission is no use: the day stays empty until this PC sees the row sign in, and expiry counts from admission
+    expect(pc.day(used!.id)?.last_signin_day).toBeNull();
+
+    // a list naming the key, a refused sign-in and a later read are no use: only a proved sign-in or request is
+    pc.clock.now += 30 * DAY;
+    pc.store.commitList(pc.list(["k-used", "k-idle"]));
+    pc.store.seen(used!.id);
+    expect(pc.day(used!.id)?.last_signin_day).toBe("2026-01-31");
+    expect(pc.day(idle!.id)?.last_signin_day).toBeNull();
+
+    pc.clock.now += 61 * DAY;
+    expect(pc.store.access(idle!.id)).toEqual({ ok: true });
+    expect(pc.store.access(used!.id)).toEqual({ ok: true });
+  });
+
+  test("P9: only a use this PC saw is reported, as a UTC day per key; an admission alone reports nothing", () => {
+    const pc = machine();
+    pc.live(["k-used", "k-quiet"]);
+    const [used] = pc.store.rows();
+    expect(pc.store.usedReport()).toEqual([]);
+    pc.clock.now += 3 * DAY;
+    pc.store.seen(used!.id);
+    expect(pc.store.usedReport()).toEqual([{ key: keyOf("k-used"), day: "2026-01-04" }]);
+  });
+});

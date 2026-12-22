@@ -8,15 +8,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
 import { build as viteBuild } from "vite";
-import { repoDiffResponse } from "../server/repo-diff.ts";
-import { serveStatic } from "../server/static.ts";
+import { repoDiffResponse } from "../apps/host/services/files/repo-diff.ts";
+import { contentSecurityPolicy } from "../apps/host/routes/static.ts";
 import { appContext, installClock } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { startRendererTiming } from "./repo-diff-task-timing.ts";
-import { KO as KO_TEXT } from "../src/lib/i18n.ko.ts";
+import { partUnits } from "./script-parts.ts";
+import { sheetEntryLeft } from "./sheets-settled.ts";
+import { KO as KO_TEXT } from "../apps/web/src/lib/i18n.ko.ts";
+import { isolateGit, testGitEnv } from "./test-git.ts";
 
-process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
-process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+isolateGit();
 
 const BIG_LINES = 10_000;
 const SMALL_LINES = 400;
@@ -26,7 +28,7 @@ const evidence = process.env.UI_EVIDENCE_DIR;
 if (evidence) mkdirSync(evidence, { recursive: true });
 
 function git(cwd: string, ...args: string[]): string {
-  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-C", cwd, ...args], { env: testGitEnv(), stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
   return result.stdout.toString();
 }
@@ -116,10 +118,11 @@ function fixtures(): { main: string; detached: string; plain: string; long: stri
   mkdirSync(join(long, "src"), { recursive: true });
   git(long, "init", "-q", "-b", "main");
   const tall = `export const tall = "${"word ".repeat(3000)}haystack";\n`;
-  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(600)} old";\n${tall}`);
+  // both matches sit past column 1 000, where Pierre cuts a row by default (tokenizeMaxLineLength)
+  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(1200)} old";\n${tall}`);
   git(long, "add", ".");
   git(long, "commit", "-q", "-m", "long");
-  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(600)} needle";\n${tall}`);
+  writeFileSync(join(long, "src/long.ts"), `export const short = 1;\nexport const wide = "${"x".repeat(1200)} needle";\n${tall}`);
 
   const fork = join(root, "fork");
   mkdirSync(join(fork, "src"), { recursive: true });
@@ -263,6 +266,8 @@ async function openFiles(page: Page, paneId: string, machine = "local", words: W
 async function closeFiles(page: Page, words: Words = EN): Promise<void> {
   await page.evaluate(() => window.repoDiffQA.closeFiles());
   await page.getByRole("dialog", { name: words.files, exact: true }).waitFor({ state: "detached" });
+  // a dialog opened before the closed one steps off its entry hears that Back as its own and closes
+  await sheetEntryLeft(page);
 }
 async function changeRows(page: Page, scope = "workspace"): Promise<string[]> {
   const list = page.locator(`.repo-changes:not([aria-busy='true']) .repo-changes-list[data-scope='${scope}']`);
@@ -346,7 +351,8 @@ async function shot(page: Page, name: string): Promise<void> {
   if (evidence) await page.screenshot({ path: join(evidence, `repo-diff-${name}.png`) });
 }
 async function branchShot(page: Page, name: string): Promise<void> {
-  if (evidence) await page.screenshot({ path: join(evidence, `branch-review-${name}.png`) });
+  // Keep the full viewport without rasterizing nine times as many pixels on the DPR-3 phone.
+  if (evidence) await page.screenshot({ path: join(evidence, `branch-review-${name}.png`), scale: "css" });
 }
 async function refRows(page: Page): Promise<string[]> {
   const list = page.locator(".repo-changes-refs:not([aria-busy='true'])");
@@ -362,7 +368,7 @@ async function scopesSettled(page: Page): Promise<void> {
   await page.waitForFunction(() => {
     const probe = document.createElement("span");
     document.body.append(probe);
-    probe.style.backgroundColor = "var(--bg-hover)";
+    probe.style.backgroundColor = "var(--segmented-chosen-bg)";
     const pressed = getComputedStyle(probe).backgroundColor;
     probe.remove();
     const pill = matchMedia("(pointer: coarse)").matches ? "::before" : null;
@@ -446,6 +452,18 @@ async function branchReview(page: Page, label: string, width: 390 | 1440, theme:
     return { list: box(".repo-changes-refs").top, compare: box(".repo-changes-base-form button[type=submit]").bottom, field: box(".repo-changes-base-input").bottom, position: getComputedStyle(document.querySelector(".repo-changes-refs")!).position };
   });
   assert.ok(placed.position === "static" && placed.list >= placed.compare && placed.list >= placed.field, `${label}: the list sits under the field and Compare: ${JSON.stringify(placed)}`);
+  if (!phone) {
+    await choose.click();
+    await page.locator(".repo-changes-refs").waitFor({ state: "detached" });
+    await choose.hover();
+    await page.mouse.down();
+    const main = page.locator(".repo-changes-ref").filter({ has: page.locator(".menu-item-main", { hasText: /^main$/ }) });
+    await main.hover();
+    await main.and(page.locator("[aria-selected='true']")).waitFor();
+    await page.mouse.up();
+    assert.equal(await base.inputValue(), "main", `${label}: releasing on a branch selects it`);
+    assert.equal(await compare.isEnabled(), true, `${label}: Compare is enabled after a drag`);
+  }
   await base.fill("zzz");
   assert.equal(await refNote(page), t("No branch matches; Compare takes the name as typed."), `${label}: no match says so`);
   await shoot("picker-no-match");
@@ -696,9 +714,9 @@ try {
   symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
   symlinkSync(join(repo, "scripts/repo-diff-fixture.tsx"), join(root, "fixture.tsx"));
   writeFileSync(join(root, "index.html"), '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/fixture.tsx"></script></body></html>');
-  await viteBuild({ configFile: join(repo, "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
-  const policy = (await serveStatic("/")).headers.get("content-security-policy");
-  assert.ok(policy, "build the app before its enforcing CSP regression");
+  await viteBuild({ configFile: join(repo, "apps", "web", "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
+  // the shell's own policy, as the server sends it with index.html, with no build to serve
+  const policy = contentSecurityPolicy();
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const url = new URL(request.url);
     const answer = await api(request, url);
@@ -713,7 +731,8 @@ try {
   browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
   assert.match(browser.version(), /^\d+\./, "a browser launched");
 
-  for (const [width, theme] of [[1440, "dark"], [1440, "light"], [390, "dark"], [390, "light"]] as const) {
+  const part = partUnits();
+  for (const [width, theme] of part.own([[1440, "dark"], [1440, "light"], [390, "dark"], [390, "light"]] as const)) {
     const label = `${width}px ${theme}`;
     const phone = width === 390;
     const context = await appContext(browser, { viewport: { width, height: phone ? 844 : 900 }, deviceScaleFactor: phone ? 3 : 1, isMobile: phone, hasTouch: phone, colorScheme: theme });
@@ -1102,7 +1121,7 @@ try {
       const gutter = scroller.querySelector("[data-gutter]")?.getBoundingClientRect().right ?? box.left;
       return { text: range.toString(), left: rect.left, right: rect.right, from: Math.max(box.left, gutter), to: box.left + scroller.clientWidth, scrolled: scroller.scrollLeft };
     });
-    const inViewAcross = async (step: string): Promise<{ scrolled: number }> => {
+    const inViewAcross = async (step: string): Promise<{ text: string; scrolled: number }> => {
       try {
         await page.waitForFunction(() => {
           const range = [...(CSS.highlights.get("repo-diff-find") ?? [])][0] as Range | undefined;
@@ -1121,6 +1140,7 @@ try {
     await query.fill("needle");
     await foundAt(page, "1 of 1", "Added line 2", `${label} long line`);
     const far = await inViewAcross("needle");
+    assert.equal(far.text, "needle", `${label}: the match past column 1 000 is painted: ${JSON.stringify(far)}`);
     assert.ok(far.scrolled > 0, `${label}: the rows scrolled across to the match: ${JSON.stringify(far)}`);
     await findShot(page, width, theme, "long-line");
     await query.fill("export const wide");
@@ -1229,7 +1249,7 @@ try {
     await context.close();
   }
 
-  {
+  if (part.next()) {
     const context = await appContext(browser, { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, colorScheme: "dark" });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "ko", theme: "dark" })));
     const page = await context.newPage();
@@ -1242,7 +1262,7 @@ try {
     await context.close();
   }
 
-  {
+  if (part.next()) {
     const context = await appContext(browser, { viewport: { width: 1440, height: 900 } });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
     const page = await context.newPage();
@@ -1269,7 +1289,7 @@ try {
     console.log("PASS a branch list still on its way is dropped when the reader switches PC");
   }
 
-  for (const width of [1440, 390] as const) {
+  for (const width of part.own([1440, 390] as const)) {
     const phone = width === 390;
     const context: BrowserContext = await appContext(browser, { viewport: { width, height: phone ? 844 : 900 }, deviceScaleFactor: phone ? 3 : 1, isMobile: phone, hasTouch: phone });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
@@ -1323,7 +1343,7 @@ try {
     console.log(`PASS ${width}px: another pane, folder or PC starts the Branch scope over, and a list read for the target left behind is dropped`);
   }
 
-  {
+  if (part.next()) {
     const context = await appContext(browser, { viewport: { width: 1440, height: 900 } });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
     const page = await context.newPage();
@@ -1342,7 +1362,7 @@ try {
     console.log("PASS a remote PC's changes and files read through its bridge");
   }
 
-  {
+  if (part.next()) {
     const app = join(root, "demo");
     await buildDemoApp(app);
     const index = join(app, "index.html");
@@ -1399,5 +1419,5 @@ try {
   }
   console.log("repository diff: browser OK (list, bounded rows, unified/split, fold, copy, open file, Back/Close/focus, unavailable kinds, staged/commits/errors, branch against a base, remote, demo)");
 } finally {
-  await browser?.close(); server?.stop(true); demoServer?.stop(true); rmSync(root, { recursive: true, force: true });
+  await browser?.close(); await server?.stop(true); await demoServer?.stop(true); rmSync(root, { recursive: true, force: true });
 }

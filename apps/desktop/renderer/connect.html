@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ovis</title>
+  <link rel="stylesheet" href="connect.css">
+</head>
+<body>
+  <!-- the words are main's, in the app's language (connect.js, main.ts ScreenWords): English here until the first status -->
+  <main>
+    <!-- both marks are copied in by scripts/build.ts stage: apps/mobile's, and apps/web's logo-light.png for the light theme -->
+    <picture>
+      <source srcset="ovis-logo-light.png" media="(prefers-color-scheme: light)">
+      <img class="logo" src="ovis-logo.png" alt="Ovis" width="152" height="54">
+    </picture>
+    <h1 id="title">Starting Ovis…</h1>
+    <ul class="steps">
+      <li id="core" data-state="pending">
+        <span class="mark" aria-hidden="true"></span>
+        <span class="name"><span id="terminals">Terminals</span> <span class="version" id="hc-version"></span></span>
+        <span class="state" id="core-state"></span>
+      </li>
+      <li id="server" data-state="pending">
+        <span class="mark" aria-hidden="true"></span>
+        <span class="name" id="server-name">Ovis server</span>
+        <span class="state" id="server-state"></span>
+      </li>
+    </ul>
+    <!-- a failed start (main.ts, startFailure.ts): one sentence and one action, in the app's words; its raw words behind Details -->
+    <p class="sentence" id="sentence" role="alert" hidden></p>
+    <div class="row">
+      <button type="button" class="primary" id="action" hidden></button>
+      <button type="button" id="quit" hidden></button>
+      <button type="button" class="link" id="details" aria-expanded="false" aria-controls="detail" hidden></button>
+    </div>
+    <pre class="detail" id="detail" hidden></pre>
+    <div class="row">
+      <button type="button" id="retry" hidden></button>
+      <button type="button" id="logs" hidden></button>
+    </div>
+    <!-- a downloaded update, in the app's own words (apps/web/src/text.ts): also when the server here cannot start -->
+    <div class="update" id="update" role="status" hidden>
+      <span id="update-text"></span>
+      <button type="button" id="update-install"></button>
+    </div>
+  </main>
+  <script src="connect.js"></script>
+</body>
+</html>

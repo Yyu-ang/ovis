@@ -14,10 +14,8 @@ one.
 **Importing a file again replaces the theme of that name.** Change a color, import the file once
 more, and the new colors take the place of the old ones, on whichever side drew them. Only a theme
 with the same name and the same sides is replaced: a dark file and a light file of one name are
-kept as two themes, and each then says its sides on its card and on its Remove button. A name is
-kept as it is written, with the joiners and the emoji selector that Persian and Indic words and
-emoji need, and without any other character that draws nothing. Two names that look the same
-are the same name.
+kept as two themes, and each then says its sides on its card and on its Remove button. Two names
+that look the same are the same name.
 
 ## The colors
 
@@ -32,7 +30,7 @@ A theme is the sixteen colors of a [Base16](https://github.com/chriskempson/base
 | `base03` | Strong borders, the idle status dot |
 | `base04` | Dim text: secondary lines, line numbers |
 | `base05` | Text, the terminal's text and cursor |
-| `base06`, `base07`, `base0F` | Read and kept, not drawn yet |
+| `base06`, `base07`, `base0F` | Read and kept, not drawn |
 | `base08` | Red: an agent waiting for you, errors; the terminal's red on a light theme |
 | `base09` | Orange: numbers in code |
 | `base0A` | Yellow: notices, types in code |
@@ -45,12 +43,13 @@ Every other color the app uses (hover steps, tints, shadows, a light theme's ter
 derived from these.
 
 **Colors are adjusted until they can be read.** Ovis holds an imported theme to the same contrast
-floors as its own themes: 4.5:1 for text and code on the surfaces they sit on, 3:1 for status
-colors. A color under its floor keeps its hue and is made lighter or darker by the smallest step
-that clears the floor. The text takes such a step to stay readable on the theme's own surfaces; a
-surface it could only be read on by moving far moves toward the background instead. A hovered or
-selected row always stays a visible step off the background, also where a file gives it the
-background's own color. A theme whose colors already read is drawn exactly as written.
+floors as its own themes: 4.5:1 for text, code and status colors on the surfaces they sit on, 3:1
+for the idle status dot. A color under its floor keeps its hue and is made lighter or darker by
+the smallest step that clears the floor. The text takes such a step to stay readable on the
+theme's own surfaces; a surface it could only be read on by moving far moves toward the background
+instead. A hovered or selected row always stays a visible step off the background, also where a
+file gives it the background's own color. A theme whose colors already read is drawn exactly as
+written.
 
 **Only `base00` and `base05` are required.** A surface or grey that is left out is a step between
 the background and the text, and a hue that is left out is the text color, so a file with two
@@ -117,6 +116,43 @@ scheme is one side: a background darker than the text is a dark theme. A file wi
 light side is the JSON above; YAML that holds two sides (a `dark:` or `light:` block, or a color
 named twice) is refused rather than read as one, and the message says so. Keys may be quoted, as
 values may.
+
+## From a Ghostty config
+
+**Settings > Terminal > Ghostty config > Import** reads the [Ghostty](https://ghostty.org) config
+on the PC and takes what Ovis also has a setting for. With the path left empty it reads every file
+where Ghostty looks, in Ghostty's order (`config`, then `config.ghostty`, under
+`$XDG_CONFIG_HOME/ghostty` or `~/.config/ghostty`, then on a Mac under
+`~/Library/Application Support/com.mitchellh.ghostty`), so a later file wins; a path written there,
+absolute or starting with `~/`, reads that file instead. Its `config-file` includes are read as
+Ghostty reads them: after the files, as one list in the order they were met (an include of an
+include comes after the ones already listed), each relative to the file that named it, a `?` one
+only if it is there, and an empty `config-file =` clearing the list. A theme it names is looked up
+in `themes/` in Ghostty's config folder, then where Ghostty is installed; `~/` in a theme path is the home
+folder.
+
+| Ghostty key | What it sets in Ovis |
+|---|---|
+| `font-family` (each line a fallback) | The terminal font |
+| `font-size` | The terminal text size, rounded and held to 9 to 22 |
+| `scrollback-limit-bytes` (`scrollback-limit`) | Scrollback, the nearest size offered; only where the PC runs herdr-core |
+| `theme`, `background`, `foreground`, `selection-background`, `palette` | An imported theme named Ghostty |
+
+The colors become a theme like a file's, with `background` as `base00`, `foreground` as `base05`,
+`selection-background` as `base02`, and palette colors 1 to 6 and 8 as `base08`, `base0B`, `base0A`,
+`base0D`, `base0E`, `base0C` and `base03`; the config's own colors win over its theme's, and a
+`light:…,dark:…` theme gives both sides. Importing again replaces that theme. Other palette
+colors have no place, since a dark theme's terminal keeps xterm's colors. A color must be written
+`#rrggbb` or `rrggbb`: an X11 color name is skipped.
+
+Every other key is listed as skipped, with why where it is close to a setting (`cursor-style`:
+the program in the pane sets its cursor; `copy-on-select`: herdr's `copy_on_select` decides).
+Only the values of the keys above leave the PC. Other keys are sent by name, at most 50 and the
+rest counted, and only names shaped as Ghostty's (`lowercase-words`); any other line is only
+counted, never sent. Every file is read under the same rules as a file opened in Ovis: nothing in
+a protected folder (`~/.ssh`, `~/.claude`, Ovis's own state) and no sensitive file (`.env`, a
+key file) is read, and a path that is missing, refused or no file is answered alike. A device that
+can only watch cannot import, and neither can a PC whose files Ovis reads on another machine.
 
 ## Limits
 

@@ -4,9 +4,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { BrowserContext, Locator, Page } from "playwright-core";
 import { withDemoBrowser } from "./demo-browser.ts";
-import { KO } from "../src/lib/i18n.ko.ts";
+import { partUnits } from "./script-parts.ts";
+import { KO } from "../apps/web/src/lib/i18n.ko.ts";
 
-// The demo pairs no real device and holds no credential; `?demo_devices=` picks its states (site/demo/transport.ts).
+// The demo pairs no real device and holds no credential; `?demo_devices=` picks its states (apps/web/site/demo/pcRoutes.ts).
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
 const evidence = process.env.UI_EVIDENCE_DIR || "";
 const NOTICE = '[data-testid="device-paired-notice"]';
@@ -43,6 +44,18 @@ async function open(context: BrowserContext, port: number, search: string): Prom
 
 async function reveal(target: Locator): Promise<void> {
   await target.evaluate((node) => node.scrollIntoView({ block: "end" }));
+}
+
+/**
+ * With no device paired the list says so, and the connection map over it, which then draws this PC alone, says it in
+ * the list's own words (`words`): once each, and nowhere else on the page.
+ */
+async function nonePaired(page: Page, words: string): Promise<void> {
+  const map = page.locator('[data-testid="relay-orbit-map"]');
+  await page.locator(".devices-panel").getByText(words, { exact: true }).waitFor();
+  await map.getByText(words, { exact: true }).waitFor();
+  assert.equal(await page.getByText(words, { exact: true }).count(), 2, "the list and the map say it once each");
+  assert.equal(await map.locator("[data-orbit-node]").count(), 0, "the map draws this PC alone");
 }
 
 /**
@@ -130,7 +143,7 @@ async function dialogAnimations(page: Page): Promise<string[]> {
 /**
  * Every running animation of a dialog's scrim and surface held at `share` of its duration: 0 is its
  * first frame, 1 its last. Returns the surface's top edge then, read from the animation's own target,
- * which for a closed sheet's drop sits in a closed shadow root no query reaches (src/lib/sheets.ts).
+ * which for a closed sheet's drop sits in a closed shadow root no query reaches (apps/web/src/lib/sheets.ts).
  */
 async function holdAt(page: Page, share: number): Promise<number> {
   return page.evaluate((share) => {
@@ -152,7 +165,7 @@ async function holdAt(page: Page, share: number): Promise<number> {
 /**
  * Holds the next dialog animation at its first moment, whatever the host's load: each one that
  * starts on a dialog's scrim or surface is paused as the node it runs on is put in, and the closed
- * sheet's fallback removal (src/lib/sheets.ts LEAVE_MS, 600 ms) is not scheduled, so its drop stays
+ * sheet's fallback removal (apps/web/src/lib/sheets.ts LEAVE_MS, 600 ms) is not scheduled, so its drop stays
  * until it has played out. `disarm` undoes both; `release` also lets the held animations run on.
  */
 async function arm(page: Page): Promise<void> {
@@ -220,7 +233,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
     { width: 1440, theme: "light", language: "en" }, { width: 1440, theme: "dark", language: "en" },
     { width: 390, theme: "light", language: "ko" },
   ];
-  for (const { width, theme, language } of matrix) {
+  for (const { width, theme, language } of partUnits().own(matrix)) {
     const phone = width === 390;
     const height = phone ? 844 : 900;
     const label = (name: string): string => strings(language)[name] ?? name;
@@ -371,7 +384,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
         await revoked.waitFor();
         assert.equal(await page.locator(ROW).count(), 0, "every device went");
         assert.equal(await row.count(), 0, "with nothing paired there is nothing to revoke");
-        await page.getByText(label("No devices paired yet."), { exact: true }).waitFor();
+        await nonePaired(page, label("No devices paired yet."));
         await reveal(revoked);
         await capture(page, `${prefix}-revoked`, about("revoked"));
         await page.close();
@@ -570,16 +583,48 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
       {
         const { page, errors } = await open(context, server.port, "&demo_devices=relay");
         errorsOf.push(errors);
-        // Check now is a line of its own atop the devices list: this PC's row carries no slot for it
-        const self = page.locator(".settings-dialog .devices-check");
+        // Check now sits at the end of this PC's own row, on the line of its name and tag, and has no line of its own
+        const self = page.locator('.settings-dialog [data-testid="this-pc"]');
         const check = self.getByRole("button", { name: label("Check now"), exact: true });
         await check.waitFor();
+        assert.equal(await page.locator(".settings-dialog .devices-check").count(), 0, "Check now has no line of its own");
+        const placed = async (): Promise<Record<string, boolean>> => await self.evaluate((row) => {
+          const box = row.getBoundingClientRect();
+          const button = row.querySelector(".my-device-check button")!.getBoundingClientRect();
+          const name = row.querySelector(".devices-name")!.getBoundingClientRect();
+          const tag = row.querySelector(".devices-kind.is-self")!.getBoundingClientRect();
+          // the name's own words, not its box (a flex item that shrinks whatever its text does)
+          const range = document.createRange();
+          range.selectNodeContents(row.querySelector(".settings-label")!.firstChild!);
+          const words = [...range.getClientRects()];
+          const middle = (rect: DOMRect): number => (rect.top + rect.bottom) / 2;
+          return {
+            atRowEnd: Math.abs(box.right - button.right) <= 0.5,
+            insideRow: button.top >= box.top - 0.5 && button.bottom <= box.bottom + 0.5,
+            // a button the row's wrap sent under the name would stand lower than the name, not level with it
+            levelWithName: button.left >= name.right - 0.5 && Math.abs(middle(button) - middle(name)) <= 1,
+            nameBeforeButton: words.length > 0 && words.every((rect) => rect.right <= button.left + 0.5 && rect.left >= box.left - 0.5),
+            tagBeforeButton: tag.right <= button.left + 0.5 && tag.left >= box.left - 0.5,
+          };
+        });
+        const where = { atRowEnd: true, insideRow: true, levelWithName: true, nameBeforeButton: true, tagBeforeButton: true };
+        assert.deepEqual(await placed(), where, `Check now sits at the end of this PC's row, level with its name, at ${width}`);
         await reveal(self);
         await capture(page, `${prefix}-check-now`, about("check-now"));
+        // a PC named as long as a real one, then one long word: the name wraps before the button, which keeps its place.
+        // The name is set in place and put back, so React's own text stays what it rendered
+        const pcName = self.locator(".settings-label");
+        const rendered = await pcName.evaluate((name) => (name.firstChild as Text).data);
+        for (const long of ["hasang-uui-MacBookPro-at-the-office.local", "devswhaThinkStationP620WorkstationLab"]) {
+          await pcName.evaluate((name, text) => { (name.firstChild as Text).data = text; }, long);
+          assert.deepEqual(await placed(), where, `with the PC name ${long}, Check now keeps its place at ${width}`);
+          assert.deepEqual(await overflow(page), [], `nothing reaches past the edge with the PC name ${long} at ${width}`);
+        }
+        await pcName.evaluate((name, text) => { (name.firstChild as Text).data = text; }, rendered);
         assert.deepEqual(await overflow(page), [], `nothing reaches past the edge beside Check now at ${width}`);
         if (phone) {
-          // the button keeps the row's size; a finger's 44 px reaches it through its expander, read by hit-testing
-          // half-pixel steps out from its edges (the device pixel grid may round the expander's edge by under a pixel)
+          // a finger's 44 px, read by hit-testing half-pixel steps out from the button's edges (the device pixel grid
+          // may round an edge by under a pixel): nothing of the row lies over the button, and it takes no more than its own
           const reach = await check.evaluate((button) => {
             const box = button.getBoundingClientRect();
             const x = box.left + box.width / 2;
@@ -615,7 +660,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
       {
         const { page, errors } = await open(context, server.port, "&demo_devices=empty");
         errorsOf.push(errors);
-        await page.getByText(label("No devices paired yet."), { exact: true }).waitFor();
+        await nonePaired(page, label("No devices paired yet."));
         assert.equal(await page.locator(".devices-revoke-all").count(), 0, "an empty list offers no revoke-all");
         await page.locator(".devices-panel").evaluate((node) => node.scrollIntoView({ block: "end" }));
         await capture(page, `${prefix}-empty`, about("empty"));
@@ -623,7 +668,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
       }
 
       {
-        // no device paired here, two the PC's account let in, this one among them (site/demo/transport.ts `demo_devices=account`);
+        // no device paired here, two the PC's account let in, this one among them (apps/web/site/demo/pcRoutes.ts `demo_devices=account`);
         // the relay is on, so a phone's own row also carries Use the relay
         const { page, errors } = await open(context, server.port, "&demo_devices=account&demo_relay=on");
         errorsOf.push(errors);
@@ -632,7 +677,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
         assert.equal(await joined.locator(".devices-kind", { hasText: label("Through your account") }).count(), 1, "the row says the account let it in");
         assert.equal(await page.getByText(label("No devices paired yet."), { exact: true }).count(), 0, "a list of such devices alone is not empty");
         assert.equal(await page.locator(".devices-revoke-all").count(), 0, "such devices alone offer no Revoke all");
-        assert.equal(await joined.getByRole("button", { name: label("Revoke {name}").replace("{name}", "Galaxy S25"), exact: true }).count(), 1, "the row has its own Revoke");
+        assert.equal(await joined.getByRole("button", { name: label("Remove {name}").replace("{name}", "Galaxy S25"), exact: true }).count(), 1, "the row has its own Remove");
         // this device's row wears three pills: its kind, the account, and this device; each whole, in the name, clear of the buttons
         const self = page.locator(ROW, { hasText: "iPhone · Safari" });
         // the button waits for the relay's status, read apart from the device list
@@ -701,7 +746,7 @@ await withDemoBrowser({ tempPrefix: "herdr-device-security-demo-" }, async ({ ne
       }
 
       {
-        // the fictional phone waits until it is let go (site/demo/transport.ts `demo_pairing=held`), so the
+        // the fictional phone waits until it is let go (apps/web/site/demo/pcRoutes.ts `demo_pairing=held`), so the
         // code is seen before its enrollment takes it away
         const { page, errors } = await open(context, server.port, "&demo_pairing=held");
         errorsOf.push(errors);

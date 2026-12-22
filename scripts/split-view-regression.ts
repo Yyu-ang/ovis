@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, Page, Route, WebSocket } from "playwright-core";
-import { herdrRpc, paneFocus, paneRead, paneSplit, sessionSnapshot, tabCreate, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import type { TabMovedToWorkspace } from "../shared/protocol.ts";
+import { herdrRpc, paneFocus, paneRead, paneSplit, sessionSnapshot, tabCreate, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import type { TabMovedToWorkspace } from "../packages/protocol/protocol.ts";
+import { partUnits } from "./script-parts.ts";
 import { shownRows } from "./shown-rows.ts";
 
 export async function checkSplitView(browser: Browser, origin: string): Promise<void> {
@@ -53,6 +54,10 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
   const isActive = (page: Page, side: string) => page.waitForFunction((which) => document.querySelector(`.pane-slot[data-side="${which}"]`)?.classList.contains("is-active") === true, side);
   const splitRight = async (page: Page, pane: string, options: { newTargetAtDrop?: boolean } = {}): Promise<void> => {
     const area = page.locator(".pane-split");
+    // A chat pane draws an empty transcript list until its first answer, then swaps the list for the
+    // terminal text (these panes have no conversation). The swap removes the node the last dragover
+    // went to, and a drop sent there never reaches the app: drag only over the answered view.
+    await page.waitForFunction(() => document.querySelector(".pane-split .chat-transcript-virtual") === null);
     const source = page.locator(`.pane-select[title^="${pane} —"]`);
     await source.waitFor({ state: "visible" });
     await source.scrollIntoViewIfNeeded();
@@ -113,8 +118,9 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
     }
   };
 
+  const part = partUnits();
   try {
-    {
+    if (part.next()) {
       const [openPane, otherPane, probe] = await panesFor("open", "other", "probe") as [string, string, string];
       const { page, errors } = await open([openPane, otherPane, probe], "chat");
       const report = (pane: string, state: string) => herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "claude", state });
@@ -149,7 +155,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       await page.waitForFunction(() => document.querySelectorAll(".pane-slot").length === 1);
       await block(otherPane);
       await card.waitFor({ state: "visible" });
-      assert.match((await card.getAttribute("aria-label")) ?? "", /\bINPUT\b/);
+      assert.match((await card.getAttribute("aria-label")) ?? "", /\bNeeds you\b/);
       await unblock(otherPane);
       console.log("PASS the other half's pane is spared alerts only while that half is drawn");
 
@@ -167,7 +173,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       assert.deepEqual(errors, []);
     }
 
-    {
+    if (part.next()) {
       const [left, right] = await panesFor("upload-left", "upload-right") as [string, string];
       let held: Route | null = null;
       const { page, errors } = await open([left, right], "terminal", (context) => context.route("**/api/pane/image**", (route) => { held = route; }));
@@ -192,7 +198,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       assert.deepEqual(errors, []);
     }
 
-    {
+    if (part.next()) {
       const [left, right] = await panesFor("keep-left", "keep-right") as [string, string];
       const sockets: WebSocket[] = [];
       const { page, errors } = await open([left, right], "chat", async (context) => {
@@ -201,6 +207,9 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       await splitRight(page, right);
       const kept = (await half(page, "right").locator(".pane-terminal").elementHandle())!;
       await half(page, "right").locator(`.pane-frame[data-layout-pane="${right}"]`).getByRole("log").waitFor();
+      // The chat log shows without the half's terminal connection, which opens its socket only once its own
+      // mount has set up, possibly after the log: wait for that socket itself.
+      if (sockets.length < 2) await page.waitForEvent("websocket", { predicate: () => sockets.length >= 2, timeout: 10_000 });
       assert.equal(sockets.length, 2, "the second half opens a second socket to the PC");
       await half(page, "left").getByRole("button", { name: "Close this half", exact: true }).click();
       await page.waitForFunction(() => document.querySelectorAll(".pane-slot").length === 1);
@@ -212,7 +221,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       assert.deepEqual(errors, []);
     }
 
-    {
+    if (part.next()) {
       const [opened, dragged] = await panesFor("preview-open", "preview-dragged") as [string, string];
       const { page, errors } = await open([opened, dragged], "chat");
       const area = page.locator(".pane-split");
@@ -320,7 +329,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       assert.deepEqual(errors, []);
     }
 
-    {
+    if (part.next()) {
       const [first] = await panesFor("tabs") as [string];
       const workspaceId = workspaces[workspaces.length - 1]!;
       const second = (await tabCreate({ workspaceId })).root_pane.pane_id;
@@ -376,7 +385,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       assert.deepEqual(errors, []);
     }
 
-    {
+    if (part.next()) {
       const [first, other] = await panesFor("title-drag", "title-drag-other") as [string, string];
       const beside = (await paneSplit(first, "right", false)).pane_id;
       const { page, errors } = await open([first, beside, other], "terminal");
@@ -454,7 +463,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a title dragged onto the other half showing another tab opens its pane there");
     }
 
-    {
+    if (part.next()) {
       const [first, elsewhere] = await panesFor("title-swap", "title-swap-focus") as [string, string];
       const beside = (await paneSplit(first, "right", false)).pane_id;
       await paneFocus(elsewhere);
@@ -560,7 +569,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a sidebar row dropped on a title of its tab still opens a half");
     }
 
-    {
+    if (part.next()) {
       const [shown, hidden] = await panesFor("narrow-shown", "narrow-hidden") as [string, string];
       const { page, errors } = await open([shown, hidden], "chat");
       await splitRight(page, hidden);
@@ -582,7 +591,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a narrow window keeps the split, and a pick there changes the shown half alone");
     }
 
-    {
+    if (part.next()) {
       const [first] = await panesFor("overlap") as [string];
       const beside = (await paneSplit(first, "right", false)).pane_id;
       const frames: string[] = [];
@@ -658,7 +667,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a split drawing one tab in both halves types into it, and closing the duplicate keeps the survivor attached");
     }
 
-    {
+    if (part.next()) {
       const [first, firstOther, second, secondOther] = await panesFor("tab-one", "tab-one-other", "tab-two", "tab-two-other") as [string, string, string, string];
       const { page: firstPage, errors: firstErrors } = await open([first, firstOther, second, secondOther], "chat");
       const secondPage = await firstPage.context().newPage();
@@ -685,7 +694,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS split state is isolated per page in a shared browser context");
     }
 
-    {
+    if (part.next()) {
       const [left, right] = await panesFor("pointer-left", "pointer-right") as [string, string];
       const { page, errors } = await open([left, right], "terminal", undefined, { platform: "MacIntel" });
       await splitRight(page, right);
@@ -705,7 +714,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS right, middle and macOS Control-click presses leave the other half active");
     }
 
-    {
+    if (part.next()) {
       const [left, right] = await panesFor("lens-left", "lens-right") as [string, string];
       const { page, errors } = await open([left, right], "chat", undefined, { blockViewWrites: true });
       await splitRight(page, right);
@@ -724,7 +733,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS an inactive-half lens choice works and survives activation when storage writes fail");
     }
 
-    {
+    if (part.next()) {
       const [left, right] = await panesFor("grip-left", "grip-right") as [string, string];
       const { page, errors } = await open([left, right], "terminal");
       await splitRight(page, right);
@@ -750,7 +759,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a half's row end drags its pane into the other half");
     }
 
-    {
+    if (part.next()) {
       const [left, right] = await panesFor("new-target-left", "new-target-right") as [string, string];
       const { page, errors } = await open([left, right], "terminal");
       await page.locator(".pane-split").evaluate((area) => {
@@ -767,35 +776,12 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a drop on a node that replaced the hovered one still opens the half");
     }
 
-    {
+    if (part.next()) {
       const [pane] = await panesFor("mobile-glass") as [string];
       const { page, errors } = await open([pane], "chat");
       await page.setViewportSize({ width: 700, height: 500 });
-      await page.evaluate(() => {
-        const app = document.createElement("div");
-        app.id = "split-css-fixture";
-        app.className = "app";
-        app.style.cssText = "position:absolute;left:-2px;top:-2px;width:1px;height:1px;visibility:hidden;pointer-events:none";
-        const header = document.createElement("header");
-        header.className = "app-header";
-        const body = document.createElement("div");
-        body.className = "app-body";
-        const column = document.createElement("div");
-        column.className = "pane-column is-chat";
-        const split = document.createElement("div");
-        split.className = "pane-split";
-        const slot = document.createElement("div");
-        slot.className = "pane-slot";
-        const host = document.createElement("main");
-        host.className = "terminal-host";
-        slot.append(host);
-        split.append(slot);
-        column.append(split);
-        body.append(column);
-        app.append(header, body);
-        document.body.append(app);
-      });
-      const glassState = () => page.locator("#split-css-fixture").evaluate((app) => ({
+      await page.waitForFunction(() => document.querySelector(".app")?.classList.contains("has-glass-header") === true);
+      const glassState = () => page.locator(".app").evaluate((app) => ({
         over: getComputedStyle(app).getPropertyValue("--header-over").trim(),
         margin: getComputedStyle(app.querySelector(".app-header")!).marginBottom,
       }));
@@ -803,32 +789,37 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       assert.notEqual(initialGlass.over, "", "the nested pane host enables phone glass-header overlap");
       assert.ok(Number.parseFloat(initialGlass.margin) < 0, "the header overlaps the chat when no row comes first");
 
-      await page.locator("#split-css-fixture .pane-column").evaluate((column) => {
+      await page.locator(".app > .app-body > .pane-column").evaluate((column) => {
         const notice = document.createElement("p");
         notice.className = "pane-notice";
+        notice.dataset["syntheticGlassCheck"] = "1";
         notice.textContent = "Synthetic notice";
         column.insertBefore(notice, column.firstElementChild);
       });
+      await page.waitForFunction(() => document.querySelector(".app")?.classList.contains("has-glass-header") === false);
       const noticeState = await glassState();
       assert.equal(noticeState.over, "", "a visible notice keeps the header in flow");
-      assert.notEqual(await page.locator("#split-css-fixture .pane-notice").evaluate((notice) => getComputedStyle(notice).display), "none",
+      assert.notEqual(await page.locator('.pane-notice[data-synthetic-glass-check="1"]').evaluate((notice) => getComputedStyle(notice).display), "none",
         "the notice remains visible");
 
-      await page.locator("#split-css-fixture .pane-notice").evaluate((notice) => notice.remove());
-      await page.locator("#split-css-fixture .pane-slot").evaluate((slot) => {
+      await page.locator('.pane-notice[data-synthetic-glass-check="1"]').evaluate((notice) => notice.remove());
+      await page.locator(".app .pane-slot").first().evaluate((slot) => {
         const tabs = document.createElement("div");
         tabs.className = "tab-strip";
+        tabs.dataset["syntheticGlassCheck"] = "1";
         slot.insertBefore(tabs, slot.firstElementChild);
       });
+      await page.waitForFunction(() => document.querySelector(".app")?.classList.contains("has-glass-header") === false);
       const tabState = await glassState();
       assert.equal(tabState.over, "", "a visible tab strip keeps the header in flow");
-      assert.notEqual(await page.locator("#split-css-fixture .tab-strip").evaluate((tabs) => getComputedStyle(tabs).display), "none",
+      assert.notEqual(await page.locator('.tab-strip[data-synthetic-glass-check="1"]').evaluate((tabs) => getComputedStyle(tabs).display), "none",
         "the tab strip remains visible");
+      await page.locator('.tab-strip[data-synthetic-glass-check="1"]').evaluate((tabs) => tabs.remove());
       assert.deepEqual(errors, []);
       console.log("PASS phone glass-header selectors follow pane-slot nesting without covering notices or tabs");
     }
 
-    {
+    if (part.next()) {
       const [left, right, , , probe] = await panesFor("move-left", "move-right", "move-target", "move-back", "move-probe") as [string, string, string, string, string];
       const { page, errors } = await open([left, right], "terminal");
       await splitRight(page, right);
@@ -884,7 +875,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a tab moved to another workspace keeps its half of the split, active or not");
     }
 
-    {
+    if (part.next()) {
       const [left, right, , ] = await panesFor("tui-left", "tui-right", "tui-target") as [string, string, string];
       const target = workspaces.at(-1)!;
       // herdr tells this server of the move on its event stream, while the roster is read on another connection and can
@@ -948,7 +939,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS a pane moved outside this browser keeps its half, its draft and its lens under the new ID");
     }
 
-    {
+    if (part.next()) {
       const [one, two, three] = await panesFor("grid-one", "grid-two", "grid-three") as [string, string, string];
       const sockets: WebSocket[] = [];
       const { page, errors } = await open([one, two, three], "terminal", async (context) => {
@@ -1023,7 +1014,7 @@ export async function checkSplitView(browser: Browser, origin: string): Promise<
       console.log("PASS rows and columns, on a device that had turned them off: a pane opens below a slot, slots keep their terminals, a boundary moves from the keyboard, a reload keeps the layout and closing slots goes back to the active pane");
     }
 
-    {
+    if (part.next()) {
       const [pane] = await panesFor("removed-machine") as [string];
       const { page, errors } = await open([pane], "chat", (context) => context.addInitScript(() => {
         sessionStorage.setItem("ovis:split", JSON.stringify({

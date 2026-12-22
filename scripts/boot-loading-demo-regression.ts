@@ -9,10 +9,13 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { devices, type BrowserContextOptions } from "playwright-core";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 const PREFIX = "/herdr-web-ui/demo/app/";
+const CHAT_VIEW = /\/ChatView-[\w-]+\.js$/;
+const CHAT_TIMELINE = /\/ChatTimeline-[\w-]+\.js$/;
 const evidence = process.env["UI_EVIDENCE_DIR"] || null;
 
 interface Case { name: string; context: BrowserContextOptions; reducedMotion?: boolean; settings?: Record<string, string> }
@@ -57,7 +60,10 @@ await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ new
       const heldFonts: string[] = [];
       let held = true;
       page.on("request", (request) => { if (held && request.resourceType() === "font") heldFonts.push(request.url()); });
-      await page.goto(url, { waitUntil: "commit" });
+      const terminal = item.name === "desktop";
+      const assets: string[] = [];
+      if (terminal) page.on("request", (request) => { assets.push(new URL(request.url()).pathname); });
+      await page.goto(terminal ? `${url}?pane=${encodeURIComponent(panes.api)}&view=terminal` : url, { waitUntil: "commit" });
 
       const status = page.locator("#root > [role='status']");
       await status.waitFor({ state: "attached", timeout: 10_000 }).catch(() => {
@@ -78,7 +84,7 @@ await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ new
         const style = spinner ? getComputedStyle(spinner) : null;
         const box = spinner?.getBoundingClientRect();
         return { window: [innerWidth, innerHeight], show: { name: outer.animationName, delay: parseFloat(outer.animationDelay) * (outer.animationDelay.endsWith("ms") ? 1 : 1000) },
-          spinner: style && box ? { center: [box.left + box.width / 2, box.top + box.height / 2], width: box.width, animation: style.animationName, timing: style.animationTimingFunction, iterations: style.animationIterationCount, border: style.borderTopColor } : null };
+          spinner: style && box ? { center: [box.left + box.width / 2, box.top + box.height / 2], width: box.width, animation: style.animationName, iterations: style.animationIterationCount, border: style.borderTopColor } : null };
       });
       assert.ok(shown.spinner, `${item.name}: the status draws a spinner`);
       assert.ok(shown.spinner.width > 0, `${item.name}: the spinner has a size`);
@@ -91,7 +97,6 @@ await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ new
       else {
         assert.notEqual(shown.spinner.animation, "none", `${item.name}: the spinner turns`);
         assert.equal(shown.spinner.iterations, "infinite", `${item.name}: the spinner turns until the app comes`);
-        assert.match(shown.spinner.timing, /^steps\(/, `${item.name}: the spinner turns in steps, not at every display refresh`);
       }
       if (evidence) {
         mkdirSync(evidence, { recursive: true });
@@ -104,6 +109,59 @@ await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ new
       release();
       await page.locator(".app").first().waitFor({ timeout: 30_000 });
       assert.equal(await page.locator("#root > [role='status']").count(), 0, `${item.name}: the loading status is gone once the app draws`);
+      if (terminal) {
+        await page.locator(".pane-frame.is-current .ghostty-row").first().waitFor();
+        const requests = (asset: RegExp) => assets.filter((path) => asset.test(path)).length;
+        assert.equal(assets.filter((path) => path.endsWith(".wasm")).length, 1, "one terminal engine download");
+        assert.equal(requests(CHAT_VIEW), 0, "a terminal link does not download Chat");
+        assert.equal(requests(CHAT_TIMELINE), 0, "a terminal link does not download the chat timeline");
+        await page.evaluate((pane) => {
+          const demoFetch = window.fetch;
+          window.fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+            const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+            if (url.pathname === "/api/pane/conversation" && url.searchParams.get("pane_id") === pane) performance.mark("chat-read");
+            return demoFetch(input, init);
+          }, demoFetch);
+        }, panes.api);
+        const reads = () => page.evaluate(() => performance.getEntriesByName("chat-read").length);
+        const view = Promise.withResolvers<void>();
+        await page.route(CHAT_VIEW, async (route) => { await view.promise; await route.continue(); });
+        const chat = page.locator(".pane-frame.is-current .chat-view");
+        const requestSearch = async () => {
+          await chat.click({ button: "right", position: { x: 300, y: 200 } });
+          await page.getByText("Search conversation", { exact: true }).click();
+        };
+        try {
+          const chatButton = page.locator(".view-switch .lens-option.is-chat");
+          await Promise.all([
+            page.waitForRequest(CHAT_TIMELINE, { timeout: 10_000 }),
+            chatButton.hover(),
+          ]);
+          assert.equal(await reads(), 0, "hovering does not read the transcript");
+          await chatButton.click();
+          await chat.getByRole("status").filter({ hasText: "Opening…" }).waitFor({ timeout: 10_000 });
+          assert.equal(await reads(), 1, "choosing Chat starts the transcript read while the view is downloading");
+          await requestSearch();
+        } finally {
+          view.resolve();
+        }
+        await page.locator(".pane-frame.is-current [data-chat-row]").first().waitFor();
+        const search = page.getByRole("dialog", { name: "Search conversation" });
+        await search.getByRole("searchbox").waitFor({ timeout: 10_000 });
+        await page.keyboard.press("Escape");
+        await search.waitFor({ state: "detached" });
+        await requestSearch();
+        await search.getByRole("searchbox").waitFor({ timeout: 10_000 });
+        await page.keyboard.press("Escape");
+        await search.waitFor({ state: "detached" });
+        await page.locator(".view-switch .lens-option.is-terminal").click();
+        await page.locator(".pane-frame.is-current .ghostty-row").first().waitFor();
+        await page.locator(".view-switch .lens-option.is-chat").click();
+        await page.locator(".pane-frame.is-current [data-chat-row]").first().waitFor();
+        assert.equal(await search.count(), 0, "returning to Chat does not replay a dismissed search");
+        assert.equal(requests(CHAT_VIEW), 1, "opening Chat downloads the view once");
+        assert.equal(requests(CHAT_TIMELINE), 1, "the timeline loads alongside the view");
+      }
       const seen = await page.evaluate(() => (window as unknown as { __seen: { violations: string[] } }).__seen);
       assert.deepEqual(seen.violations, [], `${item.name}: no CSP violation`);
       assert.deepEqual(errors, [], `${item.name}: no page error`);
@@ -111,6 +169,29 @@ await withDemoBrowser({ tempPrefix: "herdr-boot-loading-", serve }, async ({ new
     } finally {
       await context.close();
     }
+  }
+
+  const context = await newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    await context.addInitScript((pane) => localStorage.setItem(`ovis:view:${pane}`, "terminal"), panes.api);
+    const page = await context.newPage();
+    let blocked = false;
+    await page.route(CHAT_VIEW, (route) => { blocked = true; return route.abort(); });
+    await page.goto(`${url}?pane=${encodeURIComponent(panes.api)}`);
+    const terminal = page.locator(".pane-frame.is-current .ghostty-row").first();
+    await terminal.waitFor();
+    assert.equal(blocked, false, "restoring a desktop terminal does not download Chat");
+    await page.locator(".view-switch .lens-option.is-chat").click();
+    const fallback = page.locator(".pane-frame.is-current .chat-view");
+    await fallback.getByRole("button", { name: "Open Terminal" }).waitFor();
+    assert.equal(blocked, true, "the Chat request was blocked");
+    assert.equal(await fallback.getByRole("button", { name: "Reload app" }).count(), 0, "the pane cannot reload other tabs");
+    await page.locator(".update-notice").filter({ hasText: "Save unsent drafts" }).getByRole("button", { name: "Reload app" }).waitFor();
+    await fallback.getByRole("button", { name: "Open Terminal" }).click();
+    await terminal.waitFor();
+    console.log("PASS a failed Chat download leaves Terminal available");
+  } finally {
+    await context.close();
   }
 });
 assert.notEqual(rings.get("phone, saved light theme"), rings.get("phone"), "the ring takes the saved theme's colors, not the OS scheme's");

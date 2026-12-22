@@ -1,0 +1,47 @@
+/* Cross-component agent account and permissions rules shared with UsageRemoveAccount and UsageMeters. */
+
+.agents-accounts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agents-details .agents-accounts,
+.agents-details .agents-detail-card {
+  border: 0;
+  border-top: var(--hairline) solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.agents-details .agents-detail-card > .settings-row,
+.agents-details .agents-detail-card > .settings-item {
+  padding-inline: 0;
+}
+
+.agents-details .agents-accounts > .usage-accounts-row {
+  padding-left: 0;
+}
+
+[data-section="other-accounts"] > .usage-provider {
+  padding-top: 0;
+  border-top: 0;
+}
+
+@media (max-width: 640px) {
+  .settings-row.is-wide > .settings-fact {
+    max-width: none;
+    text-align: start;
+  }
+}
+
+/* Settings → Permissions: one width for every agent's choice, so the column's edge is straight */
+@media (min-width: 641px) {
+  [data-section="agent-permissions"] .settings-select-wrap {
+    width: 11rem;
+  }
+
+  [data-section="agent-permissions"] .settings-select {
+    width: 100%;
+  }
+}

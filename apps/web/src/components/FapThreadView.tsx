@@ -1,0 +1,1149 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { ArrowLeft, Plus, RefreshCw, Square } from "lucide-react";
+
+import { isImeComposingKey } from "../lib/ime.ts";
+import { cn } from "./ui/cn.ts";
+
+const FAP_THREAD_ROOT =
+  "fap-thread flex flex-col h-full min-h-0 min-w-0 overflow-hidden bg-bg text-text font-sans text-sm";
+const FAP_HEADER =
+  "fap-header flex flex-wrap items-center gap-[var(--space-2)] px-[var(--space-3)] py-[var(--space-2)] border-b border-border bg-panel";
+const FAP_HEADER_IDENTITY = "fap-header-identity flex items-center gap-[var(--space-2)] min-w-0 mr-auto";
+const FAP_HEADER_CONTROLS = "fap-header-controls flex flex-wrap items-center gap-[var(--space-2)]";
+const FAP_HARNESS_BADGE =
+  "fap-harness-badge inline-flex items-center py-[2px] px-[var(--space-2)] border border-border-strong rounded-pill bg-elevated text-accent font-mono text-2xs font-semibold uppercase";
+const FAP_THREAD_TITLE = "fap-thread-title overflow-hidden text-ellipsis whitespace-nowrap text-text-strong font-semibold";
+const FAP_PICKER = "fap-picker inline-flex items-center gap-[var(--space-1)] text-text-dim text-xs";
+const FAP_SELECT =
+  "fap-select py-[4px] px-[var(--space-2)] border border-border-strong rounded-sm bg-input text-text text-xs disabled:opacity-55 disabled:cursor-not-allowed";
+const FAP_BANNER_BASE =
+  "fap-banner flex flex-wrap items-center gap-[var(--space-2)] px-[var(--space-3)] py-[var(--space-2)] border-b border-border text-xs";
+const FAP_BANNER_ACTION =
+  "fap-banner-action ml-auto py-[3px] px-[var(--space-2)] border border-border-strong rounded-sm bg-panel text-text-strong text-xs cursor-pointer hover:enabled:bg-hover";
+const FAP_TIMELINE =
+  "fap-timeline flex-auto min-h-0 overflow-y-auto flex flex-col gap-[var(--space-2)] p-[var(--space-3)]";
+const FAP_REQUEST_INPUT =
+  "fap-request-input flex-auto min-w-0 px-[var(--space-2)] py-[var(--space-1-5)] border border-border-strong rounded-sm bg-input text-text text-xs";
+const FAP_EMPTY = "fap-empty text-text-dim text-xs py-[var(--space-4)] px-[var(--space-2)]";
+const FAP_MESSAGE_BODY = "fap-message-body m-0 whitespace-pre-wrap break-words leading-normal";
+
+function fapBtnClass(variant: "default" | "primary" | "stop" = "default", compact = false): string {
+  return cn(
+    "fap-btn inline-flex items-center justify-center gap-[var(--space-1)] border rounded-sm text-xs font-semibold cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed",
+    compact ? "fap-btn-compact py-[4px] px-[var(--space-2)]" : "py-[var(--space-1-5)] px-[var(--space-3)]",
+    variant === "primary"
+      ? "fap-btn-primary border-primary bg-primary text-primary-text hover:enabled:bg-primary-hover"
+      : variant === "stop"
+        ? "fap-btn-stop border-status-blocked bg-status-blocked-tint text-status-blocked hover:enabled:bg-hover"
+        : "border-border-strong bg-elevated text-text-strong hover:enabled:bg-hover",
+  );
+}
+
+function fapStatusPillClass(status: string): string {
+  return cn(
+    "fap-status-pill inline-flex items-center py-[2px] px-[var(--space-2)] rounded-pill text-2xs",
+    status === "running"
+      ? "bg-status-working-tint text-status-working"
+      : status === "interrupting"
+        ? "bg-notice-tint text-notice"
+        : status === "unavailable"
+          ? "bg-status-blocked-tint text-status-blocked"
+          : "bg-elevated text-text-dim",
+  );
+}
+
+function fapSubagentStateClass(state: string): string {
+  return cn(
+    "fap-subagent-state py-[2px] px-[var(--space-2)] rounded-pill text-2xs",
+    state === "running"
+      ? "bg-status-working-tint text-status-working"
+      : state === "completed"
+        ? "bg-status-done-tint text-status-done"
+        : state === "failed" || state === "cancelled"
+          ? "bg-status-blocked-tint text-status-blocked"
+          : "bg-elevated text-text-dim",
+  );
+}
+
+function fapToolStatusClass(status: string): string {
+  return cn(
+    "fap-tool-status ml-auto py-[2px] px-[var(--space-1-5)] rounded-pill text-2xs",
+    status === "completed"
+      ? "bg-status-done-tint text-status-done"
+      : status === "failed" || status === "cancelled"
+        ? "bg-status-blocked-tint text-status-blocked"
+        : status === "in_progress"
+          ? "bg-status-working-tint text-status-working"
+          : "bg-elevated text-text-dim",
+  );
+}
+import {
+  formatRequestSubject,
+  isApprovalBlocked,
+  isDeclineRequestOption,
+  useFapThread,
+  type FapPlanItem,
+  type FapRequestAnswerInput,
+  type FapRequestItem,
+  type FapUsageSnapshot,
+  type LinkUnavailable,
+  type UseFapThreadOptions,
+} from "../lib/fap/useFapThread.ts";
+import { useFapThreads } from "../lib/fap/useFapThreads.ts";
+
+export interface FapThreadViewProps extends Omit<UseFapThreadOptions, "threadId" | "bootId"> {
+  readonly threadId?: string | undefined;
+  /** This PC's server lifetime, once its health has said it: undefined until then. */
+  readonly bootId?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly className?: string | undefined;
+  readonly onSwitchToTerminal?: (() => void) | undefined;
+  readonly onThreadChange?: ((threadId: string | undefined, harness?: string) => void) | undefined;
+  /** The PC the agent link runs threads on, named so a launch from another PC's pane says where it lands. */
+  readonly hostName?: string | undefined;
+}
+
+function formatCompactCount(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
+}
+
+function formatUsageLabel(usage: FapUsageSnapshot): { summary: string; cost?: string | undefined } {
+  const parts: string[] = [];
+  if (usage.contextUsed !== undefined && usage.contextSize !== undefined && usage.contextSize > 0) {
+    const pct = Math.round((usage.contextUsed / usage.contextSize) * 100);
+    parts.push(`${formatCompactCount(usage.contextUsed)} / ${formatCompactCount(usage.contextSize)} (${pct}%)`);
+  } else if (usage.totalTokens !== undefined) {
+    parts.push(`${formatCompactCount(usage.totalTokens)} tok`);
+  } else if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) {
+    const total = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+    parts.push(`${formatCompactCount(total)} tok`);
+  }
+  const cost = usage.costUsd !== undefined ? `$${usage.costUsd.toFixed(usage.costUsd < 0.01 ? 4 : 3)}` : undefined;
+  return { summary: parts.join(" · "), cost };
+}
+
+function describeUnavailable(why: LinkUnavailable | undefined): { title: string; body: string; detail?: string | undefined } {
+  if (why === undefined) {
+    return {
+      title: "Agent link unavailable",
+      body: "Structured agent mode is unavailable on this host. Your existing terminal and chat views remain available.",
+    };
+  }
+  const detail = "detail" in why ? why.detail : undefined;
+  switch (why.reason) {
+    case "not_offered":
+      return {
+        title: "Structured agent mode not offered on this host",
+        body: "This PC's Ovis host does not expose the structured agent bridge yet. Existing terminal and chat views remain available.",
+      };
+    case "not_installed":
+      return {
+        title: "Agent bridge not installed on this host",
+        body: "Install or enable the agent bridge on this PC to use the structured agent view. Existing terminal and chat views remain available.",
+        detail,
+      };
+    case "runtime_missing":
+      return {
+        title: "Agent runtime missing on this host",
+        body: "The required agent runtime was not found on this PC. Existing terminal and chat views remain available.",
+        detail,
+      };
+    case "app_outdated":
+      return {
+        title: "App update required",
+        body: "This host speaks a newer agent protocol version than this browser client. Reload or update the app, or continue using the terminal view.",
+      };
+    case "link_version":
+    case "link_serve_missing":
+      return {
+        title: "Host agent bridge update required",
+        body: "The agent bridge on this PC speaks an incompatible protocol version. Update it on the host, or continue using the terminal view.",
+        detail,
+      };
+    case "bad_command":
+    case "start_failed":
+    case "hello_failed":
+    case "lost":
+    case "closed":
+      return {
+        title: "Agent link disconnected",
+        body: "Could not reach the structured agent link on this host right now. Existing terminal and chat views remain available.",
+        detail,
+      };
+  }
+}
+
+function roleLabel(role: string): string {
+  switch (role) {
+    case "user":
+      return "You";
+    case "assistant":
+      return "Assistant";
+    case "thought":
+      return "Thought";
+    case "system":
+      return "System";
+    default:
+      return role;
+  }
+}
+
+function PlanPanel({ plan }: { readonly plan: FapPlanItem }) {
+  const completed = plan.entries.filter((entry) => entry.status === "completed").length;
+  const total = plan.entries.length;
+  const label = total > 0 ? `Plan (${completed}/${total})` : "Plan";
+
+  return (
+    <details className="fap-plan border border-border rounded-md bg-panel px-[var(--space-3)] py-[var(--space-2)]" open>
+      <summary className="fap-plan-summary cursor-pointer text-text-strong font-semibold text-xs">{label}</summary>
+      {plan.entries.length > 0 ? (
+        <ul className="fap-plan-list list-none mt-[var(--space-2)] mb-0 mx-0 p-0 flex flex-col gap-[var(--space-1)]">
+          {plan.entries.map((entry) => (
+            <li
+              key={entry.id}
+              className={cn(
+                "fap-plan-entry flex items-baseline gap-[var(--space-2)] text-xs",
+                entry.status === "completed" && "text-status-done",
+                entry.status === "in_progress" && "text-status-working",
+              )}
+              data-status={entry.status}
+            >
+              <span aria-hidden="true">
+                {entry.status === "completed" ? "[x]" : entry.status === "in_progress" ? "[~]" : "[ ]"}
+              </span>
+              <span>{entry.text}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        plan.markdown !== undefined && <p className={FAP_MESSAGE_BODY}>{plan.markdown}</p>
+      )}
+    </details>
+  );
+}
+
+function RequestCard({
+  request,
+  disabled,
+  onAnswer,
+}: {
+  readonly request: FapRequestItem;
+  readonly disabled: boolean;
+  readonly onAnswer: (shown: FapRequestItem, answer: FapRequestAnswerInput) => Promise<void>;
+}) {
+  const [textAnswer, setTextAnswer] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const formattedSubject = formatRequestSubject(request.subject);
+  const approvalBlocked = isApprovalBlocked(request);
+
+  const submitOption = async (optionId: string) => {
+    setSubmitting(true);
+    try {
+      await onAnswer(request, optionId);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const submitText = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = textAnswer.trim();
+    if (trimmed.length === 0 || approvalBlocked) return;
+    setSubmitting(true);
+    try {
+      await onAnswer(request, { answer: { text: trimmed } });
+      setTextAnswer("");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const isDisabled = disabled || submitting;
+  const isQuestion = request.approvalKind === "question" || request.options.length === 0;
+
+  return (
+    <section
+      className="fap-request-card flex flex-col gap-[var(--space-2)] p-[var(--space-3)] border border-accent rounded-md bg-accent-tint"
+      aria-label={request.title}
+      data-request-id={request.requestId}
+    >
+      <div className="fap-request-head flex items-center gap-[var(--space-2)]">
+        <span className="fap-request-kind py-[2px] px-[var(--space-1-5)] rounded-pill bg-panel text-accent text-2xs uppercase">{request.approvalKind ?? request.requestKind}</span>
+        <span className="fap-request-title text-text-strong font-semibold">{request.title}</span>
+        {request.digest !== undefined && (
+          <span
+            className="fap-request-digest ml-auto py-[2px] px-[var(--space-1-5)] border border-border rounded-pill bg-panel text-text-dim font-mono text-2xs"
+            data-testid="fap-request-digest"
+          >
+            {request.digest}
+          </span>
+        )}
+      </div>
+      {request.description !== undefined && <p className="fap-request-desc m-0 text-text text-xs">{request.description}</p>}
+      {formattedSubject !== undefined && (
+        <pre
+          className="fap-request-subject m-0 p-[var(--space-2)] border border-border-strong rounded-sm bg-bg text-text-strong font-mono text-xs whitespace-pre-wrap break-words overflow-x-auto"
+          data-testid="fap-request-subject"
+        >
+          {formattedSubject}
+        </pre>
+      )}
+      {approvalBlocked && (
+        <p
+          className="fap-request-warning m-0 py-[var(--space-1-5)] px-[var(--space-2)] rounded-sm bg-danger-tint text-danger-text text-xs font-semibold"
+          role="status"
+          data-testid="fap-request-unshowable"
+        >
+          Cannot approve: request details could not be shown.
+        </p>
+      )}
+      {request.options.length > 0 && (
+        <div className="fap-request-options flex flex-wrap gap-[var(--space-2)]">
+          {request.options.map((option) => {
+            const optionBlocked = approvalBlocked && !isDeclineRequestOption(option);
+            return (
+              <button
+                key={option.id}
+                type="button"
+                className={fapBtnClass()}
+                disabled={isDisabled || optionBlocked}
+                onClick={() => void submitOption(option.id)}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {isQuestion && (
+        <form className="fap-request-form flex gap-[var(--space-2)]" onSubmit={(event) => void submitText(event)}>
+          <input
+            type="text"
+            className={FAP_REQUEST_INPUT}
+            aria-label={`Answer for ${request.title}`}
+            placeholder="Type your response..."
+            value={textAnswer}
+            disabled={isDisabled || approvalBlocked}
+            onChange={(event) => setTextAnswer(event.target.value)}
+          />
+          <button
+            type="submit"
+            className={fapBtnClass("primary")}
+            disabled={isDisabled || approvalBlocked || textAnswer.trim().length === 0}
+          >
+            Submit
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}
+
+function FapUnavailableCard({
+  why,
+  onRetry,
+  onSwitchToTerminal,
+}: {
+  readonly why: LinkUnavailable | undefined;
+  readonly onRetry: () => void;
+  readonly onSwitchToTerminal?: (() => void) | undefined;
+}) {
+  const info = describeUnavailable(why);
+  return (
+    <section
+      className="fap-unavailable flex flex-col gap-[var(--space-2)] max-w-[560px] p-[var(--space-4)] border border-border-strong rounded-md bg-panel"
+      role="status"
+      data-testid="fap-unavailable"
+    >
+      <h2 className="fap-unavailable-title m-0 text-text-strong text-md font-semibold">{info.title}</h2>
+      <p className="fap-unavailable-body m-0 text-text-dim leading-normal">{info.body}</p>
+      {info.detail !== undefined && <p className="fap-unavailable-detail m-0 text-text-dim leading-normal font-mono text-xs">{info.detail}</p>}
+      <div className="fap-unavailable-actions flex gap-[var(--space-2)] mt-[var(--space-1)]">
+        <button type="button" className={fapBtnClass()} onClick={onRetry}>
+          Retry
+        </button>
+        {onSwitchToTerminal !== undefined && (
+          <button type="button" className={fapBtnClass("primary")} onClick={onSwitchToTerminal}>
+            Open Terminal View
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+interface FapThreadLauncherProps extends Omit<FapThreadViewProps, "threadId" | "onThreadChange" | "bootId"> {
+  readonly bootId: string;
+  readonly onSelectThread: (threadId: string, harness?: string, offeredHarnesses?: readonly string[]) => void;
+}
+
+function FapThreadLauncher({
+  className,
+  hostName,
+  cwd: initialCwd,
+  harness: initialHarness,
+  onSwitchToTerminal,
+  onSelectThread,
+  bootId,
+  terminalConnected,
+  transport,
+  support,
+  client,
+}: FapThreadLauncherProps) {
+  const directory = useFapThreads({
+    bootId,
+    harness: initialHarness,
+    cwd: initialCwd,
+    terminalConnected,
+    transport,
+    support,
+    client,
+  });
+
+  const [selectedHarness, setSelectedHarness] = useState<string>(() =>
+    initialHarness !== undefined && directory.harnesses.includes(initialHarness)
+      ? initialHarness
+      : (directory.harnesses[0] ?? ""),
+  );
+  const [harnessTouched, setHarnessTouched] = useState(false);
+  const [cwdTouched, setCwdTouched] = useState(false);
+  const [cwdInput, setCwdInput] = useState<string>(initialCwd ?? "");
+
+  useEffect(() => {
+    if (harnessTouched) return;
+    if (initialHarness !== undefined && directory.harnesses.includes(initialHarness)) {
+      if (selectedHarness !== initialHarness) setSelectedHarness(initialHarness);
+    } else if (directory.harnesses.length > 0 && !directory.harnesses.includes(selectedHarness)) {
+      setSelectedHarness(directory.harnesses[0]!);
+    }
+  }, [directory.harnesses, harnessTouched, initialHarness, selectedHarness]);
+
+  useEffect(() => {
+    if (cwdTouched) return;
+    setCwdInput(initialCwd ?? "");
+  }, [cwdTouched, initialCwd]);
+
+  const statusTag = directory.connectionStatus;
+  const statusLabel =
+    directory.connectionStatus === "unavailable"
+      ? "Unavailable"
+      : directory.connectionStatus === "connecting"
+        ? "Connecting..."
+        : "Connected";
+
+  // the choices are the host's: nothing is created before its list arrives
+  const createDisabled =
+    directory.connectionStatus !== "connected" || directory.readOnly || directory.creating || directory.loading;
+
+  const handleCreate = async (event: FormEvent) => {
+    event.preventDefault();
+    if (createDisabled) return;
+    // with no harness listed, the host creates on its own default
+    const chosenHarness = directory.harnesses.includes(selectedHarness) ? selectedHarness : directory.harnesses[0];
+    const created = await directory.createThread({
+      harness: chosenHarness,
+      cwd: cwdInput.trim().length > 0 ? cwdInput.trim() : undefined,
+    });
+    if (created !== undefined) {
+      onSelectThread(created.threadId, created.harness, directory.harnesses);
+    }
+  };
+
+  return (
+    <div className={cn(FAP_THREAD_ROOT, className)} data-testid="fap-launcher">
+      <header className={FAP_HEADER}>
+        <div className={FAP_HEADER_IDENTITY}>
+          <span className={FAP_THREAD_TITLE}>{`Agent Link on ${hostName ?? "this PC"}`}</span>
+          <span className={fapStatusPillClass(statusTag)} data-status={statusTag}>
+            {statusLabel}
+          </span>
+        </div>
+
+        <div className={FAP_HEADER_CONTROLS}>
+          {directory.connectionStatus === "connected" && (
+            <button
+              type="button"
+              className={fapBtnClass()}
+              disabled={directory.loading}
+              onClick={() => void directory.refresh()}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              <span>{directory.loading ? "Refreshing..." : "Refresh"}</span>
+            </button>
+          )}
+          {onSwitchToTerminal !== undefined && (
+            <button
+              type="button"
+              className={fapBtnClass()}
+              data-testid="fap-close-btn"
+              onClick={onSwitchToTerminal}
+            >
+              <ArrowLeft size={13} aria-hidden="true" />
+              <span>Back to Terminals</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {directory.readOnly && (
+        <div className={cn(FAP_BANNER_BASE, "fap-banner-readonly bg-elevated text-text-dim")} role="status" data-testid="fap-readonly-banner">
+          <span>Read-only session: creating new agent threads is disabled.</span>
+        </div>
+      )}
+
+      {directory.error !== undefined && (
+        <div className={cn(FAP_BANNER_BASE, "fap-banner-error bg-danger-tint text-danger-text")} role="alert">
+          <span>{directory.error}</span>
+          <button type="button" className={FAP_BANNER_ACTION} onClick={directory.clearError}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <main className={FAP_TIMELINE}>
+        {directory.connectionStatus === "unavailable" ? (
+          <FapUnavailableCard
+            why={directory.unavailable}
+            onRetry={directory.retry}
+            onSwitchToTerminal={onSwitchToTerminal}
+          />
+        ) : (
+          <div className="fap-launcher-body flex flex-col gap-[var(--space-3)] max-w-[760px] w-full">
+            <form
+              className="fap-launcher-create flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-3)] border border-border-strong rounded-md bg-panel"
+              data-testid="fap-create-form"
+              onSubmit={(event) => void handleCreate(event)}
+            >
+              <label className={FAP_PICKER}>
+                <span>Harness</span>
+                <select
+                  className={FAP_SELECT}
+                  aria-label="Harness"
+                  data-testid="fap-harness-select"
+                  value={selectedHarness}
+                  disabled={createDisabled}
+                  onChange={(event) => {
+                    setHarnessTouched(true);
+                    setSelectedHarness(event.target.value);
+                  }}
+                >
+                  {directory.harnesses.map((option) => (
+                    <option key={option} value={option}>
+                      {option}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="fap-launcher-cwd flex flex-[1_1_220px] items-center gap-[var(--space-2)] min-w-0">
+                <span className={FAP_PICKER}>Directory</span>
+                <input
+                  type="text"
+                  className={FAP_REQUEST_INPUT}
+                  aria-label="Working directory"
+                  data-testid="fap-cwd-input"
+                  placeholder="Optional working directory"
+                  value={cwdInput}
+                  disabled={createDisabled}
+                  onChange={(event) => {
+                    setCwdTouched(true);
+                    setCwdInput(event.target.value);
+                  }}
+                />
+              </label>
+
+              <button
+                type="submit"
+                className={fapBtnClass("primary")}
+                data-testid="fap-new-thread-btn"
+                disabled={createDisabled}
+              >
+                <Plus size={13} aria-hidden="true" />
+                <span>{directory.creating ? "Creating..." : "New Thread"}</span>
+              </button>
+            </form>
+
+            <section className="fap-launcher-list flex flex-col gap-[var(--space-2)]" aria-label="Agent threads" data-testid="fap-thread-list">
+              <div className="fap-launcher-list-head flex items-center gap-[var(--space-2)]">
+                <h2 className="fap-launcher-heading m-0 text-text-strong text-sm font-semibold">Threads</h2>
+                <span className="fap-launcher-count py-[1px] px-[var(--space-2)] rounded-pill bg-elevated text-text-dim font-mono text-2xs">{directory.threads.length}</span>
+              </div>
+
+              {directory.loading && directory.threads.length === 0 ? (
+                <div className={FAP_EMPTY}>
+                  {directory.connectionStatus === "connecting" ? "Connecting to agent link..." : "Loading threads..."}
+                </div>
+              ) : directory.threads.length === 0 ? (
+                <div className={FAP_EMPTY}>No active agent threads yet. Create one above to start.</div>
+              ) : (
+                <div className="fap-thread-rows flex flex-col gap-[var(--space-1-5)]">
+                  {directory.threads.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="fap-thread-row flex items-center justify-between gap-[var(--space-2)] w-full px-[var(--space-3)] py-[var(--space-2)] border border-border rounded-md bg-panel text-text text-left cursor-pointer hover:border-border-strong hover:bg-hover"
+                      data-testid="fap-thread-item"
+                      data-thread-id={item.id}
+                      onClick={() => onSelectThread(item.id, item.harness, directory.harnesses)}
+                    >
+                      <div className="fap-thread-row-main flex flex-col gap-[2px] min-w-0">
+                        <span className="fap-thread-row-title text-text-strong font-semibold overflow-hidden text-ellipsis whitespace-nowrap">{item.title}</span>
+                        {item.cwd !== undefined && <span className="fap-thread-row-cwd text-text-dim font-mono text-2xs overflow-hidden text-ellipsis whitespace-nowrap">{item.cwd}</span>}
+                      </div>
+                      <div className="fap-thread-row-meta flex items-center gap-[var(--space-1-5)] shrink-0">
+                        {item.harness !== undefined && <span className={FAP_HARNESS_BADGE}>{item.harness}</span>}
+                        {item.status !== undefined && (
+                          <span className={fapStatusPillClass(item.status)} data-status={item.status}>
+                            {item.status}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+interface FapActiveThreadViewProps extends UseFapThreadOptions {
+  readonly className?: string | undefined;
+  readonly initialDraft: string;
+  readonly onDraftChange: (threadId: string, value: string) => void;
+  /** The revision of the thread's kept draft now, for a send to name the draft it sent. */
+  readonly draftRevision: (threadId: string) => number | undefined;
+  /** Clears the thread's kept draft only if it is still that revision; true when it did. */
+  readonly clearDraftIf: (threadId: string, revision: number | undefined) => boolean;
+  readonly onSwitchToTerminal?: (() => void) | undefined;
+  readonly onBackToThreads?: (() => void) | undefined;
+}
+
+function FapActiveThreadView({
+  className,
+  initialDraft,
+  onDraftChange,
+  draftRevision,
+  clearDraftIf,
+  onSwitchToTerminal,
+  onBackToThreads,
+  ...options
+}: FapActiveThreadViewProps) {
+  const thread = useFapThread(options);
+  const { state } = thread;
+  const [draft, setDraft] = useState(initialDraft);
+  const [sending, setSending] = useState(false);
+
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const composingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const updateDraft = useCallback(
+    (next: string | ((current: string) => string)) => {
+      const resolved = typeof next === "function" ? next(draftRef.current) : next;
+      draftRef.current = resolved;
+      onDraftChange(options.threadId, resolved);
+      if (mountedRef.current) {
+        setDraft(resolved);
+      }
+    },
+    [onDraftChange, options.threadId],
+  );
+
+  const writesDisabled = thread.connectionStatus !== "connected" || thread.readOnly;
+  const isWorking = state.turnStatus === "running" || state.interrupting;
+  const statusTag =
+    thread.connectionStatus === "unavailable"
+      ? "unavailable"
+      : state.interrupting
+        ? "interrupting"
+        : state.turnStatus === "running"
+          ? "running"
+          : thread.connectionStatus;
+  const statusLabel =
+    thread.connectionStatus === "unavailable"
+      ? "Unavailable"
+      : state.interrupting
+        ? "Interrupting..."
+        : state.turnStatus === "running"
+          ? "Running"
+          : thread.connectionStatus === "connecting"
+            ? "Connecting..."
+            : "Idle";
+
+  const usageDisplay = state.usage !== undefined ? formatUsageLabel(state.usage) : undefined;
+  const messagesById = new Map(state.messages.map((item) => [item.id, item]));
+  const toolCallsById = new Map(state.toolCalls.map((item) => [item.id, item]));
+  const noticesById = new Map(state.notices.map((item) => [item.id, item]));
+
+  const handleSend = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const trimmed = draftRef.current.trim();
+    if (trimmed.length === 0 || writesDisabled || sending) return;
+    const sentRevision = draftRevision(options.threadId);
+    setSending(true);
+    try {
+      const sent = await thread.send(trimmed);
+      // text typed while the send was out (here, or in this thread reopened since) is the person's next message,
+      // even if it reads the same: only the draft that was sent is cleared
+      if (sent && clearDraftIf(options.threadId, sentRevision) && mountedRef.current) {
+        draftRef.current = "";
+        setDraft("");
+      }
+    } finally {
+      if (mountedRef.current) setSending(false);
+    }
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeComposingKey(event, composingRef.current)) return;
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void handleSend();
+    }
+  };
+
+  return (
+    <div className={cn(FAP_THREAD_ROOT, className)} data-testid="fap-thread-view">
+      <header className={FAP_HEADER}>
+        <div className={FAP_HEADER_IDENTITY}>
+          {onBackToThreads !== undefined && (
+            <button
+              type="button"
+              className={fapBtnClass("default", true)}
+              data-testid="fap-threads-back-btn"
+              onClick={onBackToThreads}
+            >
+              <ArrowLeft size={13} aria-hidden="true" />
+              <span>Threads</span>
+            </button>
+          )}
+          {options.harness !== undefined && <span className={FAP_HARNESS_BADGE}>{options.harness}</span>}
+          <span className={FAP_THREAD_TITLE}>{state.title ?? options.threadId}</span>
+          <span className={fapStatusPillClass(statusTag)} data-status={statusTag}>
+            {statusLabel}
+          </span>
+        </div>
+
+        <div className={FAP_HEADER_CONTROLS}>
+          <label className={FAP_PICKER}>
+            <span>Model</span>
+            <select
+              className={FAP_SELECT}
+              aria-label="Model"
+              value={state.config.model ?? ""}
+              disabled={writesDisabled || state.config.availableModels.length === 0}
+              onChange={(event) => void thread.setModel(event.target.value)}
+            >
+              {state.config.availableModels.length === 0 ? (
+                <option value="">Default</option>
+              ) : (
+                state.config.availableModels.map((modelOption) => (
+                  <option key={modelOption} value={modelOption}>
+                    {modelOption}
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+
+          <label className={FAP_PICKER}>
+            <span>Reasoning</span>
+            <select
+              className={FAP_SELECT}
+              aria-label="Reasoning"
+              value={state.config.reasoning ?? ""}
+              disabled={writesDisabled || state.config.availableReasoning.length === 0}
+              onChange={(event) => void thread.setReasoning(event.target.value)}
+            >
+              {state.config.reasoning === undefined && <option value="">Default</option>}
+              {state.config.availableReasoning.map((level) => (
+                <option key={level} value={level}>
+                  {level}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {usageDisplay !== undefined && (usageDisplay.summary.length > 0 || usageDisplay.cost !== undefined) && (
+            <span
+              className="fap-usage-badge inline-flex items-center gap-[var(--space-2)] py-[3px] px-[var(--space-2)] border border-border rounded-pill bg-elevated text-text-dim font-mono text-2xs"
+              data-testid="fap-usage-badge"
+            >
+              {usageDisplay.summary.length > 0 && <span>{usageDisplay.summary}</span>}
+              {usageDisplay.cost !== undefined && <span className="fap-usage-cost text-accent">{usageDisplay.cost}</span>}
+            </span>
+          )}
+
+          {onSwitchToTerminal !== undefined && (
+            <button
+              type="button"
+              className={fapBtnClass("default", true)}
+              data-testid="fap-close-btn"
+              onClick={onSwitchToTerminal}
+            >
+              Back to Terminals
+            </button>
+          )}
+        </div>
+      </header>
+
+      <main className={FAP_TIMELINE}>
+        {thread.connectionStatus === "unavailable" ? (
+          <FapUnavailableCard
+            why={thread.unavailable}
+            onRetry={thread.retry}
+            onSwitchToTerminal={onSwitchToTerminal}
+          />
+        ) : (
+          <>
+            {state.plans.map((plan) => (
+              <PlanPanel key={plan.id} plan={plan} />
+            ))}
+
+            {state.subagents.length > 0 && (
+              <section className="fap-subagents flex flex-col gap-[var(--space-1)]" aria-label="Subagents">
+                {state.subagents.map((subagent) => (
+                  <div
+                    key={subagent.id}
+                    className="fap-subagent-row flex items-center gap-[var(--space-2)] px-[var(--space-3)] py-[var(--space-2)] border border-border rounded-md bg-panel"
+                    data-subagent-id={subagent.id}
+                  >
+                    <div className="fap-subagent-meta flex flex-col min-w-0 mr-auto">
+                      <span className="fap-subagent-title text-text-strong font-semibold text-xs">{subagent.title}</span>
+                      {subagent.description !== undefined && (
+                        <span className="fap-subagent-desc text-text-dim text-2xs">{subagent.description}</span>
+                      )}
+                    </div>
+                    <span className={fapSubagentStateClass(subagent.state)} data-state={subagent.state}>
+                      {subagent.state}
+                    </span>
+                    {subagent.cancellable && (
+                      <button
+                        type="button"
+                        className={fapBtnClass()}
+                        disabled={writesDisabled}
+                        onClick={() => void thread.cancelEntity(subagent.id, "subagent")}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </section>
+            )}
+
+            {state.timeline.length === 0 && state.pendingRequests.length === 0 && (
+              <div className={FAP_EMPTY}>
+                {thread.connectionStatus === "connecting" ? "Connecting to agent thread..." : "No events yet."}
+              </div>
+            )}
+
+            {state.timeline.map((entry) => {
+              if (entry.kind === "message") {
+                const message = messagesById.get(entry.id);
+                if (message === undefined) return null;
+                return (
+                  <article
+                    key={`msg-${message.id}`}
+                    className={cn(
+                      "fap-message flex flex-col gap-[var(--space-1)] px-[var(--space-3)] py-[var(--space-2)] border rounded-md",
+                      message.role === "user"
+                        ? "border-border-strong bg-elevated"
+                        : message.role === "thought"
+                          ? "border-border border-dashed bg-panel text-text-dim"
+                          : "border-border bg-panel",
+                    )}
+                    data-role={message.role}
+                  >
+                    <div className="fap-message-head flex items-center gap-[var(--space-2)] text-2xs text-text-dim uppercase">
+                      <span>{message.name ?? roleLabel(message.role)}</span>
+                      {message.streaming && <span className="fap-message-streaming text-status-working">Streaming...</span>}
+                    </div>
+                    <p className={FAP_MESSAGE_BODY}>{message.text}</p>
+                  </article>
+                );
+              }
+
+              if (entry.kind === "tool_call") {
+                const tool = toolCallsById.get(entry.id);
+                if (tool === undefined) return null;
+                return (
+                  <details
+                    key={`tool-${tool.id}`}
+                    className="fap-tool-call border border-border rounded-md bg-panel px-[var(--space-3)] py-[var(--space-2)]"
+                    data-tool-status={tool.status}
+                  >
+                    <summary className="fap-tool-head flex items-center gap-[var(--space-2)] cursor-pointer text-xs">
+                      <span className="fap-tool-name font-mono text-text-strong font-semibold">{tool.name}</span>
+                      {tool.title !== undefined && (
+                        <span className="fap-tool-title text-text-dim overflow-hidden text-ellipsis whitespace-nowrap">{tool.title}</span>
+                      )}
+                      <span className={fapToolStatusClass(tool.status)} data-status={tool.status}>
+                        {tool.status}
+                      </span>
+                    </summary>
+                    {tool.outputText.length > 0 && (
+                      <pre className="fap-tool-output mt-[var(--space-2)] mb-0 mx-0 p-[var(--space-2)] rounded-sm bg-bg text-text font-mono text-xs whitespace-pre-wrap overflow-x-auto">
+                        {tool.outputText}
+                      </pre>
+                    )}
+                  </details>
+                );
+              }
+
+              const notice = noticesById.get(entry.id);
+              if (notice === undefined) return null;
+              return (
+                <div
+                  key={`notice-${notice.id}`}
+                  className={cn(
+                    "fap-notice px-[var(--space-3)] py-[var(--space-2)] border border-border rounded-md text-xs",
+                    notice.severity === "warning"
+                      ? "bg-notice-tint text-notice"
+                      : notice.severity === "error"
+                        ? "bg-danger-tint text-danger-text"
+                        : "bg-elevated",
+                  )}
+                  data-severity={notice.severity}
+                  role="status"
+                >
+                  <strong>{notice.title}</strong>
+                  {notice.description !== undefined && <span> — {notice.description}</span>}
+                </div>
+              );
+            })}
+
+            {state.pendingRequests.map((request) => (
+              <RequestCard
+                key={request.requestId}
+                request={request}
+                disabled={writesDisabled}
+                onAnswer={thread.answerRequest}
+              />
+            ))}
+          </>
+        )}
+      </main>
+
+      <footer className="fap-composer flex flex-col border-t border-border bg-panel">
+        {thread.readOnly && (
+          <div className={cn(FAP_BANNER_BASE, "fap-banner-readonly bg-elevated text-text-dim")} role="status" data-testid="fap-readonly-banner">
+            <span>Read-only session: sending messages and changing settings are disabled.</span>
+          </div>
+        )}
+
+        {thread.actionError !== undefined && (
+          <div className={cn(FAP_BANNER_BASE, "fap-banner-error bg-danger-tint text-danger-text")} role="alert">
+            <span>{thread.actionError}</span>
+            <button type="button" className={FAP_BANNER_ACTION} onClick={thread.clearError}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <form className="fap-composer-row flex items-end gap-[var(--space-2)] px-[var(--space-3)] py-[var(--space-2)]" onSubmit={(event) => void handleSend(event)}>
+          <textarea
+            className="fap-composer-input flex-auto min-w-0 min-h-[40px] max-h-[160px] resize-y p-[var(--space-2)] border border-border-strong rounded-md bg-input text-text text-sm disabled:opacity-60 disabled:cursor-not-allowed"
+            aria-label="Message"
+            placeholder={
+              thread.readOnly
+                ? "Read-only session"
+                : "Send a message to the agent..."
+            }
+            value={draft}
+            disabled={writesDisabled}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(event) => {
+              composingRef.current = false;
+              updateDraft(event.currentTarget.value);
+            }}
+            onChange={(event) => updateDraft(event.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+          {isWorking && (
+            <button
+              type="button"
+              className={fapBtnClass("stop")}
+              disabled={state.interrupting || writesDisabled}
+              onClick={() => void thread.interrupt()}
+            >
+              <Square size={12} aria-hidden="true" />
+              <span>{state.interrupting ? "Interrupting..." : "Stop"}</span>
+            </button>
+          )}
+          <button
+            type="submit"
+            className={fapBtnClass("primary")}
+            disabled={writesDisabled || sending || draft.trim().length === 0}
+          >
+            Send
+          </button>
+        </form>
+      </footer>
+    </div>
+  );
+}
+
+/** The boot drafts are filed under before the PC's health has named one. */
+const PENDING_BOOT = "";
+
+/** Unsent drafts by thread, filed under the host lifetime they were typed on. */
+interface DraftShelf {
+  readonly drafts: Map<string, { readonly text: string; readonly revision: number }>;
+  boot: string;
+  /** Moves only on a host restart: the thread view starts over on the new lifetime. */
+  epoch: number;
+  /** One count for every edit of every draft, so a revision is never reused. */
+  revisions: number;
+}
+
+function draftKey(shelf: DraftShelf, threadId: string): string {
+  return `${shelf.boot}\u0000${threadId}`;
+}
+
+/**
+ * Learns the host lifetime: the first one named takes the drafts typed while it was unknown (the same PC, which had
+ * not said its id yet); a later, different one is a restart, which keeps nothing from before.
+ */
+function fileDraftsUnder(shelf: DraftShelf, bootId: string | undefined): void {
+  if (bootId === undefined || bootId === PENDING_BOOT || bootId === shelf.boot) return;
+  if (shelf.boot === PENDING_BOOT) {
+    for (const [key, draft] of [...shelf.drafts]) {
+      shelf.drafts.delete(key);
+      shelf.drafts.set(`${bootId}${key}`, draft);
+    }
+  } else {
+    shelf.epoch += 1;
+  }
+  shelf.boot = bootId;
+}
+
+/**
+ * Coexisting structured Agent Surface component rendering either a thread directory + 1-click
+ * launcher (when `threadId` is omitted, e.g. `?fap=1`) or a live V2 thread timeline with
+ * instant model/reasoning pickers, usage badge, subagent cancellation, V2 approval/question
+ * request cards, and optimistic interrupt controls.
+ */
+export function FapThreadView({
+  threadId,
+  harness,
+  cwd,
+  className,
+  onSwitchToTerminal,
+  onThreadChange,
+  hostName,
+  bootId,
+  ...rest
+}: FapThreadViewProps) {
+  const [syncedProp, setSyncedProp] = useState<{
+    readonly id?: string | undefined;
+    readonly harness?: string | undefined;
+  }>(() => ({ id: threadId, harness }));
+  const [selected, setSelected] = useState<{ readonly id?: string | undefined; readonly harness?: string | undefined }>(
+    () => ({ id: threadId, harness }),
+  );
+  const [openedFromLauncher, setOpenedFromLauncher] = useState(threadId === undefined);
+  const shelfRef = useRef<DraftShelf>({ drafts: new Map(), boot: PENDING_BOOT, epoch: 0, revisions: 0 });
+  const shelf = shelfRef.current;
+  fileDraftsUnder(shelf, bootId);
+  /** The harnesses the launcher's host listed, good only for that host lifetime. */
+  const offeredHarnessesRef = useRef<{ readonly epoch: number; readonly list: readonly string[] } | undefined>(undefined);
+
+  if (syncedProp.id !== threadId || syncedProp.harness !== harness) {
+    setSyncedProp({ id: threadId, harness });
+    setSelected({ id: threadId, harness });
+  }
+
+  const activeThreadId = selected.id;
+  const activeHarness = selected.harness ?? harness;
+
+  const handleDraftChange = useCallback((targetThreadId: string, value: string) => {
+    const current = shelfRef.current;
+    current.revisions += 1;
+    if (value.length === 0) {
+      current.drafts.delete(draftKey(current, targetThreadId));
+    } else {
+      current.drafts.set(draftKey(current, targetThreadId), { text: value, revision: current.revisions });
+    }
+  }, []);
+
+  const draftRevision = useCallback(
+    (targetThreadId: string) => shelfRef.current.drafts.get(draftKey(shelfRef.current, targetThreadId))?.revision,
+    [],
+  );
+
+  const clearDraftIf = useCallback((targetThreadId: string, revision: number | undefined) => {
+    const current = shelfRef.current;
+    const key = draftKey(current, targetThreadId);
+    if (revision === undefined || current.drafts.get(key)?.revision !== revision) return false;
+    current.drafts.delete(key);
+    return true;
+  }, []);
+
+  const handleSelectThread = useCallback(
+    (nextThreadId: string, nextHarness?: string, offeredHarnesses?: readonly string[]) => {
+      if (offeredHarnesses !== undefined) {
+        offeredHarnessesRef.current = { epoch: shelfRef.current.epoch, list: offeredHarnesses };
+      }
+      const resolvedHarness = nextHarness ?? harness;
+      setOpenedFromLauncher(true);
+      setSelected({ id: nextThreadId, harness: resolvedHarness });
+      onThreadChange?.(nextThreadId, resolvedHarness);
+    },
+    [harness, onThreadChange],
+  );
+
+  const handleBackToThreads = useCallback(() => {
+    setSelected({ id: undefined, harness });
+    onThreadChange?.(undefined, harness);
+  }, [harness, onThreadChange]);
+
+  if (activeThreadId === undefined) {
+    return (
+      <FapThreadLauncher
+        {...rest}
+        bootId={shelf.boot}
+        hostName={hostName}
+        harness={activeHarness}
+        cwd={cwd}
+        className={className}
+        onSwitchToTerminal={onSwitchToTerminal}
+        onSelectThread={handleSelectThread}
+      />
+    );
+  }
+
+  return (
+    <FapActiveThreadView
+      key={`${shelf.epoch}\u0000${activeThreadId}`}
+      {...rest}
+      bootId={shelf.boot}
+      threadId={activeThreadId}
+      harness={activeHarness}
+      offeredHarnesses={offeredHarnessesRef.current?.epoch === shelf.epoch ? offeredHarnessesRef.current.list : undefined}
+      initialDraft={shelf.drafts.get(draftKey(shelf, activeThreadId))?.text ?? ""}
+      onDraftChange={handleDraftChange}
+      draftRevision={draftRevision}
+      clearDraftIf={clearDraftIf}
+      className={className}
+      onSwitchToTerminal={onSwitchToTerminal}
+      onBackToThreads={openedFromLauncher || onThreadChange !== undefined ? handleBackToThreads : undefined}
+    />
+  );
+}

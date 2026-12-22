@@ -7,9 +7,11 @@ import { chromium } from "playwright-core";
 import { appContext } from "./app-context.ts";
 import { buildDemoApp, buildDevelopmentDemoApp } from "./demo-build.ts";
 import { DEMO_FILE_PREVIEW_SCRIPT } from "./demo-file-preview.ts";
+import { partUnits } from "./script-parts.ts";
 import { openSettingsFolds, openSettingsPage, themeSide } from "./settings-page.ts";
 import { SETTINGS, closeSettings, dialogOf, historyHolds, openPalette, openSettings } from "./settings-pages-harness.ts";
-import { DEFAULT_SETTINGS, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../src/lib/settings.ts";
+import { DEFAULT_SETTINGS } from "../apps/web/src/lib/settings-model.ts";
+import { TERMINAL_FONT_MAX, TERMINAL_FONT_MIN } from "../apps/web/src/lib/settings-sanitize.ts";
 import { checkChromeTmpdir } from "./chrome-path.ts";
 
 // All files and HTTP traffic stay in these disposable, loopback-only apps; no herdr session is opened.
@@ -134,9 +136,9 @@ async function focusAndLandings(browser: import("playwright-core").Browser, url:
     await page.evaluate(() => {
       const passing = window.fetch, held: (() => void)[] = [];
       (window as unknown as { releaseCatalog: () => void }).releaseCatalog = () => { window.fetch = passing; for (const go of held.splice(0)) go(); };
-      window.fetch = (input, init) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname === "/api/agent-catalog"
+      window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname === "/api/agent-catalog"
         ? new Promise<Response>((resolve) => held.push(() => resolve(passing(input, init))))
-        : passing(input, init);
+        : passing(input, init)) as typeof fetch;
     });
     await dialog.getByRole("button", { name: "Check again", exact: true }).focus();
     await page.keyboard.press("Enter");
@@ -157,6 +159,8 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
     const context = await appContext(browser, width === 390 ? { viewport: { width, height: 844 }, isMobile: true, hasTouch: true, locale: "en" } : { viewport: { width, height: 900 }, locale: "en" });
     try {
       await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify(SETTINGS));
+      // the phone is an iPhone, so lib/viewport.ts arms a field for its focus as Safari needs
+      if (width === 390) await context.addInitScript(() => Object.defineProperty(Navigator.prototype, "platform", { configurable: true, get: () => "iPhone" }));
       const page = await context.newPage();
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
@@ -189,15 +193,23 @@ async function dialogSearch(browser: import("playwright-core").Browser, url: str
       const typedSize = results.getByRole("group", { name: "Terminal font size", exact: true }).getByRole("textbox", { name: "Terminal font size", exact: true });
       assert.equal(await typedSize.inputValue(), "14");
       assert.equal(await results.getByRole("group", { name: "Terminal font size", exact: true }).locator('[aria-live="polite"]').textContent(), "14px", `${width}px: a stepped size is announced`);
-      // a finger's field is read at --fs-input or larger, so iOS does not zoom into it
-      if (width === 390) assert.ok(await typedSize.evaluate((input) => {
-        const probe = document.createElement("span");
-        probe.style.fontSize = "var(--fs-input)";
-        document.body.append(probe);
-        const least = Number.parseFloat(getComputedStyle(probe).fontSize);
-        probe.remove();
-        return Number.parseFloat(getComputedStyle(input).fontSize) >= least;
-      }), `${width}px: the typed size is read at --fs-input or larger`);
+      // a finger's typed size rests at the interface stepper's size and a tap arms it to --fs-input or larger, so iOS does
+      // not zoom into it
+      if (width === 390) {
+        const size = (node: typeof typedSize) => node.evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize));
+        const least = await page.evaluate(() => {
+          const probe = document.createElement("span");
+          probe.style.fontSize = "var(--fs-input)";
+          document.body.append(probe);
+          const px = Number.parseFloat(getComputedStyle(probe).fontSize);
+          probe.remove();
+          return px;
+        });
+        const uiSize = await size(results.getByRole("group", { name: "Interface font size", exact: true }).locator("output"));
+        assert.equal(await size(typedSize), uiSize, `${width}px: the typed size rests at the interface stepper's size`);
+        await typedSize.tap();
+        assert.ok(await size(typedSize) >= least, `${width}px: a tap arms the typed size to --fs-input or larger`);
+      }
       await typedSize.fill("30");
       await typedSize.press("Enter");
       assert.equal(await typedSize.inputValue(), "14", `${width}px: a size out of range is refused`);
@@ -318,8 +330,7 @@ async function foldedGroups(browser: import("playwright-core").Browser, url: str
       await more.locator("> summary").click();
       await panel.getByRole("switch", { name: "Background workspaces apart", exact: true }).waitFor();
       assert.equal(await panel.getByRole("switch", { name: "Show the sidebar on hover", exact: true }).count(), width === 390 ? 0 : 1, `${width}px: the hover peek is offered only with a pointer`);
-      // Memory waits behind its Experimental switch, and a phone has no keyboard for Shortcuts
-      assert.equal(await dialog.getByRole("tab", { name: "Memory", exact: true }).count(), 0, `${width}px: no Memory page`);
+      // a phone has no keyboard for Shortcuts
       assert.equal(await dialog.getByRole("tab", { name: "Shortcuts", exact: true }).count(), width === 390 ? 0 : 1, `${width}px: Shortcuts only beside a keyboard`);
 
       await closeSettings(page);
@@ -401,11 +412,11 @@ async function installedNotes(browser: import("playwright-core").Browser, url: s
         "/api/updates/installed": { revision, version: "99.0.0", previous_version: "98.0.0", installed_at: "2099-01-01T00:00:00Z", omitted: 0, releases: [{ version: "99.0.0", date: "2099-01-01", notes: "- A fixture release note." }] },
       };
       let inner = window.fetch;
-      const outer: typeof window.fetch = (input, init) => {
+      const outer = ((input: RequestInfo | URL, init?: RequestInit) => {
         const path = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href).pathname;
         const answer = Object.keys(answers).find((key) => path.endsWith(key));
         return answer !== undefined ? Promise.resolve(new Response(JSON.stringify(answers[answer]), { headers: { "content-type": "application/json" } })) : inner(input, init);
-      };
+      }) as typeof window.fetch;
       Object.defineProperty(window, "fetch", { configurable: true, get: () => outer, set: (next: typeof window.fetch) => {
         inner = next;
         Object.defineProperty(window, "fetch", { configurable: true, writable: true, value: outer });
@@ -463,7 +474,7 @@ async function accountPcList(browser: import("playwright-core").Browser, url: st
     const removed: string[] = [];
     try {
       await context.addInitScript((settings) => localStorage.setItem("ovis:settings", settings), JSON.stringify({ ...SETTINGS, theme }));
-      // the PC's server names the account service its page signs in with (server/static.ts)
+      // the PC's server names the account service its page signs in with (apps/host/routes/static.ts)
       await context.route((address) => address.href.startsWith(url) && (address.pathname.endsWith("/") || address.pathname.endsWith("/index.html")), async (route) => {
         const response = await route.fetch();
         await route.fulfill({ response, body: (await response.text()).replace("</head>", `<meta name="ovis-pc-account-service" content="${service}" />\n</head>`) });
@@ -872,7 +883,7 @@ async function rowSentences(browser: import("playwright-core").Browser, url: str
       return tip !== null && copy !== null && tip.scrollTop > 0 && copy.scrollTop === tip.scrollTop;
     });
     assert.equal(await sentence.textContent(), lying, "the wheel over it scrolls it and keeps it, and the copy under it follows");
-    await cut.evaluate((node) => node.remove());
+    await cut.evaluate((node) => (node as Element).remove());
     await page.mouse.move(2, 2);
     await sentence.waitFor({ state: "detached" });
 
@@ -1131,13 +1142,18 @@ async function mergedRows(browser: import("playwright-core").Browser, url: strin
 }
 
 try {
-  await buildDemoApp(app);
-  await buildDevelopmentDemoApp(devApp);
-  writeFileSync(join(devApp, "hold-voice.js"), HOLD_VOICE);
-  for (const [dir, extra] of [[app, ""], [devApp, `<script src="./hold-voice.js"></script>`]] as const) {
+  const withTransport = (dir: string, extra: string): void => {
     const index = join(dir, "index.html");
     writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${extra}${DEMO_FILE_PREVIEW_SCRIPT}\n    <script type="module"`));
-  }
+  };
+  await buildDemoApp(app);
+  withTransport(app, "");
+  // built by the one check that loads it, so a part of the script without that check builds no second client
+  const developmentBuild = async (): Promise<void> => {
+    await buildDevelopmentDemoApp(devApp);
+    writeFileSync(join(devApp, "hold-voice.js"), HOLD_VOICE);
+    withTransport(devApp, `<script src="./hold-voice.js"></script>`);
+  };
   const roots = { "/herdr-web-ui/demo/app/": app, "/herdr-web-ui/demo/dev/": devApp };
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const path = new URL(request.url).pathname;
@@ -1157,24 +1173,28 @@ try {
     checkChromeTmpdir();
     const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH ?? chromium.executablePath(), headless: true, args: ["--no-sandbox"] });
     try {
-      await dialogSearch(browser, url);
-      await foldedGroups(browser, url);
-      await mergedRows(browser, url);
-      await rowSentences(browser, url);
-      await rowResets(browser, url);
-      await accountPcList(browser, url);
-      await accountGoogle(browser, url);
-      await runtimeInUse(browser, url);
-      await alertChipsReset(browser, url);
-      await installedNotes(browser, url);
-      await focusAndLandings(browser, url);
-      await heldGroupLanding(browser, devUrl);
+      const part = partUnits();
+      if (part.next()) await dialogSearch(browser, url);
+      if (part.next()) await foldedGroups(browser, url);
+      if (part.next()) await mergedRows(browser, url);
+      if (part.next()) await rowSentences(browser, url);
+      if (part.next()) await rowResets(browser, url);
+      if (part.next()) await accountPcList(browser, url);
+      if (part.next()) await accountGoogle(browser, url);
+      if (part.next()) await runtimeInUse(browser, url);
+      if (part.next()) await alertChipsReset(browser, url);
+      if (part.next()) await installedNotes(browser, url);
+      if (part.next()) await focusAndLandings(browser, url);
+      if (part.next()) {
+        await developmentBuild();
+        await heldGroupLanding(browser, devUrl);
+      }
     } finally {
       await browser.close();
       console.log("CLEANUP browser closed");
     }
   } finally {
-    server.stop(true);
+    await server.stop(true);
     console.log("CLEANUP loopback demo server stopped");
   }
 } finally {

@@ -59,11 +59,11 @@ esac`,
   node: `case "$1" in -p) case "$(uname -m)" in aarch64 | arm64) echo "22 arm64" ;; *) echo "22 x64" ;; esac ;; *) echo v22.0.0 ;; esac`,
   curl: `echo "$*" >> "$SCRATCH/curl.calls"
 case "$*" in
-  *" https://raw.githubusercontent.com/devswha/ovis/$OVIS_REF/herdr-plugin.toml")
+  *" https://raw.githubusercontent.com/ovis-sh/ovis/$OVIS_REF/herdr-plugin.toml")
     [ ! -e "$SCRATCH/manifest-blocked" ] || { echo "curl: (7) Failed to connect to raw.githubusercontent.com port 443" >&2; exit 7; }
     printf 'id = "%s"\\nname = "Ovis"\\n' "$(cat "$SCRATCH/ref-id" 2>/dev/null || echo devswha.ovis)" ;;
   # a release from before the compiled server: no ovis-server.json
-  *" https://github.com/devswha/ovis/releases/download/$OVIS_REF/ovis-server.json") echo "curl: (22) The requested URL returned error: 404" >&2; exit 22 ;;
+  *" https://github.com/ovis-sh/ovis/releases/download/$OVIS_REF/ovis-server.json") echo "curl: (22) The requested URL returned error: 404" >&2; exit 22 ;;
   *) echo "unexpected curl $*" >&2; exit 1 ;;
 esac`,
   "xdg-open": `echo "$*" > "$SCRATCH/open.tmp" && mv "$SCRATCH/open.tmp" "$SCRATCH/open.calls"`,
@@ -203,19 +203,20 @@ exec '${real}' "$@"
     let out = "";
     let answered = false;
     let again: ReturnType<typeof setInterval> | undefined;
+    /** what the repeating Ctrl-C typed, awaited once the run is over */
+    const typing: Promise<void>[] = [];
     // The installer can end before what is typed reaches it (Ctrl-C is pressed until it lands). As
     // script(1) exits it closes its end of the pipe, and until it is reaped a write there throws
     // EPIPE: nobody is left to read the keys, and the test's own checks tell whether that was right.
-    const type = (text: string) => {
+    const type = async (text: string): Promise<void> => {
       try {
-        child.stdin.write(text);
-        child.stdin.flush();
+        await Promise.all([child.stdin.write(text), child.stdin.flush()]);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
       }
     };
     const ended = deadline(child);
-    if (typedAhead) type(typedAhead);
+    if (typedAhead) await type(typedAhead);
     const decoder = new TextDecoder();
     try {
       if (observeAfterExit) await child.exited;
@@ -223,16 +224,17 @@ exec '${real}' "$@"
         out += decoder.decode(chunk, { stream: true });
         if (answered || typed === null || !out.includes(QUESTION)) continue;
         answered = true;
-        type(typed);
+        await type(typed);
         // The question is on the terminal a moment before the installer reads the answer. Typed text
         // waits in the terminal for that; Ctrl-C is a signal and does not, so it is pressed until it lands.
-        if (typed === CTRL_C) again = setInterval(() => type(CTRL_C), 100);
+        if (typed === CTRL_C) again = setInterval(() => typing.push(type(CTRL_C)), 100);
       }
       await child.exited;
     } finally {
       clearInterval(again);
     }
-    child.stdin.end();
+    await Promise.all(typing);
+    await child.stdin.end();
     if (ended()) throw new Error(`install.sh did not end within ${RUN_ENDS_WITHIN_MS} ms at a terminal; it printed:\n${out}`);
     return { out, exitCode: Number(/exit=(\d+)/.exec(out)?.[1] ?? -1), asked: out.includes(QUESTION) };
   }
@@ -281,7 +283,7 @@ describe.skipIf(platform() === "win32")("install.sh over an install under the ol
 describe.skipIf(platform() === "win32")("install.sh with a release from before the rename", () => {
   const LEGACY = "devswha.herdr-web-ui";
   const OLD_RELEASE = { OVIS_REF: "v0.4.13" };
-  const manifest = "https://raw.githubusercontent.com/devswha/ovis/v0.4.13/herdr-plugin.toml";
+  const manifest = "https://raw.githubusercontent.com/ovis-sh/ovis/v0.4.13/herdr-plugin.toml";
 
   for (const blocked of [false, true]) {
     const how = blocked ? "by its version when its manifest cannot be read" : "by its manifest";
@@ -361,7 +363,7 @@ describe.skipIf(platform() === "win32")("install.sh without a terminal", () => {
     const { out, exitCode } = await pc.unattended();
     expect(exitCode).toBe(0);
     expect(out).not.toContain(MENTION);
-    expect(pc.ghCalls()).toEqual(["api --hostname github.com --include user/starred/devswha/ovis"]);
+    expect(pc.ghCalls()).toEqual(["api --hostname github.com --include user/starred/ovis-sh/ovis"]);
   });
 
   it.concurrent("gives the link and asks nothing when the account has not starred", async () => {

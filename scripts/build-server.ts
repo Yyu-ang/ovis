@@ -11,11 +11,11 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { companionManifestText, KEEPER, LAUNCHER } from "./release-assets.ts";
+import { companionManifestText, LAUNCHER } from "./release-assets.ts";
 import { DIST_ARCHIVE, generateKeyPair, KEY_FILE, publicKeyOf, RELEASE_PUBLIC_KEY, releaseFile, SERVER_PLATFORMS, type ServerPlatform, SIGNING_KEY_VARIABLE, signManifest, sourceTrees, verifyRelease, writeManifest } from "./server-manifest.ts";
 
 const root = resolve(import.meta.dir, "..");
-const USAGE = `usage: bun scripts/build-server.ts <${SERVER_PLATFORMS.join("|")}> <dir> | release <dir> | manifest <dir> | keeper-manifest <assets-dir> <ovis-server.json> <version> | launcher-manifest <assets-dir> <ovis-server.json> <version> | sign <dir> [--public-key <base64>] | verify <dir> [--public-key <base64>] [--expect-version <X.Y.Z>] | keygen <dir>`;
+const USAGE = `usage: bun scripts/build-server.ts <${SERVER_PLATFORMS.join("|")}> <dir> | release <dir> | manifest <dir> | launcher-manifest <assets-dir> <ovis-server.json> <version> | sign <dir> [--public-key <base64>] | verify <dir> [--public-key <base64>] [--expect-version <X.Y.Z>] | keygen <dir>`;
 const isPlatform = (value: string | undefined): value is ServerPlatform => (SERVER_PLATFORMS as readonly string[]).includes(value ?? "");
 const fail = (message: string, code = 1): never => {
   console.error(message);
@@ -65,10 +65,10 @@ async function main(args: string[]): Promise<void> {
     if ("error" in sources) fail(sources.error);
     const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
     console.log(JSON.stringify(writeManifest(out, { version, sources: sources as { server: string; shared: string } }), null, 2));
-  } else if ((verb === "keeper-manifest" || verb === "launcher-manifest") && rest.length === 2) {
+  } else if (verb === "launcher-manifest" && rest.length === 2) {
     const [serverManifest, version] = rest;
     if (!serverManifest || !version) return fail(USAGE, 2);
-    process.stdout.write(companionManifestText(verb === "keeper-manifest" ? KEEPER : LAUNCHER, out, version, readFileSync(serverManifest)));
+    process.stdout.write(companionManifestText(LAUNCHER, out, version, readFileSync(serverManifest)));
   } else if (verb === "sign") {
     const expected = flags(rest, ["--public-key"]).get("--public-key") ?? RELEASE_PUBLIC_KEY;
     const key = process.env[SIGNING_KEY_VARIABLE]?.trim();
@@ -105,7 +105,7 @@ async function main(args: string[]): Promise<void> {
       fail(`${join(out, KEY_FILE)} was not written (${error instanceof Error ? error.message : String(error)}); an existing key is never replaced`);
     }
     console.log(publicKey);
-    console.error(`private key: ${join(out, KEY_FILE)} (readable by you alone). Put it in the secret ${SIGNING_KEY_VARIABLE} of the environment release-signing, never a repository secret: gh secret set ${SIGNING_KEY_VARIABLE} --env release-signing --repo devswha/ovis < <that file>. Keep a copy offline, then delete this file.`);
+    console.error(`private key: ${join(out, KEY_FILE)} (readable by you alone). Put it in the secret ${SIGNING_KEY_VARIABLE} of the environment release-signing, never a repository secret: gh secret set ${SIGNING_KEY_VARIABLE} --env release-signing --repo ovis-sh/ovis < <that file>. Keep a copy offline, then delete this file.`);
   } else {
     fail(USAGE, 2);
   }

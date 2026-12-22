@@ -7,6 +7,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import { appContext, installClock } from "./app-context.ts";
 import { buildDemoApp } from "./demo-build.ts";
 import { chromePath } from "./chrome-path.ts";
+import { partUnits } from "./script-parts.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 const app = mkdtempSync(join(tmpdir(), "ovis-setup-dialog-"));
@@ -70,8 +71,9 @@ try {
     { width: 1280, height: 720 },
     { width: 390, height: 844, phone: true },
   ] as const;
+  const part = partUnits();
   for (const size of sizes) {
-    for (const theme of ["dark", "light"] as const) {
+    for (const theme of part.own(["dark", "light"] as const)) {
       const at = `${size.width}x${size.height}-${theme}`;
       const phone = "phone" in size;
       const context = await appContext(browser, phone
@@ -147,6 +149,25 @@ try {
         const side = theme === "dark" ? "Dark theme" : "Light theme";
         const cards = dialog.getByRole("radiogroup", { name: side, exact: true });
         assert.equal(await cards.getByRole("radio", { checked: true }).count(), 1, `one theme checked ${at}`);
+        if (phone) {
+          // a stroke begun on a card's preview scrolls the step, as one begun between the cards does (#5514)
+          const art = cards.locator(".theme-card-art").first();
+          const box = (await art.boundingBox())!;
+          const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.height / 2);
+          // the step's scroll is read, and the next step taken, once its fling ends
+          await art.evaluate((el) => { const body = el.closest<HTMLElement & { settled?: Promise<void> }>(".setup-body")!; body.settled = new Promise((done) => { body.addEventListener("scrollend", () => done(), { once: true }); setTimeout(done, 2000); }); });
+          const cdp = await page.context().newCDPSession(page);
+          try {
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+            for (let step = 1; step <= 11; step++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y - 150 * step / 11 }] });
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          } finally {
+            await cdp.detach();
+          }
+          const scrolled = await art.evaluate((el) => { const body = el.closest<HTMLElement & { settled?: Promise<void> }>(".setup-body")!; return body.settled!.then(() => body.scrollTop); });
+          assert.ok(scrolled > 50, `a swipe up from a theme preview scrolls the step ${at}, got ${scrolled}`);
+          await art.evaluate((el) => { const body = el.closest<HTMLElement>(".setup-body")!; const reset = new Promise<void>((done) => { body.addEventListener("scrollend", () => done(), { once: true }); setTimeout(done, 2000); }); body.scrollTop = 0; return reset; });
+        }
         assert.equal((await dialog.getByRole("group", { name: "Theme", exact: true }).getByRole("button", { pressed: true }).innerText()).trim(), theme === "dark" ? "Dark" : "Light", `the mode shows ${at}`);
         const paletteBefore = await page.evaluate(() => document.documentElement.dataset["palette"]);
         await cards.getByRole("radio", { checked: true }).focus();
@@ -344,7 +365,7 @@ try {
   // The usage-counts notice in the guide is the consent counts wait for (components/TelemetryControls.tsx): it is
   // recorded only once its line is wholly in view and nothing covers it, and the page's own copy is not drawn under
   // the guide. The demo sends no counts, so this page's /api/telemetry is a recorder that says they are on and unseen.
-  {
+  if (part.next()) {
     const context = await appContext(browser, { viewport: { width: 1280, height: 420 }, colorScheme: "dark" });
     await context.addInitScript((guide) => {
       localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
@@ -448,7 +469,7 @@ try {
     }
   }
 
-  for (const size of [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }] as const) {
+  for (const size of part.own([{ width: 1920, height: 1080 }, { width: 1280, height: 720 }] as const)) {
     const at = `${size.width}x${size.height}`;
     const open = async (query: string) => {
       const context = await appContext(browser!, { viewport: size, colorScheme: "dark" });
@@ -519,7 +540,7 @@ try {
   // Opening the guide reads nothing, sends nothing and turns nothing on: open then Set up later leaves no usage read, no
   // shared-settings write, and this browser's settings byte for byte as they were. Only Continue on the agent step (the
   // user's own press) reads the plan usage
-  {
+  if (part.next()) {
     const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(([guide]) => {
       if (sessionStorage.getItem("seeded") === null) {
@@ -601,7 +622,7 @@ try {
 
   // Anywhere's QR code, then Tailscale (a new pairing code: the PC keeps one), then Anywhere again: the relay asks for a
   // fresh offer carrying the PC's current code, never shows the old one.
-  {
+  if (part.next()) {
     const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(([guide]) => {
       if (sessionStorage.getItem("seeded") === null) {
@@ -655,7 +676,7 @@ try {
 
   // While the relay starts (Turn on pressed, its answer not in), the other ways wait: picking one could let the start
   // close the device gate and spend that way's pairing code (#3962 CodeRabbit)
-  {
+  if (part.next()) {
     const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(([guide]) => {
       if (sessionStorage.getItem("seeded") !== null) return;
@@ -693,7 +714,7 @@ try {
     console.log("PASS while the relay starts, the other ways wait, and are free once it is on (1920x1080)");
   }
 
-  {
+  if (part.next()) {
     const context = await appContext(browser!, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, colorScheme: "dark" });
     await context.addInitScript(([guide]) => {
       if (sessionStorage.getItem("seeded") !== null) return;
@@ -731,7 +752,7 @@ try {
   }
 
   // A pairing code runs out: the QR code goes back to the plain address, and New code asks for another on a press
-  {
+  if (part.next()) {
     const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(([guide]) => {
       if (sessionStorage.getItem("seeded") !== null) return;
@@ -778,7 +799,7 @@ try {
 
   // A phone pairs with the way's code while that way is hidden behind another tab (its device check went with its code):
   // back in view, the way says it once, from one read of the devices (#3970)
-  {
+  if (part.next()) {
     const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
     await context.addInitScript(([guide]) => {
       if (sessionStorage.getItem("seeded") !== null) return;
@@ -787,7 +808,7 @@ try {
       sessionStorage.setItem("seeded", "1");
     }, [WELCOME] as const);
     const page = await context.newPage();
-    // the fictional phone waits until it is let go (site/demo/transport.ts `demo_pairing=held`)
+    // the fictional phone waits until it is let go (apps/web/site/demo/pcRoutes.ts `demo_pairing=held`)
     await page.goto(`${root}?demo_devices=empty&demo_via=device&demo_pairing=held`);
     const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
     for (const heading of ["Pick an agent", "Pick a look"]) {
@@ -806,6 +827,110 @@ try {
     assert.equal(await panel.getByRole("button", { name: "New code", exact: true }).count(), 1, "the way paired while hidden offers New code, not the code the phone used");
     await context.close();
     console.log("PASS a phone paired while its way was hidden is said once the way is shown again (1920x1080)");
+  }
+
+  // A paired second computer (kind: "computer") is not counted as a paired phone on Stay in touch or Done (#3898)
+  if (part.next()) {
+    const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+    await context.addInitScript(([guide]) => {
+      if (sessionStorage.getItem("seeded") !== null) return;
+      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
+      localStorage.setItem("ovis:setup-guide", guide);
+      sessionStorage.setItem("seeded", "1");
+    }, [WELCOME] as const);
+    const page = await context.newPage();
+    await page.goto(`${root}?demo_devices=computer&demo_via=device`);
+    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
+    for (const heading of ["Pick an agent", "Pick a look"]) {
+      await dialog.getByRole("heading", { name: heading, exact: true }).waitFor();
+      await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
+    }
+    await dialog.getByRole("heading", { name: "Stay in touch", exact: true }).waitFor();
+    await settled(page);
+    assert.equal(await dialog.locator(".setup-side-phone .setup-paired").count(), 0, "a paired computer is not named as a connected phone");
+    await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
+    await dialog.getByRole("heading", { name: "Ovis is ready", exact: true }).waitFor();
+    const phoneRow = dialog.locator(".setup-summary li").filter({ hasText: "Phone" });
+    assert.equal(await phoneRow.evaluate((row) => row.classList.contains("is-done")), false, "Done leaves Phone undone when only another computer is paired");
+    assert.equal(await phoneRow.getByRole("button", { name: "Connect now", exact: true }).count(), 1, "Done still offers Connect now when only another computer is paired");
+    await context.close();
+    console.log("PASS a paired second computer is not counted as a connected phone (1920x1080)");
+  }
+
+  // An imported theme is named in the theme preview and on Done, with no built-in radio checked (#3898)
+  if (part.next()) {
+    const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+    await context.addInitScript(([guide]) => {
+      if (sessionStorage.getItem("seeded") !== null) return;
+      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
+      localStorage.setItem("ovis:setup-guide", guide);
+      sessionStorage.setItem("seeded", "1");
+    }, [WELCOME] as const);
+    const page = await context.newPage();
+    await page.goto(`${root}?demo_theme=imported`);
+    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
+    await dialog.getByRole("heading", { name: "Pick an agent", exact: true }).waitFor();
+    await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
+    await dialog.getByRole("heading", { name: "Pick a look", exact: true }).waitFor();
+    await dialog.locator(".setup-side .setup-text").filter({ hasText: "Dark · Forest" }).waitFor();
+    assert.equal(await dialog.getByRole("radiogroup", { name: "Dark theme", exact: true }).getByRole("radio", { checked: true }).count(), 0, "no built-in radio is checked while an imported theme is active");
+    await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
+    await dialog.getByRole("heading", { name: "Stay in touch", exact: true }).waitFor();
+    await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).click();
+    await dialog.getByRole("heading", { name: "Ovis is ready", exact: true }).waitFor();
+    const themeRow = dialog.locator(".setup-summary li").filter({ hasText: "Theme" });
+    assert.equal((await themeRow.locator(".setup-summary-row > span").nth(1).innerText()).trim(), "Dark · Forest", "Done names the imported theme");
+    await context.close();
+    console.log("PASS an imported theme is named in the theme preview and on Done (1920x1080)");
+  }
+
+  // No agent installed, guide reopened at Phone and alerts: opens Stay in touch (3 / 3, Agent undone) with Done closing it (#3898)
+  if (part.next()) {
+    const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+    const REOPEN_AT_PHONE = JSON.stringify({ status: "open", state: { step: "setup", reopened: true, at: "phone" } });
+    await context.addInitScript(([guide]) => {
+      if (sessionStorage.getItem("seeded") !== null) return;
+      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
+      localStorage.setItem("ovis:setup-guide", guide);
+      sessionStorage.setItem("seeded", "1");
+    }, [REOPEN_AT_PHONE] as const);
+    const page = await context.newPage();
+    await page.goto(`${root}?demo_agents=none&demo_devices=empty&demo_via=device`);
+    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
+    await dialog.getByRole("heading", { name: "Stay in touch", exact: true }).waitFor();
+    assert.equal((await dialog.locator(".setup-steps-count").innerText()).trim(), "3 / 3", "without an installed agent there are 3 steps");
+    const steps = dialog.getByRole("list", { name: "Steps", exact: true }).locator("li");
+    assert.equal(await steps.nth(0).evaluate((li) => li.classList.contains("is-done")), false, "Agent step is not marked done when no agent is installed");
+    assert.equal(await steps.nth(1).evaluate((li) => li.classList.contains("is-done")), true, "Theme step is marked done");
+    const footer = dialog.locator(".setup-foot");
+    assert.equal(await footer.getByRole("button", { name: "Continue", exact: true }).count(), 0, "no Continue to Done when no agent is installed");
+    await footer.getByRole("button", { name: "Done", exact: true }).click();
+    await dialog.waitFor({ state: "detached" });
+    await context.close();
+    console.log("PASS with no agent installed, reopening at Phone and alerts shows 3/3 with Agent undone and Done closes the guide (1920x1080)");
+  }
+
+  // Empty catalog on Look again: drops back to Install an agent with Continue disabled (#3898, #3882 item 6)
+  if (part.next()) {
+    const context = await appContext(browser!, { viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
+    await context.addInitScript(([guide]) => {
+      if (sessionStorage.getItem("seeded") !== null) return;
+      localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark", palette: "codex", darkTheme: "codex", lightTheme: "codex" }));
+      localStorage.setItem("ovis:setup-guide", guide);
+      sessionStorage.setItem("seeded", "1");
+    }, [WELCOME] as const);
+    const page = await context.newPage();
+    await page.goto(`${root}?demo_agents=drop&demo_devices=empty&demo_via=device`);
+    const dialog = page.getByRole("dialog", { name: DIALOG, exact: true });
+    await dialog.getByRole("heading", { name: "Pick an agent", exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "Look again", exact: true }).click();
+    await dialog.getByRole("heading", { name: "Install an agent", exact: true }).waitFor();
+    assert.equal(await dialog.locator(".setup-found .setup-tile").count(), 0, "empty catalog lists no agent tiles");
+    assert.equal((await dialog.locator(".setup-steps-count").innerText()).trim(), "1 / 3", "empty catalog drops Done from the step count");
+    assert.equal(await dialog.locator(".setup-foot").getByRole("button", { name: "Continue", exact: true }).isDisabled(), true, "Continue is disabled when Look again finds no agents");
+    assert.ok(await dialog.locator(".setup-side").getByText("Install one to begin.", { exact: true }).count() > 0, "side panel prompts to install an agent");
+    await context.close();
+    console.log("PASS Look again finding an empty catalog returns to Install an agent with Continue disabled (1920x1080)");
   }
 
 } finally {

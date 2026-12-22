@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
+import { chromium, type Response as PageResponse } from "playwright-core";
 import { build as viteBuild } from "vite";
-import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
+import { CONTENT_SECURITY_POLICY } from "../apps/host/routes/static.ts";
 import { chromePath } from "./chrome-path.ts";
-import { parseClaudeTranscript } from "../server/conversation.ts";
-import type { ConversationTurn, InteractivePrompt } from "../shared/protocol.ts";
+import { parseClaudeTranscript } from "../apps/host/panes/conversation.ts";
+import type { ConversationTurn, InteractivePrompt } from "../packages/protocol/protocol.ts";
 import type {} from "./chat-fallback-fixture.tsx";
-import { parseInteractivePrompt } from "../server/prompt.ts";
-import { parseOmpTranscript } from "../server/transcript-records.ts";
-import piNavigation from "../server/fixtures/pi-ask-navigation.json";
+import { parseInteractivePrompt } from "../apps/host/panes/prompt-read.ts";
+import { parseOmpTranscript } from "../apps/host/agents/common/transcript-records.ts";
+import piNavigation from "../apps/host/fixtures/pi-ask-navigation.json";
 /** `until`, or a failure naming `what` after 10 s: a callback the chat never makes fails the script, not the runner's timeout */
 const bounded = async (what: string, until: Promise<unknown>): Promise<void> => {
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -27,19 +27,32 @@ try {
   symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
   symlinkSync(join(repo, "scripts/chat-fallback-fixture.tsx"), join(root, "fixture.tsx"));
   writeFileSync(join(root, "index.html"), '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/fixture.tsx"></script></body></html>');
-  await viteBuild({ configFile: join(repo, "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
+  await viteBuild({ configFile: join(repo, "apps", "web", "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
   const terminalReads: string[] = [];
   let structured = false, resolveAgent!: () => void, agentReadArrived!: () => void;
   let lookupTimeout = false;
+  // 503 conversation_read_pending for the agent pane (and every read of the "pending" pane), or a 500 instead
+  let readPending = false, otherError = false;
+  const pendingAnswers: number[] = [];
+  // the pending read that brings this many answers is held open until released
+  let holdPendingAt = -1, releaseHeld: (() => void) | null = null, heldArrived: () => void = () => {};
   let copilotWaiting = false;
+  const thread = "01a278d7-ccb1-7273-a3c8-6d0f73829601";
+  const historyReads: string[] = [];
   let source = "codex-transcript";
   let prompt: InteractivePrompt | null = null;
   let screenAnswer: Record<string, unknown> = {};
+  let screenReply = "Text to copy";
   let turns: ConversationTurn[] = [{ role: "assistant", ts: null, parts: [{ kind: "text", text: "Structured conversation arrived" }] }];
   // resolved by the server's handler: a browser-side waitForRequest can win the race against it
   const agentRead = new Promise<void>((resolve) => { agentReadArrived = resolve; });
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const url = new URL(request.url), pane = url.searchParams.get("pane_id");
+    if (url.pathname === "/api/sessions/history") {
+      historyReads.push(url.search);
+      return Response.json({ thread_id: thread, conversation: { source: "codex-transcript", history_id: "read-only", cursor: null,
+        turns: [{ role: "assistant", ts: null, parts: [{ kind: "text", text: "The selected Codex history" }] }] } });
+    }
     if (url.pathname === "/api/pane/prompt") return Response.json({ prompt, outcomes: [] });
     if (url.pathname === "/api/pane/commands") return Response.json({ commands: [] });
     // the composer's model pill asks whether the pane's agent takes a model change; these fictional agents do not
@@ -48,10 +61,19 @@ try {
       if (pane === "screen") return Response.json({ cursor: null, turns: [], ...screenAnswer });
       if (copilotWaiting && pane === "agent") return Response.json({ source: "scrollback", turns: [], recovery: "waiting" });
       if (lookupTimeout && pane === "agent") return Response.json({ error: { code: "read_timeout", message: "Conversation read timed out." } }, { status: 504 });
+      if (otherError && pane === "agent") return Response.json({ error: { code: "read_failed", message: "The transcript could not be read" } }, { status: 500 });
+      if (readPending && (pane === "agent" || pane === "pending")) {
+        pendingAnswers.push(Date.now());
+        const answer = () => Response.json({ error: { code: "conversation_read_pending", message: "The conversation could not be read; try again shortly." } }, { status: 503 });
+        if (pendingAnswers.length === holdPendingAt) return new Promise<Response>((resolve) => { releaseHeld = () => resolve(answer()); heldArrived(); });
+        return answer();
+      }
+      if (pane === "pending") return Response.json({ source, cursor: null, turns });
       return Response.json({ source: (structured && pane === "agent") || pane === "empty" ? source : "scrollback", cursor: null, turns: structured && pane === "agent" ? turns : [] });
     }
     if (url.pathname === "/api/pane/read") {
       terminalReads.push(pane ?? "");
+      if (pane === "screen") return Response.json({ read: { text: `› Question\n\n• ${screenReply}\n\n› Ask Codex to do anything` } });
       if (pane === "error") return Response.json({ error: { code: "read_failed", message: "Terminal output unavailable" } }, { status: 500 });
       const response = () => Response.json({ read: { text: pane === "shell" ? "Shell inline output" : "OLD AGENT TERMINAL", truncated: false } });
       if (pane === "agent") return new Promise<Response>((resolve) => { resolveAgent = () => resolve(response()); agentReadArrived(); });
@@ -74,6 +96,17 @@ try {
   await summary.waitFor();
   await page.getByText("Loading conversation…", { exact: true }).waitFor({ state: "detached" });
   assert.equal(terminalReads.length, 0, "a hidden terminal read cannot hold the initial chat");
+  const historyButton = page.getByRole("button", { name: "View Codex history by ID" });
+  await historyButton.click();
+  const history = page.getByRole("dialog", { name: "Codex history" });
+  await history.getByRole("textbox", { name: "Codex session ID" }).fill(thread);
+  await history.getByRole("button", { name: "View messages" }).click();
+  await history.getByText("The selected Codex history").waitFor();
+  assert.deepEqual(historyReads, [`?agent=codex&pane_id=agent&view_thread=${thread}`]);
+  await history.getByRole("button", { name: "Close", exact: true }).click();
+  await history.waitFor({ state: "detached" });
+  assert.equal(await transcript.getByText("The selected Codex history").count(), 0);
+  assert.equal(terminalReads.length, 0, "a saved history view leaves the live terminal alone");
   assert.equal(await page.locator(".chat-empty").count(), 0, "an agent terminal fallback does not claim the conversation is empty");
   if (process.env.UI_EVIDENCE_DIR) {
     mkdirSync(process.env.UI_EVIDENCE_DIR, { recursive: true });
@@ -99,6 +132,92 @@ try {
   await page.evaluate(() => window.chatFallbackQA.refresh());
   await transcript.getByText("Conversation recovered after SDK timeout", { exact: true }).waitFor();
   await page.getByText("Waiting for the PC…", { exact: true }).waitFor({ state: "hidden" });
+  // 503 conversation_read_pending: the same wait, the turns kept, early reads; the alarm only after three answers and 2 s
+  const waitLine = page.getByText("Waiting for the PC…", { exact: true });
+  const readAlarm = page.locator('[role="alert"]').filter({ hasText: "Couldn't load the conversation" });
+  readPending = true;
+  const pendingFrom = Date.now();
+  await page.evaluate(() => window.chatFallbackQA.refresh());
+  await waitLine.waitFor();
+  assert.equal(await transcript.getByText("Conversation recovered after SDK timeout", { exact: true }).isVisible(), true, "a pending read keeps the rendered conversation");
+  assert.equal(await readAlarm.count(), 0, "the first pending answer only waits");
+  await readAlarm.waitFor();
+  const alarmAfter = Date.now() - pendingFrom;
+  assert.ok(pendingAnswers.length >= 3 && alarmAfter >= 2_000 && alarmAfter < 6_000, `the alarm waits for three answers and 2 s, no longer than the early reads: ${pendingAnswers.length} answers, ${alarmAfter} ms`);
+  const readDetails = await readAlarm.locator("details").evaluate((node: HTMLDetailsElement) => { node.open = true; return node.innerText; });
+  assert.ok(readDetails.includes("Try again in a moment.") && !readDetails.includes("restart Ovis"), `the alarm names no cause and no restart: ${readDetails}`);
+  assert.equal(await transcript.getByText("Conversation recovered after SDK timeout", { exact: true }).isVisible(), true, "the alarm keeps the turns");
+  // resolved once `count` conversation reads have answered with `status` from now on
+  const conversationAnswers = (status: number, count: number) => new Promise<void>((resolve) => {
+    let seen = 0;
+    const listen = (response: PageResponse): void => {
+      if (new URL(response.url()).pathname !== "/api/pane/conversation" || response.status() !== status || ++seen < count) return;
+      page.off("response", listen); resolve();
+    };
+    page.on("response", listen);
+  });
+  // Try again waits afresh at once, never a blank line
+  const twoAfterRetry = conversationAnswers(503, 2);
+  await readAlarm.getByRole("button", { name: "Try again", exact: true }).click();
+  await waitLine.waitFor();
+  assert.equal(await readAlarm.count(), 0, "a retry waits again rather than showing the alarm it ended");
+  // a slow read among pending answers counts as the first slow one: the answers before it are no slow reads
+  await twoAfterRetry;
+  const slowAnswer = conversationAnswers(504, 1);
+  lookupTimeout = true;
+  await slowAnswer;
+  lookupTimeout = false;
+  assert.equal(await readAlarm.count(), 0, "two pending answers and one slow read still wait");
+  assert.equal(await waitLine.isVisible(), true, "the slow read waits as the first of its kind");
+  // another failure in the run alarms with its own words at once
+  otherError = true;
+  await readAlarm.waitFor();
+  assert.ok((await readAlarm.innerText()).includes("Couldn't load the conversation") && await waitLine.count() === 0, "a 500 after pending answers is no wait");
+  // and the pending answers after it start a run of their own: three of them and 2 s again
+  const runFrom = pendingAnswers.length;
+  otherError = false;
+  await waitLine.waitFor();
+  await readAlarm.waitFor();
+  const afterOther = pendingAnswers.slice(runFrom);
+  const afterOtherMs = Date.now() - afterOther[0]!;
+  assert.ok(afterOther.length >= 3 && afterOtherMs >= 2_000, `a run after another failure alarms after its own three answers and 2 s: ${afterOther.length} answers, ${afterOtherMs} ms`);
+  readPending = false;
+  await page.evaluate(() => window.chatFallbackQA.refresh());
+  await readAlarm.waitFor({ state: "detached" });
+  await waitLine.waitFor({ state: "hidden" });
+  // a pane read for the first time while its reads are pending: the wait line, not a blank chat or an empty one
+  readPending = true;
+  await page.evaluate(() => window.chatFallbackQA.pane("pending"));
+  await waitLine.waitFor();
+  assert.equal(await page.locator(".chat-empty").count(), 0, "a pending first read claims no empty conversation");
+  readPending = false;
+  await transcript.getByText("Conversation recovered after SDK timeout", { exact: true }).waitFor();
+  await page.evaluate(() => window.chatFallbackQA.pane("agent"));
+  await transcript.getByText("Conversation recovered after SDK timeout", { exact: true }).waitFor();
+  // another session in the same pane: two answers of the last one's run and the one its read still awaits count nothing
+  const lastSession = pendingAnswers.length;
+  const held = new Promise<void>((resolve) => { heldArrived = resolve; });
+  holdPendingAt = lastSession + 3;
+  readPending = true;
+  await page.evaluate(() => window.chatFallbackQA.refresh());
+  await held;
+  assert.equal(await readAlarm.count(), 0, "two pending answers only wait");
+  const sessionRead = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/pane/prompt");
+  await page.evaluate(() => window.chatFallbackQA.session("second-session"));
+  await sessionRead;
+  const firstOfNew = conversationAnswers(503, 2);
+  releaseHeld!();
+  await firstOfNew;
+  assert.equal(await readAlarm.count(), 0, "the last session's answer, the third of its run past 2 s, alarms nothing for the new one");
+  await readAlarm.waitFor();
+  const newSession = pendingAnswers.slice(holdPendingAt);
+  const newSessionMs = Date.now() - newSession[0]!;
+  assert.ok(newSession.length >= 3 && newSessionMs >= 2_000, `the new session's run alarms after its own three answers and 2 s: ${newSession.length} answers, ${newSessionMs} ms`);
+  holdPendingAt = -1; readPending = false;
+  await page.evaluate(() => window.chatFallbackQA.refresh());
+  await readAlarm.waitFor({ state: "detached" });
+  await transcript.getByText("Conversation recovered after SDK timeout", { exact: true }).waitFor();
+  console.log(`PASS a pending read waits with the turns kept, alarms after ${alarmAfter} ms in generic words; a retry, a first read, another failure (${afterOtherMs} ms) or another session (${newSessionMs} ms) waits afresh, and a slow read among them waits as the first`);
   const nextKindRead = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/pane/conversation", { timeout: 3_000 });
   await page.evaluate(() => window.chatFallbackQA.agent("claude"));
   await nextKindRead;
@@ -188,7 +307,7 @@ try {
   }
   {
     const rows = () => page.locator(".chat-turn-agent").last().evaluate((turn) => [...turn.children].flatMap((child) => {
-      if (child.classList.contains("chat-turn-meta")) return [];
+      if (child.classList.contains("chat-turn-meta") || child.classList.contains("chat-agent-head")) return [];
       if (child.classList.contains("work-block")) return [["work", ...[".work-block-title", ".work-block-summary"].map((part) => child.querySelector(part)?.textContent ?? "")].join(" ")];
       const words = (child as HTMLElement).innerText.trim();
       return words ? [words] : [];
@@ -249,16 +368,17 @@ try {
     turns = shelves("");
     await page.evaluate(() => window.chatFallbackQA.refresh());
     await transcript.getByText("Shelf b next.", { exact: true }).waitFor();
-    assert.deepEqual(await opened(), [false, true], "while the turn runs only its working run is open");
+    // Collapse work is on by default: the working run starts folded to one line too
+    assert.deepEqual(await opened(), [false, false], "while the turn runs its working run starts folded");
     const headRows = page.locator(".chat-turn-agent").last().locator(".work-block").last().locator(".work-block-rows");
     await heads.last().click();
-    await headRows.waitFor({ state: "hidden" });
-    assert.deepEqual(await opened(), [false, false], "the reader folds the working run");
+    await headRows.waitFor({ state: "visible" });
+    assert.deepEqual(await opened(), [false, true], "the reader opens the working run");
     turns = shelves("Shelf a is empty.");
     await page.evaluate(() => window.chatFallbackQA.refresh());
     await transcript.getByText("Shelf a is empty.", { exact: true }).waitFor();
-    assert.deepEqual(await opened(), [false, false, false], "a run that splits moves no fold to another block: the folded run stays folded");
-    await headRows.waitFor({ state: "hidden" });
+    assert.deepEqual(await opened(), [false, false, true], "a run that splits moves no fold to another block: the opened run stays open");
+    await headRows.waitFor({ state: "visible" });
     if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "claude-run-split.png") });
     // Words before a run's tools join it later (a Codex record marks them commentary): the run
     // keeps the fold the reader gave it (#2063).
@@ -271,15 +391,15 @@ try {
     await page.evaluate(() => window.chatFallbackQA.refresh());
     await transcript.getByText("Sorting shelf a.", { exact: true }).waitFor();
     assert.deepEqual(await rows(), ["Sorting shelf a.", "work Working\u2026 \u00b7 1 command"], "the words stand above the working run");
-    assert.deepEqual(await opened(), [true], "the working run is open");
+    assert.deepEqual(await opened(), [false], "the working run starts folded");
     await heads.last().click();
-    await headRows.waitFor({ state: "hidden" });
-    assert.deepEqual(await opened(), [false], "the reader folds the working run");
+    await headRows.waitFor({ state: "visible" });
+    assert.deepEqual(await opened(), [true], "the reader opens the working run");
     turns = sorting({ ...said("Sorting shelf a."), phase: "commentary" });
     await page.evaluate(() => window.chatFallbackQA.refresh());
-    await page.waitForFunction(() => [...[...document.querySelectorAll(".chat-turn-agent")].at(-1)!.children].every((child) => child.classList.contains("work-block")));
-    assert.deepEqual(await opened(), [false], "words that join the run keep it folded");
-    assert.equal(await transcript.getByText("Sorting shelf a.", { exact: true }).isVisible(), false, "and fold with it");
+    await page.waitForFunction(() => [...[...document.querySelectorAll(".chat-turn-agent")].at(-1)!.children].every((child) => child.classList.contains("work-block") || child.classList.contains("chat-agent-head")));
+    assert.deepEqual(await opened(), [true], "words that join the run keep it open");
+    assert.equal(await page.locator(".chat-turn-agent").last().locator(".work-block-rows").getByText("Sorting shelf a.", { exact: true }).isVisible(), true, "and show inside it");
     if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "run-words-join-fold.png") });
     await page.evaluate(() => window.chatFallbackQA.status(undefined));
     await live.waitFor({ state: "detached" });
@@ -287,7 +407,7 @@ try {
   }
   for (const viewport of [{ width: 390, height: 844 }, { width: 390, height: 420 }, { width: 1440, height: 900 }]) {
     await page.setViewportSize(viewport);
-    prompt = parseInteractivePrompt("claude", readFileSync(join(repo, "server/fixtures/claude-question-words-2.1.311-40.txt"), "utf8"))!;
+    prompt = parseInteractivePrompt("claude", readFileSync(join(repo, "apps", "host", "fixtures", "claude-question-words-2.1.311-40.txt"), "utf8"))!;
     assert.ok(prompt.screen_words, "the recorded question includes Claude's preceding words");
     await page.evaluate(() => { window.chatFallbackQA.agent("claude"); window.chatFallbackQA.refresh(); });
     const card = page.locator(".prompt-card");
@@ -489,6 +609,24 @@ try {
     await screen.evaluate(() => window.chatFallbackQA.refresh());
     await forwarded("gpt-6.1-sol", "low");
     await listening(false, "a transcript's answer kept listening to the terminal");
+    screenAnswer = { source: "scrollback", unavailable: "not_found" };
+    await screen.evaluate(() => window.chatFallbackQA.refresh());
+    const reply = screen.locator(".chat-turn-agent");
+    await reply.filter({ hasText: screenReply }).waitFor();
+    await screen.locator(".chat-terminal-fallback summary").evaluate((node: HTMLElement) => node.click());
+    await reply.evaluate(node => new Promise<void>(done => {
+      document.addEventListener("selectionchange", () => done(), { once: true });
+      const range = document.createRange();
+      range.selectNodeContents(node.firstChild!);
+      getSelection()!.addRange(range);
+    }));
+    screenReply = "Text to copy with more words";
+    await screen.clock.runFor(2100);
+    await screen.locator(".chat-terminal-fallback pre").filter({ hasText: screenReply }).waitFor();
+    assert.equal(await screen.evaluate(() => getSelection()?.toString()), "Text to copy", "a terminal poll preserves selected Codex text");
+    await screen.evaluate(() => getSelection()?.removeAllRanges());
+    await reply.filter({ hasText: screenReply }).waitFor();
+    console.log("PASS Codex keeps a selected fallback reply until release, then shows the latest terminal read");
     await screen.close();
     screenAnswer = {};
   }
@@ -496,5 +634,5 @@ try {
   console.log("chat fallback: browser OK (no hidden terminal reads, opened stalled output cannot block structured refresh, late cleanup, non-agent inline output, fallback error announcement and accurate empty state)");
 
 } finally {
-  await browser?.close(); server?.stop(true); rmSync(root, { recursive: true, force: true });
+  await browser?.close(); await server?.stop(true); rmSync(root, { recursive: true, force: true });
 }

@@ -14,6 +14,7 @@ export const HC_METHODS = [
   "hello",
   "machine.exec",
   "machine.list",
+  "server.restart",
   "server.status",
   "terminal.attach",
   "terminal.get",
@@ -122,11 +123,6 @@ function renderObject(def: Json, indent: string): string {
 function declaration(name: string, def: Json): string {
   if (def.type === "object" && def.properties) return `export interface ${name} ${renderObject(def, "")}`;
   return `export type ${name} = ${tsType(def, "")};`;
-}
-
-export function generateHarnessTypes(schema: { $defs: Record<string, Json> }): string {
-  return ["/** Generated from shared/harness-contract.schema.json by bun run generate:types. */",
-    ...Object.entries(schema.$defs).map(([name, def]) => declaration(name, def))].join("\n\n") + "\n";
 }
 
 export function generateHcTypes(schema: Json): string {

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Page } from "playwright-core";
+import type { BrowserContext, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
 import { withDemoBrowser } from "./demo-browser.ts";
+import { drawsNoDroplet } from "./draws-no-droplet.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
 const evidence = process.env.UI_EVIDENCE_DIR;
@@ -67,6 +68,16 @@ const frames = (page: Page): Promise<void> => page.evaluate(() => new Promise<vo
 /** The chat proved its end is presented (no follow still pending in the list): a wheel now is the reader's alone. */
 const settled = (page: Page): Promise<void> => page.locator(".chat-frame[data-pane-content]").waitFor({ state: "attached", ...WAIT });
 const idle = (page: Page): Promise<unknown> => until(page, `lab.status !== "working"`);
+/** The demo's next chat turn stays at work until finishChatTurn ends it (apps/web/site/demo/chatTurnHold.ts). */
+const holdChatTurn = (page: Page): Promise<void> => page.evaluate(() => { Reflect.set(window, "__ovisDemoHoldChatTurn", true); });
+/** Ends the held chat turn, and drops a hold no turn took: whether a turn was held. */
+const finishChatTurn = (page: Page): Promise<boolean> => page.evaluate(() => {
+  Reflect.set(window, "__ovisDemoHoldChatTurn", false);
+  const finish: unknown = Reflect.get(window, "__ovisDemoFinishChatTurn");
+  if (typeof finish !== "function") return false;
+  finish();
+  return true;
+});
 
 const wheelUp = async (page: Page, by = 900): Promise<void> => {
   const view = await page.locator(".chat-view").boundingBox();
@@ -101,6 +112,86 @@ const committed = async (page: Page, height: number): Promise<void> => {
 const record = (name: string, detail: Record<string, unknown>): void => {
   results.push({ name, ok: true, detail });
   console.log(`PASS ${name}`);
+};
+
+/** Where a sent message's bubble and the answer in the row above it end, measured from the bottom of the chat. */
+const swapEnds = (page: Page, text: string, above: string): Promise<{ bubble: number | null; answer: number | null }> => page.evaluate(([words, key]) => {
+  const view = document.querySelector<HTMLElement>(".chat-view")!;
+  const end = (nodes: HTMLElement[]): number | null => {
+    const last = nodes[nodes.length - 1];
+    return last === undefined ? null : last.getBoundingClientRect().bottom - view.getBoundingClientRect().bottom;
+  };
+  return {
+    bubble: end([...view.querySelectorAll<HTMLElement>(".chat-bubble")].filter((bubble) => (bubble.textContent ?? "").includes(words))),
+    answer: end([...view.querySelectorAll<HTMLElement>(`[data-chat-row="${CSS.escape(key)}"] .markdown`)]),
+  };
+}, [text, above] as const);
+
+/** The chat has stopped moving: ten frames in a row drew it at one scroll position, so what is measured next is at rest. */
+const still = (page: Page): Promise<void> => page.evaluate(() => new Promise<void>((resolve, reject) => {
+  const view = document.querySelector<HTMLElement>(".chat-view")!;
+  let at = view.scrollTop, held = 0, seen = 0;
+  const frame = (): void => {
+    if (view.scrollTop === at) held += 1; else { at = view.scrollTop; held = 0; }
+    if (held >= 10) resolve();
+    else if (++seen >= 600) reject(new Error(`the chat was still scrolling after ${seen} frames`));
+    else requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}));
+
+// The recorded turn takes the waiting copy's place at the end of the chat: the bubble stays where it
+// is (#5526: the recorded row's spacing below it lifted it 12px), and so does the answer above it
+// (that row took the wider spacing of an answer before a user's message only once the message was
+// recorded, which lifted the answer 20px). The demo records its answer 2.4 s after the send, so the
+// read released here holds the sent turn alone; the reads after it wait until the swap is measured.
+const swapHoldsPlace = async (page: Page, send: (text: string) => Promise<void>, text: string): Promise<Record<string, unknown>> => {
+  await settled(page);
+  await idle(page);
+  const above = (await geometry(page)).last?.key;
+  assert.ok(above !== undefined, "the chat ends on a row before the send");
+  await lab(page, (l) => { l.holdReads = true; });
+  await send(text);
+  const waiting = page.locator(".chat-sent-waiting-list .chat-bubble").filter({ hasText: text });
+  await waiting.waitFor(WAIT);
+  await still(page);
+  const before = await swapEnds(page, text, above);
+  await lab(page, (l) => l.releaseReads());
+  await waiting.waitFor({ state: "detached", ...WAIT });
+  await lab(page, (l) => { l.holdReads = true; });
+  await still(page);
+  const after = await swapEnds(page, text, above);
+  const shown = await geometry(page);
+  await lab(page, (l) => l.releaseReads());
+  assert.ok(before.bubble !== null && after.bubble !== null, `the bubble is on screen before and after its turn takes its place (${before.bubble} -> ${after.bubble})`);
+  assert.ok(before.answer !== null && after.answer !== null, `the answer above is on screen before and after the sent turn takes its place (${before.answer} -> ${after.answer})`);
+  assert.ok(shown.last?.text.includes(text), `the sent turn is the last row at the swap: ${JSON.stringify(shown.last)}`);
+  assert.ok(Math.abs(after.bubble - before.bubble) <= 0.5, `the bubble holds its place when its turn takes its place (${before.bubble} -> ${after.bubble})`);
+  assert.ok(Math.abs(after.answer - before.answer) <= 0.5, `the answer above holds its place when the sent turn takes its place (${before.answer} -> ${after.answer})`);
+  await latestShows(page, REPLY);
+  await idle(page);
+  return { before, after };
+};
+
+const openChat = async (context: BrowserContext, url: string): Promise<{ page: Page; errors: string[] }> => {
+  await context.addInitScript((ids) => {
+    localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
+    for (const id of ids) localStorage.setItem(`ovis:view:${id}`, "chat");
+  }, [PANE, OTHER]);
+  // The demo's other agent finishing raises an alert droplet over the top of the chat for a few
+  // seconds, at a moment the script does not control: on a loaded runner it was there when the
+  // tall-send step wheeled at the top of the shrunken chat, took the wheel, and the chat never left
+  // its end. No check here is about droplets, so these pages draw none.
+  await drawsNoDroplet(context);
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(url);
+  await page.locator(".conn-live").waitFor({ state: "attached" });
+  await page.locator(".terminal-stack.is-chat").waitFor();
+  await page.waitForFunction(() => document.querySelectorAll("[data-chat-row]").length > 3, undefined, WAIT);
+  await appFaces(page);
+  return { page, errors };
 };
 
 const shot = async (page: Page, name: string): Promise<void> => {
@@ -179,18 +270,7 @@ try {
     const url = `${baseUrl}?pane=${encodeURIComponent(PANE)}`;
     const desktop = await newContext({ viewport: { width: 1280, height: 800 } });
     try {
-      await desktop.addInitScript((ids) => {
-        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-        for (const id of ids) localStorage.setItem(`ovis:view:${id}`, "chat");
-      }, [PANE, OTHER]);
-      const page = await desktop.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
-      await page.locator(".conn-live").waitFor({ state: "attached" });
-      await page.locator(".terminal-stack.is-chat").waitFor();
-      await page.waitForFunction(() => document.querySelectorAll("[data-chat-row]").length > 3, undefined, WAIT);
-      await appFaces(page);
+      const { page, errors } = await openChat(desktop, url);
       const composer = page.getByRole("textbox", { name: "Message", exact: true });
       const send = async (text: string): Promise<void> => {
         await composer.fill(text);
@@ -239,6 +319,66 @@ try {
         record("a sent message's bubble is painted at the end, wholly above the composer", { frames: painted.length, gaps: [...new Set(painted.map((frame) => frame.gap))] });
       } finally { await releaseAll(); }
       await idle(page);
+
+      try {
+        step = "a tall local send after scrolling up stays above the composer";
+        await page.setViewportSize({ width: 1088, height: 550 });
+        await settled(page);
+        const label = "Local follow: a tall send after scrolling up";
+        const paragraph = "Please compare the demo recordings and write down what changed in the left and right channels. Keep the raw recordings as they are, and put your notes in a separate document.";
+        await composer.fill([label, ...Array.from({ length: 4 }, () => paragraph)].join("\n\n"));
+        const view = await page.locator(".chat-view").boundingBox();
+        assert.ok(view !== null);
+        await page.mouse.move(view.x + view.width / 2, view.y + 30);
+        await page.mouse.wheel(0, -280);
+        await page.getByRole("button", { name: "Jump to latest", exact: true }).waitFor(WAIT);
+        await composer.press("Enter");
+        const turn = page.locator("[data-chat-row] .chat-bubble").filter({ hasText: label });
+        await turn.waitFor(WAIT);
+        const bubble = await turn.evaluate(async (node) => {
+          const view = node.closest<HTMLElement>(".chat-view")!;
+          for (let frame = 0; frame < 12; frame++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          const bottom = node.getBoundingClientRect().bottom;
+          const viewBottom = view.getBoundingClientRect().bottom;
+          return { bottom, viewBottom, gap: view.scrollHeight - view.clientHeight - view.scrollTop };
+        });
+        assert.ok(bubble.bottom <= bubble.viewBottom + 1, `the recorded send stays above the composer: ${JSON.stringify(bubble)}`);
+        assert.ok(bubble.gap <= 1, `the chat still follows the end after the send: ${JSON.stringify(bubble)}`);
+        await latestShows(page, REPLY);
+        record(step, bubble);
+      } finally {
+        await page.setViewportSize({ width: 1280, height: 800 });
+      }
+      await idle(page);
+
+      try {
+        step = "a tall pending bubble hands off to its recorded turn at the end";
+        await page.setViewportSize({ width: 1165, height: 700 });
+        await settled(page);
+        await lab(page, (l) => { l.holdReads = true; });
+        const label = "Local follow: a tall pending bubble";
+        const paragraph = "Compare the demo recordings and write down what changed in each channel. Keep the recordings as they are, and put the notes beside the comparison for the next reader.";
+        await send([label, ...Array.from({ length: 4 }, () => `${paragraph} ${paragraph}`)].join("\n\n"));
+        const pending = page.locator(".chat-sent-waiting-list .chat-bubble").filter({ hasText: label });
+        await pending.waitFor(WAIT);
+        await frames(page);
+        await lab(page, (l) => l.releaseReads());
+        await pending.waitFor({ state: "detached", ...WAIT });
+        await latestShows(page, label);
+        const shown = await geometry(page);
+        assert.equal(shown.away, false, "the handoff does not leave a Jump to latest button");
+        await latestShows(page, REPLY);
+        record(step, { gap: shown.gap });
+      } finally {
+        await releaseAll();
+        await page.setViewportSize({ width: 1280, height: 800 });
+      }
+      await idle(page);
+
+      try {
+        step = "a sent message's bubble holds its place when its turn takes its place";
+        record(step, await swapHoldsPlace(page, send, "Local follow: the bubble holds its place"));
+      } finally { await releaseAll(); }
 
       try {
         step = "accepted immediate local send resumes follow: the reader moves away";
@@ -303,6 +443,24 @@ try {
           await until(page, "lab.held.length === 1");
           await page.locator(".chat-view").evaluate(async (node, [by, scrolledFirst]) => {
             if (!(node instanceof HTMLElement)) throw new Error("Missing chat scroller");
+            // what moved the view after the drag, told when it ended at the end (gap 0, twice in CI), timed by the real
+            // clock: the drag below moves performance.now by 600 ms
+            const trace: string[] = (window as unknown as { thumbTrace: string[] }).thumbTrace = [];
+            const clock = performance.now.bind(performance);
+            const start = clock();
+            const note = (what: string): void => {
+              const padding = node.querySelector<HTMLElement>(".chat-transcript-virtual")?.style.paddingBottom ?? "";
+              trace.push(`${Math.round(clock() - start)}ms ${what} top=${Math.round(node.scrollTop)} height=${node.scrollHeight} gap=${Math.round(node.scrollHeight - node.clientHeight - node.scrollTop)}${padding ? ` padded=${padding}` : ""}`);
+            };
+            const scrolled = (): void => note("scroll");
+            node.addEventListener("scroll", scrolled);
+            let sampled = 0;
+            const sample = (): void => {
+              note(`frame ${sampled}`);
+              if (++sampled < 40) requestAnimationFrame(sample); else node.removeEventListener("scroll", scrolled);
+            };
+            requestAnimationFrame(sample);
+            note("before");
             node.dispatchEvent(new Event("scroll"));
             const bar = node.getBoundingClientRect();
             const pressed = { clientX: bar.left + node.clientWidth, clientY: bar.bottom - 20 };
@@ -318,7 +476,12 @@ try {
           }, [distance, scrollFirst] as const);
           await frames(page);
           const chosen = await geometry(page);
-          assert.ok(chosen.gap > 1, `${label}: the drag left the end (gap ${chosen.gap})`);
+          if (chosen.gap <= 1) {
+            // once its 40 frames are sampled, the trace in time order: each scroll event and frame since the drag
+            await page.waitForFunction(() => ((window as unknown as { thumbTrace?: string[] }).thumbTrace?.filter((line) => line.includes(" frame ")).length ?? 0) >= 40, undefined, WAIT).catch(() => undefined);
+            const trace = await page.evaluate(() => (window as unknown as { thumbTrace?: string[] }).thumbTrace ?? []);
+            assert.fail(`${label}: the drag left the end (gap ${chosen.gap}); since the drag: ${trace.join(" | ")}`);
+          }
           await lab(page, (l) => { l.holdReceipts = false; return l.releaseReceipts(); });
           await lab(page, (l) => l.releaseReads());
           await committed(page, chosen.scrollHeight);
@@ -390,6 +553,9 @@ try {
 
         await composer.fill("");
         before = await geometry(page);
+        // the remote send's turn stays at work until the queued message is checked: the demo ends it 2.4 s after
+        // the send, which a loaded runner passed before the next send arrived, and that send went out at once
+        await holdChatTurn(page);
         await lab(page, (l) => l.remoteSend("Local follow: from another browser"));
         await committed(page, before.scrollHeight);
         sameAnchor(before, await geometry(page), "remote send");
@@ -408,6 +574,7 @@ try {
         await sendNow.click();
         await committed(page, before.scrollHeight);
         sameAnchor(before, await geometry(page), "Send now");
+        assert.ok(await finishChatTurn(page), "the remote send's turn was held until now");
         await idle(page);
         kept.queued = true;
         step = "remote pending refused and hydrated sends preserve place: pane switch";
@@ -455,10 +622,27 @@ try {
         kept.reconnect = true;
         await shot(page, "local-follow-1280-dark-kept");
         record("remote pending refused and hydrated sends preserve place", kept);
-      } finally { await releaseAll(); }
+      } finally {
+        try { await releaseAll(); } finally { await finishChatTurn(page); }
+      }
 
       assert.deepEqual(errors, []);
     } finally { await desktop.close(); }
+
+    const phone = await newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    try {
+      const { page, errors } = await openChat(phone, url);
+      const composer = page.getByRole("textbox", { name: "Message", exact: true });
+      const send = async (text: string): Promise<void> => {
+        await composer.fill(text);
+        await page.getByRole("button", { name: "Send message", exact: true }).tap();
+      };
+      step = "390px touch: a sent message's bubble holds its place when its turn takes its place";
+      try {
+        record(step, await swapHoldsPlace(page, send, "Local follow: a phone send holds its place"));
+      } finally { await lab(page, (l) => l.releaseReads()); }
+      assert.deepEqual(errors, []);
+    } finally { await phone.close(); }
   });
 } catch (error) {
   console.error(`FAIL at step: ${step}`);

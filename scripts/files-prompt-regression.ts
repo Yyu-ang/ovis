@@ -4,50 +4,21 @@
  * Screenshots and results.json go to FILES_PROMPT_SHOTS or a temporary directory.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type BrowserContext, type Page } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { UsageService } from "../server/usage.ts";
-import { PANE_DRAG_TYPE } from "../src/lib/split.ts";
-import { chromePath } from "./chrome-path.ts";
+import type { Page, Request } from "playwright-core";
+import { herdrRpc, paneRead, tabCreate } from "../apps/host/herdr/client.ts";
+import { PANE_DRAG_TYPE } from "../apps/web/src/lib/split.ts";
+import { waitUntil } from "./browser-page.ts";
 import { runMoreItem } from "./header-more.ts";
-import "./test-herdr.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 
-const socket = process.env["HERDR_SOCKET"] ?? "";
-const xdg = process.env["XDG_CONFIG_HOME"] ?? "";
-if (!xdg || !socket.startsWith(`${xdg}/`) || !/\/herdr\/sessions\/check-[0-9a-f]+(?:-\d+)?\/herdr\.sock$/.test(socket)) {
-  throw new Error(`refusing to run against a non-isolated herdr session: ${socket || "(unset)"}`);
-}
-console.log(`HERDR_SOCKET=${socket} (isolated check session)`);
-
-const root = mkdtempSync(join(tmpdir(), "herdr-files-prompt-"));
-const shots = process.env["FILES_PROMPT_SHOTS"] || process.env["UI_EVIDENCE_DIR"] || root;
-mkdirSync(shots, { recursive: true });
-const workspaces: string[] = [];
 const results: Array<{ scenario: string; page: string; pass: boolean }> = [];
-let server: ReturnType<typeof createServer> | undefined;
-let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 
 const selectedPane = (page: Page): Promise<string | null> => page.evaluate(() =>
   JSON.parse(sessionStorage.getItem("ovis:selection") ?? "null")?.pane_id ?? null);
 
-async function openApp(context: BrowserContext, origin: string, pane: string, panes: string[]): Promise<Page> {
-  await context.addInitScript((ids: string[]) => {
-    if (!localStorage.getItem("ovis:settings")) localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
-    for (const id of ids) localStorage.setItem(`ovis:view:${id}`, "chat");
-  }, panes);
-  const page = await context.newPage();
-  page.setDefaultTimeout(10_000);
-  await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
-  await page.locator(".conn-live").waitFor();
-  await page.waitForFunction((id) => JSON.parse(sessionStorage.getItem("ovis:selection") ?? "null")?.pane_id === id, pane);
-  return page;
-}
-
-async function checkFiles(page: Page, label: string, phone: boolean, paneA: string, paneB: string, cwdA: string, cwdB: string): Promise<void> {
+async function checkFiles(page: Page, shots: string, label: string, phone: boolean, paneA: string, paneB: string, cwdA: string, cwdB: string): Promise<void> {
   assert.equal(await selectedPane(page), paneA);
   if (phone) await runMoreItem(page, "Browse files");
   else await page.getByRole("button", { name: "Browse files", exact: true }).click();
@@ -184,11 +155,20 @@ async function checkFiles(page: Page, label: string, phone: boolean, paneA: stri
 }
 
 async function paintStartupMenu(pane: string): Promise<void> {
-  await herdrRpc("pane.send_text", { pane_id: pane, text: "printf '\\033[2J\\033[HDo you trust the contents of this directory?\\n\\n› 1. Yes, continue\\n  2. No, quit\\n\\n  Press enter to continue\\n'; read -r qa_answer" });
-  await herdrRpc("pane.send_keys", { pane_id: pane, keys: ["Enter"] });
+  await herdrRpc("pane.send_input", {
+    pane_id: pane,
+    text: "printf '\\033[2J\\033[HDo you trust the contents of this directory?\\n\\n› 1. Yes, continue\\n  2. No, quit\\n\\n  Press enter to continue\\n'; read -r qa_answer",
+    keys: ["enter"],
+  });
+  // Wait for printf to clear the screen and paint the menu so /api/pane/prompt never parses
+  // an echoed command line alongside an earlier run's menu rows (producing a transient prompt id).
+  await waitUntil(async () => {
+    const { text } = await paneRead({ paneId: pane, source: "visible" });
+    return text.includes("Press enter to continue") && !text.includes("qa_answer");
+  }, "startup menu painted", 10_000);
 }
 
-async function checkPrompt(page: Page, label: string, failure: "abort" | "500" | "non-json"): Promise<void> {
+async function checkPrompt(page: Page, shots: string, label: string, failure: "abort" | "500" | "non-json"): Promise<void> {
   const card = page.locator(".prompt-card");
   const option = card.getByRole("button", { name: "1. Yes, continue", exact: true });
   await option.waitFor();
@@ -206,19 +186,19 @@ async function checkPrompt(page: Page, label: string, failure: "abort" | "500" |
   await page.screenshot({ path: join(shots, `prompt-${label}-${failure}-before.png`) });
   let finish!: () => void;
   const failedRead = new Promise<void>((resolve) => { finish = resolve; });
-  let failedRequest: import("playwright-core").Request | undefined;
+  let failedRequest: Request | undefined;
   let failureComplete = false;
-  let nextRead: import("playwright-core").Request | undefined;
+  let nextRead: Request | undefined;
   let finishNextRead!: () => void;
   const nextReadFinished = new Promise<void>((resolve) => { finishNextRead = resolve; });
-  const onRequest = (request: import("playwright-core").Request) => {
+  const onRequest = (request: Request) => {
     if (failureComplete && request.url().includes("/api/pane/prompt?") && !nextRead) nextRead = request;
   };
-  const onRequestFinished = (request: import("playwright-core").Request) => {
+  const onRequestFinished = (request: Request) => {
     if (request === failedRequest) failureComplete = true;
     if (request === nextRead) finishNextRead();
   };
-  const onRequestFailed = (request: import("playwright-core").Request) => {
+  const onRequestFailed = (request: Request) => {
     if (request === failedRequest) failureComplete = true;
   };
   page.on("request", onRequest);
@@ -265,42 +245,58 @@ async function checkPrompt(page: Page, label: string, failure: "abort" | "500" |
   console.log(`${pass ? "PASS" : "FAIL"} Prompt ${label} (${failure}): ${gone ? "removed" : "kept"}, ${removed} removal(s)`);
 }
 
-try {
-  const cwdA = join(root, "a");
-  const cwdB = join(root, "b");
-  mkdirSync(join(cwdA, "sub"), { recursive: true });
-  writeFileSync(join(cwdA, "sub", "note.txt"), "regression\n");
-  mkdirSync(join(cwdB, "other"), { recursive: true });
-  writeFileSync(join(cwdB, "other", "note.txt"), "regression\n");
-  const panes: string[] = [];
-  for (const [suffix, cwd] of [["a", cwdA], ["b", cwdB]] as const) {
-    const result = await workspaceCreate({ cwd, label: `ovis-files-prompt-${suffix}` });
-    workspaces.push(result.workspace.workspace_id);
-    panes.push(result.root_pane.pane_id);
+await withLiveBrowser({
+  tempPrefix: "herdr-files-prompt-",
+  args: ["--no-sandbox", "--accept-lang=en-US"],
+}, async ({ root, origin, createWorkspace, openPage }) => {
+  const socket = process.env["HERDR_SOCKET"] ?? "";
+  const xdg = process.env["XDG_CONFIG_HOME"] ?? "";
+  if (!xdg || !socket.startsWith(`${xdg}/`) || !/\/herdr\/sessions\/check-[0-9a-f]+(?:-\d+)?\/herdr\.sock$/.test(socket)) {
+    throw new Error(`refusing to run against a non-isolated herdr session: ${socket || "(unset)"}`);
   }
-  const [paneA, paneB] = panes as [string, string];
-  server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", "--accept-lang=en-US"] });
-  const origin = `http://127.0.0.1:${server.port}`;
-  for (const [label, viewport, phone] of [["desktop", { width: 1280, height: 800 }, false], ["phone", { width: 390, height: 844 }, true]] as const) {
-    const context = await browser.newContext({ viewport, isMobile: phone, hasTouch: phone, locale: "en-US" });
-    try {
-      const page = await openApp(context, origin, paneA, panes);
-      await checkFiles(page, label, phone, paneA, paneB, cwdA, cwdB);
-      await paintStartupMenu(paneB);
-      await herdrRpc("pane.report_agent", { pane_id: paneB, source: "manual", agent: "codex", state: "idle" });
-      for (const failure of ["abort", "500", "non-json"] as const) await checkPrompt(page, label, failure);
-      await herdrRpc("pane.send_keys", { pane_id: paneB, keys: ["Enter"] });
-      await page.locator(".prompt-card").waitFor({ state: "hidden" });
-    } finally { await context.close(); }
+  console.log(`HERDR_SOCKET=${socket} (isolated check session)`);
+  const shots = process.env["FILES_PROMPT_SHOTS"] || process.env["UI_EVIDENCE_DIR"] || root;
+  mkdirSync(shots, { recursive: true });
+  try {
+    const cwdA = join(root, "a");
+    const cwdB = join(root, "b");
+    mkdirSync(join(cwdA, "sub"), { recursive: true });
+    writeFileSync(join(cwdA, "sub", "note.txt"), "regression\n");
+    mkdirSync(join(cwdB, "other"), { recursive: true });
+    writeFileSync(join(cwdB, "other", "note.txt"), "regression\n");
+    // B is a second tab of A's workspace, so Next pane goes from A to B whatever else the session holds: in CI the
+    // browser workers share one herdr session, and a workspace of theirs made between two of ours sat between A and B
+    const created = await createWorkspace({ cwd: cwdA, label: "ovis-files-prompt" });
+    const paneA = created.root_pane.pane_id;
+    const paneB = (await tabCreate({ workspaceId: created.workspace.workspace_id, cwd: cwdB })).root_pane.pane_id;
+    const panes = [paneA, paneB];
+    const storage = Object.fromEntries(panes.map((id) => [`ovis:view:${id}`, "chat"]));
+    for (const [label, viewport, phone] of [["desktop", { width: 1280, height: 800 }, false], ["phone", { width: 390, height: 844 }, true]] as const) {
+      await openPage({
+        viewport,
+        contextOptions: { isMobile: phone, hasTouch: phone },
+        language: "en",
+        preserveSettings: true,
+        storage,
+        timeoutMs: 10_000,
+        url: `${origin}/?pane=${encodeURIComponent(paneA)}`,
+        waitForLive: true,
+      }, async ({ page }) => {
+        await page.waitForFunction((id) => JSON.parse(sessionStorage.getItem("ovis:selection") ?? "null")?.pane_id === id, paneA);
+        await checkFiles(page, shots, label, phone, paneA, paneB, cwdA, cwdB);
+        await paintStartupMenu(paneB);
+        await herdrRpc("pane.report_agent", { pane_id: paneB, source: "manual", agent: "codex", state: "idle" });
+        for (const failure of ["abort", "500", "non-json"] as const) await checkPrompt(page, shots, label, failure);
+        await herdrRpc("pane.send_keys", { pane_id: paneB, keys: ["Enter"] });
+        await herdrRpc("pane.send_input", { pane_id: paneB, text: "printf '\\033[2J\\033[H'", keys: ["enter"] });
+        await waitUntil(async () => !(await paneRead({ paneId: paneB, source: "visible" })).text.includes("Yes, continue"), "startup menu cleared", 10_000);
+        await page.locator(".prompt-card").waitFor({ state: "hidden" });
+      });
+    }
+  } finally {
+    writeFileSync(join(shots, "results.json"), `${JSON.stringify({ at: new Date().toISOString(), socket, results }, null, 2)}\n`);
   }
-} finally {
-  await browser?.close();
-  server?.stop();
-  for (const id of workspaces) await workspaceClose(id).catch(() => undefined);
-  writeFileSync(join(shots, "results.json"), `${JSON.stringify({ at: new Date().toISOString(), socket, results }, null, 2)}\n`);
-  rmSync(root, { recursive: true, force: true });
-}
+});
 const passed = results.filter((item) => item.pass).length;
 console.log(`${passed}/${results.length} scenarios pass`);
 if (passed !== results.length) process.exit(1);

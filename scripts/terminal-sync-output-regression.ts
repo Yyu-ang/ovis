@@ -24,19 +24,15 @@
  * with a block the pane leaves open (herdr 0.9.5 sends nothing of it until it closes) is herdr's to
  * decide, so it is recorded, not asserted. SYNC_OUTPUT_REPORT=<file> writes the counts as JSON.
  */
-import "./test-herdr.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
-import { createServer } from "../server/index.ts";
-import { UsageService } from "../server/usage.ts";
-import { PtySession, type PtySessionOptions } from "../server/pty/session.ts";
-import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { STARTUP_PROBES } from "../server/attach-output.ts";
-import { chromePath } from "./chrome-path.ts";
+import { PtySession, type PtySessionOptions } from "../apps/host/pty/session.ts";
+import { herdrRpc } from "../apps/host/herdr/client.ts";
+import { STARTUP_PROBES } from "../apps/host/terminal/attach-output.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRows } from "./shown-rows.ts";
+import { type ptyFrameText, ptyFrameTextInPage } from "./pty-frame-text.ts";
 
 type Variant = "plain" | "heavy" | "korean";
 
@@ -142,28 +138,37 @@ function summarizeHop(chunks: readonly HopChunk[]): HopSummary {
   return summary;
 }
 
+interface FrameSize { readonly cols: number; readonly rows: number }
+
 interface PageTap {
   messages: Array<{ t: number; stream: string; offset: number; data: string; replay: boolean; openAfter: boolean }>;
   acks: Array<{ t: number; stream: string; offset: number }>;
   renders: Array<{ t: number; torn: boolean; frame: string | null; rows?: string[] }>;
-  expect: { variants: string[]; cols: number } | null;
+  expect: FrameSize | null;
   keepRows: boolean;
   last: string | null;
-  current?: () => string | null;
+  waitForFrame(key: string, size: FrameSize): true | Promise<true>;
+}
+
+declare global {
+  interface Window {
+    __syncTap: PageTap;
+  }
 }
 
 function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string }): void {
   // the one generator the producer draws with; the context bypasses the app's CSP for it
   const rowText = new Function(`return ${rowSource}`)() as (variant: string, n: number, r: number, cols: number) => string;
   const sync = /\x1b\[\?2026([hl])/g;
-  const tap: PageTap = { messages: [], acks: [], renders: [], expect: null, keepRows: true, last: null };
-  (window as unknown as { __syncTap: PageTap }).__syncTap = tap;
+  const tap: PageTap = { messages: [], acks: [], renders: [], expect: null, keepRows: true, last: null, waitForFrame };
+  window.__syncTap = tap;
   const openAfter = new Map<string, boolean>();
   let open = false;
   let carry = "";
   const Native = window.WebSocket;
   const send = Native.prototype.send;
-  Native.prototype.send = function (this: WebSocket, data: string | ArrayBufferLike | Blob | ArrayBufferView) {
+  const textOf = (window as unknown as { ptyFrameText: typeof ptyFrameText }).ptyFrameText;
+  Native.prototype.send = function (this: WebSocket, data: Parameters<WebSocket["send"]>[0]) {
     if (typeof data === "string" && data.includes("\"pty-ack\"")) {
       const message = JSON.parse(data) as { stream_id: string; offset: number };
       tap.acks.push({ t: Date.now(), stream: message.stream_id, offset: message.offset });
@@ -173,11 +178,13 @@ function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string
   window.WebSocket = class extends Native {
     constructor(url: string | URL, protocols?: string | string[]) {
       super(url, protocols);
+      const read = textOf();
       // listeners run in the order added: this one sees each frame before the app writes it
       this.addEventListener("message", (event) => {
         if (typeof event.data !== "string" || !event.data.includes("\"pty-data\"")) return;
-        const message = JSON.parse(event.data) as { type: string; data: string; replay?: boolean; flow?: { stream_id: string; offset: number } };
+        const message = JSON.parse(event.data) as { type: string; pane_id: string; data: string; zstd?: string; replay?: boolean; flow?: { stream_id: string; offset: number } };
         if (message.type !== "pty-data") return;
+        message.data = read(message);
         const text = carry + message.data;
         for (const match of text.matchAll(sync)) open = match[1] === "h";
         const escape = text.lastIndexOf("\x1b");
@@ -189,13 +196,15 @@ function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string
       });
     }
   };
+  const variants = ["plain", "korean"];
   const decode = (rows: string[]): string | null => {
     const expect = tap.expect;
     if (!expect) return null;
+    if (rows.length !== expect.rows) return "mixed";
     let frame: string | null = null;
     for (let r = 0; r < rows.length; r++) {
       const n = Number(rows[r]!.slice(0, 4));
-      const variant = expect.variants.find((v) => rows[r] === rowText(v, n, r, expect.cols).trimEnd());
+      const variant = variants.find((v) => rows[r] === rowText(v, n, r, expect.cols).trimEnd());
       if (!variant || /\D/.test(rows[r]!.slice(0, 4))) return "mixed";
       const key = String(n);
       if (frame !== null && frame !== key) return "mixed";
@@ -203,17 +212,29 @@ function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string
     }
     return frame;
   };
-  tap.current = () => {
+  const readRows = (container: Element): string[] => [...container.children].map((row) => (row.textContent ?? "").trimEnd());
+  let onRender: ((frame: string | null) => void) | undefined;
+  function waitForFrame(key: string, size: FrameSize): true | Promise<true> {
+    tap.expect = size;
+    // The producer's write acknowledgment can arrive before or after the DOM update.
+    // Read the current rows and arm the observer callback in the same page task.
     const container = document.querySelector(shown);
-    return container ? decode([...container.children].map((row) => (row.textContent ?? "").trimEnd())) : null;
-  };
+    if (container && decode(readRows(container)) === key) return true;
+    return new Promise<true>((resolve) => {
+      onRender = (frame) => {
+        if (frame !== key) return;
+        onRender = undefined;
+        resolve(true);
+      };
+    });
+  }
   let shownText: string | null = null;
   new MutationObserver((records) => {
     const target = records.find((record) => (record.target instanceof Element ? record.target : record.target.parentElement)?.closest(shown));
     if (!target) return;
     const container = (target.target instanceof Element ? target.target : target.target.parentElement)!.closest(shown)!;
     const ack = tap.acks.at(-1);
-    const rows = [...container.children].map((row) => (row.textContent ?? "").trimEnd());
+    const rows = readRows(container);
     // a render of the same text drew nothing of an open block: libghostty redraws the shown rows when a late font
     // face (the first Hangul) loads, whenever that is. Every cell changes from frame to frame, so a block's rows never
     // come out as the text already shown
@@ -223,6 +244,7 @@ function installSyncTap({ rowSource, shown }: { rowSource: string; shown: string
     const frame = decode(rows);
     tap.last = frame;
     tap.renders.push({ t: Date.now(), torn, frame, ...(tap.keepRows && frame === "mixed" ? { rows } : {}) });
+    onRender?.(frame);
   }).observe(document, { subtree: true, childList: true, characterData: true });
 }
 
@@ -242,26 +264,11 @@ function tapAttachReads(): HopChunk[] {
 }
 
 
-async function openTerminalPage(browser: Browser, port: number, pane: string, viewport = { width: 1600, height: 1000 }): Promise<Page> {
-  const context = await browser.newContext({ viewport, bypassCSP: true });
-  await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "terminal", alertsOn: false })));
-  await context.addInitScript(installSyncTap, { rowSource: rowText.toString(), shown: shownRows() });
-  const page = await context.newPage();
-  page.setDefaultTimeout(15000);
-  await page.goto(`http://127.0.0.1:${port}/?pane=${encodeURIComponent(pane)}`);
-  await page.locator(".conn-live").waitFor();
-  return page;
-}
-
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
-async function run(): Promise<void> {
-  const state = mkdtempSync(join(tmpdir(), "terminal-sync-output-"));
+await withLiveBrowser({ tempPrefix: "terminal-sync-output-" }, async ({ root: state, origin, createWorkspace, openPage }) => {
   const dir = join(state, "steps");
   mkdirSync(dir);
-  const workspaces: string[] = [];
-  let server: ReturnType<typeof createServer> | undefined;
-  let browser: Browser | undefined;
   const reads = tapAttachReads();
   let step = 0;
   const produce = async (message: Record<string, unknown>): Promise<{ cols: number; rows: number; bytes: number }> => {
@@ -275,19 +282,27 @@ async function run(): Promise<void> {
     }
     return JSON.parse(readFileSync(ack, "utf8"));
   };
-  try {
-    writeFileSync(join(state, "producer.mjs"), PRODUCER(dir));
-    const made = await workspaceCreate({ cwd: state, label: "ovis-test-sync-output" });
-    workspaces.push(made.workspace.workspace_id);
-    const pane = made.root_pane.pane_id;
-    const ready = herdrRpc("pane.wait_for_output", { pane_id: pane, source: "visible", match: { type: "substring", value: "PRODUCER_READY" }, timeout_ms: 10000 }, undefined, 12000)
-      .then(() => null, (error: unknown) => error);
-    await herdrRpc("pane.send_input", { pane_id: pane, text: `exec ${quote(process.execPath)} ${quote(join(state, "producer.mjs"))}`, keys: ["enter"] });
-    const unready = await ready;
-    if (unready !== null) throw new Error("the producer never started", { cause: unready });
-    server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(state, "server"), tailscaleOwner: null, usage: new UsageService(undefined, []) });
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    const page = await openTerminalPage(browser, server.port, pane);
+  writeFileSync(join(state, "producer.mjs"), PRODUCER(dir));
+  const made = await createWorkspace({ cwd: state, label: "ovis-test-sync-output" });
+  const pane = made.root_pane.pane_id;
+  const ready = herdrRpc("pane.wait_for_output", { pane_id: pane, source: "visible", match: { type: "substring", value: "PRODUCER_READY" }, timeout_ms: 10000 }, undefined, 12000)
+    .then(() => null, (error: unknown) => error);
+  await herdrRpc("pane.send_input", { pane_id: pane, text: `exec ${quote(process.execPath)} ${quote(join(state, "producer.mjs"))}`, keys: ["enter"] });
+  const unready = await ready;
+  if (unready !== null) throw new Error("the producer never started", { cause: unready });
+
+  await openPage({
+    viewport: { width: 1600, height: 1000 },
+    contextOptions: { bypassCSP: true },
+    settings: { language: "en", defaultView: "terminal", alertsOn: false },
+    timeoutMs: 15000,
+    beforeGoto: async (_page, context) => {
+      await context.addInitScript({ content: await ptyFrameTextInPage() });
+      await context.addInitScript(installSyncTap, { rowSource: rowText.toString(), shown: shownRows() });
+    },
+    url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+    waitForLive: true,
+  }, async ({ page }) => {
     await page.locator(shownRows(), { hasText: "PRODUCER_READY" }).waitFor();
     const grid = await page.evaluate((shown) => {
       const rows = document.querySelector(shown)!.children.length;
@@ -308,11 +323,9 @@ async function run(): Promise<void> {
       }
       if (!options.open) {
         whole++;
-        await page.evaluate(({ cols }) => {
-          const tap = (window as unknown as { __syncTap: PageTap }).__syncTap;
-          tap.expect = { variants: ["plain", "korean"], cols };
-        }, size);
-        await page.waitForFunction((key) => (window as unknown as { __syncTap: PageTap }).__syncTap.current!() === key, String(n)).catch(async (error) => {
+        // The promise resolves on the matching DOM mutation. Playwright supplies the
+        // deadline, not an extra animation-frame poll after the terminal has drawn.
+        await page.waitForFunction(({ key, size }) => window.__syncTap.waitForFrame(key, size), { key: String(n), size }).catch(async (error) => {
           const rows = await page.evaluate((shown) => [...document.querySelector(shown)!.children].map((row) => (row.textContent ?? "").trimEnd()), shownRows());
           throw new Error(`frame ${variant}:${n} (${size.cols}x${size.rows}) never showed whole; the rows:\n${rows.join("\n")}`, { cause: error });
         });
@@ -323,7 +336,7 @@ async function run(): Promise<void> {
     await frame("plain", 1);
     assert.equal(size.rows, grid.rows, `the producer draws ${size.rows} rows, xterm shows ${grid.rows}`);
     const { armed, messagesArmed } = await page.evaluate(() => {
-      const tap = (window as unknown as { __syncTap: PageTap }).__syncTap;
+      const tap = window.__syncTap;
       return { armed: tap.renders.length, messagesArmed: tap.messages.length };
     });
     const readsArmed = reads.length;
@@ -351,7 +364,7 @@ async function run(): Promise<void> {
     await frame("plain", 2);
     const frameCount = whole - wholeArmed;
 
-    const tap = await page.evaluate(() => (window as unknown as { __syncTap: PageTap }).__syncTap);
+    const tap = await page.evaluate(() => window.__syncTap);
     const attachText = reads.map((read) => read.data).join("");
     // herdr's startup questions: the server answers them and keeps them off hop B
     const strip = (text: string) => STARTUP_PROBES.reduce((rest, [query]) => rest.replace(query, ""), text);
@@ -394,12 +407,5 @@ async function run(): Promise<void> {
     assert.equal(hops.D.torn, 0, `${hops.D.torn} of ${hops.D.renders} renders were drawn inside an open block`);
     assert.equal(hops.D.mixed, 0, `${hops.D.mixed} of ${hops.D.renders} renders mixed two frames`);
     console.log(`PASS synchronized output: ${hops.B.blocks} herdr blocks reached the browser intact, ${hops.B.split} split over frames; ${hops.D.mixed} of ${hops.D.renders} renders mixed, ${hops.D.torn} drawn inside an open block`);
-  } finally {
-    await browser?.close();
-    server?.stop();
-    for (const workspace of workspaces) await workspaceClose(workspace).catch(() => {});
-    rmSync(state, { recursive: true, force: true });
-  }
-}
-
-await run();
+  });
+});

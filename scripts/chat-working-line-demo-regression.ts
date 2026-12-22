@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import type { ConversationTurn } from "../shared/protocol.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import type { ConversationTurn } from "../packages/protocol/protocol.ts";
+import { WORKING_STYLES } from "../apps/web/src/lib/settings-model.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
@@ -110,7 +111,7 @@ await withDemoBrowser({ tempPrefix: "herdr-working-line-demo-", afterTransport: 
   assert.deepEqual(loading.filter((frame) => frame.footer.length > 0), [], "no Working head stands in for the turn while its rows are read");
   const settled = switched.at(-1)!;
   assert.deepEqual(settled.footer, [], "the running turn's own head says Working, with none under it");
-  assert.ok(settled.lastBlocks.some((block) => block.startsWith("live/open:Working…")), `the running turn's block is open and working: ${JSON.stringify(settled.lastBlocks)}`);
+  assert.ok(settled.lastBlocks.some((block) => block.startsWith("live/folded:Working…")), `the running turn's block is folded to one line and working: ${JSON.stringify(settled.lastBlocks)}`);
   console.log("PASS a working pane's first read shows Loading conversation…, then the running turn's own Working head");
 
   // Claude starts a turn by itself (a background task ended): herdr says working before the
@@ -354,4 +355,64 @@ await withDemoBrowser({ tempPrefix: "herdr-working-line-demo-", afterTransport: 
   assert.deepEqual(errors, []);
   console.log("PASS a short working status over an empty chat keeps its greeting");
   await context.close();
+
+  // Settings → Appearance → Working indicator, each choice on a turn at work: the head keeps its counts, its
+  // words hold still, the mark beside them moves, and with a moving mark a band of light slides over the words by its
+  // transform alone (DESIGN.md, Motion & Interaction)
+  for (const style of WORKING_STYLES) {
+    const device = await newContext({ viewport: { width: 1280, height: 800 } });
+    try {
+      await device.addInitScript(([id, chosen]) => {
+        localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
+        localStorage.setItem("ovis:working-style", JSON.stringify(chosen));
+        localStorage.setItem(`ovis:view:${id}`, "chat");
+        Reflect.set(window, "__ovisDemoHoldTurn", true);
+      }, [panes.api, style] as const);
+      const tab = await device.newPage();
+      await tab.goto(url(panes.api));
+      const head = tab.locator(`.pane-frame[data-layout-pane="${panes.api}"] [data-chat-row] .work-block.is-live .work-block-head`).first();
+      await head.waitFor();
+      await tab.waitForFunction((chosen) => document.documentElement.dataset["workingStyle"] === chosen, style);
+      const seen = await head.evaluate((node) => {
+        const endless = (within: Element): Animation[] => within.getAnimations({ subtree: true }).filter((animation) => animation.effect?.getComputedTiming().iterations === Infinity);
+        // the mark stands in the title, before its words; a running step's spinner stands after them
+        const inWords = (animation: Animation) => ((animation.effect as KeyframeEffect).target as Element | null)?.closest(".work-block-title-text") !== null;
+        const title = endless(node.querySelector(".work-block-title")!);
+        const mark = title.filter((animation) => !inWords(animation));
+        const shimmer = title.filter(inWords).map((animation) => {
+          const effect = animation.effect as KeyframeEffect;
+          return { pseudo: effect.pseudoElement, moves: [...new Set(effect.getKeyframes().flatMap((key) => Object.keys(key).filter((name) => !["offset", "computedOffset", "easing", "composite"].includes(name))))] };
+        });
+        return {
+          counts: node.querySelector(".work-block-summary")?.getBoundingClientRect().width ?? 0,
+          mark: mark.length,
+          shimmer,
+          drawings: mark.filter((animation) => (animation.effect as KeyframeEffect).target instanceof SVGElement).map((animation) => (animation as CSSAnimation).animationName),
+          ends: [...new Set(mark.map((animation) => { const timing = animation.effect!.getComputedTiming(); return `${String(timing.delay)}/${String(timing.duration)}`; }))],
+          moving: endless(node).map((animation) => {
+            const effect = animation.effect as KeyframeEffect;
+            return {
+              name: (animation as CSSAnimation).animationName,
+              words: effect.pseudoElement ? "" : (effect.target?.textContent ?? "").trim(),
+            };
+          }),
+        };
+      });
+      const still = style === "minimal";
+      assert.ok(seen.counts > 0, `${style}: the working head keeps its counts`);
+      assert.deepEqual(seen.moving.filter((move) => move.words !== ""), [], `${style}: the working head's words hold still`);
+      assert.equal(seen.mark > 0, !still, `${style}: ${still ? "nothing moves beside the words" : "the mark beside the words moves"}`);
+      // on a zoomed page, which every screen with a pixel ratio above 1 has, Chrome moves a box by itself but runs a
+      // transform animation on an SVG element on the main thread at every frame
+      assert.deepEqual(seen.drawings, [], `${style}: what moves in the mark is a box around its drawing, not the SVG element itself`);
+      // the page listens for animation events, so every iteration that ends wakes the main thread to fire them
+      assert.ok(seen.ends.length <= 1, `${style}: the mark's animations end each iteration together, one wake of the main thread for them all (delay/duration: ${seen.ends.join(", ")})`);
+      // a band of the page's colour slides over the words while a mark moves; Minimal and Dot keep the words plain
+      const shimmered = style === "wool" || style === "spark";
+      assert.deepEqual(seen.shimmer, shimmered ? [{ pseudo: "::after", moves: ["transform"] }] : [], `${style}: ${shimmered ? "one band slides over the words, by its transform alone" : "nothing slides over the words"}`);
+      console.log(`PASS ${style}: the working head keeps its counts, its words hold still, ${still ? "nothing moves beside them" : "its mark moves"} and ${shimmered ? "a band slides over them" : "nothing slides over them"}`);
+    } finally {
+      await device.close();
+    }
+  }
 });

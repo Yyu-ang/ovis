@@ -1,10 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { failureSite, scriptOutcome, selectBrowserScripts, serialBrowserScripts, shardScripts } from "./ci-browser-parallel.ts";
+import { buildNeed, failureSite, partScripts, scriptOutcome, selectBrowserScripts, serialBrowserScripts, type FileImports } from "./ci-browser-parallel.ts";
+import { UI_CONTEXT_GROUPS } from "./ui-contexts-run.ts";
 
 const pages = readFileSync(new URL("../.github/workflows/pages.yml", import.meta.url), "utf8");
 const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
@@ -216,7 +217,8 @@ describe("Browser lane script lists", () => {
     const runs = [...sh.matchAll(/^run_script (\S+)/gm)].map((match) => match[1]).filter((script) => script !== "scripts/demo-build.ts");
     expect(serial).toEqual(runs);
     expect(serial).toContain("scripts/ui-regression.ts");
-    expect(serial).toContain("scripts/ui-contexts-regression.ts");
+    expect(serial).toContain("scripts/ui-contexts-settings-regression.ts");
+    expect(serial).toContain("scripts/ui-contexts-terminal-regression.ts");
     expect(serial).toContain("scripts/ui-contexts-layout-regression.ts");
     expect(serial).toContain("scripts/sidebar-spacing-demo-regression.ts");
     expect(new Set(serial).size).toBe(serial.length);
@@ -237,11 +239,15 @@ describe("Browser lane script lists", () => {
     const job = ciJob("browser-other");
     const selected = selectBrowserScripts(serial, env(job, "BROWSER_SCRIPTS"), env(job, "BROWSER_EXCLUDE"));
     const timings = JSON.parse(readFileSync(new URL("./ci-browser-timings.json", import.meta.url), "utf8")) as Record<string, number>;
+    const imports = new Map<string, FileImports>();
+    const needs = new Map(selected.map((script) => [script, buildNeed(script, undefined, imports)]));
+    const need = (script: string) => needs.get(script)!;
     const sizes = [...env(job, "shard")!.matchAll(/'\[([\d,]*)\]'/g)].map((match) => match[1]!.split(",").map(Number));
-    expect(sizes.map((list) => list.length).sort()).toEqual([3, 4, 5]);
+    // the self-hosted PC, hosted runners, the VMs and the Linux runners' common pool
+    expect([...new Set(sizes.map((list) => list.length))].sort((a, b) => a - b)).toEqual([3, 4, 6, 9]);
     for (const list of sizes) {
       expect(list).toEqual(list.map((_, index) => index + 1));
-      const parts = list.map((part) => shardScripts(selected, timings, `${part}/${list.length}`));
+      const parts = list.map((part) => partScripts(selected, timings, `${part}/${list.length}`, need));
       const times = new Map<string, number>();
       for (const script of parts.flat()) times.set(script, (times.get(script) ?? 0) + 1);
       expect(selected.filter((script) => times.get(script) !== 1), `${list.length} parts: in no part or in two`).toEqual([]);
@@ -260,6 +266,18 @@ describe("Browser lane script lists", () => {
       expect(wait).toBeGreaterThan(0);
       expect(timeout * 60).toBeGreaterThanOrEqual(wait + 600);
     }
+    for (const name of ["browser-main", "browser-other"]) {
+      const job = ciJob(name);
+      expect(job).not.toMatch(/^\s+- run: bun run build(?::shell)?\s*$/m);
+      expect(job).toContain("run: bun run check run -- bun scripts/ci-browser-parallel.ts");
+    }
+    expect(env(ciJob("browser-main"), "BROWSER_BUILD_SHELL")).toBeUndefined();
+    expect(env(ciJob("browser-other"), "BROWSER_BUILD_SHELL")).toBe("'1'");
+  });
+
+  it("builds what only the browser jobs' scripts read without the slow compression, and no other job's build", () => {
+    for (const name of ["browser-main", "browser-other"]) expect(env(ciJob(name), "OVIS_BUILD_COMPRESSION")).toBe("fast");
+    expect(ci.match(/OVIS_BUILD_COMPRESSION:/g)).toHaveLength(2);
   });
 
   it("calls a script that passed only on its second run flaky, and one that failed again a failure", () => {
@@ -278,20 +296,23 @@ describe("Browser lane script lists", () => {
   it("runs both isolated UI flows in browser-main and keeps the local UI command complete", () => {
     const main = ciJob("browser-main");
     expect(selectBrowserScripts(serial, env(main, "BROWSER_SCRIPTS"))).toEqual([
-      "scripts/ui-regression.ts", "scripts/ui-terminal-regression.ts", "scripts/ui-ime-regression.ts", "scripts/ui-access-regression.ts", "scripts/ui-contexts-regression.ts", "scripts/ui-contexts-layout-regression.ts",
+      "scripts/ui-regression.ts", "scripts/ui-queue-regression.ts", "scripts/ui-uploads-regression.ts",
     ]);
     expect(env(main, "BROWSER_WORKERS")).toBe("2");
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    for (const script of ["ui-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts", "ui-contexts-regression.ts", "ui-contexts-layout-regression.ts", "sticky-modifiers-regression.ts"]) {
+    // every group of the UI context checks, the split group whole
+    for (const script of ["ui-regression.ts", "ui-queue-regression.ts", "ui-uploads-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts", ...UI_CONTEXT_GROUPS.map((group) => `ui-contexts-${group}-regression.ts`), "sticky-modifiers-regression.ts"]) {
       expect(pkg.scripts["test:ui"]).toContain(`bun scripts/${script}`);
     }
   });
 
   it("uses existing isolated worker controls without increasing hosted integration concurrency", () => {
+    expect(env(ciJob("integration"), "INTEGRATION_SHARD"))
+      .toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
     expect(env(ciJob("integration"), "HERDR_TEST_SHARDS"))
       .toBe("${{ runner.environment == 'self-hosted' && '4' || '1' }}");
     expect(env(ciJob("browser-other"), "BROWSER_WORKERS"))
-      .toBe("${{ runner.environment == 'self-hosted' && '6' || '3' }}");
+      .toBe("${{ runner.environment == 'self-hosted' && '6' || '2' }}");
     expect(env(ciJob("browser-other"), "BROWSER_SHARD")).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
   });
 });
@@ -319,7 +340,9 @@ describe("Extracted UI checks", () => {
   const calls = (source: string) => [...source.matchAll(/\b(check[A-Z]\w*)\(/g)].map((match) => match[1]!);
 
   it("moves all 24 existing checks exactly once, in order, without removing core input checks", () => {
-    const core = calls(readFileSync(new URL("./ui-regression.ts", import.meta.url), "utf8"));
+    // ui-regression.ts and the parts it runs from files of its own
+    const core = ["./ui-regression.ts", "./ui-composer-regression.ts", "./ui-workspaces-regression.ts", "./ui-parts-regression.ts"]
+      .flatMap((file) => calls(readFileSync(new URL(file, import.meta.url), "utf8")));
     const contexts = calls(readFileSync(new URL("./ui-contexts-checks.ts", import.meta.url), "utf8"));
     expect(contexts.filter((name) => moved.includes(name))).toEqual(moved);
     expect(core.filter((name) => moved.includes(name))).toEqual([]);
@@ -329,7 +352,13 @@ describe("Extracted UI checks", () => {
     }
   });
 
-  for (const [script, mode] of ["ui-contexts-regression.ts", "ui-contexts-layout-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts"].flatMap((script) => (["unit", "live"] as const).map((mode) => [script, mode] as const))) {
+  // every group's entry file, and the split group's parts
+  const contextEntries = readdirSync(new URL(".", import.meta.url)).filter((file) => /^ui-contexts-[\w-]+-regression\.ts$/.test(file)).sort();
+  it("has an entry file for every group of UI context checks", () => {
+    expect(contextEntries.filter((file) => !/-part\d+-/.test(file))).toEqual(UI_CONTEXT_GROUPS.map((group) => `ui-contexts-${group}-regression.ts`).sort());
+  });
+
+  for (const [script, mode] of [...contextEntries, "ui-queue-regression.ts", "ui-uploads-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts"].flatMap((script) => (["unit", "live"] as const).map((mode) => [script, mode] as const))) {
     it(`${script} refuses ${mode} execution before touching a herdr daemon`, () => {
       const root = mkdtempSync(join(tmpdir(), "ui-context-guard-"));
       try {

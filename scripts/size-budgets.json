@@ -1,0 +1,11 @@
+{
+  "initialJs": {
+    "comment": "The web app's entry chunk and every chunk it imports statically, from dist/.vite/manifest.json after `bun --bun vite build apps/web --manifest` (scripts/size-budgets.ts web); gzip is node:zlib's default level, file by file. Measured 2026-12-15 after Waves 4A–4C Tailwind migrations, Gemini CLI chat support (#6786), and tab/light-surface contrast tokens: 3662967 raw, 1148872 gzip bytes. Each limit is that plus 5%, rounded up. The classic theme boot script is not in the manifest and not counted.",
+    "rawBytes": 3846116,
+    "gzipBytes": 1206316
+  },
+  "appAsar": {
+    "comment": "apps/desktop/dist/linux-unpacked/resources/app.asar after `bun run dist` in apps/desktop (scripts/size-budgets.ts asar). Measured 2026-12-18 in CI (check linux-x64) on the start-failure screen (#6998): 830199 bytes, about 31 KB over main, which was already near the old limit: the start-failure classifier and its strings in four languages (11.4 KB of main.js), the light-theme logo (17 KB) and the screen (2.5 KB). The limit is that plus 5%, rounded up.",
+    "bytes": 871709
+  }
+}

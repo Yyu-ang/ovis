@@ -19,16 +19,17 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, ConsoleMessage, Page, Request, Response, WebSocket } from "playwright-core";
-import { startBunRelay } from "../relay/bun.ts";
-import { createServer } from "../server/index.ts";
-import { RelayService } from "../server/relay/service.ts";
-import { UsageService } from "../server/usage.ts";
-import { FakeAccountService } from "../shared/account-service-fake.ts";
-import type { PairedDevice, PairingCode, RelayStatus, RemoteAccess } from "../shared/protocol.ts";
-import { decodeOffer } from "../shared/relay-offer.ts";
+import { startBunRelay } from "../apps/relay/bun.ts";
+import { createServer } from "../apps/host/index.ts";
+import { RelayService } from "../apps/host/relay/service.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
+import { FakeAccountService } from "../packages/mux/account-service-fake.ts";
+import type { PairedDevice, PairingCode, RelayStatus, RemoteAccess } from "../packages/protocol/protocol.ts";
+import { decodeOffer } from "../packages/mux/relay-offer.ts";
 import { appContext } from "./app-context.ts";
 import { routeDrained } from "./drained-route.ts";
 import { openSettingsPage } from "./settings-page.ts";
+import { runClientDir } from "./built-client.ts";
 
 export interface RelayFixture {
   readonly origin: string;
@@ -51,7 +52,7 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
       return new WebSocket(`ws://127.0.0.1:${relay.port}${target.pathname}${target.search}`);
     },
   });
-  const server = createServer({
+  const server = createServer({ distDir: runClientDir(),
     port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false,
     tailscaleServeOnly: options.serveOnly ?? false, relay: service, usage: new UsageService(undefined, []), registerBridge: false,
     // the SSH tab reads a fixture, never the runner's own ssh config or Tailscale
@@ -72,7 +73,7 @@ export function startRelayFixture(options: { serveOnly?: boolean } = {}): RelayF
     },
     async stop() {
       await service.shutdown();
-      server.stop();
+      await server.stop();
       await relay.stop();
       rmSync(stateDir, { recursive: true, force: true });
     },
@@ -625,7 +626,7 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await page.route("**/api/devices", (route) => route.request().method() === "GET" ? route.fulfill({ json: { devices: [paired, away] } }) : route.continue());
     await openPhoneSettings(page, fixture.origin);
     const row = page.locator(".devices-panel .devices-row").filter({ hasText: "Pixel 9" });
-    await row.locator("[data-connection='connected']", { hasText: "Connected · Seoul relay · 148 ms" }).waitFor();
+    await row.locator("[data-connection='connected']", { hasText: "Connected to this PC now · Seoul relay · 148 ms" }).waitFor();
     await row.locator(".connection-slow", { hasText: "148 ms" }).waitFor();
     await page.locator(".devices-panel .devices-row").filter({ hasText: "iPad" }).locator("[data-connection='offline']", { hasText: "The app is closed, or its network is off." }).waitFor();
 

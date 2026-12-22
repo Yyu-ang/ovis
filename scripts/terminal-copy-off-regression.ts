@@ -7,11 +7,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser } from "playwright-core";
-import { paneSendText, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
-import { createServer } from "../server/index.ts";
-import { UsageService } from "../server/usage.ts";
+import type { Browser, Response } from "playwright-core";
+import { paneSendText, workspaceClose, workspaceCreate } from "../apps/host/herdr/client.ts";
+import { createServer } from "../apps/host/index.ts";
+import { UsageService } from "../apps/host/services/usage/usage.ts";
+import { withBrowserPage } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
 import { shownRow, shownRows } from "./shown-rows.ts";
+import { ensureBuiltClient, runClientDir } from "./built-client.ts";
 
 export async function checkTerminalCopyOff(browser: Browser): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "ovis-copy-off-"));
@@ -29,52 +32,55 @@ setInterval(() => {}, 1000);
   let workspace: string | undefined;
   let targetWorkspace: string | undefined;
   try {
-    server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []), herdrConfigPath: configPath });
+    server = createServer({ distDir: runClientDir(), port: 0, hostname: "127.0.0.1", token: "", stateDir: state, usage: new UsageService(undefined, []), herdrConfigPath: configPath });
     const origin = `http://127.0.0.1:${server.port}`;
     const created = await workspaceCreate({ cwd: root, label: "ovis-test-copy-off" });
     workspace = created.workspace.workspace_id;
     const pane = created.root_pane.pane_id;
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    try {
-      await context.addInitScript((id) => {
-        localStorage.setItem(`ovis:view:${id}`, "terminal");
-        const reads = { asked: 0, open: 0 };
-        (window as any).scrollReads = reads;
-        const writes = { pending: 0 };
-        (window as any).clipboardWrites = writes;
-        for (const method of ["write", "writeText"] as const) {
-          const original = navigator.clipboard[method].bind(navigator.clipboard);
-          (navigator.clipboard as any)[method] = (value: any) => {
-            writes.pending++;
-            return original(value).finally(() => { writes.pending--; });
-          };
-        }
-        const fetchPage = window.fetch.bind(window);
-        (window as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-          const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-          if (!url.pathname.endsWith("/pane/scroll")) return fetchPage(input, init);
-          reads.asked++;
-          reads.open++;
-          let closed = false;
-          const close = (): void => { if (!closed) reads.open--; closed = true; };
-          try {
-            const response = await fetchPage(input, init);
-            if (!response.ok) close();
-            const json = response.json.bind(response);
-            response.json = () => json().finally(close);
-            return response;
-          } catch (error) {
-            close();
-            throw error;
+    let preference!: Promise<Response>;
+    await withBrowserPage(browser, {
+      viewport: { width: 1280, height: 800 },
+      storage: { [`ovis:view:${pane}`]: "terminal" },
+      timeoutMs: 10_000,
+      url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+      beforeGoto: async (page, context) => {
+        await context.addInitScript(() => {
+          const reads = { asked: 0, open: 0 };
+          (window as any).scrollReads = reads;
+          const writes = { pending: 0 };
+          (window as any).clipboardWrites = writes;
+          for (const method of ["write", "writeText"] as const) {
+            const original = navigator.clipboard[method].bind(navigator.clipboard);
+            (navigator.clipboard as any)[method] = (value: any) => {
+              writes.pending++;
+              return original(value).finally(() => { writes.pending--; });
+            };
           }
-        };
-      }, pane);
-      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
-      const page = await context.newPage();
-      page.setDefaultTimeout(10_000);
-      // the preference is read as the terminal mounts: a drag before its answer would copy nothing either way
-      const preference = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/herdr-ui");
-      await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
+          const fetchPage = window.fetch.bind(window);
+          (window as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+            if (!url.pathname.endsWith("/pane/scroll")) return fetchPage(input, init);
+            reads.asked++;
+            reads.open++;
+            let closed = false;
+            const close = (): void => { if (!closed) reads.open--; closed = true; };
+            try {
+              const response = await fetchPage(input, init);
+              if (!response.ok) close();
+              const json = response.json.bind(response);
+              response.json = () => json().finally(close);
+              return response;
+            } catch (error) {
+              close();
+              throw error;
+            }
+          };
+        });
+        await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+        // the preference is read as the terminal mounts: a drag before its answer would copy nothing either way
+        preference = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/herdr-ui");
+      },
+    }, async ({ page }) => {
       await page.locator(shownRows()).first().waitFor();
       assert.equal((await (await preference).json()).copy_on_select, false, "the server reads herdr's copy_on_select");
       await paneSendText(pane, `clear; node ${script}\r`);
@@ -152,26 +158,16 @@ setInterval(() => {}, 1000);
       });
       assert.match(left, /^COPYOFF-first-line/, "leaving the pane before herdr answers cancels the explicit copy of herdr's text");
       console.log("PASS leaving the pane before herdr answers cancels that explicit copy, which keeps the visible rows");
-    } finally {
-      await context.close();
-    }
+    });
   } finally {
     if (workspace) await workspaceClose(workspace).catch(() => {});
     if (targetWorkspace) await workspaceClose(targetWorkspace).catch(() => {});
-    server?.stop();
+    await server?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 }
 
 if (import.meta.main) {
-  await import("./test-herdr.ts");
-  const { chromium } = await import("playwright-core");
-  const { chromePath } = await import("./chrome-path.ts");
-  let browser: Browser | undefined;
-  try {
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    await checkTerminalCopyOff(browser);
-  } finally {
-    await browser?.close();
-  }
+  await ensureBuiltClient("terminal-copy-off-regression");
+  await withLiveBrowser({ tempPrefix: "ovis-copy-off-main-", server: false }, ({ browser }) => checkTerminalCopyOff(browser));
 }

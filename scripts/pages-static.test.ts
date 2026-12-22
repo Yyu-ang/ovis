@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pagePolicy } from "../server/file-view.ts";
-import { shellContentSecurityPolicy } from "../server/static.ts";
-import { REGIONAL_APPS } from "../shared/relay-regions.ts";
-import { RENDER_PATH } from "../shared/render-host.ts";
+import { pagePolicy } from "../apps/host/services/files/file-view.ts";
+import { shellContentSecurityPolicy } from "../apps/host/routes/static.ts";
+import { REGIONAL_APPS } from "../packages/protocol/relay-regions.ts";
+import { KEPT_PATH, KEPT_SET_COOKIE } from "../packages/protocol/web-policy.ts";
+import { RENDER_PATH } from "../packages/protocol/render-host.ts";
 import { applyHeaders, loadPagesSite, pagesResponse, parseHeaders, parseRedirects, pathPattern, redirectFor } from "./pages-static.ts";
 import { RENDER_DOCUMENT, shellFiles, shellHeaders, shellRedirects } from "./shell-build.ts";
 
@@ -93,7 +94,7 @@ describe("the loopback Pages server", () => {
   function shellSite(files: Record<string, string> = {}) {
     const dir = mkdtempSync(join(tmpdir(), "pages-static-"));
     dirs.push(dir);
-    const manifest = readFileSync(join(import.meta.dir, "..", "public", "manifest.webmanifest"), "utf8");
+    const manifest = readFileSync(join(import.meta.dir, "../apps/web/public/manifest.webmanifest"), "utf8");
     for (const [name, content] of Object.entries({ ...shellFiles(manifest), "index.html": "<!doctype html><title>shell</title>", ...files })) {
       mkdirSync(join(dir, name, ".."), { recursive: true });
       writeFileSync(join(dir, name), content);
@@ -101,6 +102,13 @@ describe("the loopback Pages server", () => {
     const site = loadPagesSite(dir);
     return (path: string) => pagesResponse(site, new Request(`https://app.ovis.sh${path}`));
   }
+
+  it("sets the mark that this browser held Ovis from its own file alone, never kept in a cache", async () => {
+    const get = shellSite();
+    const kept = await get(KEPT_PATH);
+    expect([kept.status, await kept.text(), kept.headers.get("set-cookie"), kept.headers.get("cache-control")]).toEqual([200, "1\n", KEPT_SET_COOKIE, "no-store"]);
+    for (const path of ["/", `/s/${ID}/`, "/sw.js"]) expect((await get(path)).headers.get("set-cookie")).toBeNull();
+  });
 
   it("answers a PC's render host with render.html at that address and the page policy alone", async () => {
     const get = shellSite();
@@ -145,7 +153,7 @@ describe("the loopback Pages server", () => {
   it("answers a hashed file the shell's deployment lacks with a 404 no browser keeps, never the page under the assets' caching", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pages-static-"));
     dirs.push(dir);
-    const manifest = readFileSync(join(import.meta.dir, "..", "public", "manifest.webmanifest"), "utf8");
+    const manifest = readFileSync(join(import.meta.dir, "../apps/web/public/manifest.webmanifest"), "utf8");
     for (const [name, content] of Object.entries({ ...shellFiles(manifest), "index.html": "<!doctype html><title>shell</title>", "assets/shell-a.css": ".a{}" })) {
       mkdirSync(join(dir, name, ".."), { recursive: true });
       writeFileSync(join(dir, name), content);

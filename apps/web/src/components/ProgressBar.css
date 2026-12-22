@@ -1,0 +1,35 @@
+/* Shared with MachineSidebar.tsx, MachineDialog.tsx, and UpdateControls.css (.update-progress). */
+.bridge-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+}
+
+.bridge-progress-step {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text-strong);
+}
+
+.bridge-progress-detail {
+  margin: 0;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.bridge-progress-bar span.is-indeterminate {
+  width: 35%;
+  animation: bridge-progress-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes bridge-progress-slide {
+  from { left: -35%; }
+  to { left: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bridge-progress-bar span.is-indeterminate { left: 0; width: 100%; animation: none; opacity: 0.5; }
+}

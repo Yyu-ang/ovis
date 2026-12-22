@@ -1,21 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
-import { composerFitDemo, type ComposerScrollGeometry } from "./composer-fit-harness.ts";
+import { setComposerDraft, withComposerFitDemo, type ComposerScrollGeometry } from "./composer-fit-harness.ts";
+import { applyComposerZoom, withComposerDeadline, withZoomTrace } from "./composer-zoom.ts";
 import { openSettingsPage } from "./settings-page.ts";
-import { chromePath } from "./chrome-path.ts";
-import { MAX_COMPOSER_CHARS } from "../src/lib/compose.ts";
-import { MAX_ATTACHMENT_BYTES } from "../shared/attachments.ts";
+import { MAX_COMPOSER_CHARS } from "../apps/web/src/lib/compose.ts";
+import { MAX_ATTACHMENT_BYTES } from "../packages/protocol/attachments.ts";
 import { openLens } from "./header-lens.ts";
+import { partUnits } from "./script-parts.ts";
 
-const app = mkdtempSync(join(tmpdir(), "herdr-composer-fit-demo-"));
-try {
-  const { server, withCard } = await composerFitDemo(app);
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
+const part = partUnits();
+await withComposerFitDemo(async ({ app, browser, withCard }) => {
+    if (part.next()) {
       for (const width of [390, 1440]) await withCard(browser, width, { status: "idle", model: "gpt-5.6" }, async (page) => {
         await page.evaluate(() => {
           const fetchDemo = window.fetch;
@@ -67,7 +63,9 @@ try {
         await persistent.dispose();
       });
       console.log("PASS phone and desktop upload failure has one named alert, retry survives edits, success is announced, and file-list failures use a persistent alert");
+    }
 
+    if (part.next()) {
       for (const suggestionChip of [false, true]) await withCard(browser, 390, { model: "gpt-5.6", status: "idle", pending: false, freezeConversation: true, suggestion: "Review the changes", suggestionChip }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".composer-text")?.placeholder === "Review the changes");
@@ -81,7 +79,7 @@ try {
         assert.ok(bounds);
         // a real touch sequence on the grey words, not a synthetic click
         const x = bounds.x + 40, y = bounds.y + Math.min(bounds.height / 2, 20);
-        assert.equal(await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.classList.contains("composer-text"), [x, y]), true, "the grey words are the message box itself");
+        assert.equal(await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.classList.contains("composer-text"), [x, y] as const), true, "the grey words are the message box itself");
         const session = await page.context().newCDPSession(page);
         await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
         await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
@@ -93,7 +91,9 @@ try {
         assert.equal(await page.evaluate(() => (window as unknown as { fitSubmitCount: number }).fitSubmitCount), 0);
       });
       console.log("PASS a tap on the grey suggestion focuses the box without taking it, with the Suggestion chip off and on");
+    }
 
+    if (part.next()) {
       for (const width of [390, 1440]) await withCard(browser, width, { model: "gpt-5.6", status: "idle", pending: false, freezeConversation: true, suggestion: "Review the changes", suggestionChip: true }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".composer-text")?.placeholder === "Review the changes");
@@ -122,7 +122,9 @@ try {
         assert.equal(await page.evaluate(() => (window as unknown as { fitSubmitCount: number }).fitSubmitCount), 0, "accepting and editing never sends a message");
       });
       console.log("PASS the touch suggestion chip and desktop Tab preserve focus, caret and editing without sending");
+    }
 
+    if (part.next()) {
       for (const width of [390, 1440]) for (const length of [MAX_COMPOSER_CHARS, MAX_COMPOSER_CHARS + 1]) await withCard(browser, width, { model: "gpt-5.6", status: "idle", freezeConversation: true, suggestion: "x".repeat(length), suggestionChip: true }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         await page.waitForFunction((length) => document.querySelector<HTMLTextAreaElement>(".composer-text")?.placeholder.length === length, length);
@@ -138,7 +140,9 @@ try {
         assert.equal(await page.evaluate(() => (window as unknown as { fitSubmitCount: number }).fitSubmitCount), 0);
       });
       console.log("PASS the chip and Tab accept the exact limit and reject oversized suggestions with an alert and no submit");
+    }
 
+    if (part.next()) {
       for (const agent of ["claude", "codex", "pi"] as const) for (const width of [320, 1280]) await withCard(browser, width, { agent, model: "gpt-5.6", status: "idle" }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         const menu = page.getByRole("listbox", { name: "Slash commands", exact: true });
@@ -204,7 +208,9 @@ try {
         assert.equal(await box.inputValue(), "", "the send key sends a path verbatim instead of accepting a fuzzy skill");
         console.log(`PASS skill completion at word boundaries (${agent}, ${width}px)`);
       });
+    }
 
+    if (part.next()) {
       // The message box is typed at the transcript's size (Settings → Chat font size): with a mouse
       // exactly, on a phone never under 16px, the smallest size iOS does not zoom the page for
       for (const width of [390, 1440]) for (const chatFontSize of [null, 20]) await withCard(browser, width, { model: "claude-opus-5-5", chatFontSize }, async (page) => {
@@ -221,7 +227,9 @@ try {
         if (chatFontSize === null) assert.equal(box, width <= 480 ? 16 : 15, "with no size chosen the box keeps its size");
       });
       console.log("PASS the message box follows Chat font size: with a mouse at the transcript's size, on a phone never under 16px");
+    }
 
+    if (part.next()) {
       for (const width of [390, 1440]) await withCard(browser, width, { status: "idle", pending: false, model: "gpt-5.6", freezeConversation: true }, async (page) => {
         await page.emulateMedia({ reducedMotion: "reduce" });
         await page.setViewportSize({ width, height: 600 });
@@ -274,7 +282,9 @@ try {
         }, undefined, { timeout: 5_000 });
       });
       console.log("PASS terminal/chat return preserves the reader's paragraph and one-line draft, and remembers Jump-to-latest intent before a deferred scroll");
+    }
 
+    if (part.next()) {
       for (const width of [390, 1440]) await withCard(browser, width, { status: "idle", pending: false, model: "gpt-5.6", freezeConversation: true }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         await page.locator(".chat-virtual-row").last().waitFor();
@@ -322,7 +332,7 @@ try {
           };
           const wrapped = "A draft that wraps onto the next line. ".repeat(width === 390 ? 12 : 48);
           for (const [kind, text] of [["soft-wrapped", wrapped], ["explicit-newline", "First line\nSecond line\nThird line"]] as const) {
-            await box.fill(text);
+            await setComposerDraft(box, text);
             await page.waitForFunction((height) => document.querySelector(".composer-text")!.clientHeight > height, initial.height);
             await atBottom();
             const grown = await geometry();
@@ -349,7 +359,9 @@ try {
         }
       });
       console.log("PASS wrapped and multiline drafts keep bottom spacing through growth, shrinkage and same-line edits on phone and desktop");
+    }
 
+    if (part.next()) {
       for (const width of [390, 1440]) await withCard(browser, width, { status: "idle", pending: false, model: "gpt-5.6", freezeConversation: true }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         const draft = "An unsent draft.\n".repeat(6);
@@ -385,7 +397,9 @@ try {
         }
       });
       console.log("PASS editing drafts preserves the reader's paragraph on phone and desktop");
+    }
 
+    if (part.next()) {
       for (const width of [320, 1440]) for (const [language, text] of [
         ["ko", "가나다라마바사 ".repeat(5)],
         ["ja", "あいうえおゃゅょ。".repeat(4)],
@@ -414,7 +428,9 @@ try {
         }
       });
       console.log("PASS Korean, Japanese and Chinese drafts and wrapped placeholders fit their native text height on phone and desktop");
+    }
 
+    if (part.next()) {
       for (const width of [390, 1440]) await withCard(browser, width, { language: "ko", status: "idle", pending: false, model: "gpt-5.6", freezeConversation: true }, async (page) => {
         const box = page.locator(".composer-text");
         const word = await box.evaluate(async (node: HTMLTextAreaElement) => {
@@ -445,7 +461,9 @@ try {
         assert.ok(drawn.fits, `${width}px: the box grows to the three lines its words take`);
       });
       console.log("PASS Korean typed in the message box keeps its words whole on phone and desktop");
+    }
 
+    if (part.next()) {
       for (const width of [390, 1440]) await withCard(browser, width, { model: "claude-opus-5-5" }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         assert.equal(await page.getByRole("separator", { name: "Resize message box", exact: true }).count(), 0, "the message box has no resize grip");
@@ -473,74 +491,72 @@ try {
         assert.equal(await box.inputValue(), text, "shrinking keeps the draft whole");
       });
       console.log("PASS changing Chat font size grows and shrinks an existing draft's automatic box");
+    }
 
+    if (part.next()) {
       // CSS layout zoom exercises fractional geometry and rewrapping; it is not native browser
       // zoom or mobile pinch zoom. Keep one draft mounted while changing each scale.
       for (const width of [390, 1440]) await withCard(browser, width, { model: "gpt-5.6-sol", status: "idle" }, async (page) => {
         const box = page.getByRole("textbox", { name: "Message", exact: true });
         const drafts = ["", "A short message. 짧은 메시지", "long_unbroken_text_".repeat(100), Array.from({ length: 40 }, (_, i) => `Line ${i + 1}: a long draft`).join("\n")];
-        for (const text of drafts) {
-          await box.fill(text);
-          for (const zoom of [0.8, 1, 1.25, 1.5, 2, 1]) {
-            await page.evaluate((scale) => { document.documentElement.style.zoom = String(scale); }, zoom);
-            await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-            // The width observer commits the automatic height after layout zoom rewraps text.
-            await page.waitForFunction((short) => {
-              const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-              return node.scrollWidth <= node.clientWidth + 1 && (!short || node.scrollHeight <= node.clientHeight + 1);
-            }, text === drafts[0] || text === drafts[1], { timeout: 5_000 });
-            const metrics = await box.evaluate((node) => {
-              const style = getComputedStyle(node);
-              const probe = document.body.appendChild(document.createElement("span"));
-              probe.style.color = "var(--border-strong)";
-              const thumb = getComputedStyle(probe).color;
-              probe.remove();
-              return { scrollbar: style.scrollbarWidth, color: style.scrollbarColor, thumb, gutter: style.scrollbarGutter, overflowY: style.overflowY, height: node.clientHeight, scrollHeight: node.scrollHeight };
-            });
-            // a token that does not exist drops the whole declaration: the colour is then "auto"
-            assert.equal(metrics.color, `${metrics.thumb} rgba(0, 0, 0, 0)`, "the scroll cue is drawn in the theme's border colour on the card's own fill");
-            assert.equal(metrics.scrollbar, "thin", `${width}px at ${zoom}: long drafts keep a narrow scroll cue`);
-            assert.equal(metrics.gutter, "stable", "the scroll cue keeps reserved room beside the draft");
-            assert.equal(metrics.overflowY, "auto", "long drafts remain scrollable");
-            assert.equal(await box.inputValue(), text, "changing zoom preserves the draft");
-            if (text === drafts[0] || text === drafts[1]) assert.ok(metrics.scrollHeight <= metrics.height + 1, "empty and short drafts fit without vertical clipping");
+        // Twice on CI this card's page stopped answering for good: its main thread parked in the browser's
+        // own code, no script running (crbug 436776372 has the same signature). The trace names the call
+        // a stall is parked in.
+        await withZoomTrace(page, async () => {
+          for (const [draft, text] of drafts.entries()) {
+            const draftLabel = `${width}px, draft ${draft}`;
+            await withComposerDeadline(page, `${draftLabel}: fill`, () => setComposerDraft(box, text));
+            for (const zoom of [0.8, 1, 1.25, 1.5, 2, 1]) {
+              const zoomLabel = `${draftLabel}, zoom ${zoom}`;
+              const short = draft < 2;
+              await applyComposerZoom(page, zoom, short, `${zoomLabel}: reflow`);
+              const metrics = await withComposerDeadline(page, `${zoomLabel}: read metrics`, () => box.evaluate((node: HTMLTextAreaElement) => {
+                const style = getComputedStyle(node);
+                const probe = document.body.appendChild(document.createElement("span"));
+                probe.style.color = "var(--border-strong)";
+                const thumb = getComputedStyle(probe).color;
+                probe.remove();
+                return { scrollbar: style.scrollbarWidth, color: style.scrollbarColor, thumb, gutter: style.scrollbarGutter, overflowY: style.overflowY, height: node.clientHeight, scrollHeight: node.scrollHeight, value: node.value };
+              }));
+              // a token that does not exist drops the whole declaration: the colour is then "auto"
+              assert.equal(metrics.color, `${metrics.thumb} rgba(0, 0, 0, 0)`, "the scroll cue is drawn in the theme's border colour on the card's own fill");
+              assert.equal(metrics.scrollbar, "thin", `${width}px at ${zoom}: long drafts keep a narrow scroll cue`);
+              assert.equal(metrics.gutter, "stable", "the scroll cue keeps reserved room beside the draft");
+              assert.equal(metrics.overflowY, "auto", "long drafts remain scrollable");
+              assert.equal(metrics.value, text, "changing zoom preserves the draft");
+              if (short) assert.ok(metrics.scrollHeight <= metrics.height + 1, "empty and short drafts fit without vertical clipping");
+            }
           }
-        }
-        const endKey = process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End";
-        await box.press(endKey);
-        await page.waitForFunction(() => {
-          const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-          return node.selectionStart === node.value.length && node.scrollTop > 0;
-        }, undefined, { timeout: 5_000 });
-        const endScroll = await box.evaluate((node) => node.scrollTop);
-        await box.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
-        // Native caret scrolling trims different amounts of padding/leading across platforms.
-        // Check keyboard movement independently from reaching the absolute wheel boundary.
-        await page.waitForFunction((end) => {
-          const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-          return node.selectionStart === 0 && node.scrollTop < end;
-        }, endScroll, { timeout: 5_000 });
-        await box.hover();
-        await page.mouse.wheel(0, -2000);
-        await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop <= 1, undefined, { timeout: 5_000 });
-        await page.mouse.wheel(0, 400);
-        await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop > 1, undefined, { timeout: 5_000 });
-        const wheelScroll = await box.evaluate((node) => node.scrollTop);
-        await box.press(endKey);
-        await page.waitForFunction((before) => {
-          const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
-          return node.selectionStart === node.value.length && node.scrollTop > before;
-        }, wheelScroll, { timeout: 5_000 });
-        assert.equal(await box.inputValue(), drafts[3], "wheel and keyboard scrolling preserve the draft");
-        if (width === 1440 && process.env.COMPOSER_FIT_SCREENSHOT) await page.locator(".composer").screenshot({ path: process.env.COMPOSER_FIT_SCREENSHOT });
+          const endKey = process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End";
+          await box.evaluate((node: HTMLTextAreaElement) => { node.focus(); node.setSelectionRange(0, 0); });
+          await box.press(endKey);
+          await page.waitForFunction(() => {
+            const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+            return node.selectionStart === node.value.length && node.scrollTop > 0;
+          }, undefined, { timeout: 5_000 });
+          const endScroll = await withComposerDeadline(page, `${width}px: read the scroll at the end`, () => box.evaluate((node) => node.scrollTop));
+          await box.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
+          // Native caret scrolling trims different amounts of padding/leading across platforms.
+          // Check keyboard movement independently from reaching the absolute wheel boundary.
+          await page.waitForFunction((end) => {
+            const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+            return node.selectionStart === 0 && node.scrollTop < end;
+          }, endScroll, { timeout: 5_000 });
+          await box.hover();
+          await withComposerDeadline(page, `${width}px: wheel up`, () => page.mouse.wheel(0, -2000));
+          await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop <= 1, undefined, { timeout: 5_000 });
+          await withComposerDeadline(page, `${width}px: wheel down`, () => page.mouse.wheel(0, 400));
+          await page.waitForFunction(() => document.querySelector(".composer-text")!.scrollTop > 1, undefined, { timeout: 5_000 });
+          const wheelScroll = await withComposerDeadline(page, `${width}px: read the scroll after the wheel`, () => box.evaluate((node) => node.scrollTop));
+          await box.press(endKey);
+          await page.waitForFunction((before) => {
+            const node = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+            return node.selectionStart === node.value.length && node.scrollTop > before;
+          }, wheelScroll, { timeout: 5_000 });
+          assert.equal(await box.inputValue(), drafts[3], "wheel and keyboard scrolling preserve the draft");
+          if (width === 1440 && process.env.COMPOSER_FIT_SCREENSHOT) await page.locator(".composer").screenshot({ path: process.env.COMPOSER_FIT_SCREENSHOT });
+        });
       });
       console.log("PASS stable thin scrollbars, wrapped drafts and wheel/keyboard scrolling at 80–200% CSS layout zoom");
-    } finally {
-      await browser.close();
     }
-  } finally {
-    server.stop(true);
-  }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+});

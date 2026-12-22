@@ -8,6 +8,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
 import { withDemoBrowser } from "./demo-browser.ts";
+import { partUnits } from "./script-parts.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
 const evidence = process.env["UI_EVIDENCE_DIR"];
@@ -44,7 +45,8 @@ const pcListLayout = (page: Page) => page.evaluate(() => {
 });
 
 await withDemoBrowser({ tempPrefix: "ovis-sidebar-split-", prefix: "/" }, async ({ newContext, baseUrl }) => {
-  for (const width of [1280, 390]) for (const mode of ["light", "dark"] as const) for (const grouped of [false, true]) {
+  const part = partUnits();
+  for (const width of [1280, 390]) for (const mode of ["light", "dark"] as const) for (const grouped of part.own([false, true])) {
     const phone = width === 390;
     const label = `${width}/${mode}/${grouped ? "agents-first" : "pcs-first"}`;
     const key = grouped ? "ovis:sidebar-split-agents-first" : "ovis:sidebar-split";
@@ -58,6 +60,9 @@ await withDemoBrowser({ tempPrefix: "ovis-sidebar-split-", prefix: "/" }, async 
           localStorage.setItem("split-fixture-initialized", "1");
         }
       }, { mode, grouped });
+      // The demo finishes its opening turn 4.5 s after each load, and with no split Agents is as tall as its rows:
+      // hold the turn, or a slow run's Enter after the reload restores a default other than the one measured at the start.
+      await context.addInitScript(() => Reflect.set(window, "__ovisDemoHoldTurn", true));
       const page = await context.newPage();
       page.setDefaultTimeout(10_000);
       const errors: string[] = [];
@@ -161,7 +166,8 @@ await withDemoBrowser({ tempPrefix: "ovis-sidebar-split-", prefix: "/" }, async 
       await footerVisible();
       await page.keyboard.press("Enter");
       await page.waitForFunction((key) => localStorage.getItem(key) === null && !document.querySelector(".pcs-sidebar.is-collapsed, .agents-sidebar.is-collapsed"), key);
-      assert.ok(Math.abs((await metrics(page)).agents.height - original.agents.height) <= 1, `${label} Enter restores today's default`);
+      const restored = (await metrics(page)).agents.height;
+      assert.ok(Math.abs(restored - original.agents.height) <= 1, `${label} Enter restores today's default (${restored}/${original.agents.height}px)`);
       if (!phone) {
         await page.keyboard.press("ArrowUp");
         await line.dblclick();

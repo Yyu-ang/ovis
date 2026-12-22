@@ -4,9 +4,11 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Locator, type Page } from "playwright-core";
-import type { ConversationTurn } from "../shared/protocol.ts";
+import type { ConversationTurn } from "../packages/protocol/protocol.ts";
 import type {} from "./chat-virtual-fixture.tsx";
 import { appContext } from "./app-context.ts";
+import { applyFixtureTailwindToCss, skipTailwindCssPlugin } from "./fixture-css.ts";
+import { partUnits } from "./script-parts.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-chat-virtual-"));
 const evidence = process.env.UI_EVIDENCE_DIR;
@@ -99,11 +101,23 @@ async function metrics(page: Page) {
     };
   });
 }
+/**
+ * The view is within a pixel of the end at three animation frames in a row (it may move with the end between them):
+ * two frame boundaries pass at the end. A view the browser put at the end at once (it clamps it when the content
+ * shrinks) has its scroll event dispatched in the next frame, and the list hands that to the chat in a frame callback;
+ * a next step taken before then lands in the same event, read as a move the reader made. This does not wait for the
+ * transcript to stop changing.
+ */
 async function settleBottom(page: Page) {
   await page.waitForFunction(() => {
     const node = document.querySelector(".chat-view");
-    return node && node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
-  });
+    const qa = window as { qaRested?: number };
+    if (!node || node.scrollHeight - node.clientHeight - node.scrollTop > 1) { qa.qaRested = 0; return false; }
+    qa.qaRested = (qa.qaRested ?? 0) + 1;
+    if (qa.qaRested < 3) return false;
+    qa.qaRested = 0;
+    return true;
+  }, undefined, { polling: "raf" });
 }
 /**
  * The reader scrolls to the end until they are there. One jump from far up, with a row held (a selection or a
@@ -214,8 +228,10 @@ try {
   const build = await Bun.build({
     entrypoints: ["scripts/chat-virtual-fixture.tsx"], outdir: root, target: "browser",
     define: { "process.env.NODE_ENV": '"development"' },
+    plugins: [skipTailwindCssPlugin],
   });
   assert.ok(build.success, String(build.logs));
+  await applyFixtureTailwindToCss(join(root, "chat-virtual-fixture.css"), ["scripts/chat-virtual-fixture.tsx"]);
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname.endsWith("/pane/conversation/tool-output")) { wholeReads++; return new Response(WHOLE_OUTPUT); }
@@ -261,7 +277,8 @@ try {
     return new Response(Bun.file(join(root, url.pathname.slice(1))));
   } });
   browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
-  for (const [width, status, reducedMotion] of [[1440, "idle", "no-preference"], [390, "idle", "no-preference"], [1440, "working", "no-preference"], [390, "working", "no-preference"], [1440, "working", "reduce"], [390, "working", "reduce"]] as const) {
+  const part = partUnits();
+  for (const [width, status, reducedMotion] of part.own([[1440, "idle", "no-preference"], [390, "idle", "no-preference"], [1440, "working", "no-preference"], [390, "working", "no-preference"], [1440, "working", "reduce"], [390, "working", "reduce"]] as const)) {
     longRead = { asked: Promise.withResolvers<void>(), answer: Promise.withResolvers<void>() };
     const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 }, locale: "en-US", reducedMotion });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
@@ -286,7 +303,9 @@ try {
           const end = [...node?.querySelectorAll("p") ?? []].find((p) => p.textContent === "LONG-CHAT-END");
           if (node && node.querySelector("[data-chat-row]")) {
             const view = node.getBoundingClientRect(), box = end?.getBoundingClientRect();
-            frames.push({ gap: Math.round(node.scrollHeight - node.clientHeight - node.scrollTop), newestInView: box !== undefined && box.top >= view.top - 1 && box.bottom <= view.bottom + 1 });
+            // the transcript's end, without the room the list adds past it for a frame to hold rows in place (followScroll.ts)
+            const room = Number.parseFloat(node.querySelector<HTMLElement>(".chat-transcript-virtual > [data-legend-scroll-adjust-spacer]")?.style.height ?? "") || 0;
+            frames.push({ gap: Math.round(node.scrollHeight - room - node.clientHeight - node.scrollTop), newestInView: box !== undefined && box.top >= view.top - 1 && box.bottom <= view.bottom + 1 });
             const now = `${node.scrollTop}:${node.scrollHeight}`;
             same = now === last ? same + 1 : 0;
             last = now;
@@ -305,7 +324,7 @@ try {
     console.log(`PASS ${width} ${status} ${reducedMotion}: a long chat's first open shows its newest message in all ${landing.length} frames until it settles`);
     await context.close();
   }
-  {
+  if (part.next()) {
     longRead = { asked: Promise.withResolvers<void>(), answer: Promise.withResolvers<void>() };
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "en-US" });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
@@ -322,22 +341,32 @@ try {
     clearTimeout(unasked);
     await page.evaluate(() => {
       const scrollTop = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      const scrollTo = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTo")!;
       const state = { wheeled: false };
       Object.assign(window, { wheelDuringJump: state });
+      // the jump to the end writes the view to the end, by the chat (scrollTop) or by the list (scrollTo)
+      const wrote = (node: Element, value: number | undefined) => {
+        if (state.wheeled || !node.classList.contains("chat-view") || node.scrollHeight <= node.clientHeight || value === undefined || value < node.scrollHeight - node.clientHeight - 1) return;
+        state.wheeled = true;
+        Object.defineProperty(Element.prototype, "scrollTop", scrollTop);
+        Object.defineProperty(Element.prototype, "scrollTo", scrollTo);
+        // the wheel comes as the next task, as input does, before the frame that sends the write's scroll event
+        const input = new MessageChannel();
+        input.port1.onmessage = () => {
+          (node.querySelector("[data-chat-row]") ?? node).dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+          scrollTop.set!.call(node, scrollTop.get!.call(node) - 120);
+        };
+        input.port2.postMessage(null);
+      };
       Object.defineProperty(Element.prototype, "scrollTop", {
         configurable: true, get() { return scrollTop.get!.call(this); },
-        set(this: Element, value: number) {
-          scrollTop.set!.call(this, value);
-          if (state.wheeled || !this.classList.contains("chat-view") || this.scrollHeight <= this.clientHeight || value !== this.scrollHeight) return;
-          state.wheeled = true;
-          Object.defineProperty(Element.prototype, "scrollTop", scrollTop);
-          // the wheel comes as the next task, as input does, before the frame that sends the write's scroll event
-          const input = new MessageChannel();
-          input.port1.onmessage = () => {
-            (this.querySelector("[data-chat-row]") ?? this).dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
-            scrollTop.set!.call(this, scrollTop.get!.call(this) - 120);
-          };
-          input.port2.postMessage(null);
+        set(this: Element, value: number) { scrollTop.set!.call(this, value); wrote(this, value); },
+      });
+      Object.defineProperty(Element.prototype, "scrollTo", {
+        configurable: true, writable: true,
+        value(this: Element, ...args: [ScrollToOptions?] | [number, number]) {
+          (scrollTo.value as (...rest: typeof args) => void).apply(this, args);
+          wrote(this, typeof args[0] === "number" ? args[1] as number : args[0]?.top);
         },
       });
     });
@@ -360,7 +389,7 @@ try {
     console.log(`PASS a wheel up during a long chat's first-open jump keeps the reader ${gap}px from the end`);
     await context.close();
   }
-  for (const width of [1440, 390] as const) {
+  for (const width of part.own([1440, 390] as const)) {
     const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 }, locale: "en-US" });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
     const page = await context.newPage();
@@ -389,7 +418,7 @@ try {
     const after = await settled(page);
     assert.ok(Math.abs(after - before) <= 1, `unfolding the newest output keeps a following reader where they were: ${before} -> ${after}`);
     console.log(`PASS ${width}: unfolding the newest tool output at the end stops following and keeps the view`);
-    // The list's own scroll to the end is not over once it has moved the view: for 100 ms more it
+    // The list's own scroll to the end is not over once it has moved the view: until it ends it
     // keeps that end in view as rows change size. A reader who unfolds the output within that time
     // reads it too, and is not scrolled past it. The output is folded again where the reader
     // stands, which leaves the view at the end: Jump to latest then moves nothing, so no scroll
@@ -402,11 +431,11 @@ try {
       const unfold: { from: number | null } = { from: null };
       Object.assign(window, { unfoldDuringListScroll: unfold });
       const scrollTo = Element.prototype.scrollTo;
-      Element.prototype.scrollTo = function (this: Element, ...args: [ScrollToOptions?] | [number, number]) {
+      Element.prototype.scrollTo = function (this: Element, ...args: [(ScrollToOptions | undefined)?] | [number, number]) {
         (scrollTo as (this: Element, ...args: unknown[]) => void).apply(this, args);
-        // the list scrolls the chat with behavior "auto"
+        // the list scrolls the chat at once (behavior "auto" or "instant", by its version)
         const [options] = args;
-        if (this !== view || typeof options !== "object" || options.behavior !== "auto") return;
+        if (this !== view || typeof options !== "object" || options.behavior === "smooth") return;
         Element.prototype.scrollTo = scrollTo;
         requestAnimationFrame(() => {
           unfold.from = view.scrollTop;
@@ -473,7 +502,7 @@ try {
     console.log(`PASS ${width}: a single 100 KB line folds by its length; a keyboard unfold keeps the focus in view; its whole output opens folded`);
     await context.close();
   }
-  for (const width of [1440, 390] as const) {
+  for (const width of part.own([1440, 390] as const)) {
     const context = await appContext(browser, { viewport: { width, height: width === 390 ? 844 : 900 } });
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme: "dark" })));
     const page = await context.newPage();
@@ -508,7 +537,7 @@ try {
     console.log(`PASS ${width}: folding a code block while following the end keeps the reader at the end, following`);
     await context.close();
   }
-  for (const [width, theme] of [[1440, "dark"], [1440, "light"], [390, "dark"], [390, "light"]] as const) {
+  for (const [width, theme] of part.own([[1440, "dark"], [1440, "light"], [390, "dark"], [390, "light"]] as const)) {
     revision = 0; epoch = 1; holdOlder = false; olderReads = 0; wholeReads = 0;
     newestStart = 0; beginsAtOrigin = false; slideReads = 0;
     const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 }, colorScheme: theme, locale: "en-US" });
@@ -594,6 +623,7 @@ try {
     }
     console.log(`PASS ${width} ${theme}: 100 immutable streaming revisions retain bottom`);
 
+    const clearGrowth = () => page.evaluate(() => document.querySelectorAll(".qa-row-height").forEach((block) => block.remove()));
     for (const change of ["fold-above", "grow-above", "fold-together", "wheel-up"] as const) {
       const reading = change === "wheel-up";
       const landed = await page.locator(".chat-view").evaluate(async (node, change) => {
@@ -669,12 +699,15 @@ try {
       await update(page);
       await page.getByText(`REVISION-${revision}`, { exact: true }).waitFor();
       assert.equal(await page.getByRole("button", { name: "New messages" }).count(), reading ? 1 : 0, `${change}: the next output ${reading ? "leaves the reader where they went" : "is followed"}`);
-      if (reading) assert.ok((await metrics(page)).bottom > 1, `${change}: output leaves the reader away from the end`);
-      else await settleBottom(page);
-      await page.evaluate(() => document.querySelectorAll(".qa-row-height").forEach((block) => block.remove()));
       if (reading) {
-        const back = page.getByRole("button", { name: "New messages" });
-        if (await back.count()) await back.click({ timeout: 2_000 }).catch(async (error: unknown) => { if (await back.count()) throw error; });
+        assert.ok((await metrics(page)).bottom > 1, `${change}: output leaves the reader away from the end`);
+        // Keep the layout unchanged through the small steps. Return by scrolling, not by
+        // clicking New messages: its deferred list write can outlive reaching the DOM end.
+        await page.locator(".chat-view").evaluate((node) => { node.scrollTop = node.scrollHeight; });
+        await page.getByRole("button", { name: "New messages" }).waitFor({ state: "detached" });
+      } else {
+        await settleBottom(page);
+        await clearGrowth();
       }
       await settleBottom(page);
     }
@@ -682,6 +715,22 @@ try {
 
     // A screen reader or Firefox scrollbar can scroll without delivering input to ChatView.
     // On an unchanged transcript, even small steps stop following once they pass 48 px (#1902).
+    // Where the view is at every scroll and frame until the button shows, for a failure to say whether
+    // something took it back to the end between the steps (seen once in CI, run 47707272237, not in 60 VM runs).
+    type SmallSteps = { trace: number[][]; stop: () => void };
+    await page.locator(".chat-view").evaluate((node) => {
+      const trace: number[][] = [];
+      let recording = true;
+      const note = () => {
+        const row = [Math.round(performance.now()), Math.round(node.scrollTop), node.scrollHeight, Math.round(node.scrollHeight - node.clientHeight - node.scrollTop)];
+        if (trace.length === 0 || trace.at(-1)!.slice(1).join() !== row.slice(1).join()) trace.push(row);
+      };
+      node.addEventListener("scroll", note);
+      const frame = () => { if (!recording) return; note(); requestAnimationFrame(frame); };
+      frame();
+      const stop = () => { recording = false; node.removeEventListener("scroll", note); };
+      (window as { qaSmallSteps?: SmallSteps }).qaSmallSteps = { trace, stop };
+    });
     await page.locator(".chat-view").evaluate(async (node) => {
       const delivered = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       for (const step of [30, 30]) {
@@ -690,13 +739,24 @@ try {
         await delivered();
       }
     });
-    await page.getByRole("button", { name: "Jump to latest" }).waitFor();
+    const stopped = () => page.evaluate(() => {
+      const steps = (window as { qaSmallSteps?: SmallSteps }).qaSmallSteps;
+      steps?.stop();
+      return steps?.trace;
+    });
+    await page.getByRole("button", { name: "Jump to latest" }).waitFor().catch(async (cause: unknown) => {
+      const trace = await stopped().catch(() => "unreadable");
+      throw new Error(`two 30 px steps without input left the reader following; [ms, scrollTop, scrollHeight, from end]: ${JSON.stringify(trace)}`, { cause });
+    });
+    await stopped();
     revision++;
     await update(page);
     await page.getByText(`REVISION-${revision}`, { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "New messages" }).count(), 1, "small steps without input past the allowance stop following");
     assert.ok((await metrics(page)).bottom > 48, "output leaves the reader where the steps took them");
     await page.getByRole("button", { name: "New messages" }).click();
+    await settleBottom(page);
+    await clearGrowth();
     await settleBottom(page);
     console.log(`PASS ${width} ${theme}: small upward steps without input past the layout allowance stop following (#1902)`);
 
@@ -878,14 +938,17 @@ try {
     await focusButton.evaluate((button) => button.blur());
     await page.waitForFunction(() => document.querySelector(".chat-view")?.getAttribute("data-chat-pinned") === "0");
 
-    // Make the viewport need more containers than the spare pool, so this checks
-    // restoration after actual eviction rather than a cached offscreen DOM node.
-    await page.setViewportSize({ width, height: 5000 });
-    await page.evaluate(() => window.chatQa.resize(5000));
     await page.locator(".chat-view").evaluate((node) => {
       node.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -node.scrollTop }));
       node.scrollTop = 0;
     });
+    // Make the viewport need more containers than the spare pool, so this checks restoration
+    // after actual eviction rather than a cached offscreen DOM node. Grow it only after the top
+    // is drawn: growing it at the end first fills the pool with newer rows, and the top can then
+    // reuse those slots without evicting ROW-497.
+    await visibleMessage(page, "local E1 ROW--40");
+    await page.setViewportSize({ width, height: 5000 });
+    await page.evaluate(() => window.chatQa.resize(5000));
     await page.waitForFunction(() => ![...document.querySelectorAll("[data-chat-row]")].some((row) => row.textContent?.includes("local E1 ROW-497")));
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.evaluate((height) => window.chatQa.resize(height), width === 390 ? 844 : 900);
@@ -1114,6 +1177,6 @@ try {
 } finally {
   olderReleases.forEach((release) => release());
   await browser?.close();
-  server?.stop(true);
+  await server?.stop(true);
   rmSync(root, { recursive: true, force: true });
 }

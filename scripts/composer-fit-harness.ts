@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Browser, Page } from "playwright-core";
+import type { Browser, Locator, Page } from "playwright-core";
 import { appFaces } from "./app-faces.ts";
-import panes from "../site/demo/fixtures/panes.json";
-import type { PaneModelChoice } from "../shared/pane-model.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import type { PaneModelChoice } from "../packages/protocol/pane-model.ts";
 import { buildDemoApp } from "./demo-build.ts";
-import { serveDemo } from "./demo-server.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
+import { DEMO_PREFIX, serveDemo } from "./demo-server.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
 
 // an id the composer cannot name is drawn as received, in the mono face: the widest label there is
 const LONG_MODEL = "gpt-5.6-sol-codex-preview-2026-10";
-const NAMED = ["gpt-5.6", "claude-opus-5-5"] as const;
 
 /**
  * `models`: what the pane's agent lists to choose from (GET /api/pane/model), which makes the pill's model the button
@@ -20,7 +20,7 @@ const NAMED = ["gpt-5.6", "claude-opus-5-5"] as const;
  * viewport's, where a case needs another than 844.
  */
 interface Case { model: string | null; models?: readonly PaneModelChoice[]; height?: number; agent?: "claude" | "codex" | "pi" | "omo"; provider?: string; pending?: boolean; effort?: string | null; status?: "working" | "idle"; mic?: boolean; ring?: boolean; chatFontSize?: number | null; showUsage?: boolean; weeklyOnly?: boolean; suggestion?: string | null; suggestionChip?: boolean; contextUsed?: number; stream?: number; freezeConversation?: boolean; language?: "en" | "ko" | "ja" | "zh"; theme?: "light" | "dark"; scale?: number; autoSend?: boolean; uiFontSize?: number; mode?: string; noChip?: boolean; step?: boolean }
-type Draw = "full" | "no-effort" | "out";
+type Draw = "full" | "no-effort" | "tight" | "wrap";
 interface ComposerScrollGeometry {
   height: number;
   viewport: number;
@@ -60,14 +60,15 @@ const measure = (page: Page) => page.evaluate(() => {
       const style = getComputedStyle(pill);
       return {
         width: box.width, height: box.height, inRow: box.left >= row.left - 0.5 && box.right <= row.right + 0.5,
-        holds: inside(".agent-mark") && inside(".composer-model") && (pill.querySelector(".composer-context") === null || inside(".composer-context"))
+        // the mark where it is drawn (from "tight" on it is not)
+        holds: ((pill.querySelector<HTMLElement>(".agent-mark")?.getBoundingClientRect().width ?? 0) <= 1.5 || inside(".agent-mark")) && inside(".composer-model") && (pill.querySelector(".composer-context") === null || inside(".composer-context"))
           // the level too, wherever it is drawn (stepped out or not recorded it is a 1px box that is only read)
           && ((pill.querySelector<HTMLElement>(".composer-reasoning")?.getBoundingClientRect().width ?? 0) <= 1.5 || inside(".composer-reasoning")),
         inert: pill.tagName === "SPAN" && !pill.hasAttribute("role") && !pill.hasAttribute("tabindex") && style.cursor === "auto",
       };
     })(),
     name: document.querySelector<HTMLElement>(".composer-model")?.textContent ?? null, named: !document.querySelector(".composer-model")?.classList.contains("is-id"),
-    label: part(".composer-model-info"), model: part(".composer-model"), effort: part(".composer-reasoning"), ring: part(".composer-context"),
+    mark: part(".composer-pill .agent-mark"), model: part(".composer-model"), effort: part(".composer-reasoning"), ring: part(".composer-context"),
     track: (() => {
       const track = document.querySelector(".composer-context-track");
       const token = (name: string): string => {
@@ -77,7 +78,7 @@ const measure = (page: Page) => page.evaluate(() => {
         probe.remove();
         return color;
       };
-      return track ? { stroke: getComputedStyle(track).stroke, bare: token("--border"), onFill: token("--border-strong") } : null;
+      return track ? { stroke: getComputedStyle(track).stroke, onFill: token("--border-strong") } : null;
     })(),
     hint: part(".composer-status-hint"), queue: document.querySelector(".composer-queue-button") !== null,
     send: document.querySelector(".composer-controls-right .composer-send") !== null,
@@ -94,12 +95,12 @@ const drawn = async (page: Page, draw: Draw, what: string): Promise<Row> => {
   await page.waitForFunction((want) => (document.querySelector(".composer-status")?.getAttribute("data-model") ?? "full") === want, draw, { timeout: 5_000 })
     .catch(async () => assert.fail(`${what}: the model label is drawn "${(await measure(page)).draw}", not "${draw}": ${JSON.stringify(await measure(page))}`));
   const row = await measure(page);
-  if (draw === "full" || row.queue) assert.ok(!row.model?.clipped && !row.effort?.clipped, `${what}: no word of the model label is cut: ${JSON.stringify(row)}`);
-  if (draw === "no-effort") assert.ok((row.effort?.width ?? 0) <= 1, `${what}: the level is read, not drawn: ${JSON.stringify(row)}`);
-  if (draw === "out") assert.ok((row.label?.width ?? 0) <= 1, `${what}: the name and the level are read, not drawn: ${JSON.stringify(row)}`);
-  if (draw === "out") assert.equal(row.pill.width, 0, `${what}: no pill is drawn without its label: ${JSON.stringify(row)}`);
-  else assert.ok(row.pill.width > 1 && row.pill.inRow && row.pill.holds && row.pill.inert, `${what}: the mark, the name and the ring sit in one pill that is not a control: ${JSON.stringify(row)}`);
-  if (row.track) assert.equal(row.track.stroke, draw === "out" ? row.track.bare : row.track.onFill, `${what}: the ring's track is the one for where it stands: ${JSON.stringify(row.track)}`);
+  assert.ok(row.model !== null && row.model.width > 1.5 && !row.model.clipped, `${what}: the model's name is drawn and never cut: ${JSON.stringify(row)}`);
+  if (draw === "full" || row.queue) assert.ok(!row.effort?.clipped, `${what}: no word of the level is cut: ${JSON.stringify(row)}`);
+  if (draw !== "full") assert.ok((row.effort?.width ?? 0) <= 1, `${what}: the level is read, not drawn: ${JSON.stringify(row)}`);
+  assert.equal((row.mark?.width ?? 0) > 1.5, draw === "full" || draw === "no-effort", `${what}: the agent's mark gives way only with the pill's own room: ${JSON.stringify(row)}`);
+  assert.ok(row.pill.width > 1 && row.pill.inRow && row.pill.holds && row.pill.inert, `${what}: the mark, the name and the ring sit in one pill that is not a control: ${JSON.stringify(row)}`);
+  if (row.track) assert.equal(row.track.stroke, row.track.onFill, `${what}: the ring's track is the one for the pill's fill: ${JSON.stringify(row.track)}`);
   assert.deepEqual(row.overlaps, [], `${what}: nothing overlaps its neighbour`);
   assert.equal(row.overflowing, false, `${what}: the page does not scroll sideways`);
   return row;
@@ -115,12 +116,8 @@ const upload = async (page: Page): Promise<void> => {
   assert.equal(await page.locator(".composer-status-hint").textContent(), "· Uploading file…");
 };
 
-export async function composerFitDemo(app: string) {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  const html = readFileSync(index, "utf8");
-  assert.match(html, /<script type="module"/);
-  const patch = `<script>(() => {
+/** The demo's page patched for these cases: herdr's answers without the step in progress, before the demo's transport. */
+const BEFORE_TRANSPORT = `<script>(() => {
     const TARGET = ${JSON.stringify(panes.api)};
     const fix = (value) => {
       if (!value || typeof value !== "object") return value;
@@ -162,7 +159,9 @@ export async function composerFitDemo(app: string) {
     const json = Response.prototype.json;
     Response.prototype.json = async function () { return fix(await json.call(this)); };
   })();</script>`;
-  writeFileSync(index, html.replace(/<script type="module"/, () => `${patch}\n    <script src="./demo-transport.js"></script>\n    <script>(() => { const Socket = window.WebSocket; const Wrapped = function(...args) { if (window.fitOffline) return new window.fitNativeSocket("ws://127.0.0.1:9/offline"); const socket = new Socket(...args); window.fitSocket = socket;
+
+/** Its socket and fetch wrapped after the demo's transport, so a case holds, answers or fails a send and lists models. */
+const AFTER_TRANSPORT = `\n    <script>(() => { const Socket = window.WebSocket; const Wrapped = function(...args) { if (window.fitOffline) return new window.fitNativeSocket("ws://127.0.0.1:9/offline"); const socket = new Socket(...args); window.fitSocket = socket;
       const send = socket.send.bind(socket);
       socket.send = (raw) => {
         const frame = JSON.parse(raw);
@@ -178,35 +177,69 @@ export async function composerFitDemo(app: string) {
       if (url.includes("/pane/image")) return new Promise(() => {});
       if (window.fitCase.models && url.includes("/pane/model")) return Promise.resolve(Response.json({ via: "codex", models: window.fitCase.models,
         efforts: ["low", "medium", "high", "xhigh"].map((id) => ({ id, label: id })), current: { model: window.fitCase.model, effort: window.fitCase.effort } }));
-      return demoFetch(input, init); }; })();</script>\n    <script type="module"`));
+      return demoFetch(input, init); }; })();</script>`;
+
+type WithCard = (browser: Browser, width: number, state: Case, run: (page: Page) => Promise<void>) => Promise<void>;
+
+const paneUrl = (baseUrl: string): string => `${baseUrl}?pane=${encodeURIComponent(panes.api)}`;
+
+const cardOpener = (url: string): WithCard => async (browser, width, state, run) => {
+  const touch = width <= 480;
+  const context = await browser.newContext({ viewport: { width, height: state.height ?? 844 }, hasTouch: touch, isMobile: touch, locale: state.language ?? "en-US", ...(state.scale ? { deviceScaleFactor: state.scale } : {}) });
+  try {
+    await context.addInitScript((fitCase) => {
+      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: fitCase.language ?? "en", voiceInput: fitCase.mic ? "on" : "off", suggestionChip: fitCase.suggestionChip ?? false, chatFontSize: fitCase.chatFontSize ?? null, showUsage: fitCase.showUsage ?? false, usageCount: "used", ...(fitCase.theme ? { theme: fitCase.theme } : {}), ...(fitCase.uiFontSize ? { uiFontSize: fitCase.uiFontSize } : {}), ...(fitCase.autoSend === undefined ? {} : { autoSendQueued: fitCase.autoSend }) }));
+      Object.assign(window, { fitCase });
+    }, { agent: "claude", pending: true, status: "working", effort: "xhigh", mic: false, ring: true, ...state });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (message) => { if (message.type() === "error" && message.text().includes("ResizeObserver")) errors.push(message.text()); });
+    await page.goto(`${url}&view=chat`);
+    await page.locator(".conn-live").waitFor({ state: "attached" });
+    await page.locator(".terminal-stack.is-chat").waitFor();
+    await page.locator(".composer-model").waitFor({ state: "attached" });
+    await appFaces(page);
+    await run(page);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
+};
+
+export async function composerFitDemo(app: string) {
+  await buildDemoApp(app);
+  const index = join(app, "index.html");
+  const html = readFileSync(index, "utf8");
+  assert.match(html, /<script type="module"/);
+  writeFileSync(index, html.replace(/<script type="module"/, () => `${BEFORE_TRANSPORT}\n    <script src="./demo-transport.js"></script>${AFTER_TRANSPORT}\n    <script type="module"`));
 
   const server = serveDemo(app);
-  const url = `http://127.0.0.1:${server.port}/herdr-web-ui/demo/app/?pane=${encodeURIComponent(panes.api)}`;
-
-  const withCard = async (browser: Browser, width: number, state: Case, run: (page: Page) => Promise<void>): Promise<void> => {
-    const touch = width <= 480;
-    const context = await browser.newContext({ viewport: { width, height: state.height ?? 844 }, hasTouch: touch, isMobile: touch, locale: state.language ?? "en-US", ...(state.scale ? { deviceScaleFactor: state.scale } : {}) });
-    try {
-      await context.addInitScript((fitCase) => {
-        if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ language: fitCase.language ?? "en", voiceInput: fitCase.mic ? "on" : "off", suggestionChip: fitCase.suggestionChip ?? false, chatFontSize: fitCase.chatFontSize ?? null, showUsage: fitCase.showUsage ?? false, usageCount: "used", ...(fitCase.theme ? { theme: fitCase.theme } : {}), ...(fitCase.uiFontSize ? { uiFontSize: fitCase.uiFontSize } : {}), ...(fitCase.autoSend === undefined ? {} : { autoSendQueued: fitCase.autoSend }) }));
-        Object.assign(window, { fitCase });
-      }, { agent: "claude", pending: true, status: "working", effort: "xhigh", mic: false, ring: true, ...state });
-      const page = await context.newPage();
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      page.on("console", (message) => { if (message.type() === "error" && message.text().includes("ResizeObserver")) errors.push(message.text()); });
-      await page.goto(`${url}&view=chat`);
-      await page.locator(".conn-live").waitFor({ state: "attached" });
-      await page.locator(".terminal-stack.is-chat").waitFor();
-      await page.locator(".composer-model").waitFor({ state: "attached" });
-      await appFaces(page);
-      await run(page);
-      assert.deepEqual(errors, []);
-    } finally {
-      await context.close();
-    }
-  };
-  return { server, url, withCard };
+  const url = paneUrl(`http://127.0.0.1:${server.port}${DEMO_PREFIX}`);
+  return { server, url, withCard: cardOpener(url) };
 }
 
-export { LONG_MODEL, draft, drawn, measure, upload, type Case, type ComposerScrollGeometry, type Draw };
+/** The composer cases in withDemoBrowser's demo and browser (scripts/demo-browser.ts), with the page patched as above. */
+export async function withComposerFitDemo(
+  run: (ctx: { app: string; browser: Browser; url: string; withCard: WithCard }) => Promise<void>,
+): Promise<void> {
+  await withDemoBrowser({ tempPrefix: "herdr-composer-fit-demo-", beforeTransport: `${BEFORE_TRANSPORT}\n    `, afterTransport: AFTER_TRANSPORT }, ({ app, browser, baseUrl }) => {
+    const url = paneUrl(baseUrl);
+    return run({ app, browser, url, withCard: cardOpener(url) });
+  });
+}
+
+/**
+ * Set a long composer draft directly without firing a native beforeinput(insertText), which mobile-keyboard
+ * long-paste interception (#6783) intentionally attaches as a text file.
+ */
+async function setComposerDraft(box: Locator, text: string): Promise<void> {
+  await box.evaluate((node: HTMLTextAreaElement, value: string) => {
+    node.focus();
+    Reflect.set(HTMLTextAreaElement.prototype, "value", value, node);
+    node.setSelectionRange(value.length, value.length);
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+  }, text);
+}
+
+export { LONG_MODEL, draft, drawn, measure, setComposerDraft, upload, type Case, type ComposerScrollGeometry, type Draw };

@@ -7,6 +7,7 @@ import { serialBrowserScripts } from "./ci-browser-parallel.ts";
 const stub = `
 bun() {
   case "$1" in
+    scripts/no-heavy-here.ts) return 0;;
     scripts/demo-build.ts) printf 'DEMO_DIR=%s\\n' "$HERDR_DEMO_BUILD";;
     scripts/*)
       [ "\${CHROME_PATH:-}" = /stub/chrome ] || return 91
@@ -114,7 +115,7 @@ describe("browser lane", () => {
     };
     const steps = Object.values(workflow.jobs).flatMap((job) => job.steps)
       .filter((step) => step.name === "Pinned ffmpeg for the relay media run");
-    // the browser lane's; the relay-skew job, which had the other, returns once a release holds server/relay/
+    // the browser lane's; the relay-skew job, which had the other, returns once a release holds apps/host/relay/
     expect(steps).toHaveLength(1);
     for (const step of steps) {
       const dir = mkdtempSync(join(tmpdir(), "hwc-ffmpeg-step-"));
@@ -138,11 +139,24 @@ describe("browser lane", () => {
     expect(rows(text)).toEqual([
       { script: "scripts/demo-build.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/ui-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-queue-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-uploads-regression.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/ui-terminal-regression.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/ui-ime-regression.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/ui-access-regression.ts", seconds: expect.any(Number), code: 0 },
-      { script: "scripts/ui-contexts-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-settings-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-terminal-regression.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/ui-contexts-layout-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-usage-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-alerts-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-updates-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-mobile-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-typing-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-tabs-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-sizes-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-split-part1-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-split-part2-regression.ts", seconds: expect.any(Number), code: 0 },
+      { script: "scripts/ui-contexts-split-part3-regression.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/machine-events-browser-regression.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/workspace-rows-regression.ts", seconds: expect.any(Number), code: 0 },
       { script: "scripts/pending-pane-switch-regression.ts", seconds: expect.any(Number), code: 0 },
@@ -176,10 +190,14 @@ describe("browser lane", () => {
     const { text, code, evidence } = await lane("", true);
     expect(code).toBe(0);
     expect(evidence).toBe(true);
-    for (const script of ["sticky-modifiers-regression.ts", "file-viewer-regression.ts"]) {
+    for (const script of ["sticky-modifiers-regression.ts", "workspace-rows-regression.ts"]) {
       expect(text).toMatch(new RegExp(`^\\[[^\\]]+\\] STEP=scripts/${script} EVIDENCE=.+/browser-evidence$`, "m"));
     }
-    for (const script of ["ui-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts", "ui-contexts-regression.ts", "ui-contexts-layout-regression.ts", "key-bar-customization-demo-regression.ts"]) {
+    // a script's parts write files of the same names: a folder each
+    for (const part of ["file-viewer-part1-regression", "device-security-part2-demo-regression"]) {
+      expect(text).toMatch(new RegExp(`^\\[[^\\]]+\\] STEP=scripts/${part}.ts EVIDENCE=.+/browser-evidence/${part}$`, "m"));
+    }
+    for (const script of ["ui-regression.ts", "ui-queue-regression.ts", "ui-uploads-regression.ts", "ui-terminal-regression.ts", "ui-ime-regression.ts", "ui-access-regression.ts", "ui-contexts-settings-regression.ts", "ui-contexts-terminal-regression.ts", "ui-contexts-layout-regression.ts", "ui-contexts-usage-regression.ts", "ui-contexts-split-part2-regression.ts", "key-bar-customization-demo-regression.ts"]) {
       expect(text).toMatch(new RegExp(`^\\[[^\\]]+\\] STEP=scripts/${script} EVIDENCE=$`, "m"));
     }
   }, LANE_TEST_MS);
@@ -188,7 +206,7 @@ describe("browser lane", () => {
     const { text, code, evidence } = await lane("", false, "1");
     expect(code).toBe(0);
     expect(evidence).toBe(true);
-    expect(text).toMatch(/^\[[^\]]+\] STEP=scripts\/file-viewer-regression\.ts EVIDENCE=.ci\/browser-evidence$/m);
+    expect(text).toMatch(/^\[[^\]]+\] STEP=scripts\/file-viewer-part1-regression\.ts EVIDENCE=.ci\/browser-evidence\/file-viewer-part1-regression$/m);
     expect(text).toMatch(/^Browser lane total: seconds=\d+ exit=0$/m);
   }, LANE_TEST_MS);
 });
@@ -201,11 +219,9 @@ const MANUAL_BROWSER_SCRIPTS = [
   "scripts/keyboard-viewport-demo-regression.ts",
   "scripts/machines-browser-qa.ts",
   "scripts/output-browser-qa.ts",
+  "scripts/predict-echo-regression.ts", // a real hc (OVIS_HC_BIN), which the browser lane does not install
   "scripts/skill-activity-browser-qa.ts",
-  "scripts/terminal-arrows-core-regression.ts", // a real hc (OVIS_TEST_HC_BIN), which no browser lane installs
-  "scripts/terminal-file-links-regression.ts",
   "scripts/update-browser-qa.ts", // a private Git remote and install (docs/app-updates.md)
-  "scripts/windows-lens-browser-qa.ts",
   "scripts/windows-terminal-browser-qa.ts", // native Windows: .github/workflows/windows-terminal-qa.yml
 ];
 

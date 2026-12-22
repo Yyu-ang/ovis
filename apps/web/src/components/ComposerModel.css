@@ -1,0 +1,26 @@
+/* Kept minimal in @layer legacy so Composer.css tight/wrap gap and parent :has() overflow rules apply cleanly. */
+.composer-model-switch {
+  gap: var(--space-2);
+}
+
+@media (pointer: coarse) {
+  .composer-pill:has(.composer-model-switch) {
+    overflow: clip visible;
+  }
+}
+
+.composer-pill:has(.composer-model-switch:focus-visible),
+.composer-status:has(.composer-model-switch:focus-visible),
+.composer-status[data-hint] > .composer-status-meta:has(.composer-model-switch:focus-visible) {
+  overflow: visible;
+}
+
+@keyframes composer-model-spin {
+  to { transform: rotate(360deg); }
+}
+
+.composer-model-search .input::-webkit-search-cancel-button,
+.composer-model-search .input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}

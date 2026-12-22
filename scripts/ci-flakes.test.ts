@@ -1,87 +1,149 @@
 import { describe, expect, it } from "bun:test";
-import { aggregateFailures, flaggedJobs, isMainRun, parseLaneLog } from "./ci-flakes.ts";
+import { flaggedBySuite } from "./ci-flakes.ts";
 
-describe("Browser lane log parsing", () => {
-  it("reads a pre-retry final failure", () => {
-    const log = `FAILED scripts/terminal-input-regression.ts (exit 1), full log: /tmp/input.log
-AssertionError: input regression timed out
-  at /w/repo/scripts/terminal-input-regression.ts:65:32`;
-    expect(parseLaneLog(log)).toEqual([{ script: "scripts/terminal-input-regression.ts", outcome: "failed", site: "scripts/terminal-input-regression.ts:65", message: "AssertionError: input regression timed out" }]);
-  });
-  it("separates flaky and twice-failed sections after stripping timestamps and ANSI", () => {
-    const log = [
-      "\u001b[33mFLAKY scripts/ui-regression.ts: failed, then passed when run again; first log: /tmp/ui.log\u001b[0m",
-      "TimeoutError: waitFor: Timeout 30000ms exceeded.",
-      "  at /w/repo/node_modules/playwright-core/lib/coreBundle.js:57694:13",
-      "  at checkSplitView (/w/repo/scripts/split-view-regression.ts:509:13)",
-      "FAILED scripts/deep-link-demo-regression.ts (exit 1, twice), full log: /tmp/deep.log",
-      "AssertionError: broken link",
-      "  at /w/repo/scripts/deep-link-demo-regression.ts:12:1",
-    ].map((line) => `2026-10-14T00:03:56.1234567Z ${line}`).join("\n");
-    expect(parseLaneLog(log)).toEqual([
-      { script: "scripts/ui-regression.ts", outcome: "flaky", site: "scripts/split-view-regression.ts:509", message: "TimeoutError: waitFor: Timeout 30000ms exceeded." },
-      { script: "scripts/deep-link-demo-regression.ts", outcome: "failed", site: "scripts/deep-link-demo-regression.ts:12", message: "AssertionError: broken link" },
-    ]);
-  });
-  it("reads no failures from a clean log", () => {
-    expect(parseLaneLog("PASS scripts/ui-regression.ts\nTotal: 1/1 passed")).toEqual([]);
-  });
-  it("keeps unrecognised failures without borrowing another section's site", () => {
-    expect(parseLaneLog(`FLAKY scripts/ui-regression.ts: failed once
-FAILED scripts/deep-link-demo-regression.ts (exit 1, twice), full log: /tmp/deep.log
-TypeError: broken`)).toEqual([
-      { script: "scripts/ui-regression.ts", outcome: "flaky", site: null, message: null },
-      { script: "scripts/deep-link-demo-regression.ts", outcome: "failed", site: null, message: "TypeError: broken" },
-    ]);
-  });
-});
+/**
+ * A synthetic ceiling, not GitHub's published limit: the fake refuses a query that asks for more connection nodes than
+ * this, as GitHub refused the 20 x 100 x (1 + 15) one on run 48888165593.
+ */
+const FAKE_NODE_LIMIT = 2_000;
+/** What one query of the scan may ask for: 4 suites x 25 check runs x (1 + 15 annotations). */
+const QUERY_NODE_BOUND = 1_600;
+/** The query shape that failed, kept to show the fake refuses it. */
+const OLD_QUERY = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on CheckSuite { checkRuns(first: 100, filterBy: {checkType: ALL}) { nodes { databaseId annotations(first: 15) { totalCount nodes { title } } } } } } }";
+const FLAKY = { title: "Flaky browser script: scripts/x-regression.ts" };
+const OTHER = { title: "Node.js 20 actions are deprecated" };
 
-describe("A script the lane stopped at its time limit", () => {
-  it("has the limit as its message and no site, whatever error its log ends with", () => {
-    expect(parseLaneLog(`FAILED scripts/ui-contexts-regression.ts (exit 124), full log: /tmp/ui.log; Timed out after 600s
-HerdrError: server is shutting down
-    at stop (/w/ovis/scripts/alert-sound-regression.ts:273:9)
-FAILED scripts/a-regression.ts (exit 124, twice), full log: /tmp/a.log
-TypeError: closed
-    at end (/w/ovis/scripts/a-regression.ts:9:1)
-FAILED scripts/b-regression.ts (exit 1), full log: /tmp/b.log
-TypeError: closed
-    at end (/w/ovis/scripts/b-regression.ts:9:1)
-`)).toEqual([
-      { script: "scripts/ui-contexts-regression.ts", outcome: "failed", site: null, message: "Timed out after 600s (the lane's limit)" },
-      { script: "scripts/a-regression.ts", outcome: "failed", site: null, message: "Timed out (the lane's limit)" },
-      { script: "scripts/b-regression.ts", outcome: "failed", site: "scripts/b-regression.ts:9", message: "TypeError: closed" },
-    ]);
-  });
-});
+interface FakeRun { readonly databaseId: number; readonly annotations: readonly { title: string }[] }
+interface PageInfo { readonly hasNextPage: boolean; readonly endCursor?: string | null }
 
-describe("Failure ranking", () => {
-  it("takes only the default branch's own runs as main's, never a pull request from a branch of that name", () => {
-    const runs = [{ event: "push", head_branch: "main" }, { event: "pull_request", head_branch: "main" }, { event: "push", head_branch: "fix/x" }];
-    expect(runs.map((run) => isMainRun(run, "main"))).toEqual([true, false, false]);
+/** The connection nodes a query asks for: each connection's `first:` (or `ids:` list) times the nodes of the connections around it. */
+function requestedNodes(query: string, variables: ReadonlyMap<string, string[]>): number {
+  let total = 0;
+  let pending = 1;
+  const scale = [1];
+  for (const token of query.matchAll(/\w+\s*\(([^)]*)\)|[{}]/g)) {
+    if (token[0] === "{") scale.push(scale.at(-1)! * pending);
+    if (token[0] === "{" || token[0] === "}") {
+      if (token[0] === "}") scale.pop();
+      pending = 1;
+      continue;
+    }
+    const first = /\bfirst:\s*(\d+)/.exec(token[1]!)?.[1];
+    const ids = /\bids:\s*\$(\w+)/.exec(token[1]!)?.[1];
+    pending = first !== undefined ? Number(first) : ids !== undefined ? variables.get(ids)?.length ?? 0 : 1;
+    if (first !== undefined || ids !== undefined) total += scale.at(-1)! * pending;
+  }
+  return total;
+}
+
+interface FakeOptions {
+  /** Replaces a suite's page info as sent: `undefined` leaves it out of the answer. */
+  readonly pageInfo?: (suite: string, info: PageInfo) => PageInfo | null | undefined;
+  /** Requests past this fail the call, so a scan that pages without end fails instead of hanging. */
+  readonly maxRequests?: number;
+}
+
+/** `gh api graphql` against check suites held in memory: a query over FAKE_NODE_LIMIT fails as GitHub's did, others get cursor pages. */
+function fakeGraphql(suites: ReadonlyMap<string, readonly FakeRun[]>, { pageInfo = (_, info) => info, maxRequests = 50 }: FakeOptions = {}) {
+  const asked: number[] = [];
+  const api = async (args: string[]): Promise<string> => {
+    if (asked.length >= maxRequests) throw new Error(`more than ${maxRequests} requests`);
+    expect(args.slice(0, 2)).toEqual(["api", "graphql"]);
+    const variables = new Map<string, string[]>();
+    let query = "";
+    for (let index = 2; index < args.length; index += 2) {
+      expect(args[index]).toBe("-f");
+      const [, key, value] = /^([^=]+?)(?:\[\])?=(.*)$/s.exec(args[index + 1]!)!;
+      if (key === "query") query = value!;
+      else variables.set(key!, [...variables.get(key!) ?? [], value!]);
+    }
+    const nodes = requestedNodes(query, variables);
+    asked.push(nodes);
+    if (nodes > FAKE_NODE_LIMIT) throw new Error("GraphQL: Resource limits for this query exceeded.");
+    const data: Record<string, unknown> = {};
+    for (const [, alias, id, first, after, annotations] of query.matchAll(/(\w+): node\(id: \$(\w+)\) \{ \.\.\. on CheckSuite \{ checkRuns\(first: (\d+), after: \$(\w+)[^)]*\) \{ pageInfo \{ hasNextPage endCursor \} nodes \{ databaseId annotations\(first: (\d+)\)/g)) {
+      const suite = variables.get(id!)![0]!;
+      const runs = suites.get(suite);
+      if (runs === undefined) { data[alias!] = null; continue; }
+      const cursor = variables.get(after!)?.[0];
+      expect(cursor === undefined || /^cursor:\d+$/.test(cursor)).toBe(true);
+      const start = Number(cursor?.replace("cursor:", "") ?? 0);
+      const page = runs.slice(start, start + Number(first));
+      const info = pageInfo(suite, { hasNextPage: start + page.length < runs.length, endCursor: page.length > 0 ? `cursor:${start + page.length}` : null });
+      data[alias!] = {
+        checkRuns: {
+          ...(info === undefined ? {} : { pageInfo: info }),
+          nodes: page.map((run) => ({ databaseId: run.databaseId, annotations: { totalCount: run.annotations.length, nodes: run.annotations.slice(0, Number(annotations)) } })),
+        },
+      };
+    }
+    return JSON.stringify({ data });
+  };
+  return { api, asked };
+}
+
+const runs = (from: number, count: number, flaky: ReadonlySet<number> = new Set()): FakeRun[] =>
+  Array.from({ length: count }, (_, index) => ({ databaseId: from + index, annotations: flaky.has(from + index) ? [OTHER, FLAKY] : [OTHER] }));
+const flags = (list: readonly FakeRun[]): [number, boolean][] => list.map((run) => [run.databaseId, run.annotations.includes(FLAKY)]);
+const sorted = (map: ReadonlyMap<number, boolean>): [number, boolean][] => [...map].sort(([a], [b]) => a - b);
+
+describe("flaggedBySuite", () => {
+  it("pages through every check suite's check runs in queries of at most 1,600 nodes", async () => {
+    const suites = new Map<string, readonly FakeRun[]>([
+      // more check runs than one page holds (and more than the 100 one query used to read), a warning on the last page
+      ["S_big", runs(1_000, 130, new Set([1_001, 1_129]))],
+      ["S_small", runs(2_000, 3, new Set([2_002]))],
+      // more annotations than a page reads and no warning among them: left to REST
+      ["S_crowded", [{ databaseId: 3_000, annotations: Array.from({ length: 40 }, () => OTHER) }, ...runs(3_001, 2)]],
+      ["S_clean", runs(4_000, 5)],
+      ["S_more", runs(5_000, 30, new Set([5_029]))],
+      ["S_last", runs(6_000, 1, new Set([6_000]))],
+    ]);
+    const { api, asked } = fakeGraphql(suites);
+    const flagged = await flaggedBySuite([...suites.keys(), "S_gone"], api);
+
+    const expected = [...suites.values()].flatMap(flags).filter(([job]) => job !== 3_000).sort(([a], [b]) => a - b);
+    expect(sorted(flagged)).toEqual(expected);
+    expect(asked.length).toBeGreaterThan(1);
+    for (const nodes of asked) expect(nodes).toBeLessThanOrEqual(QUERY_NODE_BOUND);
+    expect(requestedNodes(OLD_QUERY, new Map([["ids", Array.from({ length: 20 }, (_, index) => `S_${index}`)]]))).toBeGreaterThan(FAKE_NODE_LIMIT);
   });
 
-  it("ranks combined frequency, counts the default branch's own runs and keeps the most recent run and branch", () => {
-    const common = { script: "scripts/ui-regression.ts", site: "scripts/ui-regression.ts:10", message: "AssertionError: broken" };
-    const rows = aggregateFailures([
-      { ...common, outcome: "flaky", main: false, runId: 3, branch: "new", createdAt: "2026-10-14T03:00:00Z" },
-      { ...common, outcome: "failed", main: true, runId: 1, branch: "main", createdAt: "2026-10-14T01:00:00Z" },
-      { ...common, site: null, outcome: "failed", main: false, runId: 4, branch: "other", createdAt: "2026-10-14T04:00:00Z" },
+  it("keeps a page that has no page info as that suite's last and reads the other suites to the end", async () => {
+    const suites = new Map<string, readonly FakeRun[]>([
+      ["S_missing", runs(1_000, 30, new Set([1_003]))],
+      ["S_null", runs(2_000, 30, new Set([2_029]))],
+      ["S_whole", runs(3_000, 60, new Set([3_059]))],
     ]);
-    expect(rows.map((row) => [row.site, row.failed, row.flaky, row.main, row.runId, row.branch])).toEqual([
-      ["scripts/ui-regression.ts:10", 1, 1, 1, 3, "new"], [null, 1, 0, 0, 4, "other"],
-    ]);
-  });
-});
+    const { api } = fakeGraphql(suites, { pageInfo: (suite, info) => suite === "S_missing" ? undefined : suite === "S_null" ? null : info });
+    const flagged = await flaggedBySuite([...suites.keys()], api);
 
-describe("Flaky warnings read from check suites", () => {
-  it("flags each job by its warning, and leaves out a job whose warning may be past the annotations read", () => {
-    const run = (databaseId: number, titles: (string | null)[], totalCount = titles.length) => ({ databaseId, annotations: { totalCount, nodes: titles.map((title) => ({ title })) } });
-    const flagged = flaggedJobs({ data: { nodes: [
-      { checkRuns: { nodes: [run(1, ["Flaky browser script: scripts/ui-regression.ts"]), run(2, [null, "Node.js 20 is deprecated"])] } },
-      null,
-      { checkRuns: { nodes: [run(3, ["Something else"], 20), run(4, ["Something else", "Flaky browser script: scripts/a.ts"], 20)] } },
-    ] } });
-    expect([...flagged].sort(([a], [b]) => a - b)).toEqual([[1, true], [2, false], [4, true]]);
+    expect(sorted(flagged)).toEqual([...flags(runs(1_000, 25, new Set([1_003]))), ...flags(runs(2_000, 25)), ...flags(suites.get("S_whole")!)]);
+  });
+
+  it("stops paging a suite whose cursor does not move on and leaves its other jobs to REST", async () => {
+    const suites = new Map<string, readonly FakeRun[]>([
+      ["S_stuck", runs(1_000, 60, new Set([1_002]))],
+      ["S_cycle", runs(2_000, 80)],
+      ["S_nocursor", runs(3_000, 30)],
+      ["S_whole", runs(4_000, 60, new Set([4_059]))],
+    ]);
+    const { api } = fakeGraphql(suites, {
+      maxRequests: 10,
+      pageInfo: (suite, info) =>
+        suite === "S_stuck" ? { hasNextPage: true, endCursor: "cursor:25" } :
+        suite === "S_cycle" ? { hasNextPage: true, endCursor: info.endCursor === "cursor:50" ? "cursor:0" : info.endCursor ?? null } :
+        suite === "S_nocursor" ? { hasNextPage: true } :
+        info,
+    });
+    const flagged = await flaggedBySuite([...suites.keys()], api);
+
+    expect(sorted(flagged)).toEqual([...flags(runs(1_000, 50, new Set([1_002]))), ...flags(runs(2_000, 50)), ...flags(runs(3_000, 25)), ...flags(suites.get("S_whole")!)]);
+  });
+
+  it("asks nothing for no check suites", async () => {
+    const { api, asked } = fakeGraphql(new Map());
+    expect(await flaggedBySuite([], api)).toEqual(new Map());
+    expect(asked).toEqual([]);
   });
 });

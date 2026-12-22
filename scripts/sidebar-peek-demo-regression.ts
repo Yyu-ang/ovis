@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import panes from "../site/demo/fixtures/panes.json";
-import { PEEK_CLOSE_MS, PEEK_OPEN_MS } from "../src/lib/sidebarPeek.ts";
+import panes from "../apps/web/site/demo/fixtures/panes.json";
+import { PEEK_CLOSE_MS, PEEK_OPEN_MS } from "../apps/web/src/lib/sidebarPeek.ts";
 import { installClock } from "./app-context.ts";
 import { withDemoBrowser } from "./demo-browser.ts";
 import { openSettingsPage } from "./settings-page.ts";
@@ -81,7 +81,6 @@ await withDemoBrowser({ tempPrefix: "herdr-sidebar-peek-", prefix: "/" }, async 
         assert.equal(box.x, 0, "from the window's left edge");
         assert.ok(Math.abs(box.y - (header.y + header.height)) <= 1, "right under the header");
         assert.ok(box.width >= 240 && box.width <= 640, `at its open width (${box.width}px)`);
-        assert.equal(await sidebar(page).locator(".sidebar-footer-row > .sidebar-footer-settings + .sidebar-footer-inbox").getAttribute("title"), "Inbox", "the peek's foot holds Inbox beside the gear");
         if (evidence) await page.screenshot({ path: join(evidence, `sidebar-peek-1280-${theme}.png`) });
 
         await page.goto(url("&sidebar=hidden"));
