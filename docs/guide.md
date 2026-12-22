@@ -332,7 +332,7 @@ sent when the host is back; the command answers `delivered`, `queued`, `duplicat
 `failed` so an agent never claims you saw something that only queued. The
 `skills/ovis-report` skill teaches agents when to report and when to stay quiet.
 
-### Team desk （需求中心）
+### Team desk (requirement center)
 
 The team desk turns a plain-words requirement into a dispatched task without you
 copying prompts between sessions. Open it from the header, the standalone `?team=1`
