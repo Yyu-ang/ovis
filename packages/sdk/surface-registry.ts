@@ -2,6 +2,7 @@ import { z } from "zod";
 import { JOB_WAIT_MS } from "../protocol/machine-jobs.ts";
 import { EXEC_MAX_SECONDS } from "../protocol/machine-exec.ts";
 import { TASK_AGENTS, TASK_ARTIFACT_MAX, TASK_REPORT_MAX, TASK_WAIT_MS } from "../protocol/native-task.ts";
+import { REPORT_DETAIL_MAX_CHARS } from "../protocol/inbox.ts";
 import { SESSION_HISTORY_AGENTS } from "../protocol/session-history.ts";
 import { DEFAULT_MAX_FILE_READ_BYTES } from "./files.ts";
 
@@ -924,7 +925,7 @@ const SURFACE_SPECS = [
     category: "inbox",
     access: "read",
     readOnly: true,
-    description: "List inbox reports; filter by view/type/machine/workspace/ai/requirement_id, keyword q, archived.",
+    description: "List inbox reports; filter by view/type/machine/workspace/ai/requirement_id, keyword q, archived; sort newest/oldest and paginate.",
     schema: z.strictObject({
       ...MACHINE_ID_PROP,
       view: z.enum(["all", "unread", "pending"]).optional(),
@@ -935,7 +936,9 @@ const SURFACE_SPECS = [
       requirement_id: z.string().optional(),
       q: z.string().optional(),
       archived: z.boolean().optional(),
+      order: z.enum(["newest", "oldest"]).optional(),
       limit: z.int().min(1).max(500).optional(),
+      offset: NON_NEGATIVE_INTEGER.optional(),
     }),
   },
   {
@@ -973,6 +976,43 @@ const SURFACE_SPECS = [
     description: "Delete an inbox report by id.",
     schema: z.strictObject({ ...MACHINE_ID_PROP, id: NON_EMPTY }),
   },
+  {
+    name: "inbox.archive",
+    category: "inbox",
+    access: "write",
+    description: "Archive an inbox report (set archived:false to restore it).",
+    schema: z.strictObject({ ...MACHINE_ID_PROP, id: NON_EMPTY, archived: z.boolean().optional() }),
+  },
+  {
+    name: "inbox.notifications",
+    category: "inbox",
+    access: "read",
+    readOnly: true,
+    description: "Reports newer than a cursor that would notify a person; poll with the returned cursor (reuses /api/inbox/notifications).",
+    schema: z.strictObject({ ...MACHINE_ID_PROP, after: NON_NEGATIVE_INTEGER.optional() }),
+  },
+  {
+    name: "inbox.preferences_get",
+    category: "inbox",
+    access: "read",
+    readOnly: true,
+    description: "Read this PC's inbox notification preferences.",
+    schema: MACHINE_ONLY_SCHEMA,
+  },
+  {
+    name: "inbox.preferences_set",
+    category: "inbox",
+    access: "write",
+    description: "Replace this PC's inbox notification preferences.",
+    schema: z.strictObject({
+      ...MACHINE_ID_PROP,
+      enabled: z.boolean().optional(),
+      types: z.record(z.string(), z.boolean()).optional(),
+      machines: z.record(z.string(), z.boolean()).optional(),
+      workspaces: z.record(z.string(), z.boolean()).optional(),
+      ais: z.record(z.string(), z.boolean()).optional(),
+    }),
+  },
 
   // team.* — Team Desk requirement cards (issue #2).
   {
@@ -988,13 +1028,18 @@ const SURFACE_SPECS = [
     category: "team",
     access: "read",
     readOnly: true,
-    description: "List requirement cards; filter by team_id/state/q, archived.",
+    description: "List requirement cards; filter by team_id/state/executor_id/machine/workspace/q, archived; paginate with limit/offset.",
     schema: z.strictObject({
       ...MACHINE_ID_PROP,
       team_id: z.string().optional(),
       state: z.string().optional(),
+      executor_id: z.string().optional(),
+      machine: z.string().optional(),
+      workspace: z.string().optional(),
       q: z.string().optional(),
       archived: z.boolean().optional(),
+      limit: z.int().min(1).max(500).optional(),
+      offset: NON_NEGATIVE_INTEGER.optional(),
     }),
   },
   {
@@ -1028,11 +1073,12 @@ const SURFACE_SPECS = [
     name: "team.task_report",
     category: "team",
     access: "write",
-    description: "Post a report linked to a requirement card (display only; never changes card state).",
+    description: "Post a report linked to a requirement card: short body summary plus optional long detail; appended to the card timeline without changing state.",
     schema: z.strictObject({
       ...MACHINE_ID_PROP,
       id: NON_EMPTY,
       body: NON_EMPTY,
+      detail: z.string().max(REPORT_DETAIL_MAX_CHARS).optional().meta({ description: "Optional long report body (up to 20000 chars; not counted toward the 100-character visible summary limit)." }),
       type: z.string().optional(),
       workspace: z.string().optional(),
       ai: z.string().optional(),

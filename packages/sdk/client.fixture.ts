@@ -7,6 +7,8 @@ export const EXPECTED_PASSIVE_READ_ONLY_TOOLS = [
   "browser.state",
   "files.search_conversation",
   "inbox.list",
+  "inbox.notifications",
+  "inbox.preferences_get",
   "inbox.read",
   "inbox.summary",
   "machines.list",

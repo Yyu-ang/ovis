@@ -702,6 +702,10 @@ export async function invokeSurface(
     case "inbox.mark":
     case "inbox.mark_all_read":
     case "inbox.delete":
+    case "inbox.archive":
+    case "inbox.notifications":
+    case "inbox.preferences_get":
+    case "inbox.preferences_set":
     case "team.teams_list":
     case "team.tasks_list":
     case "team.task_read":
@@ -716,9 +720,10 @@ export async function invokeSurface(
       if (toolName === "inbox.summary") return get(pathOf("inbox/summary"));
       if (toolName === "inbox.list") {
         const q = new URLSearchParams();
-        for (const key of ["view", "type", "machine", "workspace", "ai", "requirement_id", "q"] as const) { const v = args[key]; if (v) q.set(key, v); }
+        for (const key of ["view", "type", "machine", "workspace", "ai", "requirement_id", "q", "order"] as const) { const v = args[key]; if (v) q.set(key, v); }
         if (args.archived) q.set("archived", "1");
-        if (args.limit) q.set("limit", String(args.limit));
+        if (args.limit !== undefined) q.set("limit", String(args.limit));
+        if (args.offset !== undefined) q.set("offset", String(args.offset));
         return get(`${pathOf("inbox/reports")}${q.size ? `?${q}` : ""}`);
       }
       if (toolName === "inbox.read") {
@@ -730,11 +735,27 @@ export async function invokeSurface(
       if (toolName === "inbox.mark") return post(pathOf("inbox/mark"), { id: args.id, read: args.read, handled: args.handled, archived: args.archived });
       if (toolName === "inbox.mark_all_read") return post(pathOf("inbox/mark-all-read"), {});
       if (toolName === "inbox.delete") return post(pathOf("inbox/delete"), { id: args.id });
+      if (toolName === "inbox.archive") return post(pathOf("inbox/mark"), { id: args.id, archived: args.archived ?? true });
+      if (toolName === "inbox.notifications") return get(`${pathOf("inbox/notifications")}${args.after !== undefined ? `?after=${args.after}` : ""}`);
+      if (toolName === "inbox.preferences_get") return get(pathOf("inbox/preferences"));
+      if (toolName === "inbox.preferences_set") {
+        return post(pathOf("inbox/preferences"), {
+          ...(args.enabled === undefined ? {} : { enabled: args.enabled }),
+          ...(args.types === undefined ? {} : { types: args.types }),
+          ...(args.machines === undefined ? {} : { machines: args.machines }),
+          ...(args.workspaces === undefined ? {} : { workspaces: args.workspaces }),
+          ...(args.ais === undefined ? {} : { ais: args.ais }),
+        });
+      }
       if (toolName === "team.teams_list") { const d = await get(pathOf("team/state")) as { teams: unknown }; return { teams: d.teams }; }
       if (toolName === "team.tasks_list") {
-        const d = await get(`${pathOf("team/state")}${args.archived ? "?archived=1" : ""}`) as { tasks: Record<string, unknown>[]; queue?: unknown };
-        const kw = args.q?.toLowerCase();
-        return { tasks: d.tasks.filter((t) => (!args.team_id || t.team_id === args.team_id) && (!args.state || t.state === args.state) && (!kw || JSON.stringify(t).toLowerCase().includes(kw))), queue: d.queue ?? [] };
+        const q = new URLSearchParams();
+        for (const key of ["team_id", "state", "executor_id", "machine", "workspace", "q"] as const) { const v = args[key]; if (v) q.set(key, v); }
+        if (args.archived) q.set("archived", "1");
+        if (args.limit !== undefined) q.set("limit", String(args.limit));
+        if (args.offset !== undefined) q.set("offset", String(args.offset));
+        const d = await get(`${pathOf("team/state")}${q.size ? `?${q}` : ""}`) as { tasks: unknown[]; queue?: unknown; total?: number };
+        return { tasks: d.tasks, queue: d.queue ?? [], total: d.total ?? d.tasks.length };
       }
       if (toolName === "team.task_read") {
         const task = await get(pathOf(`team/tasks/${encodeURIComponent(args.id)}`));
@@ -743,7 +764,7 @@ export async function invokeSurface(
       }
       if (toolName === "team.task_create") return post(pathOf("team/tasks"), { team_id: args.team_id, requirement: args.requirement, references: args.references ?? [] });
       if (toolName === "team.plan_submit") return post(pathOf(`team/tasks/${encodeURIComponent(args.id)}/plan`), args.plan);
-      return post(pathOf("inbox/reports"), { machine: args.machine ?? "local", workspace: args.workspace ?? "team", ai: args.ai ?? "pi", type: args.type ?? "progress", body: args.body, action: args.action ?? false, requirement_id: args.id });
+      return post(pathOf("inbox/reports"), { machine: args.machine ?? "local", workspace: args.workspace ?? "team", ai: args.ai ?? "pi", type: args.type ?? "progress", body: args.body, ...(args.detail === undefined ? {} : { detail: args.detail }), action: args.action ?? false, requirement_id: args.id });
     }
 
     default: {
