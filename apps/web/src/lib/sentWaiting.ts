@@ -20,6 +20,8 @@ export interface WaitingSend {
   at: number;
   after: WaitingBaseline | null;
   readonly timing?: ReturnType<typeof timingPaint> | undefined;
+  /** "sending" until the PC acknowledges; "sent" once it took the message. Absent on older waiting lines. */
+  status?: "sending" | "sent";
   unanswered?: true;
   seen?: ReadonlySet<string>;
   /** the herdr (its lifetime) an unanswered send was kept under: a herdr that replaced it gives the pane id to another pane */
@@ -189,14 +191,22 @@ export function stampedBaseline(after: WaitingBaseline | null, sendingAt: string
   return { keys: after.keys, latest: null, takenAt: after.takenAt, pcFloor: stamped };
 }
 
-export function rememberWaitingSend(key: string, text: string, at = Date.now(), after: WaitingBaseline | null = null, timing?: WaitingSend["timing"]): void {
+export function rememberWaitingSend(key: string, text: string, at = Date.now(), after: WaitingBaseline | null = null, timing?: WaitingSend["timing"], status?: WaitingSend["status"]): number | undefined {
   restore();
   const typed = composerMessage(text);
-  if (typed.trim() === "" || !becomesTurn(typed)) return;
+  if (typed.trim() === "" || !becomesTurn(typed)) return undefined;
   const pane = waiting.get(key) ?? { sends: empty, claimed: new Set<string>() };
   const id = ++nextId;
-  pane.sends = [...pane.sends, { id, pane: key, text: typed, at, after, timing, seen: new Set(shown.get(key)?.keys ?? []) }];
+  pane.sends = [...pane.sends, { id, pane: key, text: typed, at, after, timing, ...(status === undefined ? {} : { status }), seen: new Set(shown.get(key)?.keys ?? []) }];
   waiting.set(key, pane);
+  announce();
+  return id;
+}
+
+export function setWaitingSendStatus(key: string, id: number, status: "sending" | "sent"): void {
+  const pane = waiting.get(key);
+  if (!pane || !pane.sends.some((send) => send.id === id && send.status !== status)) return;
+  pane.sends = pane.sends.map((send) => send.id === id ? { ...send, status } : send);
   announce();
 }
 
@@ -228,7 +238,7 @@ export function markUnanswered(key: string, now = Date.now()): void {
   const rest = rests.get(key);
   const read = shown.get(key);
   if (!pane || rest === undefined || read === undefined || (reads.get(key) ?? -Infinity) <= rest) return;
-  const due = (send: WaitingSend) => send.unanswered !== true && now - send.at >= WAITING_SEND_MS;
+  const due = (send: WaitingSend) => send.status !== "sending" && send.unanswered !== true && now - send.at >= WAITING_SEND_MS;
   if (!pane.sends.some(due)) return;
   const used = new Set<string>();
   const written = (send: WaitingSend): boolean => {

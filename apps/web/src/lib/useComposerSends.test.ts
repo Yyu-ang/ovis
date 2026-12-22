@@ -436,6 +436,18 @@ it("a queued follow-up answered ok with no row and no typed-now mark is no waiti
   } finally { forgetWaitingSends(key); }
 });
 
+it("shows the bubble as sending at once and marks it sent on the receipt", async () => {
+  const pane = "optimistic-status", key = waitingKey("local", pane);
+  const { promise, resolve } = Promise.withResolvers<SubmitResult>();
+  try {
+    const result = sends(pane, { ok: true }, [], { submitComposerMessage: () => promise }).composerSend("show at once");
+    expect(currentWaitingSends(key)).toMatchObject([{ text: "show at once", status: "sending" }]);
+    resolve({ ok: true });
+    expect(await result).toBe(true);
+    expect(currentWaitingSends(key)).toMatchObject([{ text: "show at once", status: "sent" }]);
+  } finally { forgetWaitingSends(key); }
+});
+
 it("timestamps a send before the receipt so a turn written during the request settles it", async () => {
   const pane = "receipt-time", key = waitingKey("local", pane);
   const clock = spyOn(Date, "now").mockReturnValue(1000);

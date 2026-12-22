@@ -97,6 +97,15 @@ describe("SentWaitingList", () => {
     expect(only).not.toContain("chat-bubble");
   });
 
+  test("says Sending until the PC acknowledges, then Sent, with no live region", () => {
+    const sending = render(at, [{ ...send, status: "sending" }]);
+    expect(textWithoutTags(sending)).toBe(`${send.text}Sending…`);
+    expect(sending).toContain('data-send-status="sending"');
+    const sent = render(at, [{ ...send, status: "sent" }]);
+    expect(textWithoutTags(sent)).toBe(`${send.text}Sent`);
+    expect(sent).not.toMatch(/role="(?:status|alert|log)"|aria-live/u);
+  });
+
   test("is no live region of its own: the chat footer's one status region stays the only one", () => {
     expect(render(at + WAITING_HINT_MS)).not.toMatch(/role="(?:status|alert|log)"|aria-live/u);
   });

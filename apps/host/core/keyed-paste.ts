@@ -25,6 +25,8 @@ export const SHOW_MAX_MS = 40_000;
 /** How long the box may take to let our text go after the Enter. */
 export const LEAVE_MS = 2_000;
 export const KEYED_POLL_MS = 50;
+/** From this length on, a chat message is handed to the pane's pending queue so the send request answers at once. */
+export const KEYED_DEFER_CHARS = 1_000;
 
 const pause = (ms: number): Promise<void> => Bun.sleep(ms);
 

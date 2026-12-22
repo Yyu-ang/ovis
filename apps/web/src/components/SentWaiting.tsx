@@ -63,6 +63,7 @@ export function SentWaitingList({ sends, paneKey, resting = false, agent = null,
   const [now, setNow] = useState(Date.now);
   const watching = paneKey !== undefined && resting;
   const nextHint = sends.reduce((soonest, send) => {
+    if (send.status === "sending") return soonest;
     const hint = send.at + WAITING_HINT_MS;
     const due = send.unanswered === true || paneKey === undefined || hint > now ? hint
       : watching && send.at + WAITING_SEND_MS > now ? send.at + WAITING_SEND_MS : send.at + WAITING_STUCK_MS;
@@ -84,6 +85,8 @@ export function SentWaitingList({ sends, paneKey, resting = false, agent = null,
     return () => clearTimeout(timer);
   }, [nextHint]);
   const late = t("Sent · waiting for the agent's next turn");
+  const sending = t("Sending…");
+  const sent = t("Sent");
   const name = agent === null ? null : agentName(agent) === agent ? agentDisplayLabel(agent) : agentName(agent);
   const unanswered = name === null ? t("Not in the conversation. If the agent showed an error, it is in the terminal.")
     : t("Not in the conversation. If {agent} showed an error, it is in the terminal.", { agent: name });
@@ -97,9 +100,12 @@ export function SentWaitingList({ sends, paneKey, resting = false, agent = null,
           {paneKey !== undefined && <button type="button" className={`${CHAT_META_BTN_CLS} chat-unanswered-dismiss`} aria-label={t("Dismiss")} title={t("Dismiss")} onClick={() => dismissWaitingSend(paneKey, send.id)}><X aria-hidden="true" /></button>}
         </p>
       </div>;
-      return <div key={send.id} className={`${CHAT_TURN_USER_CLS} chat-turn-waiting`} data-timed-send={send.timing === undefined ? undefined : send.id}>
+      return <div key={send.id} className={`${CHAT_TURN_USER_CLS} chat-turn-waiting`} data-timed-send={send.timing === undefined ? undefined : send.id} data-send-status={send.status}>
         <SentMessage text={send.text} capped={capped} waiting>
-          {now - send.at >= WAITING_HINT_MS && <div className={`${CHAT_TURN_META_WAITING_CLS} ${CHAT_USER_ROW_META_CLS}`}>
+          {send.status !== undefined && <div className={`${CHAT_TURN_META_WAITING_CLS} ${CHAT_USER_ROW_META_CLS}`}>
+            <span className="chat-send-status inline-flex items-center text-text-dim text-[length:var(--chat-fs-xs)]" data-send-status={send.status}>{send.status === "sending" ? sending : sent}</span>
+          </div>}
+          {send.status !== "sending" && now - send.at >= WAITING_HINT_MS && <div className={`${CHAT_TURN_META_WAITING_CLS} ${CHAT_USER_ROW_META_CLS}`}>
             <span className="chat-sent-late inline-flex text-text-dim text-[length:var(--chat-fs-xs)] [&_svg]:w-[1em] [&_svg]:h-[1em]" role="img" aria-label={late} title={late}><Clock aria-hidden="true" /></span>
           </div>}
         </SentMessage>

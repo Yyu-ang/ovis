@@ -274,6 +274,7 @@ export const CHAT_JA: Record<string, string> = {
   "Show full message": "メッセージ全体を表示",
   "Open link": "リンクを開く",
   "Sent · waiting for the agent's next turn": "送信済み · エージェントの次のターンを待っています",
+  "Sent": "送信済み",
   "Search messages and answers…": "メッセージと回答を検索…",
   "Search in {pane}…": "{pane} の会話を検索…",
   "Matching messages": "一致するメッセージ",

@@ -55,10 +55,11 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
   const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 80 };
   const { serialize, settled } = serialLane();
   const clients = new Set<unknown>([owner]);
+  const lastTyped = new Map<string, number>();
   const delivery = createPendingDelivery({
     options: { submitDelayMs: 0, ompReportPollMs: 1 },
     clients, attachments: new Map(), sight: (() => ({ facts: () => facts, write: () => {} })), serialize,
-    lastTyped: new Map(), typedInto: () => typedCount,
+    lastTyped, typedInto: () => typedCount,
     submitText: setup.realSubmit
       ? createSubmitText({ options: { submitDelayMs: 0 }, lastTyped: new Map(), attachments: new Map(), terminalAttach: async () => true, SUBMIT_DEADLINE_MS: 45_000, TYPED_SETTLE_MS: 0, DRAFT_CLEAR_WAIT_MS: 0, DRAFT_CLEAR_POLL_MS: 1, SUBMIT_DELAY_MS: 0 })
       : async () => { calls.push("immediate"); },
@@ -108,7 +109,7 @@ function omp(setup: { startedAgo?: number; argv?: readonly string[]; reported?: 
     },
   };
   const typed = () => calls.filter((call) => call !== "look");
-  const type = () => serialize("p", () => { typedCount += 1; calls.push("typed in the terminal"); });
+  const type = () => serialize("p", () => { typedCount += 1; lastTyped.set("p", Date.now()); calls.push("typed in the terminal"); });
   ends.push(async () => { paneEnds(); await settled(); });
   const paneEnds = () => { delivery.holdPendingPane("p", GONE); delivery.pending.forget("p"); };
   return { calls, typed, looks: () => looks, asked: () => asked, pane, facts, hooks, ways, first, listed, states, rest, settled, eventually, serialize, delivery, owner, result, paneEnds, clients, herdrNow, type, frames,
@@ -467,6 +468,17 @@ it("queues a chat message sent at once behind a first message that waits for omp
   expect(d.typed()).toEqual([PASTE, "Enter", "\u001b[200~second words\u001b[201~", "Enter"]);
 });
 
+it("accepts a chat message sent at once into a starting omp through the queue, and types it at the report", async () => {
+  const d = omp({ realSubmit: true });
+  await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "first words", payload: "first words", delivery: "immediate" } as never);
+  await d.settled();
+  expect(d.result("submit-result", 5)).toMatchObject({ ok: true, pending: { state: "queued", text: "first words" } });
+  expect(d.result("submit-result", 5)?.["typed_now"]).toBeUndefined();
+  expect(d.calls).not.toContain("immediate");
+  d.report();
+  await d.eventually("the send at omp's report", () => d.calls.includes("Enter"));
+  expect(d.typed()).toEqual([PASTE, "Enter"]);
+});
 it("sends a message sent at once as before with no message waiting for omp", async () => {
   const d = omp({ reported: true });
   await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
@@ -649,8 +661,13 @@ it.each(["steer", "discard"] as const)("holds nothing typed after a first messag
   await d.type();
   await d.delivery.pendingFrames.submit(d.owner as never, { type: "submit", id: 5, pane_id: "p", text: "second words", payload: "second words", delivery: "immediate" } as never);
   await d.settled();
-  expect(d.result("submit-result", 5)?.["pending"]).toBeUndefined();
-  expect(d.calls.at(-1)).toBe("immediate");
+  if (action === "discard") {
+    expect(d.result("submit-result", 5)).toMatchObject({ ok: true, pending: { state: "held", error: { code: "typed_while_waiting" } } });
+    expect(d.typed()).toEqual(["typed in the terminal"]);
+  } else {
+    expect(d.result("submit-result", 5)?.["pending"]).toBeUndefined();
+    expect(d.calls.at(-1)).toBe("immediate");
+  }
 });
 
 it("holds nothing typed after a first message held from the start went by its Send now once omp took input", async () => {
