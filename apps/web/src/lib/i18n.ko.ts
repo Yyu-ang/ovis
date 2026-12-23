@@ -778,6 +778,15 @@ const BASE: Record<string, string> = {
   "This PC's bridge cannot make folders yet.": "이 PC의 브리지는 아직 폴더를 만들 수 없습니다.",
   "The folder could not be made.": "폴더를 만들 수 없습니다.",
   "Changes": "변경 사항",
+  "Newest first": "최신순",
+  "Oldest first": "오래된 순",
+  "Clear search": "검색어 지우기",
+  "Filters": "필터",
+  "Machine": "PC",
+  "All machines": "모든 PC",
+  "All workspaces": "모든 작업 공간",
+  "Sort by": "정렬 기준",
+  "Clear filters": "필터 지우기",
 };
 
 export const KO_PARTS: Record<string, Record<string, string>> = {

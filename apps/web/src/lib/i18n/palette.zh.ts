@@ -8,7 +8,6 @@ export const PALETTE_ZH: Record<string, string> = {
   "Toggle theme": "切换主题",
   "Search panes and actions…": "搜索窗格和命令…",
   "Close command palette": "关闭窗格和命令搜索",
-  "Clear search": "清除搜索",
   "All panes": "所有窗格",
   "Current": "当前",
   "Filter panes by status": "按状态筛选窗格",

@@ -71,8 +71,6 @@ export const SIDEBAR_KO: Record<string, string> = {
   "Sort agents": "에이전트 정렬",
   "A to Z": "가나다순",
   "Z to A": "가나다 역순",
-  "Newest first": "최근 변경 먼저",
-  "Oldest first": "오래된 변경 먼저",
   "{n} selected": "{n}개 선택됨",
   "In selection": "선택에 포함됨",
   "Close {n} agent?": "에이전트 {n}개를 닫을까요?",

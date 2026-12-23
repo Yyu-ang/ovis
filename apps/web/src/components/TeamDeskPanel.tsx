@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, ArrowUpRight, ClipboardList, Folder, Monitor, Plus, Send, Settings2, Sparkles, Trash2, User, X } from "lucide-react";
+import { ArrowLeft, ArrowUpDown, ArrowUpRight, ClipboardList, Clock, Folder, Monitor, Plus, Search, Send, Settings2, SlidersHorizontal, Sparkles, Trash2, User, X } from "lucide-react";
 import "./TeamDeskPanel.css";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type { TeamConfig, TeamMember, TeamTask, TeamTaskState } from "../../../../packages/protocol/team-desk.ts";
@@ -33,6 +33,31 @@ const blankTeam = (): TeamConfig => ({
   preferences: { reuse_idle_session: true, allow_new_session: true, allow_new_workspace: false },
 });
 const splitList = (text: string): string[] => text.split(/[,，、\n]/).map((item) => item.trim()).filter((item) => item !== "");
+export type TeamSort = "priority" | "updated" | "newest" | "oldest" | "machine";
+const TEAM_SORT_OPTIONS: readonly TeamSort[] = ["priority", "updated", "newest", "oldest", "machine"];
+/** Default keeps pending cards in state-priority order instead of re-sorting by recency. */
+export const TEAM_DEFAULT_SORT: TeamSort = "priority";
+const STATE_RANK: Record<TeamTaskState, number> = { needs_action: 0, awaiting_confirm: 1, awaiting_dispatch: 2, refining: 3, dispatched: 4 };
+const teamTime = (iso: string | null | undefined): number => { if (iso === null || iso === undefined) return 0; const value = Date.parse(iso); return Number.isNaN(value) ? 0 : value; };
+/** Orders requirement cards by the chosen sort key; priority (the default) ranks pending states first. */
+export function sortTeamTasks(tasks: readonly TeamTask[], sort: TeamSort, machineOf: (task: TeamTask) => string): TeamTask[] {
+  return [...tasks].sort((a, b) => {
+    switch (sort) {
+      case "newest": return teamTime(b.created_at) - teamTime(a.created_at);
+      case "oldest": return teamTime(a.created_at) - teamTime(b.created_at);
+      case "machine": return machineOf(a).localeCompare(machineOf(b)) || teamTime(b.updated_at) - teamTime(a.updated_at);
+      case "updated": return teamTime(b.updated_at) - teamTime(a.updated_at);
+      case "priority":
+      default: return STATE_RANK[a.state] - STATE_RANK[b.state] || teamTime(b.updated_at) - teamTime(a.updated_at);
+    }
+  });
+}
+const formatTeamTime = (iso: string): string => {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const sameDay = new Date().toDateString() === date.toDateString();
+  return sameDay ? date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : date.toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+};
 
 /**
  * Team Desk (team requirement center): requirement cards in a 1-4 column grid, a team
@@ -51,6 +76,11 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const [workspace, setWorkspace] = useState("");
   const [tab, setTab] = useState<"active" | "all" | TeamTaskState>("active");
   const [showArchived, setShowArchived] = useState(false);
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<TeamSort>(TEAM_DEFAULT_SORT);
+  const [filterExecutor, setFilterExecutor] = useState("");
+  const [filterMachine, setFilterMachine] = useState("");
+  const [filterWorkspace, setFilterWorkspace] = useState("");
   const [creating, setCreating] = useState(false);
   const [requirement, setRequirement] = useState("");
   const [references, setReferences] = useState("");
@@ -71,6 +101,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     } catch { setNotice(t("Could not load the team desk.")); }
   }, [t, showArchived]);
   useEffect(() => { void load(); const timer = setInterval(() => void load(), 6000); return () => clearInterval(timer); }, [load]);
+  useEffect(() => { setFilterExecutor(""); setFilterMachine(""); setFilterWorkspace(""); setSearch(""); }, [teamId]);
   useEffect(() => {
     const openDetail = (event: Event): void => {
       const id = (event as CustomEvent<string>).detail;
@@ -145,10 +176,47 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const detailTeam = detail === null ? team : state.teams.find((item) => item.id === detail.team_id);
   const activeTasks = state.tasks.filter((task) =>
     (teamId === "" || task.team_id === teamId) && task.archived_at === null && task.state !== "dispatched");
-  const cards = state.tasks.filter((task) =>
-    (teamId === "" || task.team_id === teamId)
-    && (tab === "active" ? task.archived_at === null && task.state !== "dispatched" : (showArchived || task.archived_at === null))
-    && (tab === "all" || tab === "active" || task.state === tab));
+  const executorOf = (task: TeamTask): TeamMember | undefined =>
+    state.teams.find((item) => item.id === task.team_id)?.executors.find((member) => member.id === task.plan?.executor_id);
+  const taskMachine = (task: TeamTask): string => task.plan?.machine ?? executorOf(task)?.machine ?? "";
+  const taskWorkspace = (task: TeamTask): string => task.plan?.workspace ?? "";
+  const taskMachineId = (task: TeamTask): string => task.plan?.machine_id ?? executorOf(task)?.machine_id ?? taskMachine(task);
+  const taskWorkspaceId = (task: TeamTask): string => task.plan?.workspace_id ?? executorOf(task)?.workspace_id ?? taskWorkspace(task);
+  const activeFilterCount = [filterExecutor, filterMachine, filterWorkspace].filter((value) => value !== "").length;
+  const query = search.trim().toLowerCase();
+  const narrowing = query.length > 0 || activeFilterCount > 0;
+  const teamScoped = state.tasks.filter((task) => teamId === "" || task.team_id === teamId);
+  const executorOptions = state.teams.flatMap((item) => item.executors.map((member) => ({
+    value: `${item.id}:${member.id}`, label: member.name || member.agent_id,
+  })));
+  const machineOptionMap = new Map<string, string>();
+  for (const task of teamScoped) {
+    const value = taskMachineId(task);
+    if (value !== "") machineOptionMap.set(value, taskMachine(task));
+  }
+  const machineOptions = [...machineOptionMap.entries()].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label));
+  const workspaceOptionMap = new Map<string, string>();
+  for (const task of teamScoped) {
+    const value = taskWorkspaceId(task);
+    if (value !== "") workspaceOptionMap.set(value, taskWorkspace(task));
+  }
+  const workspaceOptions = [...workspaceOptionMap.entries()].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label));
+  const clearFilters = (): void => { setFilterExecutor(""); setFilterMachine(""); setFilterWorkspace(""); setSearch(""); };
+  const filteredCards = teamScoped.filter((task) => {
+    if (!showArchived && task.archived_at !== null) return false;
+    if (tab === "active" && (task.state === "dispatched" || task.archived_at !== null)) return false;
+    if (tab !== "all" && tab !== "active" && task.state !== tab) return false;
+    if (filterExecutor !== "" && `${task.team_id}:${task.plan?.executor_id ?? ""}` !== filterExecutor) return false;
+    if (filterMachine !== "" && taskMachineId(task) !== filterMachine) return false;
+    if (filterWorkspace !== "" && taskWorkspaceId(task) !== filterWorkspace) return false;
+    if (query !== "") {
+      const haystack = [task.id, task.requirement, task.plan?.title ?? "", task.plan?.summary ?? "", task.plan?.refined_requirement ?? "",
+        executorOf(task)?.name ?? "", taskMachine(task), taskWorkspace(task), task.note ?? ""].join("\n").toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  });
+  const cards = sortTeamTasks(filteredCards, sort, taskMachine);
 
   const create = async (): Promise<void> => {
     if (teamId === "" || requirement.trim() === "") return;
@@ -463,17 +531,70 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
           {t("Include archived")}
         </label>
       </div>
+      <div className="team-controls">
+        <label className="team-search">
+          <Search aria-hidden="true" />
+          <input type="search" value={search} placeholder={t("Search requirements…")} aria-label={t("Search requirements…")}
+            onChange={(event) => setSearch(event.target.value)} />
+          {search !== "" && (
+            <button type="button" className="team-search-clear" aria-label={t("Clear search")} title={t("Clear search")} onClick={() => setSearch("")}>
+              <X aria-hidden="true" />
+            </button>
+          )}
+        </label>
+        <label className="team-sort-field">
+          <ArrowUpDown aria-hidden="true" />
+          <select className={INPUT} value={sort} aria-label={t("Sort by")} onChange={(event) => setSort(event.target.value as TeamSort)}>
+            {TEAM_SORT_OPTIONS.map((option) => (
+              <option key={option} value={option}>
+                {option === "updated" ? t("Recently updated") : option === "newest" ? t("Newest first") : option === "oldest" ? t("Oldest first") : option === "priority" ? t("By priority") : t("Machine")}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <details className="team-disclosure">
+        <summary>
+          <SlidersHorizontal aria-hidden="true" />{t("Filters")}
+          {activeFilterCount > 0 && <span className="team-filter-count">{activeFilterCount}</span>}
+        </summary>
+        <div className="team-disclosure-body team-filter-grid">
+          <label className={LABEL}>{t("Executor")}
+            <select className={INPUT} value={filterExecutor} onChange={(event) => setFilterExecutor(event.target.value)}>
+              <option value="">{t("All executors")}</option>
+              {executorOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          </label>
+          <label className={LABEL}>{t("Machine")}
+            <select className={INPUT} value={filterMachine} onChange={(event) => setFilterMachine(event.target.value)}>
+              <option value="">{t("All machines")}</option>
+              {machineOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          </label>
+          <label className={LABEL}>{t("Workspace")}
+            <select className={INPUT} value={filterWorkspace} onChange={(event) => setFilterWorkspace(event.target.value)}>
+              <option value="">{t("All workspaces")}</option>
+              {workspaceOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          </label>
+          {(activeFilterCount > 0 || search !== "") && (
+            <button type="button" className={BTN + " self-start"} onClick={clearFilters}>{t("Clear filters")}</button>
+          )}
+        </div>
+      </details>
       {notice !== null && <p className="team-notice">{notice}</p>}
       <div className="team-main">
         <div className="team-scroll"><div className="team-grid">
           {cards.length === 0 && (
             <div className="team-empty">
               <span className="team-empty-icon"><ClipboardList aria-hidden="true" /></span>
-              <span className="team-empty-title">{tab === "active" ? t("No pending requirement cards.") : t("No requirement cards here yet.")}</span>
-              <span className="team-empty-sub">{tab === "active" ? t("Open All to view dispatched or archived cards.") : teamId === "" ? "还没有团队：点「团队配置」用快速组队三步建好。" : t("What should the team do?")}</span>
-              <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
-                <Plus size={15} />{t("New requirement")}
-              </button>
+              <span className="team-empty-title">{narrowing ? t("No requirement cards match these filters.") : tab === "active" ? t("No pending requirement cards.") : t("No requirement cards here yet.")}</span>
+              <span className="team-empty-sub">{narrowing ? t("Try another search or clear the filters.") : tab === "active" ? t("Open All to view dispatched or archived cards.") : teamId === "" ? "还没有团队：点「团队配置」用快速组队三步建好。" : t("What should the team do?")}</span>
+              {narrowing
+                ? <button type="button" className={BTN} onClick={clearFilters}>{t("Clear filters")}</button>
+                : <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
+                    <Plus size={15} />{t("New requirement")}
+                  </button>}
             </div>
           )}
           {cards.map((task) => {
@@ -511,6 +632,11 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                   </span>
                   <span className="team-meta-row"><Monitor aria-hidden="true" />{t("Target machine")} <b>{task.plan?.machine ?? executor?.machine ?? "—"}</b></span>
                   <span className="team-meta-row"><Folder aria-hidden="true" />{t("Workspace")} <b>{task.plan?.workspace ?? "—"}</b></span>
+                  <span className="team-meta-row team-card-times">
+                    <Clock aria-hidden="true" />
+                    <span>{t("Created")} <b>{formatTeamTime(task.created_at)}</b></span>
+                    <span>{t("Updated")} <b>{formatTeamTime(task.updated_at)}</b></span>
+                  </span>
                 </div>
                 <div className="team-card-actions" onClick={(event) => event.stopPropagation()}>
                   {task.state === "awaiting_confirm" && (

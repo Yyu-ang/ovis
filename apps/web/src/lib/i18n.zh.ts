@@ -785,6 +785,15 @@ const BASE: Record<string, string> = {
   "This PC's bridge cannot make folders yet.": "此 PC 的 bridge 尚不支持创建文件夹。",
   "The folder could not be made.": "无法创建文件夹。",
   "Changes": "更改",
+  "Newest first": "最新在前",
+  "Oldest first": "最早在前",
+  "Clear search": "清除搜索",
+  "Filters": "筛选",
+  "Machine": "机器",
+  "All machines": "全部机器",
+  "All workspaces": "全部工作区",
+  "Sort by": "排序方式",
+  "Clear filters": "清除筛选",
 };
 
 export const ZH_PARTS: Record<string, Record<string, string>> = {

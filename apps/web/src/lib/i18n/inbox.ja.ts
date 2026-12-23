@@ -1,11 +1,7 @@
 export const INBOX_JA: Record<string, string> = {
   "Unread": "未読",
-  "Filters": "絞り込み",
-  "Machine": "マシン",
   "AI": "AI",
   "Type": "種類",
-  "All machines": "すべてのマシン",
-  "All workspaces": "すべてのワークスペース",
   "All AIs": "すべての AI",
   "All types": "すべての種類",
   "Show archived": "アーカイブを表示",
@@ -44,4 +40,6 @@ export const INBOX_JA: Record<string, string> = {
   "Suggested next step": "次の一手",
   "This link is unavailable.": "このリンクは利用できません。",
   "Could not open the link.": "リンクを開けませんでした。確認して再試行してください。",
+  "Search reports…": "レポートを検索…",
+  "Priority": "優先度",
 };

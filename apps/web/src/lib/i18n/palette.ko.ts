@@ -8,7 +8,6 @@ export const PALETTE_KO: Record<string, string> = {
   "Toggle theme": "테마 전환",
   "Search panes and actions…": "패널과 명령 검색…",
   "Close command palette": "패널과 명령 검색 닫기",
-  "Clear search": "검색어 지우기",
   "All panes": "모든 패널",
   "Current": "현재",
   "Filter panes by status": "상태별 패널 필터",

@@ -780,6 +780,15 @@ const BASE: Record<string, string> = {
   "This PC's bridge cannot make folders yet.": "この PC のブリッジはまだフォルダーを作成できません。",
   "The folder could not be made.": "フォルダーを作成できませんでした。",
   "Changes": "変更",
+  "Newest first": "新しい順",
+  "Oldest first": "古い順",
+  "Clear search": "検索語を消去",
+  "Filters": "絞り込み",
+  "Machine": "マシン",
+  "All machines": "すべてのマシン",
+  "All workspaces": "すべてのワークスペース",
+  "Sort by": "並び替え",
+  "Clear filters": "絞り込みを解除",
 };
 
 export const JA_PARTS: Record<string, Record<string, string>> = {

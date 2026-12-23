@@ -71,8 +71,6 @@ export const SIDEBAR_ZH: Record<string, string> = {
   "Sort agents": "排序 Agent",
   "A to Z": "升序（A→Z）",
   "Z to A": "降序（Z→A）",
-  "Newest first": "最新变化在前",
-  "Oldest first": "最早变化在前",
   "{n} selected": "已选择 {n} 个",
   "In selection": "已选择",
   "Close {n} agent?": "关闭 {n} 个代理？",

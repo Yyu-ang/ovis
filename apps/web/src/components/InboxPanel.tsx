@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Archive, ArchiveRestore, Bell, Check, CheckCheck, ExternalLink, Inbox, Pin, RefreshCw, SlidersHorizontal, Trash2, ArrowUpRight, X } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUpDown, Bell, Check, CheckCheck, ExternalLink, Inbox, Pin, RefreshCw, Search, SlidersHorizontal, Trash2, ArrowUpRight, X } from "lucide-react";
 import "./InboxPanel.css";
 import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
 import {
@@ -58,6 +58,27 @@ const TYPE_CLASS: Readonly<Record<ReportType, string>> = {
 
 
 const SELECT_CLS = "inbox-select";
+
+export type InboxSort = "priority" | "newest" | "oldest" | "type" | "machine";
+const INBOX_SORT_OPTIONS: readonly InboxSort[] = ["priority", "newest", "oldest", "type", "machine"];
+/** Default keeps the server pending priority order instead of re-sorting by recency. */
+export const INBOX_DEFAULT_SORT: InboxSort = "priority";
+const inboxPriority = (report: InboxReportView): number => reportPriority(report);
+
+/** Orders the loaded reports by the chosen sort key; priority (the default) mirrors the server pending order. */
+export function sortInboxReports(reports: readonly InboxReportView[], sort: InboxSort, typeOf: (type: ReportType) => string): InboxReportView[] {
+  const time = (report: InboxReportView): number => { const value = Date.parse(report.created_at); return Number.isNaN(value) ? 0 : value; };
+  const newest = (a: InboxReportView, b: InboxReportView): number => time(b) - time(a);
+  const copy = [...reports];
+  switch (sort) {
+    case "oldest": return copy.sort((a, b) => time(a) - time(b));
+    case "priority": return copy.sort((a, b) => inboxPriority(b) - inboxPriority(a) || b.seq - a.seq);
+    case "type": return copy.sort((a, b) => typeOf(a.type).localeCompare(typeOf(b.type)) || newest(a, b));
+    case "machine": return copy.sort((a, b) => a.machine.localeCompare(b.machine) || newest(a, b));
+    case "newest": return copy.sort(newest);
+    default: return copy.sort((a, b) => inboxPriority(b) - inboxPriority(a) || b.seq - a.seq);
+  }
+}
 
 interface InboxKnown {
   readonly machines: readonly string[];
@@ -311,6 +332,8 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
   const [filterAi, setFilterAi] = useState("");
   const [filterType, setFilterType] = useState("");
   const [showArchived, setShowArchived] = useState(false);
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<InboxSort>(INBOX_DEFAULT_SORT);
   const [reports, setReports] = useState<readonly InboxReportView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -462,6 +485,17 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
     inboxBridge()?.setPinned?.(next);
   };
 
+  const activeFilterCount = [filterMachine, filterWorkspace, filterAi, filterType].filter((value) => value !== "").length + (showArchived ? 1 : 0);
+  const query = search.trim().toLowerCase();
+  const narrowing = query.length > 0 || activeFilterCount > 0;
+  const matched = query.length === 0 ? reports : reports.filter((report) => [
+    report.workspace, report.machine, report.ai, typeLabel(report.type), report.body, report.requirement_id ?? "",
+  ].some((text) => text.toLowerCase().includes(query)));
+  const visibleReports = sortInboxReports(matched, sort, typeLabel);
+  const clearFilters = (): void => {
+    setFilterMachine(""); setFilterWorkspace(""); setFilterAi(""); setFilterType(""); setShowArchived(false); setSearch("");
+  };
+
   const prefsList = (label: string, map: Record<string, boolean>, values: readonly string[], onToggle: (key: string, on: boolean) => void): ReactNode => {
     const keys = [...new Set([...values, ...Object.keys(map).filter((key) => map[key] === false)])].sort((a, b) => a.localeCompare(b));
     if (keys.length === 0) return null;
@@ -524,8 +558,34 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
         <button type="button" className="inbox-link-btn" onClick={() => void markAllRead()}>{t("Mark all read")}</button>
       </div>
 
+      <div className="inbox-controls">
+        <label className="inbox-search">
+          <Search aria-hidden="true" />
+          <input type="search" value={search} placeholder={t("Search reports…")} aria-label={t("Search reports…")}
+            onChange={(event) => setSearch(event.target.value)} />
+          {search !== "" && (
+            <button type="button" className="inbox-search-clear" aria-label={t("Clear search")} title={t("Clear search")} onClick={() => setSearch("")}>
+              <X aria-hidden="true" />
+            </button>
+          )}
+        </label>
+        <label className="inbox-sort-field">
+          <ArrowUpDown aria-hidden="true" />
+          <select className={SELECT_CLS} value={sort} aria-label={t("Sort by")} onChange={(event) => setSort(event.target.value as InboxSort)}>
+            {INBOX_SORT_OPTIONS.map((option) => (
+              <option key={option} value={option}>
+                {option === "newest" ? t("Newest first") : option === "oldest" ? t("Oldest first") : option === "priority" ? t("Priority") : option === "type" ? t("Type") : t("Machine")}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
       <details className="inbox-disclosure">
-        <summary><SlidersHorizontal aria-hidden="true" />{t("Filters")}</summary>
+        <summary>
+          <SlidersHorizontal aria-hidden="true" />{t("Filters")}
+          {activeFilterCount > 0 && <span className="inbox-filter-count">{activeFilterCount}</span>}
+        </summary>
         <div className="inbox-disclosure-body inbox-filter-grid">
           <label className="inbox-field">
             <span>{t("Machine")}</span>
@@ -559,6 +619,9 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
             <input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />
             <span>{t("Show archived")}</span>
           </label>
+          {(activeFilterCount > 0 || search !== "") && (
+            <button type="button" className="inbox-ghost inbox-clear-filters" onClick={clearFilters}>{t("Clear filters")}</button>
+          )}
         </div>
       </details>
 
@@ -600,14 +663,15 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
 
       <div className="inbox-list">
         {!loaded && <p className="inbox-loading">{t("Loading reports…")}</p>}
-        {loaded && reports.length === 0 && (
+        {loaded && visibleReports.length === 0 && (
           <div className="inbox-empty">
             <span className="inbox-empty-icon"><Inbox aria-hidden="true" /></span>
-            <span className="inbox-empty-title">{view === "pending" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" ? t("No pending items.") : view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived ? t("No reports yet.") : t("No reports match these filters.")}</span>
-            <span className="inbox-empty-sub">{view === "pending" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" ? t("Everything is handled. Open All to view history.") : t("AI reports sent with ovis report will appear here.")}</span>
+            <span className="inbox-empty-title">{view === "pending" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && query === "" ? t("No pending items.") : view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived && query === "" ? t("No reports yet.") : t("No reports match these filters.")}</span>
+            <span className="inbox-empty-sub">{view === "pending" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && query === "" ? t("Everything is handled. Open All to view history.") : t("AI reports sent with ovis report will appear here.")}</span>
+            {narrowing && <button type="button" className="inbox-ghost" onClick={clearFilters}>{t("Clear filters")}</button>}
           </div>
         )}
-        {reports.map((report) => {
+        {visibleReports.map((report) => {
           const priority = reportPriority(report);
           return (
           <article key={report.id}

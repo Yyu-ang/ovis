@@ -1,11 +1,7 @@
 export const INBOX_KO: Record<string, string> = {
   "Unread": "읽지 않음",
-  "Filters": "필터",
-  "Machine": "PC",
   "AI": "AI",
   "Type": "유형",
-  "All machines": "모든 PC",
-  "All workspaces": "모든 작업 공간",
   "All AIs": "모든 AI",
   "All types": "모든 유형",
   "Show archived": "보관함 표시",
@@ -44,4 +40,6 @@ export const INBOX_KO: Record<string, string> = {
   "Suggested next step": "다음 단계",
   "This link is unavailable.": "이 링크를 사용할 수 없습니다.",
   "Could not open the link.": "링크를 열지 못했습니다. 확인 후 다시 시도하세요.",
+  "Search reports…": "리포트 검색…",
+  "Priority": "우선순위",
 };

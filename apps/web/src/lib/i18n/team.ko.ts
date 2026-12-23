@@ -62,4 +62,12 @@ export const TEAM_KO: Record<string, string> = {
   "Archived card": "보관됨",
   "No pending requirement cards.": "대기 중인 요구사항 카드가 없습니다.",
   "Open All to view dispatched or archived cards.": "기록은 전체에서 확인하세요.",
+  "Search requirements…": "요구사항 검색…",
+  "Recently updated": "최근 업데이트순",
+  "By priority": "우선순위순",
+  "All executors": "모든 실행자",
+  "Created": "생성",
+  "Updated": "업데이트",
+  "No requirement cards match these filters.": "필터에 맞는 요구사항 카드가 없습니다.",
+  "Try another search or clear the filters.": "다른 검색어를 입력하거나 필터를 지우세요.",
 };

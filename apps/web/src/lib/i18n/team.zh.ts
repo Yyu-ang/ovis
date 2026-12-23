@@ -62,4 +62,12 @@ export const TEAM_ZH: Record<string, string> = {
   "Archived card": "已归档",
   "No pending requirement cards.": "没有待处理的需求。",
   "Open All to view dispatched or archived cards.": "可在「全部」查看已派发或已归档的卡片。",
+  "Search requirements…": "搜索需求…",
+  "Recently updated": "最近更新",
+  "By priority": "按优先级",
+  "All executors": "全部执行者",
+  "Created": "创建",
+  "Updated": "更新",
+  "No requirement cards match these filters.": "没有符合筛选的需求卡片。",
+  "Try another search or clear the filters.": "换个关键词，或清除筛选。",
 };

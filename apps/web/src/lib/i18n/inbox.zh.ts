@@ -1,11 +1,7 @@
 export const INBOX_ZH: Record<string, string> = {
   "Unread": "未读",
-  "Filters": "筛选",
-  "Machine": "机器",
   "AI": "AI",
   "Type": "类型",
-  "All machines": "全部机器",
-  "All workspaces": "全部工作区",
   "All AIs": "全部 AI",
   "All types": "全部类型",
   "Show archived": "显示已归档",
@@ -44,4 +40,6 @@ export const INBOX_ZH: Record<string, string> = {
   "Suggested next step": "下一步建议",
   "This link is unavailable.": "链接不可用。",
   "Could not open the link.": "无法打开链接，请检查后重试。",
+  "Search reports…": "搜索汇报…",
+  "Priority": "优先级",
 };
