@@ -100,7 +100,7 @@
     { "file": "apps/host/routes/native-task-routes.ts", "contains": "\"task_target_changed\"" },
     { "file": "apps/host/routes/native-task-routes.ts", "contains": "\"task_worker_busy\"" },
     { "file": "apps/host/core/native-tasks.ts", "contains": "\"task_report_missing\"" },
-    { "file": "apps/host/panes/pane-model.ts", "contains": "conflictResponse(\"outcome_unknown\"" },
+    { "file": "apps/host/panes/pane-model.ts", "contains": "code: \"outcome_unknown\"" },
     { "file": "apps/host/fixtures/claude-model-2.1.330.jsonl", "contains": "saved as your default for new sessions" },
     { "file": "packages/sdk/surface.ts", "contains": "\"tasks.start\"" },
     { "file": "packages/sdk/surface.ts", "contains": "\"tasks.assign\"" },

@@ -7,8 +7,10 @@
  * Reports may optionally carry requirement_id to link back for display; a report
  * never changes a card's state, and standalone reports stay fully independent.
  */
-export const TEAM_TASK_STATES = ["refining", "awaiting_confirm", "awaiting_dispatch", "dispatched", "needs_action"] as const;
+export const TEAM_TASK_STATES = ["refining", "awaiting_confirm", "awaiting_dispatch", "dispatching", "dispatched", "dispatch_failed", "needs_action"] as const;
 export type TeamTaskState = (typeof TEAM_TASK_STATES)[number];
+export const TEAM_DISPATCH_STATES = ["pending", "dispatching", "succeeded", "retryable_failed", "needs_action"] as const;
+export type TeamDispatchState = (typeof TEAM_DISPATCH_STATES)[number];
 
 export interface TeamMember {
   readonly id: string;
@@ -44,6 +46,17 @@ export interface TeamConfig {
   readonly preferences: TeamPreferences;
 }
 
+export interface TeamPlanTarget {
+  readonly target_id?: string;
+  readonly executor_id: string;
+  readonly machine: string;
+  readonly machine_id?: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly pane_id?: string;
+  readonly model?: string;
+}
+
 export interface TeamTaskPlan {
   readonly title: string;
   readonly summary: string;
@@ -57,10 +70,122 @@ export interface TeamTaskPlan {
   readonly workspace: string;
   readonly workspace_id?: string;
   readonly pane_id?: string;
+  readonly model?: string;
+  /** Optional multi-target plan. Absent/empty means the single primary target above. */
+  readonly targets?: readonly TeamPlanTarget[];
   readonly version: number;
   /** Echo of the requirement id + version the coordinator refined; validated to prevent cross-talk. */
   readonly requirement_id?: string;
   readonly requirement_version?: number;
+}
+
+export interface TeamDispatchTarget {
+  readonly target_id: string;
+  readonly executor_id: string;
+  readonly agent_id?: string;
+  readonly machine: string;
+  readonly machine_id?: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly pane_id?: string;
+  readonly model?: string;
+}
+
+export interface TeamPreflightTarget {
+  readonly executor_id?: string;
+  readonly agent_id?: string;
+  readonly machine: string;
+  readonly machine_id?: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly pane_id?: string;
+  readonly model?: string;
+  readonly start_command?: string;
+}
+
+export interface TeamPreflightContext {
+  readonly agent_id: string;
+  readonly executor_name?: string;
+  readonly executor_pane_id?: string;
+  readonly start_command?: string;
+  readonly allow_reuse_idle: boolean;
+  readonly allow_new_session: boolean;
+  readonly session_policy: "reuse_idle" | "create";
+}
+
+export interface TeamPreflightCheck {
+  readonly name: "machine" | "workspace" | "agent" | "model" | "session";
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly message: string;
+}
+
+export interface TeamPreflightResult {
+  readonly ok: boolean;
+  readonly checked_at: string;
+  readonly checks: readonly TeamPreflightCheck[];
+  readonly code?: string;
+  readonly message?: string;
+  readonly retryable?: boolean;
+  readonly pane_id?: string;
+}
+
+export interface TeamDispatchFailure {
+  readonly code: string;
+  readonly message: string;
+  readonly at: string;
+  readonly retryable: boolean;
+  readonly hints: readonly string[];
+  readonly target: TeamDispatchTarget;
+}
+
+export type TeamProvisionStage = "prepare" | "create" | "ready" | "deliver" | "started" | "failed";
+
+export interface TeamProvisionStep {
+  readonly stage: TeamProvisionStage;
+  readonly state: "in_progress" | "done" | "failed";
+  readonly at: string;
+  readonly code?: string;
+  readonly message: string;
+}
+
+export interface TeamDispatchSession {
+  /** Session pane created or reused for this dispatch. */
+  readonly pane_id: string;
+  /** Stable session identity exposed by the host/peer; equals pane_id for current Ovis sessions. */
+  readonly session_id: string;
+  readonly machine: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly agent_id: string;
+  readonly action: "reused" | "created";
+  readonly ready_at?: string;
+}
+
+export interface TeamDispatchRecord {
+  readonly dispatch_id: string;
+  readonly target_id: string;
+  readonly idempotency_key: string;
+  readonly target: TeamDispatchTarget;
+  readonly state: TeamDispatchState;
+  readonly attempt: number;
+  readonly started_at: string;
+  readonly updated_at: string;
+  readonly finished_at?: string;
+  readonly pane_id?: string;
+  readonly session?: TeamDispatchSession;
+  readonly progress?: readonly TeamProvisionStep[];
+  readonly failure?: TeamDispatchFailure;
+  readonly preflight?: TeamPreflightResult;
+}
+
+export interface TeamDispatchSummary {
+  readonly total: number;
+  readonly pending: number;
+  readonly dispatching: number;
+  readonly succeeded: number;
+  readonly retryable_failed: number;
+  readonly needs_action: number;
 }
 
 export interface TeamTask {
@@ -73,6 +198,10 @@ export interface TeamTask {
   readonly confirmed_version: number | null;
   readonly dispatched_at: string | null;
   readonly dispatch_target: { readonly machine: string; readonly workspace: string; readonly pane_id?: string } | null;
+  /** Per-target dispatch records: stable ids, attempts, failures and preflight evidence. */
+  readonly dispatch_records?: readonly TeamDispatchRecord[];
+  /** Computed rollup of dispatch_records for the UI/CLI; never persisted on its own. */
+  readonly dispatch_summary?: TeamDispatchSummary | null;
   readonly note: string | null;
   readonly archived_at: string | null;
   /** Requirement version: 1 at creation, +1 per rework round. Coordinator plans must echo it. */
@@ -156,6 +285,28 @@ export function teamConfigFrom(value: unknown): TeamConfig | null {
   return { id, name, coordinator, executors, preferences };
 }
 
+function teamPlanTargetFrom(value: unknown, index: number): TeamPlanTarget | null {
+  if (!isObject(value)) return null;
+  const targetId = optStr(value, "target_id", 128);
+  const executorId = str(value, "executor_id", 64);
+  const machine = str(value, "machine", 256);
+  const workspace = str(value, "workspace", 256);
+  const machineId = optStr(value, "machine_id", 128);
+  const workspaceId = optStr(value, "workspace_id", 128);
+  const paneId = optStr(value, "pane_id", 128);
+  const model = optStr(value, "model", 256);
+  if (targetId === null || executorId === null || machine === null || workspace === null
+    || machineId === null || workspaceId === null || paneId === null || model === null) return null;
+  return {
+    target_id: targetId ?? `t${index + 1}`,
+    executor_id: executorId, machine, workspace,
+    ...(machineId === undefined ? {} : { machine_id: machineId }),
+    ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+    ...(paneId === undefined ? {} : { pane_id: paneId }),
+    ...(model === undefined ? {} : { model }),
+  };
+}
+
 export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | null {
   if (!isObject(value)) return null;
   const title = str(value, "title", 256); const summary = str(value, "summary", 1000);
@@ -163,17 +314,29 @@ export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | nu
   const executorId = str(value, "executor_id", 64); const machine = str(value, "machine", 256);
   const workspace = str(value, "workspace", 256);
   const machineId = optStr(value, "machine_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
-  const paneId = optStr(value, "pane_id", 128);
+  const paneId = optStr(value, "pane_id", 128); const model = optStr(value, "model", 256);
   const constraints = strList(value, "constraints"); const acceptance = strList(value, "acceptance");
   if (title === null || summary === null || refined === null || prompt === null || executorId === null
     || machine === null || workspace === null || machineId === null || workspaceId === null || paneId === null
-    || constraints === null || acceptance === null) return null;
+    || model === null || constraints === null || acceptance === null) return null;
+  let targets: TeamPlanTarget[] | undefined;
+  if (value.targets !== undefined) {
+    if (!Array.isArray(value.targets) || value.targets.length === 0 || value.targets.length > 20) return null;
+    targets = [];
+    for (let index = 0; index < value.targets.length; index++) {
+      const target = teamPlanTargetFrom(value.targets[index], index);
+      if (target === null) return null;
+      targets.push(target);
+    }
+  }
   return {
     title, summary, refined_requirement: refined, prompt, constraints, acceptance,
     executor_id: executorId, machine, workspace,
     ...(machineId === undefined ? {} : { machine_id: machineId }),
     ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
     ...(paneId === undefined ? {} : { pane_id: paneId }),
+    ...(model === undefined ? {} : { model }),
+    ...(targets === undefined ? {} : { targets }),
     version,
   };
 }

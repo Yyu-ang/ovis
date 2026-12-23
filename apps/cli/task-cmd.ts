@@ -11,8 +11,10 @@ export const TASK_USAGE = `Usage: ovis task list [--team <team_id>] [--state <st
        ovis task create --team <team_id> "需求" [--ref <link>]...
        ovis task prepare <REQ-id>
        ovis task submit-plan <REQ-id> --file <plan.json>
-       ovis task confirm <REQ-id> [--executor <member_id>] [--workspace <name>] [--pane <pane_id>]
+       ovis task confirm <REQ-id> [--executor <member_id>] [--workspace <name>] [--pane <pane_id>] [--model <name>]
+       ovis task preflight <REQ-id>
        ovis task dispatch <REQ-id>
+       ovis task retry <REQ-id> [--target <target_id>] [--executor <member_id>] [--machine <name>] [--workspace <name>] [--pane <pane_id>] [--model <name>] [--new-attempt]
        ovis task team --file <team.json>
        ovis task return <REQ-id> [--note "返工意见"]
        ovis task archive|queue-cancel|queue-up|delete <REQ-id>
@@ -114,7 +116,23 @@ export async function runTaskCommand(
         if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
         return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/confirm`, {
           method: "POST",
-          body: JSON.stringify({ executor_id: flag("--executor"), workspace: flag("--workspace"), pane_id: flag("--pane") }),
+          body: JSON.stringify({ executor_id: flag("--executor"), workspace: flag("--workspace"), pane_id: flag("--pane"), model: flag("--model") }),
+        }));
+      }
+      case "preflight": {
+        if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/preflight`, { method: "POST", body: "{}" }));
+      }
+      case "retry": {
+        if (rest[0] === undefined) { stderr(TASK_USAGE); return 2; }
+        return done(await call(`/api/team/tasks/${encodeURIComponent(rest[0])}/retry`, {
+          method: "POST",
+          body: JSON.stringify({
+            target_id: flag("--target"), executor_id: flag("--executor"),
+            machine: flag("--machine"), workspace: flag("--workspace"),
+            pane_id: flag("--pane"), model: flag("--model"),
+            ...(rest.includes("--new-attempt") ? { new_attempt: true } : {}),
+          }),
         }));
       }
       case "dispatch":

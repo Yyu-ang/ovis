@@ -70,4 +70,13 @@ export const TEAM_ZH: Record<string, string> = {
   "Updated": "更新",
   "No requirement cards match these filters.": "没有符合筛选的需求卡片。",
   "Try another search or clear the filters.": "换个关键词，或清除筛选。",
+  "Prepare environment": "准备环境",
+  "Create session": "创建会话",
+  "Wait until ready": "等待就绪",
+  "Deliver task": "投递任务",
+  "Started": "执行开始",
+  "Session preparation progress": "会话准备进度",
+  "Open session": "打开会话",
+  "Created session": "自动创建会话",
+  "Reused idle session": "复用空闲会话",
 };

@@ -4,6 +4,7 @@ import type { TeamStore } from "../services/team/team.ts";
 const TASK_ACTION_PATHS: Readonly<Record<string, string>> = {
   plan: "/api/team/tasks/:id/plan", confirm: "/api/team/tasks/:id/confirm", dispatch: "/api/team/tasks/:id/dispatch",
   return: "/api/team/tasks/:id/return", archive: "/api/team/tasks/:id/archive", prepare: "/api/team/tasks/:id/prepare",
+  retry: "/api/team/tasks/:id/retry", preflight: "/api/team/tasks/:id/preflight",
   "queue-cancel": "/api/team/tasks/:id/queue-cancel", "queue-up": "/api/team/tasks/:id/queue-up", delete: "/api/team/tasks/:id/delete",
 };
 
@@ -34,9 +35,16 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const value = await body();
     if (value === null) return badRequest("invalid_remote_send", "Expected { text, pane_id?, workspace?, agent_id?, idempotency_key? }");
     const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
+    const policy = value.session_policy === "create" || value.session_policy === "reuse_idle" ? value.session_policy : undefined;
     const result = await store.remoteSend({
       pane_id: text("pane_id"), workspace_id: text("workspace_id"), workspace: text("workspace"),
-      agent_id: text("agent_id"), text: text("text"), idempotency_key: text("idempotency_key"),
+      agent_id: text("agent_id"), machine: text("machine"), label: text("label"), start_command: text("start_command"),
+      session_policy: policy,
+      allow_reuse_idle: typeof value.allow_reuse_idle === "boolean" ? value.allow_reuse_idle : undefined,
+      allow_new_session: typeof value.allow_new_session === "boolean" ? value.allow_new_session : undefined,
+      model: text("model"),
+      timeout_ms: typeof value.timeout_ms === "number" && Number.isFinite(value.timeout_ms) ? value.timeout_ms : undefined,
+      text: text("text"), idempotency_key: text("idempotency_key"),
     });
     return jsonResponse(result, result.ok ? 200 : 409);
   }
@@ -82,12 +90,24 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
       const value = (await body()) ?? {};
       const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
       return answer(store.confirm(id, {
-        executor_id: text("executor_id"), workspace: text("workspace"),
-        workspace_id: text("workspace_id"), pane_id: text("pane_id"),
+        executor_id: text("executor_id"), machine: text("machine"), machine_id: text("machine_id"),
+        workspace: text("workspace"), workspace_id: text("workspace_id"), pane_id: text("pane_id"), model: text("model"),
       }));
     }
     if (action === "prepare") return answer(await store.prepare(id));
     if (action === "dispatch") return answer(await store.dispatch(id));
+    if (action === "preflight") return answer(await store.preflightTask(id));
+    if (action === "retry") {
+      const value = (await body()) ?? {};
+      const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;
+      return answer(await store.retryDispatch(id, {
+        target_id: text("target_id"), executor_id: text("executor_id"),
+        machine: text("machine"), machine_id: text("machine_id"),
+        workspace: text("workspace"), workspace_id: text("workspace_id"),
+        pane_id: text("pane_id"), model: text("model"),
+        ...(value.new_attempt === true ? { new_attempt: true } : {}),
+      }));
+    }
     if (action === "return") {
       const value = (await body()) ?? {};
       return answer(store.returnToCoordinator(id, typeof value.note === "string" ? value.note : undefined));

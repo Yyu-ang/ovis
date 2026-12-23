@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ArrowUpDown, ArrowUpRight, ClipboardList, Clock, Folder, Monitor, Plus, Search, Send, Settings2, SlidersHorizontal, Sparkles, Trash2, User, X } from "lucide-react";
 import "./TeamDeskPanel.css";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
-import type { TeamConfig, TeamMember, TeamTask, TeamTaskState } from "../../../../packages/protocol/team-desk.ts";
+import type { TeamConfig, TeamMember, TeamTask, TeamTaskState, TeamDispatchRecord } from "../../../../packages/protocol/team-desk.ts";
 import { getJson, postJson } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
@@ -16,13 +16,20 @@ interface Discovered {
 }
 
 const STATE_LABEL: Record<TeamTaskState, string> = {
-  refining: "完善中", awaiting_confirm: "待确认", awaiting_dispatch: "等待派发",
-  dispatched: "已派发", needs_action: "需要处理",
+  refining: "完善中", awaiting_confirm: "待确认", awaiting_dispatch: "待派发",
+  dispatching: "派发中", dispatched: "已派发", dispatch_failed: "可重试失败", needs_action: "需人工处理",
+};
+const DISPATCH_LABEL: Record<string, string> = {
+  pending: "待派发", dispatching: "派发中", succeeded: "成功",
+  retryable_failed: "可重试失败", needs_action: "需人工处理",
 };
 const BTN = "team-btn";
 const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
 const LABEL = "team-field";
+const PROVISION_ORDER: Record<string, number> = {
+  prepare: 0, create: 1, ready: 2, deliver: 3, started: 4, failed: 5,
+};
 
 const blankMember = (id: string): TeamMember => ({
   id, name: "", agent_id: "", machine: "", capabilities: [], workspaces: [],
@@ -37,7 +44,7 @@ export type TeamSort = "priority" | "updated" | "newest" | "oldest" | "machine";
 const TEAM_SORT_OPTIONS: readonly TeamSort[] = ["priority", "updated", "newest", "oldest", "machine"];
 /** Default keeps pending cards in state-priority order instead of re-sorting by recency. */
 export const TEAM_DEFAULT_SORT: TeamSort = "priority";
-const STATE_RANK: Record<TeamTaskState, number> = { needs_action: 0, awaiting_confirm: 1, awaiting_dispatch: 2, refining: 3, dispatched: 4 };
+const STATE_RANK: Record<TeamTaskState, number> = { needs_action: 0, dispatch_failed: 1, awaiting_confirm: 2, awaiting_dispatch: 3, dispatching: 4, refining: 5, dispatched: 6 };
 const teamTime = (iso: string | null | undefined): number => { if (iso === null || iso === undefined) return 0; const value = Date.parse(iso); return Number.isNaN(value) ? 0 : value; };
 /** Orders requirement cards by the chosen sort key; priority (the default) ranks pending states first. */
 export function sortTeamTasks(tasks: readonly TeamTask[], sort: TeamSort, machineOf: (task: TeamTask) => string): TeamTask[] {
@@ -65,7 +72,7 @@ const formatTeamTime = (iso: string): string => {
  * detail view. Creating a card hands it to the coordinator automatically; the
  * person reviews the structured plan and confirms before anything dispatches.
  */
-function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | undefined }) {
+function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[] | undefined; readonly onJump?: ((machineId: string, paneId: string) => void) | undefined }) {
   const t = useT();
   const [state, setState] = useState<TeamState>({ teams: [], tasks: [] });
   const [teamId, setTeamId] = useState("");
@@ -74,6 +81,9 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const [notice, setNotice] = useState<string | null>(null);
   const [executorId, setExecutorId] = useState("");
   const [workspace, setWorkspace] = useState("");
+  const [machine, setMachine] = useState("");
+  const [model, setModel] = useState("");
+  const [preflight, setPreflight] = useState<{ taskId: string; result: { ok: boolean; targets: { target_id: string; preflight: { ok: boolean; checked_at: string; code?: string; message?: string; checks: { name: string; ok: boolean; message: string }[] } }[] } } | null>(null);
   const [tab, setTab] = useState<"active" | "all" | TeamTaskState>("active");
   const [showArchived, setShowArchived] = useState(false);
   const [search, setSearch] = useState("");
@@ -217,6 +227,14 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     return true;
   });
   const cards = sortTeamTasks(filteredCards, sort, taskMachine);
+  const jumpToSession = (record: TeamDispatchRecord): void => {
+    const paneId = record.session?.pane_id ?? record.pane_id;
+    if (paneId === undefined || paneId === "") return;
+    const targetMachine = record.session?.machine ?? record.target.machine_id ?? record.target.machine;
+    const machineId = (machines ?? []).find((item) => item.id === targetMachine || item.name === targetMachine)?.id ?? targetMachine;
+    if (onJump !== undefined) onJump(machineId, paneId);
+    else window.dispatchEvent(new CustomEvent("ovis:open-pane", { detail: { machineId, paneId } }));
+  };
 
   const create = async (): Promise<void> => {
     if (teamId === "" || requirement.trim() === "") return;
@@ -230,15 +248,48 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
     setDetailId(task.id);
     setExecutorId(task.plan?.executor_id ?? "");
     setWorkspace(task.plan?.workspace ?? "");
+    setMachine(task.plan?.machine ?? "");
+    setModel(task.plan?.model ?? "");
+    setPreflight(null);
   };
 
   const confirmAndDispatch = async (task: TeamTask): Promise<void> => {
     const confirmed = await act(`/api/team/tasks/${task.id}/confirm`, {
-      executor_id: executorId || undefined, workspace: workspace || undefined,
+      executor_id: executorId && executorId !== task.plan?.executor_id ? executorId : undefined,
+      machine: machine && machine !== task.plan?.machine ? machine : undefined,
+      workspace: workspace && workspace !== task.plan?.workspace ? workspace : undefined,
+      model: model.trim() && model.trim() !== (task.plan?.model ?? "") ? model.trim() : undefined,
     });
     if (confirmed !== null && confirmed.state === "awaiting_dispatch") {
       await act(`/api/team/tasks/${task.id}/dispatch`);
     }
+  };
+
+  const retryDispatch = async (task: TeamTask, targetId?: string, newAttempt = false): Promise<void> => {
+    const taskWithRecords = state.tasks.find((item) => item.id === task.id) ?? task;
+    const failedTargets = (taskWithRecords.dispatch_records ?? []).filter((record) => record.state !== "succeeded");
+    const plan = taskWithRecords.plan;
+    const body: Record<string, unknown> = {};
+    if (executorId && executorId !== plan?.executor_id) body.executor_id = executorId;
+    if (machine && machine !== plan?.machine) body.machine = machine;
+    if (workspace && workspace !== plan?.workspace) body.workspace = workspace;
+    if (model.trim() !== (plan?.model ?? "")) body.model = model.trim();
+    if (targetId !== undefined) body.target_id = targetId;
+    else if (failedTargets.length === 1) body.target_id = failedTargets[0]!.target_id;
+    if (newAttempt) body.new_attempt = true;
+    await act(`/api/team/tasks/${task.id}/retry`, body);
+  };
+
+  const runPreflight = async (task: TeamTask): Promise<void> => {
+    setNotice(null); setBusy(true);
+    try {
+      const result = await postJson<{ ok: boolean; targets: { target_id: string; preflight: { ok: boolean; checked_at: string; code?: string; message?: string; checks: { name: string; ok: boolean; message: string }[] } }[] }>(`/api/team/tasks/${task.id}/preflight`, {});
+      setPreflight({ taskId: task.id, result });
+      const failures = result.targets.filter((item) => !item.preflight.ok);
+      if (failures.length > 0) setNotice(`预检未通过：${failures.map((item) => `${item.target_id} ${item.preflight.message ?? item.preflight.code ?? "不可用"}`).join("；")}`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : t("Could not update the card."));
+    } finally { setBusy(false); }
   };
 
   const saveDraft = async (): Promise<void> => {
@@ -511,7 +562,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
       </div>
       <div className="team-toolbar">
         <div className="team-segmented">
-          {(["active", "refining", "awaiting_confirm", "awaiting_dispatch", "needs_action", "dispatched", "all"] as const).map((option) => {
+          {(["active", "refining", "awaiting_confirm", "awaiting_dispatch", "dispatching", "dispatched", "dispatch_failed", "needs_action", "all"] as const).map((option) => {
             const count = state.tasks.filter((task) => (teamId === "" || task.team_id === teamId)
               && (option === "active" ? task.archived_at === null && task.state !== "dispatched" : (showArchived || task.archived_at === null))
               && (option === "all" || option === "active" || task.state === option)).length;
@@ -647,6 +698,17 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${task.id}/dispatch`)}><Send size={15} aria-hidden="true" />{t("Dispatch")}</button>
                   )}
+                  {task.state === "dispatching" && (
+                    <span className="team-dispatch-live">正在派发，请稍候…</span>
+                  )}
+                  {(task.state === "dispatch_failed" || (task.state === "needs_action" && (task.dispatch_records?.length ?? 0) > 0)) && (
+                    <button type="button" className={BTN_PRIMARY} disabled={busy}
+                      onClick={() => { openDetail(task); void retryDispatch(task); }}><Send size={15} aria-hidden="true" />重试派发</button>
+                  )}
+                  {task.state === "needs_action" && (task.dispatch_records?.length ?? 0) === 0 && (
+                    <button type="button" className={BTN_PRIMARY} disabled={busy}
+                      onClick={() => { openDetail(task); void confirmAndDispatch(task); }}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
+                  )}
                   {task.state === "refining" && (
                     <button type="button" className={BTN} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${task.id}/prepare`)}>{t("Ask coordinator again")}</button>
@@ -714,10 +776,26 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                 {detail.plan.constraints.length > 0 && <div><div className="team-section-label">{t("Constraints")}</div><p className="team-section-body">{detail.plan.constraints.join("; ")}</p></div>}
                 {detail.plan.acceptance.length > 0 && <div><div className="team-section-label">{t("Acceptance")}</div><p className="team-section-body">{detail.plan.acceptance.join("; ")}</p></div>}
                 <label className={LABEL}>{t("Executor")}
-                  <select className={INPUT} value={executorId} onChange={(event) => setExecutorId(event.target.value)}>
+                  <select className={INPUT} value={executorId} onChange={(event) => {
+                    const nextId = event.target.value;
+                    setExecutorId(nextId);
+                    const member = (detailTeam?.executors ?? []).find((m) => m.id === nextId);
+                    if (member !== undefined) {
+                      if (member.machine !== machine) setMachine(member.machine);
+                      if (member.workspaces.length > 0 && !member.workspaces.includes(workspace)) setWorkspace(member.workspaces[0] ?? workspace);
+                    }
+                  }}>
                     {(detailTeam?.executors ?? []).filter((m) => m.enabled).map((m) => (
                       <option key={m.id} value={m.id}>{m.name} ({m.agent_id} · {m.machine})</option>
                     ))}
+                  </select>
+                </label>
+                <label className={LABEL}>{t("Target machine")}
+                  <select className={INPUT} value={machine} onChange={(event) => setMachine(event.target.value)}>
+                    {[...new Set([
+                      detail.plan.machine,
+                      ...(machines ?? []).map((item) => item.name),
+                    ])].map((name) => <option key={name} value={name}>{name}</option>)}
                   </select>
                 </label>
                 <label className={LABEL}>{t("Workspace")}
@@ -728,20 +806,114 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
                     ])].map((name) => <option key={name} value={name}>{name}</option>)}
                   </select>
                 </label>
-                <span className="text-xs text-text-dim">{t("Target machine")}: {detail.plan.machine}</span>
+                <label className={LABEL}>模型（可选）
+                  <input className={INPUT} value={model} placeholder="使用执行者/会话默认模型，或填写指定模型"
+                    onChange={(event) => setModel(event.target.value)} />
+                </label>
                 {detail.dispatch_target !== null && (
                   <span className="text-xs text-text-dim">
                     {t("Dispatched to")}: {detail.dispatch_target.machine} / {detail.dispatch_target.workspace} / {detail.dispatch_target.pane_id ?? "—"}
                   </span>
                 )}
+                {preflight?.taskId === detail.id && (
+                  <div className="team-preflight-box">
+                    <div className="team-section-label">派发前预检结果（{new Date(preflight.result.targets[0]?.preflight.checked_at ?? Date.now()).toLocaleString()}）</div>
+                    {preflight.result.targets.map((item) => (
+                      <div key={item.target_id} className={"team-preflight-item" + (item.preflight.ok ? " is-ok" : " is-fail")}>
+                        <b>{item.target_id} · {item.preflight.ok ? "可派发" : (item.preflight.message ?? item.preflight.code ?? "不可用")}</b>
+                        {item.preflight.checks.map((check, index) => (
+                          <span key={index} className={check.ok ? "is-ok" : "is-fail"}>{check.ok ? "✓" : "✗"} {check.name}：{check.message}</span>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(detail.dispatch_records ?? []).length > 0 && (
+                  <div className="team-dispatch-records">
+                    <div className="team-section-label">派发结果（{detail.dispatch_summary?.succeeded ?? 0}/{(detail.dispatch_records ?? []).length} 成功）</div>
+                    {(detail.dispatch_records ?? []).map((record) => (
+                      <div key={record.dispatch_id} className={"team-dispatch-record is-" + record.state} data-testid={"dispatch-record-" + record.target_id}>
+                        <div className="team-dispatch-head">
+                          <b>{record.target.executor_id} · {record.target.machine} / {record.target.workspace}</b>
+                          <span className={"team-dispatch-badge is-" + record.state}>{DISPATCH_LABEL[record.state] ?? record.state}</span>
+                        </div>
+                        <div className="team-dispatch-meta">
+                          目标 {record.target_id} · 派发标识 {record.dispatch_id} · 第 {record.attempt} 次 · {new Date(record.updated_at).toLocaleString()}
+                          {record.pane_id ? ` · 会话 ${record.pane_id}` : ""}
+                          {record.target.model ? ` · 模型 ${record.target.model}` : ""}
+                        </div>
+                        {(record.progress ?? []).length > 0 && (
+                          <ol className="team-provision-steps" aria-label={t("Session preparation progress")} data-testid={"dispatch-progress-" + record.target_id}>
+                            {[...(record.progress ?? [])].sort((a, b) => (PROVISION_ORDER[a.stage] ?? 99) - (PROVISION_ORDER[b.stage] ?? 99)).map((step, index) => (
+                              <li key={`${step.stage}-${index}`} className={"team-provision-step is-" + step.state}>
+                                <span className="team-provision-dot" aria-hidden="true" />
+                                <span className="team-provision-stage">{step.stage === "prepare" ? t("Prepare environment") : step.stage === "create" ? t("Create session") : step.stage === "ready" ? t("Wait until ready") : step.stage === "deliver" ? t("Deliver task") : step.stage === "started" ? t("Started") : t("Failed")}</span>
+                                <span className="team-provision-message">{step.message}</span>
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                        {record.session !== undefined && (
+                          <div className="team-dispatch-session">
+                            <span>{record.session.action === "created" ? t("Created session") : t("Reused idle session")} · {record.session.session_id}</span>
+                            {(record.session.pane_id ?? record.pane_id) !== undefined && (
+                              <button type="button" className={BTN} data-testid={"dispatch-jump-" + record.target_id}
+                                onClick={() => jumpToSession(record)}>
+                                {t("Open session")}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {record.session === undefined && record.pane_id !== undefined && record.pane_id !== "" && (
+                          <div className="team-dispatch-session">
+                            <span>会话 · {record.pane_id}</span>
+                            <button type="button" className={BTN} onClick={() => jumpToSession(record)}>{t("Open session")}</button>
+                          </div>
+                        )}
+                        {record.failure !== undefined && (
+                          <div className="team-dispatch-failure">
+                            <div><b>{record.failure.message}</b></div>
+                            <div>原因代码：{record.failure.code} · 发生时间：{new Date(record.failure.at).toLocaleString()} · {record.failure.retryable ? "可重试" : "需人工处理"}</div>
+                            <ul>{record.failure.hints.map((hint, index) => <li key={index}>{hint}</li>)}</ul>
+                          </div>
+                        )}
+                        {record.state !== "succeeded" && record.state !== "dispatching" && (
+                          <span className="team-dispatch-actions">
+                            <button type="button" className={BTN} disabled={busy}
+                              onClick={() => void retryDispatch(detail, record.target_id)}>仅重试此目标</button>
+                            {record.failure?.code === "delivery_unknown" && (
+                              <button type="button" className={BTN} disabled={busy}
+                                onClick={() => void retryDispatch(detail, record.target_id, true)}>确认未执行并新尝试重发</button>
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="team-detail-actions">
-                  {(detail.state === "awaiting_confirm" || detail.state === "needs_action") && (
+                  {detail.state === "awaiting_confirm" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void confirmAndDispatch(detail)}>{t("Confirm and dispatch")}</button>
                   )}
                   {detail.state === "awaiting_dispatch" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${detail.id}/dispatch`)}>{t("Dispatch")}</button>
+                  )}
+                  {(detail.state === "awaiting_confirm" || detail.state === "awaiting_dispatch" || detail.state === "dispatch_failed" || detail.state === "needs_action") && (
+                    <button type="button" className={BTN} disabled={busy}
+                      onClick={() => void runPreflight(detail)}>派发前预检</button>
+                  )}
+                  {detail.state === "dispatching" && (
+                    <span className="team-dispatch-live">正在派发，服务重启后会自动恢复为可追踪状态…</span>
+                  )}
+                  {(detail.state === "dispatch_failed" || (detail.state === "needs_action" && (detail.dispatch_records?.length ?? 0) > 0)) && (
+                    <button type="button" className={BTN_PRIMARY} disabled={busy}
+                      onClick={() => void retryDispatch(detail)}>重试失败目标</button>
+                  )}
+                  {detail.state === "needs_action" && (detail.dispatch_records?.length ?? 0) === 0 && (
+                    <button type="button" className={BTN_PRIMARY} disabled={busy}
+                      onClick={() => void confirmAndDispatch(detail)}>{t("Confirm and dispatch")}</button>
                   )}
                   <button type="button" className={BTN} disabled={busy}
                     onClick={() => void act(`/api/team/tasks/${detail.id}/return`, { note: reworkNote })}>{t("Back to coordinator")}</button>
@@ -794,10 +966,11 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   );
 }
 
-export function TeamDeskPanel({ open, onClose, machines }: {
+export function TeamDeskPanel({ open, onClose, machines, onJump }: {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly machines?: readonly Machine[] | undefined;
+  readonly onJump?: ((machineId: string, paneId: string) => void) | undefined;
 }) {
   const t = useT();
   usePhoneSheetBack(onClose, open);
@@ -807,7 +980,7 @@ export function TeamDeskPanel({ open, onClose, machines }: {
       <div className="absolute inset-0 bg-[color-mix(in_srgb,var(--text)_22%,transparent)]" aria-hidden="true" onClick={onClose} />
       <div role="dialog" aria-modal="true" aria-label={t("Team desk")}
         className="team-drawer">
-        <TeamBoard machines={machines} />
+        <TeamBoard machines={machines} onJump={onJump} />
       </div>
     </div>
   );
@@ -834,4 +1007,3 @@ export function TeamDeskPage({ machines }: { readonly machines?: readonly Machin
     </div>
   );
 }
-

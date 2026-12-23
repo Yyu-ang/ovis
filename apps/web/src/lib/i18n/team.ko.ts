@@ -70,4 +70,13 @@ export const TEAM_KO: Record<string, string> = {
   "Updated": "업데이트",
   "No requirement cards match these filters.": "필터에 맞는 요구사항 카드가 없습니다.",
   "Try another search or clear the filters.": "다른 검색어를 입력하거나 필터를 지우세요.",
+  "Prepare environment": "환경 준비",
+  "Create session": "세션 생성",
+  "Wait until ready": "준비 대기",
+  "Deliver task": "작업 전달",
+  "Started": "실행 시작",
+  "Session preparation progress": "세션 준비 진행 상황",
+  "Open session": "세션 열기",
+  "Created session": "세션 자동 생성",
+  "Reused idle session": "유휴 세션 재사용",
 };

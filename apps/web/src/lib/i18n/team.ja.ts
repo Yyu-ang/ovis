@@ -70,4 +70,13 @@ export const TEAM_JA: Record<string, string> = {
   "Updated": "更新",
   "No requirement cards match these filters.": "条件に合う要件カードはありません。",
   "Try another search or clear the filters.": "別のキーワードを試すか、絞り込みを解除してください。",
+  "Prepare environment": "環境の準備",
+  "Create session": "セッション作成",
+  "Wait until ready": "準備待ち",
+  "Deliver task": "タスクを配信",
+  "Started": "実行開始",
+  "Session preparation progress": "セッション準備の進行状況",
+  "Open session": "セッションを開く",
+  "Created session": "セッションを自動作成",
+  "Reused idle session": "待機中のセッションを再利用",
 };

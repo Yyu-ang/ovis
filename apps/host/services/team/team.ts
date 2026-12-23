@@ -3,15 +3,32 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   teamConfigFrom, teamPlanFrom,
-  type TeamConfig, type TeamTask, type TeamTaskPlan,
+  type TeamConfig, type TeamDispatchFailure, type TeamDispatchRecord, type TeamDispatchSummary,
+  type TeamDispatchTarget, type TeamMember, type TeamPlanTarget, type TeamPreflightCheck, type TeamPreflightResult, type TeamPreflightTarget,
+  type TeamPreflightContext, type TeamProvisionStep, type TeamDispatchSession, type TeamTask, type TeamTaskPlan, type TeamTaskState,
 } from "../../../../packages/protocol/team-desk.ts";
 import { REPORT_NEEDS_ACTION_TYPES } from "../../../../packages/protocol/inbox.ts";
 import type { InboxReport } from "../../../../packages/protocol/inbox.ts";
 import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
+import { paneReadiness, resolveMachineRoute, type MachinePeerLike } from "./targets.ts";
+
+export interface TeamSendResult {
+  ok: boolean;
+  reason?: string;
+  code?: string;
+  retryable?: boolean;
+  pane_id?: string;
+  duplicate?: boolean;
+  session?: TeamDispatchSession;
+  reused?: boolean;
+  progress?: readonly TeamProvisionStep[];
+  failure?: TeamDispatchFailure;
+  preflight?: TeamPreflightResult;
+}
 
 export interface TeamDispatchSender {
   /** Send the confirmed prompt to a pane on this PC. Returns false when the pane is busy/gone. */
-  send(paneId: string, prompt: string): Promise<{ ok: boolean; reason?: string }>;
+  send(paneId: string, prompt: string): Promise<{ ok: boolean; reason?: string; code?: string; retryable?: boolean }>;
   /** Agent status of a pane on this PC ("working" | "blocked" | "idle" | "done" | null when unknown/gone). */
   paneStatus(paneId: string): string | null;
   /** An idle agent pane for the executor in the workspace, when session_policy reuses one. */
@@ -19,8 +36,77 @@ export interface TeamDispatchSender {
   readonly localMachineNames: () => readonly string[];
   /** Peer PCs reachable through the existing machine channel (same endpoints inbox sync uses). */
   peers?: () => readonly { readonly id: string; readonly name: string; readonly url: string; readonly token: string }[];
-  /** Create a fresh tab/session in a workspace and optionally start the agent; returns its pane id. */
-  createSession?: (workspaceId: string | undefined, workspace: string, label: string, startCommand: string | undefined) => Promise<string | null>;
+  /**
+   * Provision a fresh executor session in the target workspace, start the configured agent and
+   * wait until it is ready to accept input. Legacy senders may still return a pane id string.
+   */
+  createSession?: (
+    workspaceId: string | undefined,
+    workspace: string,
+    label: string,
+    startCommand: string | undefined,
+    spec?: TeamSessionProvisionSpec,
+  ) => Promise<TeamSessionProvisioned | string | null>;
+  /** Verify a pane/session still matches the dispatch target (machine, workspace, agent identity). */
+  paneMatches?: (paneId: string, target: TeamDispatchTarget, action: "reused" | "created") => boolean;
+  /** Live preflight probe for a dispatch target: machine, workspace, agent and session start conditions. */
+  preflight?: (target: TeamPreflightTarget, context: TeamPreflightContext) => Promise<TeamPreflightResult> | TeamPreflightResult;
+  /** Optional event/Wait hook for a host that can wait more efficiently than polling paneStatus. */
+  readyWait?: (paneId: string, timeoutMs: number) => Promise<boolean>;
+  /** Record the newly created pane so host-level idempotent checks can also see it. */
+  setSessionCreated?: (paneId: string) => void;
+  /** Re-check a pane's live machine/workspace/agent/readiness immediately before sending. */
+  validatePane?: (paneId: string, target: { machine?: string; machine_id?: string; workspace?: string; workspace_id?: string; agent_id?: string }) => TeamPaneValidation;
+  /** Existing /api/pane/model capabilities, reused for preflight and switching. */
+  readModel?: (paneId: string) => Promise<TeamModelStateResult> | TeamModelStateResult;
+  changeModel?: (paneId: string, model: string) => Promise<TeamModelChangeResult> | TeamModelChangeResult;
+}
+
+export interface TeamSessionProvisionSpec {
+  readonly machine: string;
+  readonly machine_id?: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly agent_id: string;
+  readonly model?: string;
+  readonly target: TeamDispatchTarget;
+  /** Remaining budget from the dispatch/remote request so launch and readiness stay inside it. */
+  readonly timeout_ms?: number;
+}
+
+export interface TeamSessionProvisioned {
+  readonly pane_id: string;
+  readonly session_id?: string;
+  readonly workspace_id?: string;
+  readonly workspace?: string;
+  readonly machine?: string;
+  readonly agent_id?: string;
+  readonly ready?: boolean;
+  readonly error?: string;
+  readonly code?: string;
+}
+
+export interface TeamPaneValidation {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly reason?: string;
+  readonly status?: string | null;
+}
+
+export interface TeamModelStateResult {
+  readonly ok: boolean;
+  readonly models?: readonly { readonly id: string; readonly label?: string }[];
+  readonly currentModel?: string | null;
+  readonly code?: string;
+  readonly message?: string;
+}
+
+export interface TeamModelChangeResult {
+  readonly ok: boolean;
+  readonly applied?: boolean;
+  readonly currentModel?: string | null;
+  readonly code?: string;
+  readonly message?: string;
 }
 
 type Fail = { readonly ok: false; readonly status: number; readonly error: { readonly code: string; readonly message: string } };
@@ -41,12 +127,49 @@ export interface TeamTaskQuery {
 
 interface QueueItem { task_id: string; team_id: string; version: number; rework_note: string | null; enqueued_at: string }
 interface ActivePrepare { task_id: string; version: number; started_at: string; pane_id?: string; resent?: boolean }
+interface DeliveryReceipt { state: "creating" | "provisioned" | "sending" | "sent" | "unknown"; pane_id?: string; session?: TeamDispatchSession; at: string }
+interface RemoteDelivery { state: "creating" | "provisioned" | "sending" | "sent" | "unknown"; pane_id?: string; session?: TeamDispatchSession; at: string }
 interface TeamDocument {
   version: 1; teams: TeamConfig[]; tasks: TeamTask[]; remote_keys?: string[];
   /** FIFO coordinator queue (persisted): one active refine per team, the rest wait their turn. */
   queue?: QueueItem[];
   active?: Record<string, ActivePrepare>;
+  /** Idempotency receipts for local dispatch deliveries, keyed by stable delivery key. */
+  delivery_receipts?: Record<string, DeliveryReceipt>;
+  /** Idempotency receipts for remote-send calls handled by this PC, keyed by idempotency_key. */
+  remote_deliveries?: Record<string, RemoteDelivery>;
 }
+
+interface FailureInfo { readonly retryable: boolean; readonly hints: readonly string[] }
+const FAILURE_INFO: Record<string, FailureInfo> = {
+  machine_not_found: { retryable: false, hints: ["检查团队配置中的目标机器是否存在", "改选在线机器上的执行者后重试"] },
+  machine_offline: { retryable: true, hints: ["等待目标机器重新连接后重试", "或改选在线的机器/执行者后重试"] },
+  machine_reconnecting: { retryable: true, hints: ["目标机器正在重连，稍后重试", "或改选其他在线机器"] },
+  machine_disabled: { retryable: false, hints: ["在机器列表中启用目标机器后重试", "或改选其他机器"] },
+  machine_conflict: { retryable: false, hints: ["目标机器 ID 与名称指向不同机器，请重新选择目标机器", "确认机器列表后更新执行者配置"] },
+  workspace_missing: { retryable: false, hints: ["确认目标工作区未被删除或重命名", "或选择其他可用工作区后重试"] },
+  workspace_forbidden: { retryable: false, hints: ["在团队配置中为执行者添加该工作区授权", "或改选已获授权的执行者/工作区后重试"] },
+  workspace_conflict: { retryable: false, hints: ["工作区 ID 与名称指向不同工作区，请重新选择目标工作区", "确认工作区列表后更新执行者配置"] },
+  agent_unknown: { retryable: false, hints: ["在团队配置中为执行者选择有效的 AI 客户端", "或改选其他执行者"] },
+  agent_unavailable: { retryable: false, hints: ["在目标机器安装或启用该 Agent 后重试", "或改选其他可用执行者"] },
+  agent_mismatch: { retryable: false, hints: ["指定 Pane 当前运行的不是目标 Agent", "请改选该 Agent 的空闲会话或修正目标配置"] },
+  model_unavailable: { retryable: false, hints: ["通过 /api/pane/model 支持的会话选择可用模型", "或改选其他空闲会话/执行者后重试"] },
+  session_busy: { retryable: false, hints: ["等待当前会话空闲后重试", "或改选其他空闲会话/执行者"] },
+  session_missing: { retryable: false, hints: ["在目标工作区打开一个该 Agent 的空闲会话后重试", "或改选其他已有空闲会话的执行者/工作区"] },
+  session_create_failed: { retryable: false, hints: ["检查启动命令是否正确、Agent 是否已安装", "确认工作区可访问后重试"] },
+  session_not_ready: { retryable: true, hints: ["保留当前会话等待 Agent 就绪后重试，不会重复创建", "或改选其他空闲会话/执行者"] },
+  session_mismatch: { retryable: false, hints: ["会话身份或工作区与目标不一致，已拒绝投递", "请改选匹配的空闲会话或修正目标配置"] },
+  peer_unreachable: { retryable: true, hints: ["确认目标机器在线且 Ovis 已连接，稍后重试", "或改选其他机器"] },
+  delivery_timeout: { retryable: true, hints: ["确认目标机器连接后重试（复用同一幂等键，不会重复执行）", "或改选其他机器/工作区"] },
+  delivery_unknown: { retryable: true, hints: ["先用同一目标重试（复用幂等键）；如仍不确定，确认上一次未执行后再选择新目标重试"] },
+  delivery_failed: { retryable: true, hints: ["检查目标会话状态后重试", "或改选其他目标"] },
+  no_dispatch_channel: { retryable: false, hints: ["确认本机 Ovis 已连接并启用团队派发通道"] },
+  unauthorized_target: { retryable: false, hints: ["选择该机器/工作区已授权的执行者后重试"] },
+  preflight_failed: { retryable: false, hints: ["根据预检结果修复目标后重试"] },
+};
+
+const failureInfo = (code: string): FailureInfo => FAILURE_INFO[code] ?? FAILURE_INFO.preflight_failed!;
+const iso = (): string => new Date().toISOString();
 
 /** Durable Team Desk store: teams + requirement cards in one JSON file under the state dir. */
 export class TeamStore {
@@ -55,13 +178,33 @@ export class TeamStore {
   private readonly sender: TeamDispatchSender | null;
   private readonly prepareRetries = new Map<string, number>();
   private readonly pumping = new Set<string>();
+  private readonly inFlight = new Map<string, Promise<TeamOutcome<TeamTask>>>();
+  private readonly reservedPanes = new Map<string, string>();
+  private readonly remoteInFlight = new Set<string>();
+  private readonly dispatchTimeoutMs: number;
+  private readonly readyTimeoutMs: number;
 
-  constructor(stateDir: string, sender: TeamDispatchSender | null = null) {
+  constructor(stateDir: string, sender: TeamDispatchSender | null = null, options: { readonly dispatchTimeoutMs?: number; readonly readyTimeoutMs?: number } = {}) {
     this.path = join(stateDir, "team-desk.json");
     this.sender = sender;
+    this.dispatchTimeoutMs = options.dispatchTimeoutMs ?? 15_000;
+    this.readyTimeoutMs = options.readyTimeoutMs ?? 12_000;
     this.doc = this.read();
     this.doc.queue ??= [];
     this.doc.active ??= {};
+    this.doc.delivery_receipts ??= {};
+    this.doc.remote_deliveries ??= {};
+    // A crash while a send was in flight leaves an uncertain outcome: never resend it automatically.
+    // A creation that saved its pane/session can resume safely after restart; one that did not is uncertain.
+    for (const [key, receipt] of Object.entries(this.doc.delivery_receipts)) {
+      if (receipt.state === "sending") receipt.state = "unknown";
+      else if (receipt.state === "creating") receipt.state = receipt.pane_id !== undefined || receipt.session !== undefined ? "provisioned" : "unknown";
+      if (receipt.state === "unknown" && receipt.pane_id === undefined && receipt.session === undefined) void key;
+    }
+    for (const delivery of Object.values(this.doc.remote_deliveries)) {
+      if (delivery.state === "sending") delivery.state = "unknown";
+      else if (delivery.state === "creating") delivery.state = delivery.pane_id !== undefined || delivery.session !== undefined ? "provisioned" : "unknown";
+    }
     // Restart recovery: an active refine whose coordinator never answered is re-queued at the head.
     for (const [teamId, active] of Object.entries(this.doc.active)) {
       const task = this.task(active.task_id);
@@ -79,6 +222,7 @@ export class TeamStore {
         this.doc.queue.push({ task_id: task.id, team_id: task.team_id, version: task.version ?? 1, rework_note: task.rework_note ?? null, enqueued_at: new Date().toISOString() });
       }
     }
+    this.recoverDispatches();
     if (this.doc.queue.length > 0) {
       const timer = setTimeout(() => { for (const team of this.doc.teams) void this.pump(team.id).catch(() => {}); }, 5_000);
       (timer as { unref?: () => void }).unref?.();
@@ -89,17 +233,28 @@ export class TeamStore {
     try {
       const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<TeamDocument>;
       if (parsed.version === 1 && Array.isArray(parsed.teams) && Array.isArray(parsed.tasks)) {
+        const legacyKeys = Array.isArray(parsed.remote_keys) ? parsed.remote_keys as string[] : [];
+        const remoteDeliveries: Record<string, RemoteDelivery> = {};
+        for (const key of legacyKeys) remoteDeliveries[key] = { state: "sent", at: iso() };
+        if (parsed.remote_deliveries !== undefined && typeof parsed.remote_deliveries === "object" && parsed.remote_deliveries !== null) {
+          for (const [key, value] of Object.entries(parsed.remote_deliveries as Record<string, RemoteDelivery>)) {
+            if (value !== null && typeof value === "object" && typeof value.state === "string") remoteDeliveries[key] = value;
+          }
+        }
         return {
           version: 1,
           teams: parsed.teams.map(teamConfigFrom).filter((item): item is TeamConfig => item !== null),
           tasks: parsed.tasks as TeamTask[],
-          ...(Array.isArray(parsed.remote_keys) ? { remote_keys: parsed.remote_keys as string[] } : {}),
+          ...(legacyKeys.length > 0 ? { remote_keys: legacyKeys } : {}),
           queue: Array.isArray(parsed.queue) ? parsed.queue as QueueItem[] : [],
           active: typeof parsed.active === "object" && parsed.active !== null ? parsed.active as Record<string, ActivePrepare> : {},
+          delivery_receipts: typeof parsed.delivery_receipts === "object" && parsed.delivery_receipts !== null
+            ? parsed.delivery_receipts as Record<string, DeliveryReceipt> : {},
+          remote_deliveries: remoteDeliveries,
         };
       }
     } catch { /* first run */ }
-    return { version: 1, teams: [], tasks: [], queue: [], active: {} };
+    return { version: 1, teams: [], tasks: [], queue: [], active: {}, delivery_receipts: {}, remote_deliveries: {} };
   }
 
   private save(): void {
@@ -107,6 +262,49 @@ export class TeamStore {
     const tmp = `${this.path}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.doc, null, 2));
     renameSync(tmp, this.path);
+  }
+
+  /** Convert persisted in-progress dispatch states from a previous process into visible retryable failures. */
+  private recoverDispatches(): void {
+    const now = iso();
+    let changed = false;
+    this.doc.tasks = this.doc.tasks.map((task) => {
+      const records = task.dispatch_records;
+      if (records !== undefined && records.length > 0) {
+        let recordChanged = false;
+        const recovered = records.map((record) => {
+          if (record.state !== "dispatching" && record.state !== "pending") return record;
+          recordChanged = true;
+          return {
+            ...record,
+            state: "retryable_failed" as const,
+            updated_at: now,
+            finished_at: now,
+            failure: this.makeFailure("delivery_unknown", "服务重启前派发尚未确认结果；已保留派发标识，可重试同一目标（幂等去重）或改选目标。", record.target, true),
+            progress: [...(record.progress ?? []), { at: now, stage: "failed" as const, state: "failed" as const, code: "delivery_unknown", message: "服务重启：派发/会话准备流程中断" }].slice(-30),
+          };
+        });
+        if (recordChanged) {
+          changed = true;
+          const next = this.deriveTask({ ...task, dispatch_records: recovered, updated_at: now }, now);
+          return next;
+        }
+        return task;
+      }
+      if (task.state === "dispatching") {
+        changed = true;
+        const taskNote = "服务重启前派发状态未完成，已恢复为可重试失败；原始需求和确认版本保持不变。";
+        return {
+          ...task,
+          state: "dispatch_failed",
+          note: taskNote,
+          updated_at: now,
+          activity: [...(task.activity ?? []), { at: now, kind: "recovered", text: "服务重启恢复：派发状态未完成，转为可重试失败" }].slice(-60),
+        } satisfies TeamTask;
+      }
+      return task;
+    });
+    if (changed) this.save();
   }
 
   private logActivity(id: string, kind: string, text: string, extra: { report_id?: string; report_type?: string } = {}): void {
@@ -134,6 +332,19 @@ export class TeamStore {
     return { ok: true, value: { deleted: id } };
   }
 
+  private summaryOf(task: TeamTask): TeamDispatchSummary | null {
+    const records = task.dispatch_records ?? [];
+    if (records.length === 0) return null;
+    return {
+      total: records.length,
+      pending: records.filter((r) => r.state === "pending").length,
+      dispatching: records.filter((r) => r.state === "dispatching").length,
+      succeeded: records.filter((r) => r.state === "succeeded").length,
+      retryable_failed: records.filter((r) => r.state === "retryable_failed").length,
+      needs_action: records.filter((r) => r.state === "needs_action").length,
+    };
+  }
+
   state(includeArchived = false): { teams: TeamConfig[]; tasks: TeamTask[]; queue: QueueItem[] } {
     const positions = new Map<string, number>();
     (this.doc.queue ?? []).forEach((item, index) => positions.set(item.task_id, index + 1));
@@ -147,6 +358,7 @@ export class TeamStore {
           const team = this.doc.teams.find((t) => t.id === task.team_id);
           const paneId = isActive ? (active.pane_id ?? team?.coordinator?.pane_id ?? null) : null;
           return { ...task, version: task.version ?? 1, queue_position: positions.get(task.id) ?? null,
+            dispatch_summary: this.summaryOf(task),
             coordinator_status: isActive && paneId !== null && this.sender !== null ? this.sender.paneStatus(paneId) : null,
             coordinator_pane_id: paneId, refine_sent_at: isActive ? active.started_at : null };
         }),
@@ -256,39 +468,64 @@ export class TeamStore {
     this.logActivity(task.id, "report", `关联汇报需要处理：${report.body}`);
   }
 
-  /** Coordinator submits the completed plan. Validated against the team's enabled executors/workspaces. */
+  private validateTargetAuthorization(team: TeamConfig | undefined, target: { executor_id: string; machine: string; machine_id?: string; workspace: string; workspace_id?: string }): TeamOutcome<TeamMember> {
+    const executor = team?.executors.find((member) => member.id === target.executor_id && member.enabled);
+    if (executor === undefined) return fail(400, "executor_unknown", `Executor ${target.executor_id} is not an enabled member of team ${team?.id ?? "?"}`);
+    if (executor.workspaces.length > 0) {
+      const workspaceAllowed = executor.workspaces.includes(target.workspace)
+        || (target.workspace_id !== undefined && (executor.workspaces.includes(target.workspace_id) || executor.workspace_id === target.workspace_id));
+      if (!workspaceAllowed) {
+        return fail(400, "workspace_not_allowed", `Workspace ${target.workspace} is outside ${executor.name}'s allowed workspaces`);
+      }
+    }
+    // ID wins when both sides have one; a mismatched ID is never rescued by a name match.
+    const machineMatches = target.machine_id !== undefined && executor.machine_id !== undefined
+      ? target.machine_id === executor.machine_id
+      : target.machine === executor.machine;
+    if (!machineMatches) {
+      return fail(400, "machine_not_allowed", `Machine ${target.machine} is not authorized for executor ${executor.name} (configured machine: ${executor.machine})`);
+    }
+    return { ok: true, value: executor };
+  }
+
+  /** Coordinator submits the completed plan. Validated against the team's enabled executors/workspaces/machines. */
   submitPlan(id: string, value: unknown): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    if (task.state === "dispatched" && task.plan !== null && task.confirmed_version === task.plan.version) {
-      // A rework round may replace a dispatched plan only after returnToCoordinator bumped the version.
-      if ((value as Record<string, unknown>).requirement_version === undefined) {
-        return fail(409, "already_dispatched", "A dispatched card cannot take a new plan; return it for rework first");
-      }
-    }
+    if (task.state === "dispatched") return fail(409, "already_dispatched", "A dispatched card cannot take a new plan; return it for rework first");
+    if (task.state === "dispatching") return fail(409, "dispatching", `Task ${id} is dispatching; wait for it to finish before replacing the plan`);
     const echo = value as Record<string, unknown>;
-    if (echo.requirement_id !== undefined && echo.requirement_id !== id) {
-      return fail(409, "requirement_mismatch", `Plan echoes ${JSON.stringify(echo.requirement_id)} but was submitted for ${id}; refusing to cross requirements`);
+    if (typeof echo.requirement_id !== "string" || echo.requirement_id !== id) {
+      return fail(409, "requirement_mismatch", `Plan must echo requirement_id="${id}" exactly; refusing to accept ${JSON.stringify(echo.requirement_id)}`);
     }
     const expectedVersion = task.version ?? 1;
-    if (echo.requirement_version !== undefined && echo.requirement_version !== expectedVersion) {
-      return fail(409, "version_mismatch", `Plan is for ${id} v${JSON.stringify(echo.requirement_version)} but the card is at v${expectedVersion}; stale round refused`);
+    if (typeof echo.requirement_version !== "number" || !Number.isSafeInteger(echo.requirement_version)) {
+      return fail(409, "version_required", `Coordinator plan for ${id} must echo requirement_version=${expectedVersion} as an integer`);
     }
-    const active = this.doc.active?.[task.team_id];
-    if (active !== undefined && active.task_id === id && echo.requirement_version === undefined) {
-      return fail(409, "version_required", `Coordinator plan for ${id} must echo requirement_id and requirement_version=${expectedVersion}`);
+    if (echo.requirement_version !== expectedVersion) {
+      return fail(409, "version_mismatch", `Plan is for ${id} v${echo.requirement_version} but the card is at v${expectedVersion}; stale round refused`);
     }
     const plan = teamPlanFrom(value, (task.plan?.version ?? 0) + 1);
     if (plan === null) return fail(400, "invalid_plan", "Expected title, summary, refined_requirement, prompt, executor_id, machine, workspace");
     const team = this.doc.teams.find((item) => item.id === task.team_id);
-    const executor = team?.executors.find((member) => member.id === plan.executor_id && member.enabled);
-    if (executor === undefined) return fail(400, "executor_unknown", `Executor ${plan.executor_id} is not an enabled member of team ${task.team_id}`);
-    if (executor.workspaces.length > 0 && !executor.workspaces.includes(plan.workspace)
-      && !(plan.workspace_id !== undefined && executor.workspaces.includes(plan.workspace_id))) {
-      return fail(400, "workspace_not_allowed", `Workspace ${plan.workspace} is outside ${executor.name}'s allowed workspaces`);
+    const primary = this.validateTargetAuthorization(team, plan);
+    if (!primary.ok) return primary;
+    if (plan.targets !== undefined) {
+      const seen = new Set<string>();
+      for (let index = 0; index < plan.targets.length; index++) {
+        const target = plan.targets[index]!;
+        const targetId = target.target_id ?? `t${index + 1}`;
+        if (seen.has(targetId)) return fail(400, "duplicate_target", `Duplicate dispatch target id ${targetId}`);
+        seen.add(targetId);
+        const checked = this.validateTargetAuthorization(team, target);
+        if (!checked.ok) return checked;
+      }
     }
     const linked: TeamTaskPlan = { ...plan, requirement_id: id, requirement_version: expectedVersion };
-    const next: TeamTask = { ...task, plan: linked, state: "awaiting_confirm", confirmed_version: null, note: null, updated_at: new Date().toISOString() };
+    const next: TeamTask = {
+      ...task, plan: linked, state: "awaiting_confirm", confirmed_version: null, note: null,
+      dispatch_target: null, dispatch_records: [], dispatched_at: null, updated_at: new Date().toISOString(),
+    };
     this.replace(next);
     this.logActivity(id, "plan", "协调员已回交方案，待确认");
     this.finishActive(task.team_id, id);
@@ -305,27 +542,80 @@ export class TeamStore {
     void this.pump(teamId).catch(() => {});
   }
 
-  /** The person confirms (optionally overriding executor/workspace); only then may it dispatch. */
-  confirm(id: string, override: { executor_id?: string | undefined; workspace?: string | undefined; workspace_id?: string | undefined; pane_id?: string | undefined }): TeamOutcome<TeamTask> {
+  /** The person confirms (optionally overriding executor/workspace/model); only then may it dispatch. */
+  confirm(id: string, override: { executor_id?: string | undefined; machine?: string | undefined; machine_id?: string | undefined; workspace?: string | undefined; workspace_id?: string | undefined; pane_id?: string | undefined; model?: string | undefined }): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
     if (task.plan === null) return fail(409, "no_plan", "No completed plan to confirm yet");
+    if (task.plan.requirement_id !== task.id || task.plan.requirement_version !== (task.version ?? 1)) {
+      return fail(409, "version_mismatch", `Plan version does not match requirement ${task.id} v${task.version ?? 1}; ask the coordinator to resubmit`);
+    }
     if (task.state === "dispatched") return { ok: true, value: task };
+    if (task.state === "dispatching") return fail(409, "dispatching", "This card is dispatching; wait for the result instead of confirming again");
+    if ((task.state === "dispatch_failed" || task.state === "needs_action")
+      && task.dispatch_records !== undefined && task.dispatch_records.length > 0) {
+      return fail(409, "use_retry", "Use retry to recover failed dispatch targets without losing already succeeded targets");
+    }
     let plan: TeamTaskPlan = task.plan;
-    if (override.executor_id !== undefined || override.workspace !== undefined) {
+    const targetOverride = override.executor_id !== undefined || override.workspace !== undefined
+      || override.workspace_id !== undefined || override.pane_id !== undefined || override.machine !== undefined
+      || override.machine_id !== undefined;
+    if (targetOverride || override.model !== undefined) {
       const team = this.doc.teams.find((item) => item.id === task.team_id);
-      const executor = team?.executors.find((member) => member.id === (override.executor_id ?? plan.executor_id) && member.enabled);
-      if (executor === undefined) return fail(400, "executor_unknown", "Chosen executor is not an enabled team member");
+      const nextExecutorId = override.executor_id ?? plan.executor_id;
+      const nextWorkspace = override.workspace ?? plan.workspace;
+      const targetChanged = override.executor_id !== undefined || override.machine !== undefined
+        || override.machine_id !== undefined || override.workspace !== undefined || override.workspace_id !== undefined;
+      const proposedWorkspaceId = override.workspace_id
+        ?? (override.workspace !== undefined || targetChanged ? undefined : plan.workspace_id);
+      const nextMachine = override.machine ?? (override.executor_id !== undefined ? (team?.executors.find((m) => m.id === nextExecutorId)?.machine ?? plan.machine) : plan.machine);
+      const nextMachineId = override.machine_id ?? (override.machine !== undefined || override.executor_id !== undefined
+        ? team?.executors.find((m) => m.id === nextExecutorId)?.machine_id
+        : plan.machine_id);
+      const authorized = this.validateTargetAuthorization(team, {
+        executor_id: nextExecutorId, machine: nextMachine, workspace: nextWorkspace,
+        ...(nextMachineId === undefined ? {} : { machine_id: nextMachineId }),
+        ...(proposedWorkspaceId === undefined ? {} : { workspace_id: proposedWorkspaceId }),
+      });
+      if (!authorized.ok) return authorized;
+      const executor = authorized.value;
+      const nextWorkspaceId = override.workspace_id
+        ?? (override.workspace !== undefined
+          ? undefined
+          : (plan.executor_id === executor.id && plan.machine === executor.machine && plan.workspace === nextWorkspace ? plan.workspace_id : (executor.workspace === nextWorkspace ? executor.workspace_id : undefined)));
+      const executorChanged = override.executor_id !== undefined && override.executor_id !== plan.executor_id;
+      const workspaceChanged = (override.workspace !== undefined && override.workspace !== plan.workspace)
+        || (override.workspace_id !== undefined && override.workspace_id !== plan.workspace_id);
+      const machineChanged = (override.machine !== undefined && override.machine !== plan.machine)
+        || (override.machine_id !== undefined && override.machine_id !== plan.machine_id)
+        || executor.machine !== plan.machine || (executor.machine_id ?? undefined) !== (plan.machine_id ?? undefined);
+      const keepPane = !executorChanged && !workspaceChanged && !machineChanged && override.pane_id === undefined;
+      const paneId = override.pane_id !== undefined ? override.pane_id : (keepPane ? plan.pane_id : undefined);
+      const model = override.model !== undefined ? (override.model.trim() === "" ? undefined : override.model.trim()) : plan.model;
       plan = {
         ...plan, executor_id: executor.id, machine: executor.machine,
         ...(executor.machine_id === undefined ? {} : { machine_id: executor.machine_id }),
-        workspace: override.workspace ?? plan.workspace,
-        ...(override.workspace_id === undefined ? {} : { workspace_id: override.workspace_id }),
-        ...(override.pane_id === undefined ? {} : { pane_id: override.pane_id }),
+        workspace: nextWorkspace,
+        ...(nextWorkspaceId === undefined ? {} : { workspace_id: nextWorkspaceId }),
+        ...(paneId === undefined ? {} : { pane_id: paneId }),
+        ...(model === undefined ? {} : { model }),
         version: plan.version + 1,
       };
+      if (plan.targets !== undefined && plan.targets.length === 1) {
+        const only = plan.targets[0]!;
+        plan = {
+          ...plan,
+          targets: [{
+            ...only, executor_id: executor.id, machine: executor.machine, workspace: nextWorkspace,
+            ...(executor.machine_id === undefined ? {} : { machine_id: executor.machine_id }),
+            ...(nextWorkspaceId === undefined ? {} : { workspace_id: nextWorkspaceId }),
+            ...(paneId === undefined ? {} : { pane_id: paneId }),
+            ...(model === undefined ? {} : { model }),
+          }],
+        };
+      }
     }
-    const next: TeamTask = { ...task, plan, state: "awaiting_dispatch", confirmed_version: plan.version, updated_at: new Date().toISOString() };
+    const next: TeamTask = { ...task, plan, state: "awaiting_dispatch", confirmed_version: plan.version, note: null, dispatch_records: [], updated_at: new Date().toISOString() };
     this.replace(next);
     return { ok: true, value: next };
   }
@@ -333,6 +623,7 @@ export class TeamStore {
   returnToCoordinator(id: string, reworkNote?: string): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    if (task.state === "dispatching") return fail(409, "dispatching", "Task is dispatching; wait for the result before returning it");
     const note = reworkNote?.trim() ? reworkNote.trim().slice(0, 4000) : (task.rework_note ?? null);
     const queue = this.doc.queue ?? [];
     const queued = queue.find((item) => item.task_id === id);
@@ -340,7 +631,7 @@ export class TeamStore {
       // Already waiting: merge the rework feedback into its queue slot, never queue twice.
       queued.rework_note = note;
       queued.version = (task.version ?? 1) + 1;
-      const next: TeamTask = { ...task, state: "refining", version: queued.version, rework_note: note, confirmed_version: null, updated_at: new Date().toISOString() };
+      const next: TeamTask = { ...task, state: "refining", version: queued.version, rework_note: note, confirmed_version: null, dispatch_records: [], updated_at: new Date().toISOString() };
       this.replace(next);
       return { ok: true, value: next };
     }
@@ -348,7 +639,7 @@ export class TeamStore {
     const version = (task.version ?? 1) + 1;
     const next: TeamTask = {
       ...task, state: "refining", version, rework_note: note, confirmed_version: null,
-      dispatched_at: null, updated_at: new Date().toISOString(),
+      dispatched_at: null, dispatch_target: null, dispatch_records: [], updated_at: new Date().toISOString(),
     };
     this.replace(next);
     if (active !== undefined && active.task_id === id) {
@@ -488,153 +779,1762 @@ export class TeamStore {
     (watchdog as { unref?: () => void }).unref?.();
   }
 
+  private senderPeers(): readonly { readonly id: string; readonly name: string; readonly url: string; readonly token: string }[] {
+    return this.sender?.peers?.() ?? [];
+  }
+
+  private routeFor(target: { readonly machine: string; readonly machine_id?: string | undefined }) {
+    return resolveMachineRoute(target, this.sender?.localMachineNames() ?? [], this.senderPeers());
+  }
+
+  private peerOf(route: { readonly ok: true; readonly kind: "peer"; readonly peer: MachinePeerLike }) {
+    return this.senderPeers().find((peer) => peer.id === route.peer.id);
+  }
+
+  private reservationKey(target: { readonly machine: string; readonly machine_id?: string | undefined }, paneId: string): string {
+    const route = this.sender === null ? null : this.routeFor(target);
+    const machine = route?.ok ? (route.kind === "local" ? "local" : `peer:${route.peer.id}`) : (target.machine_id ?? target.machine);
+    return `${machine}\0${paneId}`;
+  }
+
+  private reservePane(key: string, owner: string): boolean {
+    const existing = this.reservedPanes.get(key);
+    if (existing !== undefined && existing !== owner) return false;
+    this.reservedPanes.set(key, owner);
+    return true;
+  }
+
+  private releasePane(key: string, owner: string): void {
+    if (this.reservedPanes.get(key) === owner) this.reservedPanes.delete(key);
+  }
+
+  /** Validate a pane on this PC against the expected workspace/agent and strict idle/done readiness. */
+  private validatePaneLocal(
+    paneId: string,
+    target: { machine?: string; machine_id?: string; workspace?: string; workspace_id?: string; agent_id?: string },
+    action: "reused" | "created" = "reused",
+  ): { ok: true } | { ok: false; code: string; message: string } {
+    if (this.sender === null) return { ok: false, code: "no_dispatch_channel", message: "no dispatch channel on this PC" };
+    if (this.sender.validatePane !== undefined) {
+      const result = this.sender.validatePane(paneId, target);
+      if (!result.ok) return { ok: false, code: result.code ?? "preflight_failed", message: result.reason ?? "目标会话校验失败" };
+      if (this.sender.paneMatches !== undefined) {
+        const fullTarget: TeamDispatchTarget = {
+          target_id: "validation",
+          executor_id: "",
+          agent_id: target.agent_id ?? "",
+          machine: target.machine ?? "",
+          ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+          workspace: target.workspace ?? "",
+          ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+          pane_id: paneId,
+        };
+        if (!this.sender.paneMatches(paneId, fullTarget, action)) {
+          return { ok: false, code: "session_mismatch", message: `会话 ${paneId} 的身份或工作区与目标不一致` };
+        }
+      }
+      const readiness = paneReadiness(result.status ?? this.sender.paneStatus(paneId), paneId);
+      if (!readiness.ok) return { ok: false, code: readiness.code, message: readiness.message };
+      return { ok: true };
+    }
+    if (this.sender.paneMatches !== undefined) {
+      const fullTarget: TeamDispatchTarget = {
+        target_id: "validation",
+        executor_id: "",
+        agent_id: target.agent_id ?? "",
+        machine: target.machine ?? "",
+        ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+        workspace: target.workspace ?? "",
+        ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+        pane_id: paneId,
+      };
+      if (!this.sender.paneMatches(paneId, fullTarget, action)) {
+        return { ok: false, code: "session_mismatch", message: `会话 ${paneId} 的身份或工作区与目标不一致` };
+      }
+    }
+    const readiness = paneReadiness(this.sender.paneStatus(paneId), paneId);
+    if (!readiness.ok) return { ok: false, code: readiness.code, message: readiness.message };
+    return { ok: true };
+  }
+
+  /** Strictly wait for a pane to become idle/done with matching workspace and agent identity. */
+  private async waitForPaneReady(
+    paneId: string,
+    target: { machine?: string; machine_id?: string; workspace?: string; workspace_id?: string; agent_id?: string },
+    action: "reused" | "created" = "created",
+    timeoutMs = this.readyTimeoutMs,
+  ): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    let delay = 10;
+    do {
+      if (this.validatePaneLocal(paneId, target, action).ok) return true;
+      if (Date.now() >= deadline) return false;
+      if (this.sender?.readyWait !== undefined) {
+        try {
+          const waited = await this.sender.readyWait(paneId, Math.max(1, deadline - Date.now()));
+          if (waited) {
+            if (this.validatePaneLocal(paneId, target, action).ok) return true;
+            await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(0, deadline - Date.now()))));
+            delay = Math.min(50, delay * 2);
+            continue;
+          }
+        } catch { /* fall through to bounded poll */ }
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(0, deadline - Date.now()))));
+      delay = Math.min(50, delay * 2);
+    } while (Date.now() < deadline);
+    return this.validatePaneLocal(paneId, target, action).ok;
+  }
+
+  private sessionFromProvisioned(
+    raw: TeamSessionProvisioned | string | null,
+    target: TeamDispatchTarget,
+    executor: TeamMember | undefined,
+    action: "reused" | "created",
+  ): { session: TeamDispatchSession; created?: TeamSessionProvisioned } | null {
+    const created = typeof raw === "string" ? { pane_id: raw } : raw;
+    if (created === null || created.pane_id === undefined || created.pane_id.trim() === "") return null;
+    return {
+      created: created ?? undefined,
+      session: {
+        pane_id: created.pane_id,
+        session_id: created.session_id ?? created.pane_id,
+        machine: created.machine ?? target.machine,
+        workspace: created.workspace ?? target.workspace,
+        ...(created.workspace_id ?? target.workspace_id ?? executor?.workspace_id ? { workspace_id: created.workspace_id ?? target.workspace_id ?? executor!.workspace_id! } : {}),
+        agent_id: created.agent_id ?? target.agent_id ?? executor?.agent_id ?? "",
+        action,
+      },
+    };
+  }
+
+  /** Keep the latest state per stage so the card shows one concise preparation timeline. */
+  private addProgress(taskId: string, dispatchId: string, step: Omit<TeamProvisionStep, "at"> & { readonly at?: string }): TeamDispatchRecord | undefined {
+    let result: TeamDispatchRecord | undefined;
+    const now = step.at ?? iso();
+    this.updateRecord(taskId, dispatchId, (record) => {
+      const existing = [...(record.progress ?? [])];
+      const nextStep: TeamProvisionStep = { at: now, stage: step.stage, state: step.state, message: step.message, ...(step.code === undefined ? {} : { code: step.code }) };
+      if (step.stage === "failed") {
+        let lastIndex = -1;
+        for (let i = existing.length - 1; i >= 0; i -= 1) {
+          const item = existing[i];
+          if (item !== undefined && item.state !== "done" && item.state !== "failed") { lastIndex = i; break; }
+        }
+        if (lastIndex >= 0) existing.splice(lastIndex, 1);
+        existing.push(nextStep);
+      } else {
+        const existingIndex = existing.findIndex((item) => item.stage === step.stage);
+        if (existingIndex >= 0) existing[existingIndex] = nextStep;
+        else existing.push(nextStep);
+      }
+      const ordered = ["prepare", "create", "ready", "deliver", "started"].flatMap((stage) => existing.filter((item) => item.stage === stage)).concat(existing.filter((item) => item.stage === "failed"));
+      result = this.applyRecordPatch(record, { progress: ordered.slice(-30), updated_at: now });
+      return result;
+    });
+    return result;
+  }
+
+  private setRecordSession(taskId: string, dispatchId: string, session: TeamDispatchSession): void {
+    this.updateRecord(taskId, dispatchId, (record) => this.applyRecordPatch(record, {
+      pane_id: session.pane_id,
+      session: { ...session, ...(session.ready_at === undefined ? { ready_at: iso() } : {}) },
+    }));
+  }
+
+  private async readModelForTarget(target: TeamDispatchTarget, paneId: string): Promise<TeamModelStateResult> {
+    const route = this.routeFor(target);
+    if (!route.ok) return { ok: false, code: route.code, message: route.message };
+    if (route.kind === "local") {
+      if (this.sender?.readModel === undefined) {
+        return { ok: false, code: "model_unavailable", message: "当前派发通道不支持模型预检，无法确认模型可用性" };
+      }
+      try {
+        return await this.sender.readModel(paneId);
+      } catch (error) {
+        return { ok: false, code: "model_unavailable", message: `模型预检失败：${error instanceof Error ? error.message : String(error)}` };
+      }
+    }
+    const peer = this.peerOf(route);
+    if (peer === undefined) return { ok: false, code: "machine_offline", message: "目标机器未连接，无法校验模型" };
+    try {
+      const response = await fetch(`${peer.url.replace(/\/$/, "")}/api/pane/model?pane_id=${encodeURIComponent(paneId)}`, {
+        headers: { authorization: `Bearer ${peer.token}` },
+        signal: AbortSignal.timeout(this.dispatchTimeoutMs),
+      });
+      const body = await response.json().catch(() => null) as {
+        models?: { id?: unknown }[]; current?: { model?: unknown }; error?: { code?: unknown; message?: unknown };
+      } | null;
+      if (!response.ok) {
+        const message = typeof body?.error?.message === "string" && body.error.message !== "" ? body.error.message : `peer model probe answered ${response.status}`;
+        return { ok: false, code: "model_unavailable", message };
+      }
+      const models = Array.isArray(body?.models)
+        ? body.models.filter((item): item is { id: string } => item !== null && typeof item === "object" && typeof item.id === "string").map((item) => ({ id: item.id }))
+        : [];
+      const currentModel = typeof body?.current?.model === "string" ? body.current.model : null;
+      return { ok: true, models, currentModel };
+    } catch (error) {
+      return { ok: false, code: "model_unavailable", message: `远端模型预检失败：${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  private async checkModelForTarget(target: TeamDispatchTarget, paneId: string | undefined): Promise<{ ok: boolean; code?: string; message?: string; check: TeamPreflightCheck; state?: TeamModelStateResult }> {
+    const model = target.model?.trim() ?? "";
+    if (model === "") return { ok: true, check: { name: "model", ok: true, message: "未指定模型" } };
+    if (paneId === undefined) {
+      const message = `未选定会话，无法校验目标模型 ${model}`;
+      return { ok: false, code: "model_unavailable", message, check: { name: "model", ok: false, code: "model_unavailable", message } };
+    }
+    const state = await this.readModelForTarget(target, paneId);
+    if (!state.ok) {
+      const code = state.code ?? "model_unavailable";
+      const message = state.message ?? `无法校验目标模型 ${model}`;
+      return { ok: false, code, message, check: { name: "model", ok: false, code, message } };
+    }
+    const offered = state.currentModel?.trim() === model || (state.models ?? []).some((item) => item.id === model);
+    if (!offered) {
+      const list = (state.models ?? []).map((item) => item.id).join(", ");
+      const message = `会话不提供模型 ${model}${list === "" ? "" : `（可选：${list}）`}`;
+      return { ok: false, code: "model_unavailable", message, check: { name: "model", ok: false, code: "model_unavailable", message } };
+    }
+    return { ok: true, state, check: { name: "model", ok: true, message: `模型 ${model} 已由会话确认` } };
+  }
+
+  /** Apply the model through the existing /api/pane/model path before sending any prompt. */
+  private async ensureModelForTarget(target: TeamDispatchTarget, paneId: string): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+    const model = target.model?.trim() ?? "";
+    if (model === "") return { ok: true };
+    const checked = await this.checkModelForTarget(target, paneId);
+    if (!checked.ok) return { ok: false, code: checked.code ?? "model_unavailable", message: checked.message ?? "模型校验失败" };
+    if (checked.state?.currentModel?.trim() === model) return { ok: true };
+    const route = this.routeFor(target);
+    if (!route.ok) return { ok: false, code: route.code, message: route.message };
+    if (route.kind === "local") {
+      if (this.sender?.changeModel === undefined) return { ok: false, code: "model_unavailable", message: "当前派发通道不支持模型切换" };
+      try {
+        const changed = await this.sender.changeModel(paneId, model);
+        if (changed.ok && changed.applied !== false && (changed.currentModel === undefined || changed.currentModel?.trim() === model)) return { ok: true };
+        return { ok: false, code: "model_unavailable", message: changed.message ?? `模型切换未确认（当前 ${changed.currentModel ?? "未知"}）` };
+      } catch (error) {
+        return { ok: false, code: "model_unavailable", message: `模型切换失败：${error instanceof Error ? error.message : String(error)}` };
+      }
+    }
+    const peer = this.peerOf(route);
+    if (peer === undefined) return { ok: false, code: "machine_offline", message: "目标机器未连接，无法切换模型" };
+    try {
+      const response = await fetch(`${peer.url.replace(/\/$/, "")}/api/pane/model`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${peer.token}` },
+        body: JSON.stringify({ pane_id: paneId, model }),
+        signal: AbortSignal.timeout(this.dispatchTimeoutMs),
+      });
+      const body = await response.json().catch(() => null) as { applied?: unknown; current?: { model?: unknown }; error?: { code?: unknown; message?: unknown } } | null;
+      if (response.ok && body?.applied === true && body?.current?.model === model) return { ok: true };
+      const message = typeof body?.error?.message === "string" && body.error.message !== "" ? body.error.message : `peer model change answered ${response.status}`;
+      return { ok: false, code: "model_unavailable", message };
+    } catch (error) {
+      return { ok: false, code: "model_unavailable", message: `远端模型切换失败：${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
   /** Send text to a member's session: local pane, idle pane in its workspace, or the peer PC that owns it. */
   private async sendToMember(
-    member: { machine: string; machine_id?: string; pane_id?: string; workspace_id?: string; workspace?: string; workspaces: readonly string[]; agent_id: string },
+    member: {
+      machine: string; machine_id?: string | undefined; pane_id?: string | undefined; workspace_id?: string | undefined; workspace?: string | undefined;
+      workspaces?: readonly string[] | undefined; agent_id: string; model?: string | undefined; name?: string | undefined;
+      start_command?: string | undefined; session_policy?: "reuse_idle" | "create" | undefined;
+      allow_reuse_idle?: boolean | undefined; allow_new_session?: boolean | undefined;
+    },
     text: string,
     idempotencyKey: string,
-  ): Promise<{ ok: boolean; reason?: string; pane_id?: string }> {
-    if (this.sender === null) return { ok: false, reason: "no dispatch channel on this PC" };
-    const localNames = this.sender.localMachineNames();
-    const isLocal = localNames.length === 0 || localNames.includes(member.machine) || member.machine_id === "local";
-    if (!isLocal) {
-      const peer = (this.sender.peers?.() ?? []).find((item) => item.name === member.machine || item.id === member.machine_id);
-      if (peer === undefined) return { ok: false, reason: `${member.machine} is not a connected peer PC` };
+  ): Promise<TeamSendResult> {
+    if (this.sender === null) return { ok: false, code: "no_dispatch_channel", retryable: false, reason: "no dispatch channel on this PC" };
+    const route = this.routeFor({ machine: member.machine, ...(member.machine_id === undefined ? {} : { machine_id: member.machine_id }) });
+    if (!route.ok) return { ok: false, code: route.code, retryable: false, reason: route.message };
+    const workspace = member.workspace ?? member.workspaces?.[0] ?? "";
+    if (route.kind === "peer") {
+      const peer = this.peerOf(route);
+      if (peer === undefined) return { ok: false, code: "machine_offline", retryable: true, reason: `${member.machine} is not a connected peer PC` };
+      const timeoutMs = Math.max(1, this.dispatchTimeoutMs - Math.min(500, Math.floor(this.dispatchTimeoutMs / 10)));
       try {
         const response = await fetch(`${peer.url.replace(/\/$/, "")}/api/team/remote-send`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${peer.token}` },
           body: JSON.stringify({
-            pane_id: member.pane_id, workspace_id: member.workspace_id,
-            workspace: member.workspace ?? member.workspaces[0], agent_id: member.agent_id,
+            pane_id: member.pane_id,
+            machine: member.machine,
+            workspace_id: member.workspace_id,
+            workspace,
+            agent_id: member.agent_id,
+            label: member.name,
+            start_command: member.start_command,
+            model: member.model,
+            session_policy: member.session_policy,
+            allow_reuse_idle: member.allow_reuse_idle,
+            allow_new_session: member.allow_new_session,
+            timeout_ms: timeoutMs,
             text, idempotency_key: idempotencyKey,
           }),
+          signal: AbortSignal.timeout(timeoutMs),
         });
-        const body = await response.json().catch(() => null) as { ok?: boolean; reason?: string; pane_id?: string } | null;
-        if (response.ok && body?.ok) return body.pane_id === undefined ? { ok: true } : { ok: true, pane_id: body.pane_id };
-        return { ok: false, reason: body?.reason ?? `peer answered ${response.status}` };
+        const body = await response.json().catch(() => null) as {
+          ok?: boolean; reason?: string; code?: string; retryable?: boolean; pane_id?: string; duplicate?: boolean;
+          session?: TeamDispatchSession; reused?: boolean;
+          error?: { code?: string; message?: string };
+        } | null;
+        if (response.ok && body?.ok) {
+          return {
+            ok: true,
+            ...(body.pane_id === undefined ? {} : { pane_id: body.pane_id }),
+            ...(body.duplicate === true ? { duplicate: true } : {}),
+            ...(body.session === undefined ? {} : { session: body.session }),
+            ...(body.reused === undefined ? {} : { reused: body.reused }),
+          };
+        }
+        const reason = body?.reason ?? body?.error?.message ?? `peer answered ${response.status}`;
+        const bodyCode = body?.code ?? body?.error?.code;
+        const isTimeout = response.status === 504 || /timeout|timed out|超时/i.test(reason);
+        return {
+          ok: false,
+          reason,
+          code: bodyCode ?? (isTimeout ? "delivery_timeout" : "delivery_failed"),
+          ...(body?.retryable === undefined ? {} : { retryable: body.retryable }),
+          ...(body?.pane_id === undefined ? {} : { pane_id: body.pane_id }),
+          ...(body?.session === undefined ? {} : { session: body.session }),
+          ...(body?.reused === undefined ? {} : { reused: body.reused }),
+        };
       } catch (error) {
-        return { ok: false, reason: `peer unreachable: ${error instanceof Error ? error.message : String(error)}` };
+        const message = error instanceof Error ? error.message : String(error);
+        const isTimeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError" || /timed?\s*out|timeout|aborted/i.test(error.message));
+        return {
+          ok: false,
+          code: isTimeout ? "delivery_timeout" : "peer_unreachable",
+          retryable: true,
+          reason: isTimeout ? `peer delivery timed out (outcome unknown): ${message}` : `peer unreachable: ${message}`,
+        };
       }
     }
+    const target = {
+      machine: member.machine,
+      ...(member.machine_id === undefined ? {} : { machine_id: member.machine_id }),
+      ...(workspace === "" ? {} : { workspace }),
+      ...(member.workspace_id === undefined ? {} : { workspace_id: member.workspace_id }),
+      agent_id: member.agent_id,
+    };
     let paneId = member.pane_id ?? null;
     if (paneId !== null) {
-      const status = this.sender.paneStatus(paneId);
-      if (status === null) paneId = null;
-      else if (status === "working" || status === "blocked") return { ok: false, reason: `session ${paneId} is ${status}` };
+      const validation = this.validatePaneLocal(paneId, target);
+      if (!validation.ok) return { ok: false, code: validation.code, retryable: false, reason: validation.message };
+    } else {
+      paneId = this.sender.idlePane(member.workspace_id, workspace, member.agent_id);
+      if (paneId === null) return { ok: false, code: "session_missing", retryable: false, reason: `no idle ${member.agent_id} session found` };
+      const validation = this.validatePaneLocal(paneId, target);
+      if (!validation.ok) return { ok: false, code: validation.code, retryable: false, reason: validation.message };
     }
-    if (paneId === null) {
-      paneId = this.sender.idlePane(member.workspace_id, member.workspace ?? member.workspaces[0] ?? "", member.agent_id);
-    }
-    if (paneId === null) return { ok: false, reason: `no idle ${member.agent_id} session found` };
-    const chosenStatus = this.sender.paneStatus(paneId);
-    if (chosenStatus === "working" || chosenStatus === "blocked") return { ok: false, reason: `session ${paneId} is ${chosenStatus}` };
     const sent = await this.sender.send(paneId, text);
-    return sent.ok ? { ok: true, pane_id: paneId } : sent;
+    return sent.ok
+      ? { ok: true, pane_id: paneId }
+      : { ok: false, reason: sent.reason ?? "send failed", ...(sent.code === undefined ? {} : { code: sent.code }), ...(sent.retryable === undefined ? {} : { retryable: sent.retryable }) };
+  }
+
+  private async readModelLocal(paneId: string): Promise<TeamModelStateResult> {
+    if (this.sender?.readModel === undefined) {
+      return { ok: false, code: "model_unavailable", message: "当前派发通道不支持模型预检，无法确认模型可用性" };
+    }
+    try {
+      return await this.sender.readModel(paneId);
+    } catch (error) {
+      return { ok: false, code: "model_unavailable", message: `模型预检失败：${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  private async ensureModelLocal(target: TeamDispatchTarget, paneId: string): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+    const model = target.model?.trim() ?? "";
+    if (model === "") return { ok: true };
+    const state = await this.readModelLocal(paneId);
+    if (!state.ok) return { ok: false, code: state.code ?? "model_unavailable", message: state.message ?? "模型预检失败" };
+    const offered = state.currentModel?.trim() === model || (state.models ?? []).some((item) => item.id === model);
+    if (!offered) {
+      const list = (state.models ?? []).map((item) => item.id).join(", ");
+      return { ok: false, code: "model_unavailable", message: `会话不提供模型 ${model}${list === "" ? "" : `（可选：${list}）`}` };
+    }
+    if (state.currentModel?.trim() === model) return { ok: true };
+    if (this.sender?.changeModel === undefined) return { ok: false, code: "model_unavailable", message: "当前机器不支持模型切换" };
+    try {
+      const changed = await this.sender.changeModel(paneId, model);
+      if (changed.ok && changed.applied !== false && (changed.currentModel === undefined || changed.currentModel?.trim() === model)) return { ok: true };
+      return { ok: false, code: "model_unavailable", message: changed.message ?? `模型切换未确认（当前 ${changed.currentModel ?? "未知"}）` };
+    } catch (error) {
+      return { ok: false, code: "model_unavailable", message: `模型切换失败：${error instanceof Error ? error.message : String(error)}` };
+    }
   }
 
   /**
    * A peer PC asks this PC to deliver text to a local session (cross-PC dispatch /
-   * coordinator prepare). Idempotency keys are remembered so retries never re-send.
+   * coordinator prepare). Idempotency keys are remembered so retries never re-send;
+   * a crash mid-send records an uncertain outcome instead of risking a duplicate.
    */
-  async remoteSend(value: { pane_id?: string | undefined; workspace_id?: string | undefined; workspace?: string | undefined; agent_id?: string | undefined; text?: string | undefined; idempotency_key?: string | undefined }): Promise<{ ok: boolean; reason?: string; pane_id?: string; duplicate?: boolean }> {
-    if (typeof value.text !== "string" || value.text === "" || value.text.length > 60000) return { ok: false, reason: "text required (1..60000)" };
+  async remoteSend(value: {
+    pane_id?: string | undefined; workspace_id?: string | undefined; workspace?: string | undefined;
+    agent_id?: string | undefined; machine?: string | undefined; label?: string | undefined;
+    start_command?: string | undefined; session_policy?: "reuse_idle" | "create" | undefined;
+    allow_reuse_idle?: boolean | undefined; allow_new_session?: boolean | undefined;
+    model?: string | undefined; timeout_ms?: number | undefined;
+    text?: string | undefined; idempotency_key?: string | undefined;
+  }): Promise<{ ok: boolean; reason?: string; code?: string; retryable?: boolean; pane_id?: string; duplicate?: boolean; session?: TeamDispatchSession; reused?: boolean }> {
+    if (typeof value.text !== "string" || value.text === "" || value.text.length > 60000) return { ok: false, reason: "text required (1..60000)", code: "invalid_text", retryable: false };
     const key = value.idempotency_key;
-    if (key !== undefined && (this.doc.remote_keys ?? []).includes(key)) return { ok: true, duplicate: true };
-    if (this.sender === null) return { ok: false, reason: "no dispatch channel on this PC" };
-    let paneId = value.pane_id ?? null;
-    if (paneId !== null) {
-      const status = this.sender.paneStatus(paneId);
-      if (status === null) paneId = null;
-      else if (status === "working" || status === "blocked") return { ok: false, reason: `session ${paneId} is ${status}` };
+    const deliveries = this.doc.remote_deliveries ??= {};
+    if (key !== undefined && this.remoteInFlight.has(key)) {
+      return { ok: false, code: "delivery_unknown", retryable: true, reason: "previous delivery is still in progress; refusing duplicate work" };
     }
-    if (paneId === null && value.agent_id !== undefined) {
-      paneId = this.sender.idlePane(value.workspace_id, value.workspace ?? "", value.agent_id);
+    const existing = key === undefined ? undefined : deliveries[key];
+    if (existing !== undefined) {
+      if (existing.state === "sent") return { ok: true, duplicate: true };
+      if (existing.state === "unknown" || existing.state === "sending") {
+        return { ok: false, code: "delivery_unknown", retryable: true, reason: "previous delivery outcome unknown; refusing duplicate send" };
+      }
+      if (existing.state === "creating" && existing.pane_id === undefined && existing.session === undefined) {
+        return { ok: false, code: "delivery_unknown", retryable: true, reason: "previous session creation outcome unknown; refusing duplicate creation" };
+      }
     }
-    if (paneId === null) return { ok: false, reason: "no idle target session on this PC" };
-    const sent = await this.sender.send(paneId, value.text);
-    if (!sent.ok) return sent;
-    if (key !== undefined) {
-      this.doc.remote_keys = [...(this.doc.remote_keys ?? []), key].slice(-500);
-      this.save();
+    if (this.sender === null) return { ok: false, reason: "no dispatch channel on this PC", code: "no_dispatch_channel", retryable: false };
+    const timeoutMs = Math.max(1, Math.min(this.dispatchTimeoutMs, typeof value.timeout_ms === "number" && Number.isFinite(value.timeout_ms) ? Math.floor(value.timeout_ms) : this.dispatchTimeoutMs));
+    const deadline = Date.now() + timeoutMs;
+    const agentId = value.agent_id ?? "";
+    const workspace = value.workspace ?? "";
+    const workspaceId = value.workspace_id;
+    const machineName = (value.machine?.trim() ?? "") || (this.sender.localMachineNames?.()[0] ?? "");
+    const model = value.model?.trim() ?? "";
+    const allowReuse = value.allow_reuse_idle !== undefined ? value.allow_reuse_idle : value.session_policy !== "create";
+    const allowNew = value.allow_new_session !== undefined ? value.allow_new_session : value.session_policy !== "reuse_idle";
+    const label = value.label?.trim() || (agentId === "" ? "Team task" : `${agentId} · ${workspace || workspaceId || "workspace"}`);
+    const validationTarget = {
+      ...(machineName === "" ? {} : { machine: machineName }),
+      ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+      ...(workspace === "" ? {} : { workspace }),
+      ...(agentId === "" ? {} : { agent_id: agentId }),
+    };
+    const makeTarget = (paneId?: string): TeamDispatchTarget => ({
+      target_id: "remote", executor_id: "remote", agent_id: agentId, machine: machineName,
+      workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+      ...(paneId === undefined || paneId === "" ? {} : { pane_id: paneId }),
+      ...(model === "" ? {} : { model }),
+    });
+    const owner = `remote:${key ?? randomUUID()}`;
+    const held: { key: string; owner: string }[] = [];
+    const heldSet = new Set<string>();
+    const hold = (reservation: string): boolean => {
+      if (heldSet.has(reservation)) return true;
+      if (!this.reservePane(reservation, owner)) return false;
+      heldSet.add(reservation);
+      held.push({ key: reservation, owner });
+      return true;
+    };
+    let tracked = false;
+    try {
+      if (key !== undefined) {
+        this.remoteInFlight.add(key);
+        tracked = true;
+      }
+      let paneId: string | null = null;
+      let action: "reused" | "created" = "reused";
+      let session: TeamDispatchSession | undefined;
+      const explicitPane = value.pane_id !== undefined && value.pane_id.trim() !== "" ? value.pane_id.trim() : undefined;
+
+      if (existing !== undefined) {
+        const existingSession = existing.session;
+        paneId = existingSession?.pane_id ?? existing.pane_id ?? null;
+        if (paneId === null) {
+          return { ok: false, code: "delivery_unknown", retryable: true, reason: "previous session receipt has no pane; refusing duplicate creation" };
+        }
+        action = existingSession?.action ?? "reused";
+        session = existingSession;
+        if (explicitPane !== undefined && explicitPane !== paneId) {
+          return { ok: false, code: "session_mismatch", retryable: false, reason: `idempotency key is bound to session ${paneId}, not ${explicitPane}`, pane_id: paneId, ...(session === undefined ? {} : { session }) };
+        }
+        if (session !== undefined) {
+          if (agentId !== "" && session.agent_id !== "" && session.agent_id !== agentId) {
+            return { ok: false, code: "session_mismatch", retryable: false, reason: `idempotency key is bound to agent ${session.agent_id}, not ${agentId}`, pane_id: paneId, session };
+          }
+          if (workspaceId !== undefined && session.workspace_id !== undefined && session.workspace_id !== workspaceId) {
+            return { ok: false, code: "session_mismatch", retryable: false, reason: `idempotency key is bound to workspace ${session.workspace}, not ${workspace}`, pane_id: paneId, session };
+          }
+        }
+        if (!hold(`local\0${paneId}`)) {
+          if (session === undefined) session = { pane_id: paneId, session_id: paneId, machine: machineName, workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }), agent_id: agentId, action };
+          if (key !== undefined) { deliveries[key] = { state: "provisioned", pane_id: paneId, session, at: iso() }; this.save(); }
+          return { ok: false, code: "session_busy", retryable: true, reason: `target session ${paneId} is receiving another delivery`, pane_id: paneId, session };
+        }
+        if (session === undefined) {
+          session = { pane_id: paneId, session_id: paneId, machine: machineName, workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }), agent_id: agentId, action };
+        }
+        if (key !== undefined) { deliveries[key] = { state: "provisioned", pane_id: paneId, session, at: iso() }; this.save(); }
+      } else if (explicitPane !== undefined) {
+        // An explicit pane is authoritative: never fall back to another session or create a new one.
+        paneId = explicitPane;
+        action = "reused";
+        session = { pane_id: paneId, session_id: paneId, machine: machineName, workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }), agent_id: agentId, action };
+        if (key !== undefined) { deliveries[key] = { state: "provisioned", pane_id: paneId, session, at: iso() }; this.save(); }
+        const validation = this.validatePaneLocal(paneId, validationTarget, "reused");
+        if (!validation.ok) {
+          const code = validation.code === "session_busy" ? "session_busy" : validation.code;
+          return { ok: false, code, retryable: failureInfo(code).retryable, reason: validation.message, pane_id: paneId, session };
+        }
+        if (!hold(`local\0${paneId}`)) {
+          return { ok: false, code: "session_busy", retryable: true, reason: `target session ${paneId} is receiving another delivery`, pane_id: paneId, session };
+        }
+      } else if (allowReuse && agentId !== "") {
+        const idle = this.sender.idlePane(workspaceId, workspace, agentId);
+        if (idle !== null) {
+          const validation = this.validatePaneLocal(idle, validationTarget, "reused");
+          if (validation.ok) {
+            paneId = idle;
+            action = "reused";
+            session = { pane_id: idle, session_id: idle, machine: machineName, workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }), agent_id: agentId, action };
+            if (key !== undefined) { deliveries[key] = { state: "provisioned", pane_id: idle, session, at: iso() }; this.save(); }
+            if (!hold(`local\0${idle}`)) {
+              return { ok: false, code: "session_busy", retryable: true, reason: `target session ${idle} is receiving another delivery`, pane_id: idle, session };
+            }
+          } else if (validation.code === "session_busy" || validation.code === "session_missing" || validation.code === "session_not_ready") {
+            // The idle pane went away; allow creation policy to handle it below.
+            paneId = null;
+          } else {
+            return { ok: false, code: validation.code, retryable: failureInfo(validation.code).retryable, reason: validation.message };
+          }
+        }
+      }
+      if (paneId === null) {
+        if (!(allowNew && agentId !== "" && this.sender.createSession !== undefined)) {
+          return { ok: false, reason: "no idle target session on this PC", code: "session_missing", retryable: false };
+        }
+        const createKey = `create\0${machineName}\0${workspaceId ?? workspace}\0${agentId}`;
+        if (!hold(createKey)) {
+          return { ok: false, reason: `another task is creating a ${agentId} session in ${workspace || workspaceId || "workspace"}`, code: "session_busy", retryable: true };
+        }
+        if (key !== undefined) {
+          deliveries[key] = { state: "creating", at: iso() };
+          this.save();
+        }
+        let createdRaw: TeamSessionProvisioned | string | null = null;
+        try {
+          createdRaw = await this.sender.createSession(workspaceId, workspace, label, value.start_command, {
+            machine: machineName, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+            workspace, agent_id: agentId, ...(model === "" ? {} : { model }), target: makeTarget(), timeout_ms: Math.max(100, deadline - Date.now()),
+          });
+        } catch (error) {
+          createdRaw = { pane_id: "", error: error instanceof Error ? error.message : String(error), code: "session_create_failed" };
+        }
+        const provisioned = this.sessionFromProvisioned(createdRaw, makeTarget(), undefined, "created");
+        if (provisioned === null) {
+          if (key !== undefined) { delete deliveries[key]; this.save(); }
+          const createdObject = typeof createdRaw === "object" && createdRaw !== null ? createdRaw : null;
+          const code = createdObject?.code ?? "session_create_failed";
+          return { ok: false, reason: createdObject?.error ?? "session creation failed", code, retryable: failureInfo(code).retryable };
+        }
+        paneId = provisioned.session.pane_id;
+        action = "created";
+        session = provisioned.session;
+        this.sender.setSessionCreated?.(paneId);
+        if (key !== undefined) { deliveries[key] = { state: "provisioned", pane_id: paneId, session, at: iso() }; this.save(); }
+        if (!hold(`local\0${paneId}`)) {
+          return { ok: false, code: "session_busy", retryable: true, reason: `target session ${paneId} is receiving another delivery`, pane_id: paneId, session };
+        }
+        const createdObject = provisioned.created;
+        if (createdObject?.error !== undefined && createdObject.code !== "session_not_ready") {
+          const code = createdObject.code ?? "session_create_failed";
+          return { ok: false, code, retryable: failureInfo(code).retryable, reason: createdObject.error, pane_id: paneId, session };
+        }
+      }
+      if (paneId === null) return { ok: false, reason: "no idle target session on this PC", code: "session_missing", retryable: false };
+      if (session === undefined) {
+        session = { pane_id: paneId, session_id: paneId, machine: machineName, workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }), agent_id: agentId, action };
+      }
+      if (key !== undefined && deliveries[key]?.state !== "provisioned") {
+        deliveries[key] = { state: "provisioned", pane_id: paneId, session, at: iso() };
+        this.save();
+      }
+      if (action === "created") {
+        const ready = await this.waitForPaneReady(paneId, validationTarget, "created", Math.max(0, deadline - Date.now()));
+        if (!ready) {
+          const check = this.validatePaneLocal(paneId, validationTarget, "created");
+          const code = !check.ok && check.code === "session_mismatch" ? "session_mismatch" : "session_not_ready";
+          return { ok: false, code, retryable: code === "session_not_ready", reason: !check.ok ? check.message : `session ${paneId} was not ready in time`, pane_id: paneId, session };
+        }
+      } else {
+        const validation = this.validatePaneLocal(paneId, validationTarget, "reused");
+        if (!validation.ok) {
+          return { ok: false, code: validation.code, retryable: failureInfo(validation.code).retryable, reason: validation.message, pane_id: paneId, session };
+        }
+      }
+      if (model !== "") {
+        const modelResult = await this.ensureModelLocal(makeTarget(paneId), paneId);
+        if (!modelResult.ok) {
+          return { ok: false, code: modelResult.code, retryable: failureInfo(modelResult.code).retryable, reason: modelResult.message, pane_id: paneId, session };
+        }
+      }
+      if (Date.now() >= deadline) {
+        return { ok: false, code: "session_not_ready", retryable: true, reason: "remote request budget exhausted before sending", pane_id: paneId, session };
+      }
+      const finalCheck = this.validatePaneLocal(paneId, validationTarget, action);
+      if (!finalCheck.ok) {
+        return { ok: false, code: finalCheck.code, retryable: failureInfo(finalCheck.code).retryable, reason: finalCheck.message, pane_id: paneId, session };
+      }
+      if (key !== undefined) {
+        deliveries[key] = { state: "sending", pane_id: paneId, session, at: iso() };
+        this.save();
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      let sent: { ok: boolean; reason?: string; code?: string; retryable?: boolean };
+      try {
+        const timeout = new Promise<{ ok: false; code: string; retryable: boolean; reason: string }>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve({ ok: false, code: "delivery_timeout", retryable: true, reason: `remote send timed out after ${timeoutMs}ms (outcome unknown)` });
+          }, Math.max(1, deadline - Date.now()));
+          (timer as { unref?: () => void }).unref?.();
+        });
+        const sending = Promise.resolve()
+          .then(() => this.sender!.send(paneId!, value.text!))
+          .catch((error) => ({ ok: false as const, code: "delivery_unknown", retryable: true, reason: error instanceof Error ? error.message : String(error) }));
+        sent = await Promise.race([sending, timeout]);
+        if (timer !== undefined) clearTimeout(timer);
+      } catch (error) {
+        if (timer !== undefined) clearTimeout(timer);
+        sent = { ok: false, code: "delivery_unknown", retryable: true, reason: error instanceof Error ? error.message : String(error) };
+      }
+      if (!sent.ok) {
+        const code = sent.code ?? "delivery_failed";
+        const ambiguous = timedOut || code === "delivery_timeout" || code === "delivery_unknown";
+        if (key !== undefined) {
+          deliveries[key] = ambiguous
+            ? { state: "unknown", pane_id: paneId, session, at: iso() }
+            : { state: "provisioned", pane_id: paneId, session, at: iso() };
+          this.save();
+        }
+        return {
+          ...sent, code,
+          retryable: sent.retryable ?? failureInfo(code).retryable,
+          pane_id: paneId, session, reused: action === "reused",
+        };
+      }
+      if (key !== undefined) {
+        deliveries[key] = { state: "sent", pane_id: paneId, session, at: iso() };
+        this.doc.remote_keys = [...(this.doc.remote_keys ?? []).filter((item) => item !== key), key].slice(-500);
+        this.save();
+      }
+      return { ok: true, pane_id: paneId, session, reused: action === "reused" };
+    } finally {
+      for (const item of held.reverse()) this.releasePane(item.key, item.owner);
+      if (tracked && key !== undefined) this.remoteInFlight.delete(key);
     }
-    return { ok: true, pane_id: paneId };
+  }
+
+  private makeFailure(code: string, message: string, target: TeamDispatchTarget, retryable?: boolean, at = iso()): TeamDispatchFailure {
+    const info = failureInfo(code);
+    return {
+      code, message, at, target,
+      retryable: retryable ?? info.retryable,
+      hints: info.hints,
+    };
+  }
+
+  private planTargets(task: TeamTask, plan: TeamTaskPlan): TeamDispatchTarget[] {
+    const team = this.doc.teams.find((item) => item.id === task.team_id);
+    const targetOf = (value: { target_id?: string; executor_id: string; machine: string; machine_id?: string; workspace: string; workspace_id?: string; pane_id?: string; model?: string }, index: number): TeamDispatchTarget => {
+      const executor = team?.executors.find((member) => member.id === value.executor_id);
+      const sameExecutor = executor !== undefined && executor.id === value.executor_id;
+      const sameMachine = sameExecutor && (value.machine_id !== undefined && executor.machine_id !== undefined
+        ? value.machine_id === executor.machine_id
+        : value.machine === executor.machine);
+      const sameWorkspace = sameExecutor && (value.workspace_id !== undefined && executor.workspace_id !== undefined
+        ? value.workspace_id === executor.workspace_id && (executor.workspace === undefined || value.workspace === executor.workspace)
+        : value.workspace === executor.workspace);
+      const paneId = value.pane_id ?? (sameExecutor && sameWorkspace ? executor.pane_id : undefined);
+      const workspaceId = value.workspace_id ?? (sameWorkspace ? executor.workspace_id : undefined);
+      const machineId = value.machine_id ?? (sameExecutor && sameMachine ? executor.machine_id : undefined);
+      const model = value.model ?? (sameExecutor ? executor.model : undefined);
+      return {
+        target_id: value.target_id ?? `t${index + 1}`,
+        executor_id: value.executor_id,
+        ...(executor === undefined ? {} : { agent_id: executor.agent_id }),
+        machine: value.machine,
+        ...(machineId === undefined ? {} : { machine_id: machineId }),
+        workspace: value.workspace,
+        ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+        ...(paneId === undefined ? {} : { pane_id: paneId }),
+        ...(model === undefined ? {} : { model }),
+      };
+    };
+    if (plan.targets !== undefined && plan.targets.length > 0) {
+      return plan.targets.map((target, index) => targetOf(target, index));
+    }
+    return [targetOf(plan, 0)];
+  }
+
+  private newRecord(task: TeamTask, plan: TeamTaskPlan, target: TeamDispatchTarget): TeamDispatchRecord {
+    const now = iso();
+    const dispatchId = `${task.id}:v${plan.version}:${target.target_id}`;
+    return {
+      dispatch_id: dispatchId,
+      target_id: target.target_id,
+      idempotency_key: `dispatch:${dispatchId}:a1:${randomUUID().slice(0, 8)}`,
+      target,
+      state: "pending",
+      attempt: 1,
+      started_at: now,
+      updated_at: now,
+    };
+  }
+
+  private applyRecordPatch(record: TeamDispatchRecord, patch: {
+    target?: TeamDispatchTarget; idempotency_key?: string; state?: TeamDispatchRecord["state"]; attempt?: number;
+    started_at?: string; updated_at?: string; finished_at?: string | null; pane_id?: string | null;
+    failure?: TeamDispatchFailure | null; preflight?: TeamPreflightResult;
+    session?: TeamDispatchSession | null; progress?: readonly TeamProvisionStep[] | null;
+  }): TeamDispatchRecord {
+    const finished_at = patch.finished_at === null ? undefined : (patch.finished_at ?? record.finished_at);
+    const pane_id = patch.pane_id === null ? undefined : (patch.pane_id ?? record.pane_id);
+    const failure = patch.failure === null ? undefined : (patch.failure ?? record.failure);
+    const preflight = patch.preflight ?? record.preflight;
+    const session = patch.session === null ? undefined : (patch.session ?? record.session);
+    const progress = patch.progress === null ? undefined : (patch.progress ?? record.progress);
+    return {
+      dispatch_id: record.dispatch_id,
+      target_id: record.target_id,
+      idempotency_key: patch.idempotency_key ?? record.idempotency_key,
+      target: patch.target ?? record.target,
+      state: patch.state ?? record.state,
+      attempt: patch.attempt ?? record.attempt,
+      started_at: patch.started_at ?? record.started_at,
+      updated_at: patch.updated_at ?? iso(),
+      ...(finished_at === undefined ? {} : { finished_at }),
+      ...(pane_id === undefined ? {} : { pane_id }),
+      ...(failure === undefined ? {} : { failure }),
+      ...(preflight === undefined ? {} : { preflight }),
+      ...(session === undefined ? {} : { session }),
+      ...(progress === undefined ? {} : { progress }),
+    };
+  }
+
+  private updateRecord(taskId: string, dispatchId: string, updater: (record: TeamDispatchRecord) => TeamDispatchRecord): TeamTask | undefined {
+    const task = this.task(taskId);
+    if (task === undefined) return undefined;
+    const records = (task.dispatch_records ?? []).map((record) => record.dispatch_id === dispatchId ? updater(record) : record);
+    const next: TeamTask = { ...task, dispatch_records: records, updated_at: iso() };
+    this.replace(next);
+    return next;
+  }
+
+  private finishRecord(taskId: string, dispatchId: string, patch: Parameters<TeamStore["applyRecordPatch"]>[1]): TeamTask | undefined {
+    const task = this.task(taskId);
+    if (task === undefined) return undefined;
+    const now = iso();
+    const records = (task.dispatch_records ?? []).map((record) => record.dispatch_id === dispatchId
+      ? this.applyRecordPatch(record, { updated_at: now, ...patch }) : record);
+    const next = this.deriveTask({ ...task, dispatch_records: records }, now);
+    this.replace(next);
+    return next;
+  }
+
+  private deriveTask(task: TeamTask, now = iso()): TeamTask {
+    const records = task.dispatch_records ?? [];
+    if (records.length === 0) return { ...task, updated_at: now };
+    let state: TeamTaskState;
+    if (records.every((record) => record.state === "succeeded")) state = "dispatched";
+    else if (records.some((record) => record.state === "dispatching" || record.state === "pending")) state = "dispatching";
+    else if (records.some((record) => record.state === "needs_action")) state = "needs_action";
+    else if (records.some((record) => record.state === "retryable_failed")) state = "dispatch_failed";
+    else state = "awaiting_dispatch";
+    const succeeded = records.filter((record) => record.state === "succeeded");
+    const failed = records.find((record) => record.state === "needs_action")
+      ?? records.find((record) => record.state === "retryable_failed");
+    const primary = succeeded.find((record) => record.target_id === "t1") ?? succeeded[0];
+    const note = failed?.failure !== undefined
+      ? `${failed.target.machine} / ${failed.target.workspace}: ${failed.failure.message}` : null;
+    const allDone = state === "dispatched";
+    return {
+      ...task,
+      state,
+      note,
+      dispatch_summary: this.summaryOf(task),
+      dispatched_at: allDone ? (task.dispatched_at ?? now) : null,
+      dispatch_target: primary === undefined ? task.dispatch_target : {
+        machine: primary.target.machine, workspace: primary.target.workspace,
+        ...(primary.pane_id === undefined ? {} : { pane_id: primary.pane_id }),
+      },
+      updated_at: now,
+    };
+  }
+
+  /** Live preflight for one target. Uses the host probe when provided, otherwise the generic sender capabilities. */
+  async preflightTarget(target: TeamDispatchTarget, executor: TeamMember | undefined, team: TeamConfig | undefined): Promise<TeamPreflightResult> {
+    const checkedAt = iso();
+    const ctx: TeamPreflightContext = {
+      agent_id: target.agent_id ?? executor?.agent_id ?? "",
+      ...(executor?.name === undefined ? {} : { executor_name: executor.name }),
+      ...(executor?.pane_id === undefined ? {} : { executor_pane_id: executor.pane_id }),
+      ...(executor?.start_command === undefined ? {} : { start_command: executor.start_command }),
+      session_policy: executor?.session_policy ?? "reuse_idle",
+      allow_reuse_idle: executor?.session_policy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true),
+      allow_new_session: executor?.session_policy === "create" || (team?.preferences.allow_new_session ?? true),
+    };
+    const probe: TeamPreflightTarget = {
+      ...(target.executor_id === undefined ? {} : { executor_id: target.executor_id }),
+      ...(ctx.agent_id === "" ? {} : { agent_id: ctx.agent_id }),
+      machine: target.machine,
+      ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+      workspace: target.workspace,
+      ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+      ...(target.pane_id === undefined ? {} : { pane_id: target.pane_id }),
+      ...(target.model === undefined ? {} : { model: target.model }),
+      ...(ctx.start_command === undefined ? {} : { start_command: ctx.start_command }),
+    };
+    let result: TeamPreflightResult;
+    if (this.sender?.preflight !== undefined) {
+      try {
+        const raw = await this.sender.preflight(probe, ctx);
+        result = {
+          ...raw,
+          checks: Array.isArray(raw.checks) ? raw.checks : [],
+          checked_at: raw.checked_at ?? checkedAt,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        result = {
+          ok: false, checked_at: checkedAt, code: "preflight_failed",
+          message: `预检探针异常：${message}`,
+          checks: [{ name: "machine", ok: false, code: "preflight_failed", message }],
+        };
+      }
+    } else {
+      result = await this.fallbackPreflight(probe, ctx, checkedAt);
+    }
+    if (!result.ok) return result;
+    const model = target.model?.trim() ?? "";
+    if (model === "") return result;
+    const probePane = result.pane_id ?? target.pane_id;
+    if (probePane === undefined) {
+      // A new session will be provisioned; its model is verified by the dispatch path right after creation and before sending.
+      return { ...result, checks: [...result.checks, { name: "model", ok: true, message: `模型 ${model} 将在创建会话后校验` }] };
+    }
+    const modelCheck = await this.checkModelForTarget(target, probePane);
+    const checks = [...result.checks, modelCheck.check];
+    if (!modelCheck.ok) {
+      return {
+        ok: false,
+        checked_at: result.checked_at ?? checkedAt,
+        checks,
+        code: modelCheck.code ?? "model_unavailable",
+        message: modelCheck.message ?? "模型预检失败",
+        retryable: false,
+        ...(result.pane_id === undefined ? {} : { pane_id: result.pane_id }),
+      };
+    }
+    return { ...result, checks };
+  }
+
+  private async fallbackPreflight(probe: TeamPreflightTarget, ctx: TeamPreflightContext, checkedAt: string): Promise<TeamPreflightResult> {
+    const checks: TeamPreflightCheck[] = [];
+    const result = (code: string, message: string, retryable?: boolean, paneId?: string): TeamPreflightResult => ({
+      ok: false, checked_at: checkedAt, code, message, checks,
+      ...(retryable === undefined ? {} : { retryable }),
+      ...(paneId === undefined ? {} : { pane_id: paneId }),
+    });
+    if (this.sender === null) {
+      checks.push({ name: "machine", ok: false, code: "no_dispatch_channel", message: "本机没有可用的派发通道" });
+      return result("no_dispatch_channel", "No dispatch channel on this PC.");
+    }
+    const agentId = ctx.agent_id;
+    if (agentId === "" || resolveReportAgent(agentId) === null) {
+      checks.push({ name: "agent", ok: false, code: "agent_unknown", message: `未知 Agent: ${agentId || "（未配置）"}` });
+      return result("agent_unknown", `Executor has no valid agent_id (${agentId || "empty"}).`);
+    }
+    checks.push({ name: "agent", ok: true, message: `Agent ${agentId} 已配置` });
+    const route = this.routeFor(probe);
+    if (!route.ok) {
+      checks.push({ name: "machine", ok: false, code: route.code, message: route.message });
+      return result(route.code, route.message, false);
+    }
+    checks.push({ name: "machine", ok: true, message: route.kind === "local" ? `本机 ${probe.machine}` : `目标机器 ${probe.machine} 已连接` });
+    checks.push({ name: "workspace", ok: true, message: `工作区 ${probe.workspace}（发送前实时校验）` });
+    const validationTarget = {
+      machine: probe.machine,
+      ...(probe.machine_id === undefined ? {} : { machine_id: probe.machine_id }),
+      workspace: probe.workspace,
+      ...(probe.workspace_id === undefined ? {} : { workspace_id: probe.workspace_id }),
+      agent_id: agentId,
+    };
+    let chosen: string | undefined = probe.pane_id;
+    if (chosen !== undefined) {
+      const validation = this.validatePaneLocal(chosen, validationTarget);
+      if (!validation.ok) {
+        checks.push({ name: "session", ok: false, code: validation.code, message: validation.message });
+        return result(validation.code, validation.message, false);
+      }
+      checks.push({ name: "session", ok: true, message: `将使用会话 ${chosen}` });
+    } else if (ctx.allow_reuse_idle) {
+      const idle = this.sender.idlePane(probe.workspace_id, probe.workspace, agentId);
+      if (idle !== null) {
+        const validation = this.validatePaneLocal(idle, validationTarget);
+        if (validation.ok) {
+          chosen = idle;
+          checks.push({ name: "session", ok: true, message: `将使用会话 ${chosen}` });
+        } else if (validation.code !== "session_busy" && validation.code !== "session_missing" && validation.code !== "session_not_ready") {
+          checks.push({ name: "session", ok: false, code: validation.code, message: validation.message });
+          return result(validation.code, validation.message, false);
+        }
+      }
+    }
+    if (chosen === undefined) {
+      if (ctx.allow_new_session && this.sender.createSession !== undefined) {
+        checks.push({ name: "session", ok: true, message: `将在派发时创建 ${agentId} 会话并等待就绪` });
+        return { ok: true, checked_at: checkedAt, checks };
+      }
+      checks.push({ name: "session", ok: false, code: "session_missing", message: `工作区 ${probe.workspace} 没有可用的空闲 ${agentId} 会话，且未允许新建会话` });
+      return result("session_missing", `No idle ${agentId} session in workspace ${probe.workspace}.`, false);
+    }
+    return { ok: true, checked_at: checkedAt, checks, pane_id: chosen };
+  }
+
+  private async preflightForTask(task: TeamTask, plan: TeamTaskPlan, target: TeamDispatchTarget): Promise<TeamPreflightResult> {
+    const team = this.doc.teams.find((item) => item.id === task.team_id);
+    const executor = team?.executors.find((member) => member.id === target.executor_id);
+    return this.preflightTarget(target, executor, team);
+  }
+
+  /** Run preflight for the task's plan/targets without changing dispatch state or sending anything. */
+  async preflightTask(id: string): Promise<TeamOutcome<{ task_id: string; version: number; targets: { target_id: string; target: TeamDispatchTarget; preflight: TeamPreflightResult }[] }>> {
+    const task = this.task(id);
+    if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    if (task.plan === null) return fail(409, "no_plan", "No completed plan to preflight yet");
+    const plan = task.plan;
+    const records = task.dispatch_records !== undefined && task.dispatch_records.length > 0 ? task.dispatch_records : undefined;
+    const targets = records !== undefined
+      ? records.map((record) => record.target)
+      : this.planTargets(task, plan);
+    const results = [];
+    for (const target of targets) {
+      results.push({ target_id: target.target_id, target, preflight: await this.preflightForTask(task, plan, target) });
+    }
+    return { ok: true, value: { task_id: id, version: plan.version, targets: results } };
+  }
+
+  private withDispatchLock(id: string, run: () => Promise<TeamOutcome<TeamTask>>): Promise<TeamOutcome<TeamTask>> {
+    const existing = this.inFlight.get(id);
+    if (existing !== undefined) return existing;
+    const promise = run().finally(() => { this.inFlight.delete(id); });
+    this.inFlight.set(id, promise);
+    return promise;
   }
 
   /**
-   * Dispatch the confirmed plan version exactly once. Busy session → needs_action
-   * (never force input); repeat calls after dispatch return the same card.
+   * Dispatch the confirmed plan version exactly once. Repeating a click while in flight joins
+   * the same attempt; a succeeded card returns itself. Failures are recorded per target with a
+   * stable dispatch id and idempotency key so retries never duplicate a delivered prompt.
    */
-  async dispatch(id: string): Promise<TeamOutcome<TeamTask>> {
+  dispatch(id: string): Promise<TeamOutcome<TeamTask>> {
+    return this.withDispatchLock(id, () => this.dispatchInner(id));
+  }
+
+  private async dispatchInner(id: string): Promise<TeamOutcome<TeamTask>> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    if (task.state === "dispatched") return { ok: true, value: task };
+    if (task.state === "dispatching") return { ok: true, value: task };
+    if (task.plan === null || task.confirmed_version === null || task.confirmed_version !== task.plan.version) {
+      return fail(409, "not_confirmed", "Confirm the completed plan before dispatching");
+    }
+    const plan = task.plan;
+    if (plan.requirement_id !== task.id || plan.requirement_version !== (task.version ?? 1)) {
+      return fail(409, "version_mismatch", `Plan version does not match requirement ${task.id} v${task.version ?? 1}; ask the coordinator to resubmit`);
+    }
+    const targetList = this.planTargets(task, plan);
+    let records = task.dispatch_records !== undefined && task.dispatch_records.length > 0
+      ? [...task.dispatch_records]
+      : targetList.map((target) => this.newRecord(task, plan, target));
+    if (task.dispatch_records === undefined || task.dispatch_records.length === 0) {
+      const now = iso();
+      const next: TeamTask = {
+        ...task, dispatch_records: records, state: "dispatching", note: null,
+        updated_at: now,
+        activity: [...(task.activity ?? []), { at: now, kind: "dispatch_started", text: `派发开始：${records.length} 个目标` }].slice(-60),
+      };
+      this.replace(next);
+    }
+    const pending = records.filter((record) => record.state !== "succeeded").map((record) => record.dispatch_id);
+    if (pending.length === 0) {
+      const final = this.deriveTask(this.task(id)!);
+      this.replace(final);
+      return { ok: true, value: final };
+    }
+    const result = await this.runDispatchRecords(id, plan, pending);
+    return { ok: true, value: result };
+  }
+
+  private async runDispatchRecords(id: string, plan: TeamTaskPlan, dispatchIds: readonly string[]): Promise<TeamTask> {
+    for (const dispatchId of dispatchIds) {
+      const before = this.task(id);
+      const record = before?.dispatch_records?.find((item) => item.dispatch_id === dispatchId);
+      if (before === undefined || record === undefined || record.state === "succeeded") continue;
+      const now = iso();
+      this.updateRecord(id, dispatchId, (current) => this.applyRecordPatch(current, {
+        state: "dispatching", started_at: now, updated_at: now, finished_at: null, failure: null,
+      }));
+      const startedTask = this.task(id);
+      if (startedTask !== undefined) this.replace(this.deriveTask(startedTask, now));
+      await this.dispatchOne(id, plan, dispatchId);
+    }
+    const task = this.task(id);
+    if (task === undefined) throw new Error(`Task ${id} disappeared during dispatch`);
+    const final = this.deriveTask(task);
+    this.replace(final);
+    return final;
+  }
+
+  private async dispatchOne(taskId: string, plan: TeamTaskPlan, dispatchId: string): Promise<void> {
+    const task = this.task(taskId);
+    if (task === undefined) return;
+    const record = task.dispatch_records?.find((item) => item.dispatch_id === dispatchId);
+    if (record === undefined) return;
+    const target = record.target;
+    const team = this.doc.teams.find((item) => item.id === task.team_id);
+    const executor = team?.executors.find((member) => member.id === target.executor_id);
+    this.addProgress(taskId, dispatchId, { stage: "prepare", state: "in_progress", message: `准备 ${target.machine}/${target.workspace} 上的执行环境` });
+    const retainedPane = record.session?.pane_id ?? record.pane_id;
+    const retainedCreated = record.session?.action === "created";
+    const preflightTarget: TeamDispatchTarget = target.pane_id === undefined && retainedPane !== undefined && !retainedCreated
+      ? { ...target, pane_id: retainedPane } : target;
+    const preflight = await this.preflightForTask(task, plan, preflightTarget);
+    if (!preflight.ok) {
+      const code = preflight.code ?? "preflight_failed";
+      const retryable = preflight.retryable ?? failureInfo(code).retryable;
+      const failure = this.makeFailure(code, preflight.message ?? "派发前预检失败", target, retryable);
+      this.addProgress(taskId, dispatchId, { stage: "prepare", state: "failed", code, message: failure.message });
+      this.finishRecord(taskId, dispatchId, {
+        state: retryable ? "retryable_failed" : "needs_action",
+        finished_at: iso(), failure, preflight,
+      });
+      this.logActivity(taskId, "dispatch_failed", `目标 ${target.machine}/${target.workspace} 预检失败：${failure.message}`);
+      const current = this.task(taskId);
+      if (current !== undefined) this.replace(this.deriveTask(current));
+      return;
+    }
+    this.addProgress(taskId, dispatchId, { stage: "prepare", state: "done", message: `目标 ${target.machine}/${target.workspace} 预检通过` });
+    if (this.sender === null) {
+      await this.failRecord(taskId, dispatchId, "no_dispatch_channel", "no dispatch channel on this PC", target, false, preflight);
+      return;
+    }
+    const route = this.routeFor(target);
+    if (!route.ok) {
+      await this.failRecord(taskId, dispatchId, route.code, route.message, target, false, preflight);
+      return;
+    }
+    const agentId = target.agent_id ?? executor?.agent_id;
+    const validationTarget = {
+      machine: target.machine,
+      ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+      workspace: target.workspace,
+      ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+      ...(agentId === undefined ? {} : { agent_id: agentId }),
+    };
+    const prompt = this.executorPrompt(task, plan);
+    const receipts = this.doc.delivery_receipts ??= {};
+    const key = record.idempotency_key;
+    const held: { key: string; owner: string }[] = [];
+    const heldSet = new Set<string>();
+    const hold = (reservation: string, owner = dispatchId): boolean => {
+      if (heldSet.has(reservation)) return true;
+      if (!this.reservePane(reservation, owner)) return false;
+      heldSet.add(reservation);
+      held.push({ key: reservation, owner });
+      return true;
+    };
+    try {
+      if (route.kind === "local") {
+        const existingReceipt = receipts[key];
+        if (existingReceipt?.state === "sent") {
+          this.addProgress(taskId, dispatchId, { stage: "deliver", state: "done", message: `已投递到会话 ${existingReceipt.pane_id ?? record.pane_id ?? ""}（幂等去重）` });
+          this.addProgress(taskId, dispatchId, { stage: "started", state: "done", message: `执行已开始：${existingReceipt.pane_id ?? record.pane_id ?? ""}` });
+          this.completeRecord(taskId, dispatchId, existingReceipt.pane_id ?? record.pane_id, preflight, true, existingReceipt.session ?? record.session);
+          return;
+        }
+        if (existingReceipt?.state === "unknown") {
+          const failure = this.makeFailure("delivery_unknown", "上一次投递结果不确定；为避免重复执行，请确认后可换目标或显式新尝试重发。", target, false);
+          this.addProgress(taskId, dispatchId, { stage: "deliver", state: "failed", code: "delivery_unknown", message: failure.message });
+          this.finishRecord(taskId, dispatchId, {
+            state: "needs_action", finished_at: iso(), failure, preflight,
+            ...(existingReceipt.session === undefined && record.session === undefined ? {} : { session: existingReceipt.session ?? record.session }),
+          });
+          this.logActivity(taskId, "dispatch_unknown", `目标 ${target.machine}/${target.workspace} 投递结果不确定，已阻止自动重复发送`);
+          const current = this.task(taskId);
+          if (current !== undefined) this.replace(this.deriveTask(current));
+          return;
+        }
+        if (existingReceipt?.state === "creating" && existingReceipt.pane_id === undefined && existingReceipt.session === undefined) {
+          const failure = this.makeFailure("delivery_unknown", "上一次会话创建结果不确定；为避免重复创建，请显式新尝试或人工确认。", target, false);
+          this.addProgress(taskId, dispatchId, { stage: "create", state: "failed", code: "delivery_unknown", message: failure.message });
+          this.finishRecord(taskId, dispatchId, { state: "needs_action", finished_at: iso(), failure, preflight });
+          const current = this.task(taskId);
+          if (current !== undefined) this.replace(this.deriveTask(current));
+          return;
+        }
+        const contextAllowsReuse = executor?.session_policy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true);
+        const contextAllowsNew = executor?.session_policy === "create" || (team?.preferences.allow_new_session ?? true);
+        const existingSession = record.session ?? existingReceipt?.session;
+        const savedPane = existingSession?.pane_id ?? existingReceipt?.pane_id ?? record.pane_id;
+        const explicitPane = target.pane_id !== undefined && target.pane_id.trim() !== "" ? target.pane_id : undefined;
+        const fixedPane = savedPane ?? explicitPane;
+        let paneId: string | null = fixedPane ?? preflight.pane_id ?? null;
+        let session: TeamDispatchSession | undefined = existingSession;
+        let action: "reused" | "created" = existingSession?.action ?? "reused";
+        let createProgress = false;
+        const branchDeadline = Date.now() + this.dispatchTimeoutMs;
+        const ensureSession = (pane: string, act: "reused" | "created"): TeamDispatchSession =>
+          this.sessionFromProvisioned(pane, target, executor, act)?.session ?? {
+            pane_id: pane, session_id: pane, machine: target.machine, workspace: target.workspace,
+            ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+            agent_id: target.agent_id ?? executor?.agent_id ?? "", action: act,
+          };
+        const persistProvisioned = (pane: string, sess: TeamDispatchSession): void => {
+          if (key === undefined) return;
+          receipts[key] = { state: "provisioned", pane_id: pane, session: sess, at: iso() };
+          this.save();
+        };
+        const failProvision = async (code: string, message: string, retryable: boolean, currentSession?: TeamDispatchSession): Promise<void> => {
+          this.addProgress(taskId, dispatchId, { stage: "failed", state: "failed", code, message });
+          await this.failRecord(taskId, dispatchId, code, message, target, retryable, preflight, currentSession ?? session);
+        };
+
+        if (paneId !== null) {
+          if (session === undefined) session = ensureSession(paneId, existingSession?.action ?? (savedPane !== undefined ? "reused" : "reused"));
+          action = session.action;
+          if (action === "created") {
+            persistProvisioned(paneId, session);
+            if (!hold(this.reservationKey(target, paneId))) {
+              await failProvision("session_busy", `会话 ${paneId} 正被其他任务占用`, true, session);
+              return;
+            }
+            this.addProgress(taskId, dispatchId, { stage: "create", state: "done", message: `继续使用已创建会话 ${paneId}` });
+            createProgress = true;
+          } else {
+            const validation = this.validatePaneLocal(paneId, validationTarget, "reused");
+            if (!validation.ok) {
+              persistProvisioned(paneId, session);
+              await failProvision(validation.code, validation.message, failureInfo(validation.code).retryable, session);
+              return;
+            }
+            persistProvisioned(paneId, session);
+            if (!hold(this.reservationKey(target, paneId))) {
+              await failProvision("session_busy", `会话 ${paneId} 正被其他任务占用`, true, session);
+              return;
+            }
+            this.addProgress(taskId, dispatchId, { stage: "create", state: "done", message: `使用会话 ${paneId}` });
+            createProgress = true;
+          }
+        } else if (executor !== undefined && contextAllowsReuse) {
+          const idle = this.sender.idlePane(target.workspace_id ?? executor.workspace_id, target.workspace, executor.agent_id);
+          if (idle !== null) {
+            const candidate = ensureSession(idle, "reused");
+            const validation = this.validatePaneLocal(idle, validationTarget, "reused");
+            if (!validation.ok) {
+              persistProvisioned(idle, candidate);
+              await failProvision(validation.code, validation.message, failureInfo(validation.code).retryable, candidate);
+              return;
+            }
+            paneId = idle;
+            action = "reused";
+            session = candidate;
+            persistProvisioned(idle, session);
+            if (!hold(this.reservationKey(target, idle))) {
+              await failProvision("session_busy", `会话 ${idle} 正被其他任务占用`, true, session);
+              return;
+            }
+            this.addProgress(taskId, dispatchId, { stage: "create", state: "done", message: `复用空闲会话 ${idle}` });
+            createProgress = true;
+          }
+        }
+        if (paneId === null) {
+          if (executor !== undefined && contextAllowsNew && this.sender.createSession !== undefined) {
+            const createKey = `local:create\0${target.machine_id ?? target.machine}\0${target.workspace_id ?? executor.workspace_id ?? target.workspace}\0${executor.agent_id}`;
+            if (!hold(createKey)) {
+              await failProvision("session_busy", `目标 ${target.machine}/${target.workspace} 正在创建 ${executor.agent_id} 会话`, true);
+              return;
+            }
+            this.addProgress(taskId, dispatchId, { stage: "create", state: "in_progress", message: `在 ${target.machine}/${target.workspace} 创建 ${executor.agent_id} 会话` });
+            createProgress = true;
+            if (key !== undefined) {
+              receipts[key] = { state: "creating", at: iso() };
+              this.save();
+            }
+            let created: TeamSessionProvisioned | string | null = null;
+            try {
+              const targetModel = target.model ?? executor.model;
+              created = await this.sender.createSession(
+                target.workspace_id ?? executor.workspace_id,
+                target.workspace,
+                executor.name,
+                executor.start_command,
+                {
+                  machine: target.machine,
+                  ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+                  workspace: target.workspace,
+                  ...((target.workspace_id ?? executor.workspace_id) === undefined ? {} : { workspace_id: target.workspace_id ?? executor.workspace_id }),
+                  agent_id: executor.agent_id,
+                  ...(targetModel === undefined || targetModel === "" ? {} : { model: targetModel }),
+                  target,
+                  timeout_ms: Math.max(100, Math.min(this.readyTimeoutMs, branchDeadline - Date.now() - 500)),
+                },
+              );
+            } catch (error) {
+              created = { pane_id: "", error: error instanceof Error ? error.message : String(error), code: "session_create_failed" };
+            }
+            const provisioned = this.sessionFromProvisioned(created, target, executor, "created");
+            if (provisioned === null) {
+              if (key !== undefined) { delete receipts[key]; this.save(); }
+              const createdObject = typeof created === "object" && created !== null ? created : null;
+              const detail = createdObject?.error === undefined ? "" : `：${createdObject.error}`;
+              const code = createdObject?.code ?? "session_create_failed";
+              const message = `无法在 ${target.machine}/${target.workspace} 创建 ${executor.agent_id} 会话${detail}`;
+              this.addProgress(taskId, dispatchId, { stage: "create", state: "failed", code, message });
+              await this.failRecord(taskId, dispatchId, code, message, target, failureInfo(code).retryable, preflight);
+              return;
+            }
+            paneId = provisioned.session.pane_id;
+            session = provisioned.session;
+            action = "created";
+            this.setRecordSession(taskId, dispatchId, session);
+            persistProvisioned(paneId, session);
+            this.addProgress(taskId, dispatchId, { stage: "create", state: "done", message: `已创建会话 ${paneId}` });
+            const createdObject = provisioned.created;
+            if (createdObject?.error !== undefined && createdObject.code !== "session_not_ready") {
+              const code = createdObject.code ?? "session_create_failed";
+              const message = createdObject.error;
+              this.addProgress(taskId, dispatchId, { stage: "create", state: "failed", code, message });
+              await this.failRecord(taskId, dispatchId, code, message, target, failureInfo(code).retryable, preflight, session);
+              return;
+            }
+            if (!hold(this.reservationKey(target, paneId))) {
+              await failProvision("session_busy", `会话 ${paneId} 正被其他任务占用`, true, session);
+              return;
+            }
+          } else {
+            const message = `工作区 ${target.workspace} 没有可用的 ${executor?.agent_id ?? agentId ?? "Agent"} 会话`;
+            await failProvision("session_missing", message, false);
+            return;
+          }
+        }
+        if (paneId === null) {
+          await failProvision("session_missing", `工作区 ${target.workspace} 没有可用的 ${executor?.agent_id ?? agentId ?? "Agent"} 会话`, false);
+          return;
+        }
+        if (session === undefined) session = ensureSession(paneId, action);
+        persistProvisioned(paneId, session);
+        this.setRecordSession(taskId, dispatchId, session);
+        if (!createProgress) this.addProgress(taskId, dispatchId, { stage: "create", state: "done", message: `使用会话 ${paneId}` });
+        this.addProgress(taskId, dispatchId, {
+          stage: "ready", state: "in_progress",
+          message: action === "created" ? `等待会话 ${paneId} 中的 Agent 就绪` : `检查会话 ${paneId} 是否就绪`,
+        });
+        const readyBudget = Math.max(0, Math.min(this.readyTimeoutMs, branchDeadline - Date.now()));
+        const ready = await this.waitForPaneReady(paneId, validationTarget, action, readyBudget);
+        if (!ready) {
+          const check = this.validatePaneLocal(paneId, validationTarget, action);
+          if (!check.ok && check.code === "session_mismatch") await failProvision("session_mismatch", check.message, false, session);
+          else await failProvision("session_not_ready", `会话 ${paneId} 中的 Agent 未在超时内就绪`, true, session);
+          return;
+        }
+        const identity = this.validatePaneLocal(paneId, validationTarget, action);
+        if (!identity.ok) {
+          const code = identity.code === "session_mismatch" ? "session_mismatch" : identity.code;
+          await failProvision(code, identity.message, failureInfo(code).retryable, session);
+          return;
+        }
+        this.addProgress(taskId, dispatchId, { stage: "ready", state: "done", message: `会话 ${paneId} 已就绪` });
+        if ((target.model?.trim() ?? "") !== "") {
+          const modelResult = await this.ensureModelForTarget(target, paneId);
+          if (!modelResult.ok) {
+            await failProvision(modelResult.code, modelResult.message, failureInfo(modelResult.code).retryable, session);
+            return;
+          }
+        }
+        const finalValidation = this.validatePaneLocal(paneId, validationTarget, action);
+        if (!finalValidation.ok) {
+          const code = finalValidation.code;
+          await failProvision(code, finalValidation.message, failureInfo(code).retryable, session);
+          return;
+        }
+        const remaining = branchDeadline - Date.now();
+        if (remaining <= 0) {
+          await failProvision("session_not_ready", "派发预算在发送前耗尽", true, session);
+          return;
+        }
+        this.addProgress(taskId, dispatchId, { stage: "deliver", state: "in_progress", message: `投递任务到会话 ${paneId}` });
+        receipts[key] = { state: "sending", pane_id: paneId, session, at: iso() };
+        this.save();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        try {
+          const timeout = new Promise<{ ok: false; code: string; retryable: boolean; reason: string }>((resolve) => {
+            timer = setTimeout(() => { timedOut = true; resolve({ ok: false, code: "delivery_timeout", retryable: true, reason: `local send timed out after ${Math.max(1, remaining)}ms (outcome unknown)` }); }, Math.max(1, remaining));
+            (timer as { unref?: () => void }).unref?.();
+          });
+          const sent = await Promise.race([
+            this.sender.send(paneId, prompt).catch((error) => ({ ok: false as const, code: "delivery_unknown", retryable: true, reason: error instanceof Error ? error.message : String(error) })),
+            timeout,
+          ]);
+          if (timer !== undefined) clearTimeout(timer);
+          if (sent.ok) {
+            receipts[key] = { state: "sent", pane_id: paneId, session, at: iso() };
+            this.save();
+            this.addProgress(taskId, dispatchId, { stage: "deliver", state: "done", message: `已投递到会话 ${paneId}` });
+            this.addProgress(taskId, dispatchId, { stage: "started", state: "done", message: `执行已开始：${paneId}` });
+            this.completeRecord(taskId, dispatchId, paneId, preflight, false, session);
+            return;
+          }
+          const code = sent.code ?? "delivery_failed";
+          const ambiguous = timedOut || code === "delivery_timeout" || code === "delivery_unknown";
+          receipts[key] = ambiguous
+            ? { state: "unknown", pane_id: paneId, session, at: iso() }
+            : { state: "provisioned", pane_id: paneId, session, at: iso() };
+          this.save();
+          const retryable = sent.retryable ?? failureInfo(code).retryable;
+          this.addProgress(taskId, dispatchId, { stage: "deliver", state: "failed", code, message: sent.reason ?? "发送失败" });
+          await this.failRecord(taskId, dispatchId, code, sent.reason ?? "发送失败", target, retryable, preflight, session);
+        } catch (error) {
+          if (timer !== undefined) clearTimeout(timer);
+          receipts[key] = { state: "unknown", pane_id: paneId, session, at: iso() };
+          this.save();
+          const message = error instanceof Error ? error.message : String(error);
+          this.addProgress(taskId, dispatchId, { stage: "deliver", state: "failed", code: "delivery_unknown", message });
+          await this.failRecord(taskId, dispatchId, "delivery_unknown", message, target, true, preflight, session);
+        }
+        return;
+      }
+
+      // Cross-PC dispatch: remote-send remembers the idempotency key on the peer as well and provisions there when allowed.
+      const existingReceipt = receipts[key];
+      if (existingReceipt?.state === "sent") {
+        this.addProgress(taskId, dispatchId, { stage: "deliver", state: "done", message: `已投递到远端会话 ${existingReceipt.pane_id ?? record.pane_id ?? ""}（幂等去重）` });
+        this.addProgress(taskId, dispatchId, { stage: "started", state: "done", message: `执行已开始：${existingReceipt.pane_id ?? record.pane_id ?? ""}` });
+        this.completeRecord(taskId, dispatchId, existingReceipt.pane_id ?? record.pane_id, preflight, true, existingReceipt.session ?? record.session);
+        return;
+      }
+      if (existingReceipt?.state === "unknown" || existingReceipt?.state === "sending") {
+        const failure = this.makeFailure("delivery_unknown", "上一次远端投递结果不确定；为避免重复执行，请确认后可显式新尝试重发。", target, false);
+        this.addProgress(taskId, dispatchId, { stage: "deliver", state: "failed", code: "delivery_unknown", message: failure.message });
+        this.finishRecord(taskId, dispatchId, {
+          state: "needs_action", finished_at: iso(), failure, preflight,
+          ...(existingReceipt?.session === undefined && record.session === undefined ? {} : { session: existingReceipt?.session ?? record.session }),
+        });
+        this.logActivity(taskId, "dispatch_unknown", `目标 ${target.machine}/${target.workspace} 远端投递结果不确定，已阻止自动重复发送`);
+        const current = this.task(taskId);
+        if (current !== undefined) this.replace(this.deriveTask(current));
+        return;
+      }
+      if (existingReceipt?.state === "creating" && existingReceipt.pane_id === undefined && existingReceipt.session === undefined) {
+        const failure = this.makeFailure("delivery_unknown", "上一次远端会话准备结果不确定；为避免重复创建，请显式新尝试或人工确认。", target, false);
+        this.addProgress(taskId, dispatchId, { stage: "create", state: "failed", code: "delivery_unknown", message: failure.message });
+        this.finishRecord(taskId, dispatchId, { state: "needs_action", finished_at: iso(), failure, preflight });
+        const current = this.task(taskId);
+        if (current !== undefined) this.replace(this.deriveTask(current));
+        return;
+      }
+      if (executor === undefined) {
+        await this.failRecord(taskId, dispatchId, "agent_unknown", `执行者 ${target.executor_id} 已不在团队中`, target, false, preflight);
+        return;
+      }
+      const localAllowsReuse = executor.session_policy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true);
+      const localAllowsNew = executor.session_policy === "create" || (team?.preferences.allow_new_session ?? true);
+      const existingSession = record.session ?? existingReceipt?.session;
+      const savedPane = existingSession?.pane_id ?? existingReceipt?.pane_id ?? record.pane_id;
+      const explicitPane = target.pane_id !== undefined && target.pane_id.trim() !== "" ? target.pane_id : undefined;
+      const fixedPane = savedPane ?? explicitPane;
+      let paneId: string | null = fixedPane ?? preflight.pane_id ?? null;
+      let action: "reused" | "created" = existingSession?.action ?? "reused";
+      let session: TeamDispatchSession | undefined = existingSession;
+      const ensureSession = (pane: string, act: "reused" | "created"): TeamDispatchSession =>
+        this.sessionFromProvisioned(pane, target, executor, act)?.session ?? {
+          pane_id: pane, session_id: pane, machine: target.machine, workspace: target.workspace,
+          ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+          agent_id: target.agent_id ?? executor.agent_id, action: act,
+        };
+      const persistProvisioned = (pane: string, sess: TeamDispatchSession): void => {
+        if (key === undefined) return;
+        receipts[key] = { state: "provisioned", pane_id: pane, session: sess, at: iso() };
+        this.save();
+      };
+      const retainedCreatedSession = existingSession?.action === "created";
+      if (paneId !== null) {
+        if (session === undefined) session = ensureSession(paneId, existingSession?.action ?? "reused");
+        action = session.action;
+        persistProvisioned(paneId, session);
+        this.setRecordSession(taskId, dispatchId, session);
+        if (!hold(this.reservationKey(target, paneId))) {
+          this.addProgress(taskId, dispatchId, { stage: "ready", state: "failed", code: "session_busy", message: `会话 ${paneId} 正被其他任务占用` });
+          await this.failRecord(taskId, dispatchId, "session_busy", `会话 ${paneId} 正被其他任务占用`, target, true, preflight, session);
+          return;
+        }
+        if (!retainedCreatedSession) {
+          if ((target.model?.trim() ?? "") !== "") {
+            const modelResult = await this.ensureModelForTarget(target, paneId);
+            if (!modelResult.ok) {
+              this.addProgress(taskId, dispatchId, { stage: "ready", state: "failed", code: modelResult.code, message: modelResult.message });
+              await this.failRecord(taskId, dispatchId, modelResult.code, modelResult.message, target, failureInfo(modelResult.code).retryable, preflight, session);
+              return;
+            }
+          }
+          const recheck = await this.preflightForTask(task, plan, { ...target, pane_id: paneId });
+          if (!recheck.ok) {
+            const code = recheck.code ?? "preflight_failed";
+            const retryable = recheck.retryable ?? failureInfo(code).retryable;
+            this.addProgress(taskId, dispatchId, { stage: "ready", state: "failed", code, message: recheck.message ?? "发送前预检失败" });
+            await this.failRecord(taskId, dispatchId, code, recheck.message ?? "发送前预检失败", target, retryable, recheck, session);
+            return;
+          }
+        }
+        this.addProgress(taskId, dispatchId, { stage: "create", state: "done", message: action === "created" ? `继续使用已准备会话 ${paneId}` : `使用远端会话 ${paneId}` });
+      } else {
+        this.addProgress(taskId, dispatchId, { stage: "create", state: "in_progress", message: `在 ${target.machine}/${target.workspace} 准备 ${executor.agent_id} 会话` });
+      }
+      receipts[key] = { state: "sending", ...(paneId === null ? {} : { pane_id: paneId }), ...(session === undefined ? {} : { session }), at: iso() };
+      this.save();
+      const sent = await this.sendToMember(
+        {
+          ...executor,
+          machine: target.machine,
+          ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+          ...(paneId === null ? {} : { pane_id: paneId }),
+          ...((target.workspace_id ?? executor.workspace_id) === undefined ? {} : { workspace_id: target.workspace_id ?? executor.workspace_id }),
+          workspace: target.workspace,
+          model: target.model ?? executor.model,
+          allow_reuse_idle: localAllowsReuse,
+          allow_new_session: localAllowsNew,
+          session_policy: executor.session_policy,
+        },
+        prompt,
+        key,
+      );
+      if (!sent.ok) {
+        const code = sent.code ?? "delivery_failed";
+        const ambiguous = code === "delivery_unknown" || code === "delivery_timeout";
+        const returnedPane = sent.pane_id ?? paneId ?? undefined;
+        const returnedSession = sent.session ?? session ?? (returnedPane === undefined ? undefined : ensureSession(returnedPane, action));
+        if (returnedSession !== undefined) this.setRecordSession(taskId, dispatchId, returnedSession);
+        if (key !== undefined) {
+          if (ambiguous) {
+            receipts[key] = { state: "unknown", ...(returnedPane === undefined ? {} : { pane_id: returnedPane }), ...(returnedSession === undefined ? {} : { session: returnedSession }), at: iso() };
+          } else if (returnedPane !== undefined || returnedSession !== undefined) {
+            receipts[key] = { state: "provisioned", ...(returnedPane === undefined ? {} : { pane_id: returnedPane }), ...(returnedSession === undefined ? {} : { session: returnedSession }), at: iso() };
+          } else {
+            delete receipts[key];
+          }
+          this.save();
+        }
+        const message = sent.reason ?? "目标机器派发失败";
+        if (returnedSession === undefined && returnedPane === undefined) {
+          this.addProgress(taskId, dispatchId, { stage: "create", state: "failed", code, message });
+        } else {
+          this.addProgress(taskId, dispatchId, { stage: "create", state: "done", message: `远端会话 ${returnedPane ?? returnedSession?.pane_id ?? ""} 已准备` });
+          this.addProgress(taskId, dispatchId, { stage: "ready", state: "failed", code, message });
+        }
+        const retryable = sent.retryable ?? failureInfo(code).retryable;
+        await this.failRecord(taskId, dispatchId, code, message, target, retryable, preflight, returnedSession);
+        return;
+      }
+      const successPane = sent.pane_id ?? paneId ?? sent.session?.pane_id ?? undefined;
+      const successSession = sent.session ?? session ?? (successPane === undefined ? undefined : ensureSession(successPane, sent.reused === true ? "reused" : "created"));
+      if (successSession !== undefined) this.setRecordSession(taskId, dispatchId, successSession);
+      if (key !== undefined) {
+        receipts[key] = {
+          state: "sent",
+          ...(successPane === undefined ? {} : { pane_id: successPane }),
+          ...(successSession === undefined ? {} : { session: successSession }),
+          at: iso(),
+        };
+        this.save();
+      }
+      this.addProgress(taskId, dispatchId, {
+        stage: "create", state: "done",
+        message: sent.reused === true ? `复用远端会话 ${successPane ?? ""}` : `已准备远端会话 ${successPane ?? ""}`,
+      });
+      this.addProgress(taskId, dispatchId, { stage: "ready", state: "done", message: `目标会话 ${successPane ?? ""} 已就绪` });
+      this.addProgress(taskId, dispatchId, { stage: "deliver", state: "done", message: `已投递给 ${target.machine}` });
+      this.addProgress(taskId, dispatchId, { stage: "started", state: "done", message: `执行已开始：${successPane ?? ""}` });
+      this.completeRecord(taskId, dispatchId, successPane, preflight, sent.duplicate === true, successSession);
+    } finally {
+      for (const item of held.reverse()) this.releasePane(item.key, item.owner);
+    }
+  }
+
+  private async failRecord(taskId: string, dispatchId: string, code: string, message: string, target: TeamDispatchTarget, retryable: boolean, preflight?: TeamPreflightResult, session?: TeamDispatchSession): Promise<void> {
+    const failure = this.makeFailure(code, message, target, retryable);
+    this.finishRecord(taskId, dispatchId, {
+      state: retryable ? "retryable_failed" : "needs_action",
+      finished_at: iso(), failure,
+      ...(session === undefined ? {} : { session }),
+      ...(preflight === undefined ? {} : { preflight }),
+    });
+    this.logActivity(taskId, "dispatch_failed", `目标 ${target.machine}/${target.workspace} 派发失败：${message}`);
+    const current = this.task(taskId);
+    if (current !== undefined) this.replace(this.deriveTask(current));
+  }
+
+  private completeRecord(taskId: string, dispatchId: string, paneId: string | undefined, preflight: TeamPreflightResult, duplicate: boolean, session?: TeamDispatchSession): void {
+    const task = this.task(taskId);
+    if (task === undefined) return;
+    const record = task.dispatch_records?.find((item) => item.dispatch_id === dispatchId);
+    if (record === undefined) return;
+    const resolvedPane = paneId ?? session?.pane_id ?? record.pane_id;
+    const existingSession: TeamDispatchSession | undefined = record.session;
+    const resolvedSession: TeamDispatchSession | undefined = session ?? existingSession ?? (resolvedPane === undefined ? undefined : {
+      pane_id: resolvedPane,
+      session_id: resolvedPane,
+      machine: record.target.machine,
+      workspace: record.target.workspace,
+      ...(record.target.workspace_id === undefined ? {} : { workspace_id: record.target.workspace_id }),
+      agent_id: record.target.agent_id ?? "agent",
+      action: "reused",
+      ready_at: iso(),
+    });
+    this.finishRecord(taskId, dispatchId, {
+      state: "succeeded",
+      finished_at: iso(),
+      ...(resolvedPane === undefined ? {} : { pane_id: resolvedPane }),
+      ...(resolvedSession === undefined ? {} : { session: resolvedSession }),
+      failure: null,
+      preflight,
+    });
+    this.logActivity(taskId, "dispatched", `目标 ${record.target.machine}/${record.target.workspace} 派发成功${duplicate ? "（幂等去重命中，未重复执行）" : ""}${resolvedPane === undefined ? "" : `，会话 ${resolvedPane}`}`);
+    const current = this.task(taskId);
+    if (current !== undefined) this.replace(this.deriveTask(current));
+  }
+
+  /** Retry only failed/pending targets, optionally changing executor/machine/workspace/model for user-chosen targets. */
+  retryDispatch(id: string, override: {
+    target_id?: string | undefined; executor_id?: string | undefined; machine?: string | undefined; machine_id?: string | undefined;
+    workspace?: string | undefined; workspace_id?: string | undefined; pane_id?: string | undefined; model?: string | undefined;
+    new_attempt?: boolean | undefined;
+  } = {}): Promise<TeamOutcome<TeamTask>> {
+    return this.withDispatchLock(id, () => this.retryDispatchInner(id, override));
+  }
+
+  private async retryDispatchInner(id: string, override: {
+    target_id?: string | undefined; executor_id?: string | undefined; machine?: string | undefined; machine_id?: string | undefined;
+    workspace?: string | undefined; workspace_id?: string | undefined; pane_id?: string | undefined; model?: string | undefined;
+    new_attempt?: boolean | undefined;
+  }): Promise<TeamOutcome<TeamTask>> {
+    const task = this.task(id);
+    if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    if (task.state === "dispatching") return { ok: true, value: task };
     if (task.state === "dispatched") return { ok: true, value: task };
     if (task.plan === null || task.confirmed_version === null || task.confirmed_version !== task.plan.version) {
       return fail(409, "not_confirmed", "Confirm the completed plan before dispatching");
     }
     const plan = task.plan;
-    const needsAction = (note: string): TeamOutcome<TeamTask> => {
-      const next: TeamTask = { ...task, state: "needs_action", note, updated_at: new Date().toISOString() };
-      this.replace(next);
-      return { ok: true, value: next };
-    };
-    if (this.sender === null) return needsAction("No dispatch channel on this PC yet.");
+    if (plan.requirement_id !== task.id || plan.requirement_version !== (task.version ?? 1)) {
+      return fail(409, "version_mismatch", `Plan version does not match requirement ${task.id} v${task.version ?? 1}; ask the coordinator to resubmit`);
+    }
     const team = this.doc.teams.find((item) => item.id === task.team_id);
-    const executor = team?.executors.find((member) => member.id === plan.executor_id);
-    const localNames = this.sender.localMachineNames();
-    if (localNames.length > 0 && !localNames.includes(plan.machine) && plan.machine_id !== "local") {
-      if (executor === undefined) return needsAction("Executor is no longer a team member.");
-      const sent = await this.sendToMember(
-        { ...executor, machine: plan.machine, ...(plan.machine_id === undefined ? {} : { machine_id: plan.machine_id }),
-          ...(plan.pane_id === undefined ? {} : { pane_id: plan.pane_id }),
-          ...(plan.workspace_id === undefined ? {} : { workspace_id: plan.workspace_id }), workspace: plan.workspace },
-        this.executorPrompt(task, plan), `dispatch:${task.id}:v${plan.version}`,
-      );
-      if (!sent.ok) return needsAction(`Cross-PC dispatch to ${plan.machine} failed: ${sent.reason ?? "unavailable"}. Card kept; retry after reconnecting.`);
+    let records = task.dispatch_records !== undefined && task.dispatch_records.length > 0
+      ? [...task.dispatch_records]
+      : this.planTargets(task, plan).map((target) => this.newRecord(task, plan, target));
+    const failed = records.filter((record) => record.state !== "succeeded");
+    if (failed.length === 0) return { ok: true, value: task };
+    const requestedTarget = override.target_id;
+    if (requestedTarget !== undefined && !failed.some((record) => record.target_id === requestedTarget || record.dispatch_id === requestedTarget)) {
+      return fail(404, "target_unknown", `No failed dispatch target ${requestedTarget} on ${id}`);
+    }
+    const hasOverride = override.executor_id !== undefined || override.machine !== undefined || override.machine_id !== undefined
+      || override.workspace !== undefined || override.workspace_id !== undefined || override.pane_id !== undefined
+      || override.model !== undefined || override.new_attempt === true;
+    if (requestedTarget === undefined && failed.length > 1 && hasOverride) {
+      return fail(400, "target_required", "Multiple targets failed; pass target_id to change or retry one target at a time");
+    }
+    const selected = requestedTarget === undefined
+      ? failed
+      : failed.filter((record) => record.target_id === requestedTarget || record.dispatch_id === requestedTarget);
+    const now = iso();
+    const changedTargetIds: string[] = [];
+    const updatedRecords: TeamDispatchRecord[] = [];
+    for (const record of records) {
+      if (!selected.some((item) => item.dispatch_id === record.dispatch_id)) { updatedRecords.push(record); continue; }
+      let nextTarget: TeamDispatchTarget = record.target;
+      if (hasOverride && (override.executor_id !== undefined || override.machine !== undefined || override.machine_id !== undefined
+        || override.workspace !== undefined || override.workspace_id !== undefined || override.pane_id !== undefined
+        || override.model !== undefined)) {
+        const nextExecutorId = override.executor_id ?? record.target.executor_id;
+        const nextExecutorCfg = team?.executors.find((member) => member.id === nextExecutorId);
+        const nextWorkspace = override.workspace ?? record.target.workspace;
+        const workspaceChanged = nextWorkspace !== record.target.workspace
+          || (override.workspace_id !== undefined && override.workspace_id !== record.target.workspace_id);
+        const nextWorkspaceId = override.workspace_id ?? (workspaceChanged
+          ? (nextExecutorCfg !== undefined && nextExecutorCfg.workspace === nextWorkspace ? nextExecutorCfg.workspace_id : undefined)
+          : (override.executor_id !== undefined && nextExecutorCfg?.workspace === nextWorkspace && nextExecutorCfg.workspace_id !== undefined
+            ? nextExecutorCfg.workspace_id : record.target.workspace_id));
+        const nextMachine = override.machine ?? (override.executor_id !== undefined ? (nextExecutorCfg?.machine ?? record.target.machine) : record.target.machine);
+        const machineChanged = nextMachine !== record.target.machine
+          || (override.machine_id !== undefined && override.machine_id !== record.target.machine_id);
+        const nextMachineId = override.machine_id ?? (override.executor_id !== undefined
+          ? nextExecutorCfg?.machine_id
+          : (machineChanged ? undefined : record.target.machine_id));
+        const authorized = this.validateTargetAuthorization(team, {
+          executor_id: nextExecutorId, machine: nextMachine, workspace: nextWorkspace,
+          ...(nextMachineId === undefined ? {} : { machine_id: nextMachineId }),
+          ...(nextWorkspaceId === undefined ? {} : { workspace_id: nextWorkspaceId }),
+        });
+        if (!authorized.ok) return authorized;
+        const executor = authorized.value;
+        const executorChanged = executor.id !== record.target.executor_id;
+        const paneChanged = override.pane_id !== undefined;
+        const paneId = paneChanged ? (override.pane_id!.trim() === "" ? undefined : override.pane_id)
+          : (executorChanged || workspaceChanged || machineChanged ? undefined : record.target.pane_id);
+        const model = override.model !== undefined ? (override.model.trim() === "" ? undefined : override.model.trim()) : record.target.model;
+        nextTarget = {
+          target_id: record.target_id,
+          executor_id: executor.id,
+          agent_id: executor.agent_id,
+          machine: executor.machine,
+          ...(executor.machine_id === undefined ? {} : { machine_id: executor.machine_id }),
+          workspace: nextWorkspace,
+          ...(nextWorkspaceId === undefined ? {} : { workspace_id: nextWorkspaceId }),
+          ...(paneId === undefined ? {} : { pane_id: paneId }),
+          ...(model === undefined ? {} : { model }),
+        };
+        const changed = nextTarget.executor_id !== record.target.executor_id
+          || nextTarget.agent_id !== record.target.agent_id
+          || nextTarget.machine !== record.target.machine
+          || nextTarget.machine_id !== record.target.machine_id
+          || nextTarget.workspace !== record.target.workspace
+          || nextTarget.workspace_id !== record.target.workspace_id
+          || nextTarget.pane_id !== record.target.pane_id
+          || nextTarget.model !== record.target.model;
+        if (changed) changedTargetIds.push(record.target_id);
+      }
+      const targetChanged = nextTarget.executor_id !== record.target.executor_id
+        || nextTarget.agent_id !== record.target.agent_id
+        || nextTarget.machine !== record.target.machine
+        || nextTarget.machine_id !== record.target.machine_id
+        || nextTarget.workspace !== record.target.workspace
+        || nextTarget.workspace_id !== record.target.workspace_id
+        || nextTarget.pane_id !== record.target.pane_id
+        || nextTarget.model !== record.target.model;
+      // A model-only change is not a new delivery identity: it must keep the
+      // idempotency key so an uncertain prior delivery stays deduplicated.
+      const identityChanged = nextTarget.executor_id !== record.target.executor_id
+        || nextTarget.agent_id !== record.target.agent_id
+        || nextTarget.machine !== record.target.machine
+        || nextTarget.machine_id !== record.target.machine_id
+        || nextTarget.workspace !== record.target.workspace
+        || nextTarget.workspace_id !== record.target.workspace_id
+        || nextTarget.pane_id !== record.target.pane_id;
+      const unknownOutcome = this.doc.delivery_receipts?.[record.idempotency_key]?.state === "unknown"
+        || record.failure?.code === "delivery_unknown";
+      if (unknownOutcome && identityChanged && override.new_attempt !== true) {
+        return fail(409, "new_attempt_required",
+          "上一次投递结果不确定；改换目标会轮换幂等键并可能重复执行，须由用户确认后显式 new_attempt 重发");
+      }
+      const rotateKey = identityChanged || override.new_attempt === true;
+      const nextAttempt = record.attempt + 1;
+      const idempotencyKey = rotateKey
+        ? `dispatch:${record.dispatch_id}:a${nextAttempt}:${randomUUID().slice(0, 8)}`
+        : record.idempotency_key;
+      updatedRecords.push(this.applyRecordPatch(record, {
+        target: nextTarget,
+        idempotency_key: idempotencyKey,
+        attempt: nextAttempt,
+        state: "pending",
+        started_at: now,
+        updated_at: now,
+        finished_at: null,
+        failure: null,
+        progress: null,
+        ...(targetChanged ? { session: null, pane_id: null } : {}),
+      }));
+      if (targetChanged || override.new_attempt === true) {
+        // Explicit new attempt after an uncertain outcome gets a fresh delivery key, never automatic.
+        if (override.new_attempt === true && this.doc.delivery_receipts?.[record.idempotency_key]?.state === "unknown") {
+          delete this.doc.delivery_receipts[record.idempotency_key];
+        }
+      }
+    }
+    if (changedTargetIds.length > 0) {
+      // Keep the confirmed version; only update target fields so a single failed target can recover in place.
+      const primaryTarget = updatedRecords.find((record) => record.target_id === "t1")?.target;
+      let nextPlan: TeamTaskPlan = plan;
+      if (primaryTarget !== undefined) {
+        const planTargetFrom = (record: TeamDispatchRecord): TeamPlanTarget => ({
+          executor_id: record.target.executor_id,
+          machine: record.target.machine,
+          workspace: record.target.workspace,
+          ...(record.target.machine_id === undefined ? {} : { machine_id: record.target.machine_id }),
+          ...(record.target.workspace_id === undefined ? {} : { workspace_id: record.target.workspace_id }),
+          ...(record.target.pane_id === undefined ? {} : { pane_id: record.target.pane_id }),
+          ...(record.target.model === undefined ? {} : { model: record.target.model }),
+        });
+        nextPlan = {
+          title: plan.title, summary: plan.summary,
+          refined_requirement: plan.refined_requirement, prompt: plan.prompt,
+          constraints: plan.constraints, acceptance: plan.acceptance,
+          executor_id: primaryTarget.executor_id, machine: primaryTarget.machine, workspace: primaryTarget.workspace,
+          version: plan.version,
+          ...(primaryTarget.machine_id === undefined ? {} : { machine_id: primaryTarget.machine_id }),
+          ...(primaryTarget.workspace_id === undefined ? {} : { workspace_id: primaryTarget.workspace_id }),
+          ...(primaryTarget.pane_id === undefined ? {} : { pane_id: primaryTarget.pane_id }),
+          ...(primaryTarget.model === undefined ? {} : { model: primaryTarget.model }),
+          ...(plan.requirement_id === undefined ? {} : { requirement_id: plan.requirement_id }),
+          ...(plan.requirement_version === undefined ? {} : { requirement_version: plan.requirement_version }),
+          ...(plan.targets === undefined ? {} : {
+            targets: plan.targets.map((target, index) => {
+              const record = updatedRecords.find((item) => item.target_id === (target.target_id ?? `t${index + 1}`));
+              if (record === undefined) {
+                return {
+                  executor_id: target.executor_id, machine: target.machine, workspace: target.workspace,
+                  ...(target.target_id === undefined ? {} : { target_id: target.target_id }),
+                  ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }),
+                  ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
+                  ...(target.pane_id === undefined ? {} : { pane_id: target.pane_id }),
+                  ...(target.model === undefined ? {} : { model: target.model }),
+                };
+              }
+              return {
+                ...planTargetFrom(record),
+                ...(target.target_id === undefined ? {} : { target_id: target.target_id }),
+              };
+            }),
+          }),
+        };
+      }
       const next: TeamTask = {
-        ...task, state: "dispatched", dispatched_at: new Date().toISOString(), note: null,
-        dispatch_target: { machine: plan.machine, workspace: plan.workspace, ...(sent.pane_id === undefined ? {} : { pane_id: sent.pane_id }) },
-        updated_at: new Date().toISOString(),
+        ...task,
+        plan: nextPlan,
+        dispatch_records: updatedRecords,
+        state: "dispatching",
+        note: null,
+        updated_at: now,
+        activity: [...(task.activity ?? []), { at: now, kind: "dispatch_retry", text: `用户修改目标 ${changedTargetIds.join(", ")} 后重试，确认版本保持 v${plan.version}` }].slice(-60),
       };
       this.replace(next);
-      return { ok: true, value: next };
+    } else {
+      const next: TeamTask = {
+        ...task,
+        dispatch_records: updatedRecords,
+        state: "dispatching",
+        note: null,
+        updated_at: now,
+        activity: [...(task.activity ?? []), { at: now, kind: "dispatch_retry", text: `重试失败目标：${selected.map((record) => record.target_id).join(", ")}` }].slice(-60),
+      };
+      this.replace(next);
     }
-    let paneId = plan.pane_id ?? null;
-    if (paneId !== null) {
-      const status = this.sender.paneStatus(paneId);
-      if (status === null) paneId = null;
-      else if (status === "working" || status === "blocked") {
-        return needsAction(`Target session ${paneId} is ${status}; wait for it or pick another executor/session.`);
-      }
-    }
-    if (paneId === null && executor !== undefined && executor.pane_id !== undefined) {
-      const status = this.sender.paneStatus(executor.pane_id);
-      if (status !== null && status !== "working" && status !== "blocked") paneId = executor.pane_id;
-    }
-    if (paneId === null && executor !== undefined
-      && (executor.session_policy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true))) {
-      paneId = this.sender.idlePane(plan.workspace_id, plan.workspace, executor.agent_id);
-    }
-    if (paneId === null && executor !== undefined
-      && (executor.session_policy === "create" || (team?.preferences.allow_new_session ?? true))
-      && this.sender.createSession !== undefined) {
-      paneId = await this.sender.createSession(plan.workspace_id, plan.workspace, executor.name, executor.start_command);
-      if (paneId !== null && executor.start_command === undefined) {
-        // No launch command configured: the prompt itself is the first input of the new session.
-      }
-    }
-    if (paneId === null) {
-      return needsAction(`No idle ${executor?.agent_id ?? "agent"} session in workspace ${plan.workspace} and none could be created; open one or pick another executor.`);
-    }
-    const sent = await this.sender.send(paneId, this.executorPrompt(task, plan));
-    if (!sent.ok) return needsAction(sent.reason ?? "Could not send the prompt to the target session.");
-    const next: TeamTask = {
-      ...task, state: "dispatched", dispatched_at: new Date().toISOString(), note: null,
-      dispatch_target: { machine: plan.machine, workspace: plan.workspace, pane_id: paneId },
-      updated_at: new Date().toISOString(),
-    };
-    this.replace(next);
-    return { ok: true, value: next };
+    const result = await this.runDispatchRecords(id, plan, selected.map((record) => record.dispatch_id));
+    this.logActivitySafely(id, "retry_result", result.state === "dispatched" ? "所有目标已派发成功" : "部分目标仍需处理");
+    return { ok: true, value: this.task(id) ?? result };
+  }
+
+  private logActivitySafely(id: string, kind: string, text: string): void {
+    try { this.logActivity(id, kind, text); } catch { /* best effort */ }
   }
 
   /** Self-contained executor injection: role, requirement, acceptance, and the linked report-back command. */
