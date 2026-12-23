@@ -12,10 +12,50 @@ export type TeamTaskState = (typeof TEAM_TASK_STATES)[number];
 export const TEAM_DISPATCH_STATES = ["pending", "dispatching", "succeeded", "retryable_failed", "needs_action"] as const;
 export type TeamDispatchState = (typeof TEAM_DISPATCH_STATES)[number];
 
+export const TEAM_MEMBER_MODES = ["session", "acp"] as const;
+export type TeamMemberMode = (typeof TEAM_MEMBER_MODES)[number];
+
+export const TEAM_ACP_LIFECYCLES = ["on_demand", "persistent"] as const;
+export type TeamAcpLifecycle = (typeof TEAM_ACP_LIFECYCLES)[number];
+
+export const TEAM_ACP_PERMISSION_MODES = ["read_only", "ask", "auto_read"] as const;
+export type TeamAcpPermissionMode = (typeof TEAM_ACP_PERMISSION_MODES)[number];
+
+export const DELIVERY_STATUSES = [
+  "submitted", "queued", "sending", "delivered", "acknowledged", "processing", "plan_submitted", "failed", "timeout",
+] as const;
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+
+export const REWORK_TAGS = ["executor", "workspace", "constraints", "acceptance", "prompt", "other"] as const;
+export type ReworkTag = (typeof REWORK_TAGS)[number];
+
+export interface TeamAcpConfig {
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+  readonly model?: string;
+  readonly lifecycle?: TeamAcpLifecycle;
+  readonly env_refs?: readonly string[];
+  readonly permission_mode?: TeamAcpPermissionMode;
+  readonly timeout_ms?: number;
+}
+
+export interface TeamAcpPermissionOption {
+  readonly option_id: string;
+  readonly name?: string;
+  readonly kind?: string;
+}
+
+export interface TeamAcpPendingPermission {
+  readonly id: string;
+  readonly description: string;
+  readonly options: readonly TeamAcpPermissionOption[];
+  readonly requested_at: string;
+}
+
 export interface TeamMember {
   readonly id: string;
   readonly name: string;
-  /** Agent kind id from the discovered/catalog set (report-agent.ts). */
   readonly agent_id: string;
   readonly machine: string;
   readonly machine_id?: string;
@@ -23,11 +63,11 @@ export interface TeamMember {
   readonly workspaces: readonly string[];
   readonly session_policy: "reuse_idle" | "create";
   readonly enabled: boolean;
-  /** The exact discovered session this member is bound to, when picked from discovery. */
+  readonly mode?: TeamMemberMode;
+  readonly acp?: TeamAcpConfig;
   readonly pane_id?: string;
   readonly workspace_id?: string;
   readonly workspace?: string;
-  /** Optional launch command for session_policy "create" (controlled, from team config). */
   readonly start_command?: string;
   readonly model?: string;
 }
@@ -70,11 +110,17 @@ export interface TeamTaskPlan {
   readonly workspace: string;
   readonly workspace_id?: string;
   readonly pane_id?: string;
+  readonly agent_id?: string;
   readonly model?: string;
+  readonly session_policy?: "reuse_idle" | "create";
+  readonly start_command?: string;
+  readonly launch_args?: readonly string[];
+  readonly env_ref?: string;
+  readonly source?: "coordinator" | "user";
+  readonly coordinator_response?: string;
   /** Optional multi-target plan. Absent/empty means the single primary target above. */
   readonly targets?: readonly TeamPlanTarget[];
   readonly version: number;
-  /** Echo of the requirement id + version the coordinator refined; validated to prevent cross-talk. */
   readonly requirement_id?: string;
   readonly requirement_version?: number;
 }
@@ -188,6 +234,84 @@ export interface TeamDispatchSummary {
   readonly needs_action: number;
 }
 
+export interface TeamTaskActivity {
+  readonly at: string;
+  readonly kind: string;
+  readonly text: string;
+  readonly version?: number;
+  readonly delivery_id?: string;
+  readonly detail?: string;
+  readonly report_id?: string;
+  readonly report_type?: string;
+}
+
+export interface ReworkFeedback {
+  readonly id: string;
+  readonly version: number;
+  readonly note: string;
+  readonly no_note_explicit: boolean;
+  readonly tags: readonly string[];
+  readonly created_at: string;
+  readonly delivery_status: DeliveryStatus;
+  readonly attempts: number;
+  readonly delivered_at?: string;
+  readonly delivery_receipt?: string;
+  readonly acknowledged_at?: string;
+  readonly processing_at?: string;
+  readonly completed_at?: string;
+  readonly failure_reason?: string;
+  readonly coordinator_response?: string;
+  readonly target_mode?: TeamMemberMode;
+  readonly target_ref?: string;
+}
+
+export interface PlanDispatchOverrides {
+  readonly executor_id?: string | undefined;
+  readonly machine?: string | undefined;
+  readonly machine_id?: string | undefined;
+  readonly workspace?: string | undefined;
+  readonly workspace_id?: string | undefined;
+  readonly pane_id?: string | undefined;
+  readonly agent_id?: string | undefined;
+  readonly model?: string | undefined;
+  readonly session_policy?: "reuse_idle" | "create" | undefined;
+  readonly start_command?: string | undefined;
+  readonly launch_args?: readonly string[] | undefined;
+  readonly env_ref?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly refined_requirement?: string | undefined;
+  readonly constraints?: readonly string[] | undefined;
+  readonly acceptance?: readonly string[] | undefined;
+  readonly save_only?: boolean | undefined;
+}
+
+export interface ReturnFeedbackInput {
+  readonly note?: string | undefined;
+  readonly tags?: readonly string[] | undefined;
+  readonly no_note_explicit?: boolean | undefined;
+}
+
+export interface CoordinatorProbeResult {
+  readonly ok: boolean;
+  readonly mode: TeamMemberMode;
+  readonly protocol_version?: number;
+  readonly agent_info?: { readonly name?: string; readonly version?: string; readonly title?: string };
+  readonly capabilities?: Record<string, unknown>;
+  readonly supports_load_session?: boolean;
+  readonly supports_model?: boolean;
+  readonly status?: string;
+  readonly warnings: readonly string[];
+  readonly error?: string;
+  readonly code?: string;
+}
+
+export interface PlanDiffEntry {
+  readonly field: string;
+  readonly label: string;
+  readonly before: string;
+  readonly after: string;
+}
+
 export interface TeamTask {
   readonly id: string;
   readonly team_id: string;
@@ -195,6 +319,9 @@ export interface TeamTask {
   readonly references: readonly string[];
   readonly state: TeamTaskState;
   readonly plan: TeamTaskPlan | null;
+  readonly recommended_plan?: TeamTaskPlan | null;
+  readonly plan_history?: readonly TeamTaskPlan[];
+  readonly feedback_history?: readonly ReworkFeedback[];
   readonly confirmed_version: number | null;
   readonly dispatched_at: string | null;
   readonly dispatch_target: { readonly machine: string; readonly workspace: string; readonly pane_id?: string } | null;
@@ -204,15 +331,17 @@ export interface TeamTask {
   readonly dispatch_summary?: TeamDispatchSummary | null;
   readonly note: string | null;
   readonly archived_at: string | null;
-  /** Requirement version: 1 at creation, +1 per rework round. Coordinator plans must echo it. */
   readonly version?: number;
-  /** 1-based place in the coordinator queue while refining; null/absent when not queued. */
   readonly queue_position?: number | null;
-  /** Latest rework feedback from the person, carried into the next refining round. */
   readonly rework_note?: string | null;
-  readonly activity?: { at: string; kind: string; text: string; report_id?: string; report_type?: string }[];
+  readonly activity?: TeamTaskActivity[];
   readonly coordinator_status?: string | null;
   readonly coordinator_pane_id?: string | null;
+  readonly coordinator_mode?: TeamMemberMode | null;
+  readonly coordinator_delivery?: DeliveryStatus | null;
+  readonly coordinator_waiting_permission?: string | null;
+  readonly pending_permission?: TeamAcpPendingPermission | null;
+  readonly acp_session_id?: string | null;
   readonly refine_sent_at?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
@@ -222,19 +351,161 @@ const str = (row: Record<string, unknown>, key: string, max = 4000): string | nu
   typeof row[key] === "string" && (row[key] as string).trim() !== "" && (row[key] as string).length <= max ? (row[key] as string) : null;
 const optStr = (row: Record<string, unknown>, key: string, max = 256): string | undefined | null =>
   row[key] === undefined ? undefined : str(row, key, max);
-const strList = (row: Record<string, unknown>, key: string): readonly string[] | null => {
+const strList = (row: Record<string, unknown>, key: string, maxItems = 50, maxLen = 1000): readonly string[] | null => {
   const value = row[key];
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 50) return null;
+  if (!Array.isArray(value) || value.length > maxItems) return null;
   const out: string[] = [];
   for (const item of value) {
-    if (typeof item !== "string" || item.length > 1000) return null;
+    if (typeof item !== "string" || item.length > maxLen) return null;
     out.push(item);
   }
   return out;
 };
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Environment variable names that must never be overridden via env_refs (hijack/loader or host secrets). */
+const BLOCKED_ENV_REFS = new Set([
+  "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+  "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+  "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+  "BUN_OPTIONS", "BUN_CONFIG_VERBOSE_FETCH",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+  "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE",
+  "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "PERLLIB",
+  "BASH_ENV", "ENV", "PROMPT_COMMAND", "IFS", "SHELL",
+  "OVIS_TOKEN", "OVIS_AUTH_TOKEN", "OVIS_BRIDGE_TOKEN", "OVIS_RELAY_TOKEN", "OVIS_PEER_TOKEN", "OVIS_HERDR_BIN",
+]);
+
+export function hasControlChars(value: string): boolean {
+  return value.includes("\0") || /[\r\n]/.test(value);
+}
+
+export function isSafeEnvRef(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.length > 64) return false;
+  if (trimmed.includes("=") || /\s/.test(trimmed) || hasControlChars(trimmed)) return false;
+  if (/^(sk-|ghp_|gho_|glpat-|github_pat_|xox[baprs]-|AKIA|ASIA|AIza|xai-|nvapi-|hf_|Bearer|Basic|eyJ)/i.test(trimmed)) return false;
+  if (!/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(trimmed)) return false;
+  if (BLOCKED_ENV_REFS.has(trimmed.toUpperCase())) return false;
+  return true;
+}
+
+export function redactSensitiveText(text: string): string {
+  return text
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xai-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,})\b/g, "[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*/gi, "$1[REDACTED]")
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[REDACTED]")
+    .replace(/([?&](?:token|key|api_?key|access_?token|secret|password|auth)=)([^&\s"']+)/gi, "$1[REDACTED]")
+    .replace(/("(?:[^"]*(?:token|secret|password|api_?key|credential|authorization)[^"]*)"\s*:\s*")([^"]*)(")/gi, "$1[REDACTED]$3")
+    .replace(/([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_?KEY|CREDENTIAL|AUTHORIZATION|KEY)[A-Z0-9_]*\s*[=:]\s*)(["']?)([^\s,;}"']+)\2/gi, "$1$2[REDACTED]$2");
+}
+
+/**
+ * Quote-aware command argument tokenizer supporting "..." and '...'.
+ * Rejects unclosed quotes and control characters (\0, \r, \n).
+ */
+export function splitCommandArgs(text: string): { ok: true; args: string[] } | { ok: false; error: string } {
+  if (hasControlChars(text)) return { ok: false, error: "参数中不允许包含换行或 NUL 控制字符。" };
+  const args: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === "\\")) {
+        current += text[++i]!;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) { args.push(current); current = ""; inToken = false; }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (quote !== null) return { ok: false, error: `参数中存在未闭合的引号（${quote}）。` };
+  if (inToken) args.push(current);
+  return { ok: true, args };
+}
+
+function quoteShellArg(arg: string, platform: string): string {
+  if (platform === "win32") {
+    if (arg !== "" && /^[A-Za-z0-9_./:@=,+-]+$/.test(arg)) return arg;
+    // PowerShell single-quoted literal prevents variable/subexpression/metacharacter expansion.
+    return `'${arg.replace(/'/g, "''")}'`;
+  }
+  if (arg !== "" && /^[A-Za-z0-9_./:@=,+-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Safely combine start_command and launch_args into a single shell command line.
+ * Rejects control chars and rejects launch_args when start_command is empty (no silent drop).
+ */
+export function formatShellCommand(
+  base: string | undefined,
+  launchArgs: readonly string[] | undefined,
+  platform = "linux",
+): { ok: true; command?: string } | { ok: false; error: string } {
+  const trimmed = base?.trim() ?? "";
+  if (trimmed !== "" && hasControlChars(trimmed)) {
+    return { ok: false, error: "启动命令不能包含换行或 NUL 控制字符。" };
+  }
+  const args = launchArgs ?? [];
+  for (const arg of args) {
+    if (hasControlChars(arg)) return { ok: false, error: "启动参数不能包含换行或 NUL 控制字符。" };
+  }
+  if (trimmed === "") {
+    if (args.length > 0) return { ok: false, error: "填写启动参数时必须同时指定启动命令，否则参数无法生效。" };
+    return { ok: true };
+  }
+  if (args.length === 0) return { ok: true, command: trimmed };
+  return { ok: true, command: `${trimmed} ${args.map((arg) => quoteShellArg(arg, platform)).join(" ")}` };
+}
+
+export function teamAcpConfigFrom(value: unknown): TeamAcpConfig | null {
+  if (!isObject(value)) return null;
+  const command = str(value, "command", 512);
+  if (command === null || hasControlChars(command)) return null;
+  const args = strList(value, "args", 32, 512);
+  if (args === null || args.some((arg) => hasControlChars(arg))) return null;
+  const cwd = optStr(value, "cwd", 512);
+  const model = optStr(value, "model", 256);
+  const envRefs = strList(value, "env_refs", 16, 64);
+  if (cwd === null || model === null || envRefs === null) return null;
+  if (cwd !== undefined && hasControlChars(cwd)) return null;
+  if (model !== undefined && (hasControlChars(model) || /\s/.test(model))) return null;
+  if (envRefs.some((name) => !isSafeEnvRef(name))) return null;
+  if (value.lifecycle !== undefined && value.lifecycle !== "on_demand" && value.lifecycle !== "persistent") return null;
+  if (value.permission_mode !== undefined && value.permission_mode !== "read_only" && value.permission_mode !== "ask" && value.permission_mode !== "auto_read") return null;
+  const timeout = value.timeout_ms;
+  if (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 1000 || timeout > 600_000)) return null;
+  return {
+    command: command.trim(),
+    ...(args.length > 0 ? { args } : {}),
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(model === undefined ? {} : { model }),
+    ...(value.lifecycle === undefined ? {} : { lifecycle: value.lifecycle }),
+    ...(envRefs.length > 0 ? { env_refs: envRefs.map((n) => n.trim()) } : {}),
+    ...(value.permission_mode === undefined ? {} : { permission_mode: value.permission_mode }),
+    ...(timeout === undefined ? {} : { timeout_ms: Math.round(timeout) }),
+  };
+}
 
 export function teamMemberFrom(value: unknown): TeamMember | null {
   if (!isObject(value)) return null;
@@ -246,16 +517,27 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
   const workspace = optStr(value, "workspace", 256); const startCommand = optStr(value, "start_command", 2000);
   const model = optStr(value, "model", 256);
   if (paneId === null || workspaceId === null || workspace === null || startCommand === null || model === null) return null;
-  if (id === null || name === null || agentId === null || machine === null || machineId === null
-    || capabilities === null || workspaces === null) return null;
+  if (id === null || name === null || agentId === null || machine === null || machineId === null || capabilities === null || workspaces === null) return null;
+  if (startCommand !== undefined && hasControlChars(startCommand)) return null;
   if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") return null;
+  if (value.mode !== undefined && value.mode !== "session" && value.mode !== "acp") return null;
+  const mode: TeamMemberMode | undefined = value.mode;
+  let acp: TeamAcpConfig | undefined;
+  if (value.acp !== undefined) {
+    const parsedAcp = teamAcpConfigFrom(value.acp);
+    if (parsedAcp === null) return null;
+    acp = parsedAcp;
+  }
+  if (mode === "acp" && acp === undefined) return null;
   return {
     id, name, agent_id: agentId, machine,
     ...(machineId === undefined ? {} : { machine_id: machineId }),
     capabilities, workspaces,
     session_policy: value.session_policy === "create" ? "create" : "reuse_idle",
     enabled: value.enabled !== false,
+    ...(mode === undefined ? {} : { mode }),
+    ...(acp === undefined ? {} : { acp }),
     ...(paneId === undefined ? {} : { pane_id: paneId }),
     ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
     ...(workspace === undefined ? {} : { workspace }),
@@ -267,22 +549,25 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
 export function teamConfigFrom(value: unknown): TeamConfig | null {
   if (!isObject(value)) return null;
   const id = str(value, "id", 64); const name = str(value, "name", 128);
-  if (id === null || name === null || !Array.isArray(value.executors) || value.executors.length > 100) return null;
+  if (id === null || name === null) return null;
+  const coordinator = value.coordinator === null || value.coordinator === undefined ? null : teamMemberFrom(value.coordinator);
+  if (value.coordinator !== null && value.coordinator !== undefined && coordinator === null) return null;
+  if (!Array.isArray(value.executors) || value.executors.length > 50) return null;
   const executors: TeamMember[] = [];
-  for (const item of value.executors) {
-    const member = teamMemberFrom(item);
+  for (const row of value.executors) {
+    const member = teamMemberFrom(row);
     if (member === null) return null;
     executors.push(member);
   }
-  const coordinator = value.coordinator === undefined || value.coordinator === null ? null : teamMemberFrom(value.coordinator);
-  if (value.coordinator !== undefined && value.coordinator !== null && coordinator === null) return null;
-  const rawPrefs = isObject(value.preferences) ? value.preferences : {};
-  const preferences: TeamPreferences = {
-    reuse_idle_session: rawPrefs.reuse_idle_session !== false,
-    allow_new_session: rawPrefs.allow_new_session !== false,
-    allow_new_workspace: rawPrefs.allow_new_workspace === true,
+  const prefs = isObject(value.preferences) ? value.preferences : {};
+  return {
+    id, name, coordinator, executors,
+    preferences: {
+      reuse_idle_session: prefs.reuse_idle_session !== false,
+      allow_new_session: prefs.allow_new_session !== false,
+      allow_new_workspace: prefs.allow_new_workspace === true,
+    },
   };
-  return { id, name, coordinator, executors, preferences };
 }
 
 function teamPlanTargetFrom(value: unknown, index: number): TeamPlanTarget | null {
@@ -309,16 +594,29 @@ function teamPlanTargetFrom(value: unknown, index: number): TeamPlanTarget | nul
 
 export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | null {
   if (!isObject(value)) return null;
-  const title = str(value, "title", 256); const summary = str(value, "summary", 1000);
-  const refined = str(value, "refined_requirement", 20000); const prompt = str(value, "prompt", 60000);
+  const title = str(value, "title", 200); const summary = str(value, "summary", 2000);
+  const refined = str(value, "refined_requirement", 20000); const prompt = str(value, "prompt", 40000);
   const executorId = str(value, "executor_id", 64); const machine = str(value, "machine", 256);
   const workspace = str(value, "workspace", 256);
   const machineId = optStr(value, "machine_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
-  const paneId = optStr(value, "pane_id", 128); const model = optStr(value, "model", 256);
+  const paneId = optStr(value, "pane_id", 128);
+  const agentId = optStr(value, "agent_id", 64);
+  const model = optStr(value, "model", 256);
+  const startCommand = optStr(value, "start_command", 2000);
+  const envRef = optStr(value, "env_ref", 64);
+  const coordResponse = optStr(value, "coordinator_response", 4000);
   const constraints = strList(value, "constraints"); const acceptance = strList(value, "acceptance");
+  const launchArgs = value.launch_args === undefined ? undefined : strList(value, "launch_args", 20, 256);
   if (title === null || summary === null || refined === null || prompt === null || executorId === null
     || machine === null || workspace === null || machineId === null || workspaceId === null || paneId === null
-    || model === null || constraints === null || acceptance === null) return null;
+    || agentId === null || model === null || startCommand === null || envRef === null || coordResponse === null
+    || constraints === null || acceptance === null || launchArgs === null) return null;
+  if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
+  if (envRef !== undefined && !isSafeEnvRef(envRef)) return null;
+  if (startCommand !== undefined && hasControlChars(startCommand)) return null;
+  if (launchArgs !== undefined && launchArgs.some((arg) => hasControlChars(arg))) return null;
+  if (model !== undefined && (hasControlChars(model) || /\s/.test(model))) return null;
+  const source = value.source === "user" ? "user" : value.source === "coordinator" ? "coordinator" : undefined;
   let targets: TeamPlanTarget[] | undefined;
   if (value.targets !== undefined) {
     if (!Array.isArray(value.targets) || value.targets.length === 0 || value.targets.length > 20) return null;
@@ -335,8 +633,47 @@ export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | nu
     ...(machineId === undefined ? {} : { machine_id: machineId }),
     ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
     ...(paneId === undefined ? {} : { pane_id: paneId }),
+    ...(agentId === undefined ? {} : { agent_id: agentId }),
     ...(model === undefined ? {} : { model }),
+    ...(value.session_policy === undefined ? {} : { session_policy: value.session_policy }),
+    ...(startCommand === undefined ? {} : { start_command: startCommand }),
+    ...(launchArgs === undefined ? {} : { launch_args: launchArgs }),
+    ...(envRef === undefined ? {} : { env_ref: envRef }),
+    ...(source === undefined ? {} : { source }),
+    ...(coordResponse === undefined ? {} : { coordinator_response: coordResponse }),
     ...(targets === undefined ? {} : { targets }),
     version,
   };
+}
+
+export function computePlanDiff(prev: TeamTaskPlan | null, next: TeamTaskPlan | null): PlanDiffEntry[] {
+  if (prev === null || next === null) return [];
+  const entries: PlanDiffEntry[] = [];
+  const compare = (field: string, label: string, before: string, after: string): void => {
+    const safeBefore = redactSensitiveText(before);
+    const safeAfter = redactSensitiveText(after);
+    if (safeBefore !== safeAfter) entries.push({ field, label, before: safeBefore || "—", after: safeAfter || "—" });
+  };
+  compare("title", "标题", prev.title, next.title);
+  compare("executor_id", "执行者", prev.executor_id, next.executor_id);
+  compare("machine", "目标机器", prev.machine, next.machine);
+  compare("machine_id", "机器 ID", prev.machine_id ?? "", next.machine_id ?? "");
+  compare("workspace", "目标工作区", prev.workspace, next.workspace);
+  compare("pane_id", "目标会话", prev.pane_id ?? "", next.pane_id ?? "");
+  compare("agent_id", "Agent", prev.agent_id ?? "", next.agent_id ?? "");
+  compare("model", "模型", prev.model ?? "", next.model ?? "");
+  compare("session_policy", "会话策略", prev.session_policy ?? "", next.session_policy ?? "");
+  compare("start_command", "启动命令", prev.start_command ?? "", next.start_command ?? "");
+  compare("launch_args", "启动参数", (prev.launch_args ?? []).join(" "), (next.launch_args ?? []).join(" "));
+  compare("env_ref", "环境配置引用", prev.env_ref ?? "", next.env_ref ?? "");
+  compare("constraints", "约束", prev.constraints.join("; "), next.constraints.join("; "));
+  compare("acceptance", "验收", prev.acceptance.join("; "), next.acceptance.join("; "));
+  if (prev.refined_requirement !== next.refined_requirement) {
+    compare("refined_requirement", "完善后需求", `${prev.refined_requirement.slice(0, 80)}${prev.refined_requirement.length > 80 ? "…" : ""}`,
+      `${next.refined_requirement.slice(0, 80)}${next.refined_requirement.length > 80 ? "…" : ""}`);
+  }
+  if (prev.prompt !== next.prompt) {
+    compare("prompt", "执行提示词", `${prev.prompt.length} 字符`, `${next.prompt.length} 字符`);
+  }
+  return entries;
 }

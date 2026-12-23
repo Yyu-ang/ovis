@@ -1,0 +1,89 @@
+import { describe, expect, it } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { handleTeamRequest } from "./team-routes.ts";
+import { TeamStore } from "../services/team/team.ts";
+
+const team = {
+  id: "main", name: "Main",
+  coordinator: { id: "coord", name: "Coord", agent_id: "claude", machine: "PC", capabilities: [], workspaces: [], session_policy: "reuse_idle", enabled: true },
+  executors: [{ id: "exec1", name: "Pi One", agent_id: "pi", machine: "PC", capabilities: ["code"], workspaces: ["ovis"], session_policy: "reuse_idle", enabled: true }],
+};
+
+const plan = {
+  title: "Fix jump", summary: "SPA jump", refined_requirement: "Jump without reload",
+  prompt: "Do the jump fix", constraints: [], acceptance: ["no reload"],
+  executor_id: "exec1", machine: "PC", workspace: "ovis", pane_id: "w1:p1",
+};
+
+function makeStore() {
+  return new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-routes-")), {
+    localMachineNames: () => ["PC"],
+    paneStatus: () => "idle",
+    idlePane: () => "w1:p1",
+    send: async () => ({ ok: true }),
+  });
+}
+
+async function call(
+  store: TeamStore,
+  method: string,
+  path: string,
+  body: unknown,
+  opts: { readOnly?: boolean; canExecute?: boolean } = {},
+) {
+  const url = new URL(`http://127.0.0.1:7317${path}`);
+  const req = new Request(url, {
+    method,
+    headers: { "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const res = await handleTeamRequest(req, url, url.pathname, store, opts.readOnly ?? false, { canExecute: opts.canExecute ?? true });
+  return { status: res.status, body: await res.json() as Record<string, unknown> };
+}
+
+describe("handleTeamRequest auth and validation", () => {
+  it("refuses mutations and ACP probe for non-owner callers while keeping reads open", async () => {
+    const store = makeStore();
+    expect((await call(store, "GET", "/api/team/state", undefined, { canExecute: false })).status).toBe(200);
+    expect((await call(store, "GET", "/api/team/options", undefined, { canExecute: false })).status).toBe(200);
+    for (const [method, path, payload] of [
+      ["POST", "/api/team/coordinator/test", { coordinator: { ...team.coordinator, mode: "acp", agent_id: "acp", acp: { command: "echo" } } }],
+      ["POST", "/api/team/teams", team],
+      ["DELETE", "/api/team/teams/main", undefined],
+      ["POST", "/api/team/tasks", { team_id: "main", requirement: "hi" }],
+      ["POST", "/api/team/remote-send", { pane_id: "w1:p1", text: "hi" }],
+      ["POST", "/api/team/tasks/REQ-1/confirm", {}],
+      ["POST", "/api/team/tasks/REQ-1/dispatch", {}],
+      ["POST", "/api/team/tasks/REQ-1/permission", { permission_id: "perm-1", action: "allow" }],
+      ["POST", "/api/team/tasks/REQ-1/ack", { delivery_id: "fb-1" }],
+      ["POST", "/api/team/tasks/REQ-1/retry-feedback", {}],
+    ] as const) {
+      const res = await call(store, method, path, payload, { canExecute: false });
+      expect(res.status).toBe(403);
+      expect((res.body.error as { code?: string })?.code).toBe("owner_only");
+    }
+    store.close();
+  });
+
+  it("preserves explicit empty clears on confirm and enforces strict ack/retry-feedback routes", async () => {
+    const store = makeStore();
+    expect((await call(store, "POST", "/api/team/teams", team)).status).toBe(200);
+    const created = await call(store, "POST", "/api/team/tasks", { team_id: "main", requirement: "route test" });
+    expect(created.status).toBe(200);
+    const taskId = String(created.body.id);
+    expect((await call(store, "POST", `/api/team/tasks/${taskId}/plan`, { ...plan, model: "m1", env_ref: "prof_1", requirement_id: taskId, requirement_version: 1 })).status).toBe(200);
+    const cleared = await call(store, "POST", `/api/team/tasks/${taskId}/confirm`, { model: "", env_ref: "", launch_args: [] });
+    expect(cleared.status).toBe(200);
+    expect((cleared.body.plan as Record<string, unknown>).model).toBeUndefined();
+    expect((cleared.body.plan as Record<string, unknown>).env_ref).toBeUndefined();
+
+    const ret = await call(store, "POST", `/api/team/tasks/${taskId}/return`, { note: "fix", tags: ["prompt"] });
+    expect(ret.status).toBe(200);
+    expect((await call(store, "POST", `/api/team/tasks/${taskId}/ack`, { delivery_id: "fb-missing" })).status).toBe(404);
+    expect((await call(store, "POST", `/api/team/tasks/${taskId}/ack`, { version: 99 })).status).toBe(409);
+    expect((await call(store, "POST", `/api/team/tasks/${taskId}/permission`, { permission_id: "perm-missing", action: "deny" })).status).toBe(409);
+    store.close();
+  });
+});

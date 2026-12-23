@@ -703,6 +703,15 @@ export function createServer(
         && paneReadyStatus(item.agent_status));
       return pane?.pane_id ?? null;
     },
+    machines: () => (machines?.list() ?? []).map((machine) => ({
+      id: machine.id, name: machine.name, state: machine.state, enabled: machine.enabled, error: machine.error ?? null,
+      workspaces: (machine.snapshot?.workspaces ?? []).map((ws) => ({ id: ws.workspace_id, label: ws.label })),
+      panes: (machine.snapshot?.panes ?? []).filter((pane) => pane.agent).map((pane) => ({
+        pane_id: pane.pane_id, workspace_id: pane.workspace_id,
+        workspace: machine.snapshot?.workspaces.find((ws) => ws.workspace_id === pane.workspace_id)?.label ?? pane.workspace_id,
+        agent: pane.agent!, status: pane.agent_status ?? "idle",
+      })),
+    })),
     peers: peerList,
     validatePane: (paneId, target) => {
       if ((target.machine !== undefined && target.machine.trim() !== "") || target.machine_id !== undefined) {
@@ -937,7 +946,7 @@ export function createServer(
     },
     send: async (paneId, prompt) => {
       try {
-        const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe" });
+        const proc = Bun.spawn([process.env["OVIS_HERDR_BIN"] || "herdr", "pane", "run", paneId, prompt], { stdout: "pipe", stderr: "pipe", windowsHide: true });
         const code = await proc.exited;
         return code === 0 ? { ok: true } : { ok: false, reason: `herdr pane run exited ${code}`, code: "delivery_failed", retryable: true };
       } catch (error) {
@@ -1004,6 +1013,7 @@ export function createServer(
     accountMove?.stop();
     accountMailbox.stop();
     inbox.stop();
+    team.close();
     accountRows?.stop();
     devices.stop();
     void ovisRelay.shutdown();

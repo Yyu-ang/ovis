@@ -2,7 +2,21 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ArrowUpDown, ArrowUpRight, ClipboardList, Clock, Folder, Monitor, Plus, Search, Send, Settings2, SlidersHorizontal, Sparkles, Trash2, User, X } from "lucide-react";
 import "./TeamDeskPanel.css";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
-import type { TeamConfig, TeamMember, TeamTask, TeamTaskState, TeamDispatchRecord } from "../../../../packages/protocol/team-desk.ts";
+import {
+  computePlanDiff,
+  isSafeEnvRef,
+  splitCommandArgs,
+  type CoordinatorProbeResult,
+  type DeliveryStatus,
+  type PlanDispatchOverrides,
+  type TeamAcpConfig,
+  type TeamConfig,
+  type TeamMember,
+  type TeamTask,
+  type TeamTaskState,
+  type TeamDispatchRecord,
+} from "../../../../packages/protocol/team-desk.ts";
+import { TeamDispatchEditor, type TeamMachineOption } from "./TeamDispatchEditor.tsx";
 import { getJson, postJson } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
@@ -23,6 +37,19 @@ const DISPATCH_LABEL: Record<string, string> = {
   pending: "待派发", dispatching: "派发中", succeeded: "成功",
   retryable_failed: "可重试失败", needs_action: "需人工处理",
 };
+const DELIVERY_LABEL: Record<DeliveryStatus, string> = {
+  submitted: "已提交待发", queued: "排队等待", sending: "发送中", delivered: "已送达",
+  acknowledged: "已确认接收", processing: "处理中", plan_submitted: "已回交新版",
+  failed: "投递失败", timeout: "等待超时",
+};
+const REWORK_TAG_OPTIONS: readonly { id: string; label: string }[] = [
+  { id: "executor", label: "更换执行者" },
+  { id: "workspace", label: "调整工作区" },
+  { id: "constraints", label: "补充约束" },
+  { id: "acceptance", label: "修改验收" },
+  { id: "prompt", label: "修改提示词" },
+  { id: "other", label: "其他" },
+];
 const BTN = "team-btn";
 const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
@@ -85,6 +112,9 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const [model, setModel] = useState("");
   const [preflight, setPreflight] = useState<{ taskId: string; result: { ok: boolean; targets: { target_id: string; preflight: { ok: boolean; checked_at: string; code?: string; message?: string; checks: { name: string; ok: boolean; message: string }[] } }[] } } | null>(null);
   const [tab, setTab] = useState<"active" | "all" | TeamTaskState>("active");
+  const [teamOptions, setTeamOptions] = useState<{ machines: TeamMachineOption[]; agents: string[] }>({ machines: [], agents: [] });
+  const [probeResult, setProbeResult] = useState<CoordinatorProbeResult | null>(null);
+  const [probing, setProbing] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<TeamSort>(TEAM_DEFAULT_SORT);
@@ -100,13 +130,21 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const [busy, setBusy] = useState(false);
   const [linked, setLinked] = useState<Record<string, { count: number; latest: string; delivery: boolean; items: { id: string; type: string; body: string; created_at: string }[] }>>({});
   const [reworkNote, setReworkNote] = useState("");
+  const [returning, setReturning] = useState<TeamTask | null>(null);
+  const [reworkTags, setReworkTags] = useState<string[]>([]);
+  const [reworkNoNote, setReworkNoNote] = useState(false);
+  const [reworkError, setReworkError] = useState<string | null>(null);
   const [wizard, setWizard] = useState<null | { step: number; coordinatorKey: string; picked: Record<string, boolean> }>(null);
   usePhoneSheetBack(() => setCreating(false), creating);
 
   const load = useCallback(async (): Promise<void> => {
     try {
-      const next = await getJson<TeamState>(`/api/team/state${showArchived ? "?archived=1" : ""}`);
+      const [next, opts] = await Promise.all([
+        getJson<TeamState>(`/api/team/state${showArchived ? "?archived=1" : ""}`),
+        getJson<{ machines: TeamMachineOption[]; agents: string[] }>("/api/team/options").catch(() => ({ machines: [], agents: [] })),
+      ]);
       setState(next);
+      setTeamOptions(opts);
       setTeamId((prev) => prev !== "" && next.teams.some((team) => team.id === prev) ? prev : (next.teams[0]?.id ?? ""));
     } catch { setNotice(t("Could not load the team desk.")); }
   }, [t, showArchived]);
@@ -253,13 +291,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     setPreflight(null);
   };
 
-  const confirmAndDispatch = async (task: TeamTask): Promise<void> => {
-    const confirmed = await act(`/api/team/tasks/${task.id}/confirm`, {
-      executor_id: executorId && executorId !== task.plan?.executor_id ? executorId : undefined,
-      machine: machine && machine !== task.plan?.machine ? machine : undefined,
-      workspace: workspace && workspace !== task.plan?.workspace ? workspace : undefined,
-      model: model.trim() && model.trim() !== (task.plan?.model ?? "") ? model.trim() : undefined,
-    });
+  const confirmAndDispatch = async (task: TeamTask, overrides: PlanDispatchOverrides = {}): Promise<void> => {
+    const confirmed = await act(`/api/team/tasks/${task.id}/confirm`, overrides);
     if (confirmed !== null && confirmed.state === "awaiting_dispatch") {
       await act(`/api/team/tasks/${task.id}/dispatch`);
     }
@@ -290,6 +323,42 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t("Could not update the card."));
     } finally { setBusy(false); }
+  };
+
+  const saveAndRetry = async (task: TeamTask, overrides: PlanDispatchOverrides): Promise<void> => {
+    const confirmed = await act(`/api/team/tasks/${task.id}/confirm`, { ...overrides, save_only: false });
+    if (confirmed !== null && confirmed.state === "awaiting_dispatch") {
+      await act(`/api/team/tasks/${task.id}/dispatch`);
+    }
+  };
+
+  const testCoordinator = async (coordinator: TeamMember): Promise<void> => {
+    setProbing(true); setProbeResult(null);
+    try {
+      const res = await postJson<CoordinatorProbeResult>("/api/team/coordinator/test", { coordinator });
+      setProbeResult(res);
+    } catch (error) {
+      setProbeResult({ ok: false, mode: coordinator.mode ?? "session", warnings: [], error: error instanceof Error ? error.message : String(error) });
+    } finally { setProbing(false); }
+  };
+
+  const openReturnModal = (task: TeamTask): void => {
+    setReturning(task); setReworkNote(""); setReworkTags([]); setReworkNoNote(false); setReworkError(null);
+  };
+
+  const submitReturn = async (): Promise<void> => {
+    if (returning === null) return;
+    if (reworkNote.trim() === "" && reworkTags.length === 0 && !reworkNoNote) {
+      setReworkError("请填写具体修改意见、勾选至少一项问题类型，或明确勾选「不附加意见，要求重新完善」。");
+      return;
+    }
+    setReworkError(null);
+    const updated = await act(`/api/team/tasks/${returning.id}/return`, {
+      note: reworkNote.trim() || undefined,
+      tags: reworkTags.length > 0 ? reworkTags : undefined,
+      no_note_explicit: reworkNoNote,
+    });
+    if (updated !== null) { setReturning(null); setReworkNote(""); setReworkTags([]); setReworkNoNote(false); }
   };
 
   const saveDraft = async (): Promise<void> => {
@@ -491,9 +560,119 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   onClick={() => setDraft({ ...draft, coordinator: blankMember("coordinator") })}>
                   <Plus size={14} />{t("Add coordinator")}
                 </button>
-              : memberEditor(draft.coordinator,
-                  (next) => setDraft({ ...draft, coordinator: next }),
-                  () => setDraft({ ...draft, coordinator: null }))}
+              : (() => {
+                  const coord = draft.coordinator;
+                  const mode = coord.mode ?? "session";
+                  const acp: TeamAcpConfig = coord.acp ?? { command: "hermes", args: ["acp"], lifecycle: "on_demand", permission_mode: "read_only" };
+                  const setCoord = (next: TeamMember): void => { setDraft({ ...draft, coordinator: next }); setProbeResult(null); };
+                  return (
+                    <div className="flex flex-col gap-2">
+                      <div className="team-dispatch-grid">
+                        <label className={LABEL}>协调员运行模式
+                          <select className={INPUT} value={mode} onChange={(e) => {
+                            const nextMode = e.target.value as "session" | "acp";
+                            if (nextMode === "acp") {
+                              setCoord({ ...coord, mode: "acp", agent_id: coord.agent_id || "acp", machine: coord.machine || (machines?.[0]?.name ?? "local"), acp });
+                            } else {
+                              const { acp: _drop, ...rest } = coord;
+                              setCoord({ ...rest, mode: "session" });
+                            }
+                          }}>
+                            <option value="session">会话绑定（复用已有终端会话）</option>
+                            <option value="acp">ACP Agent（自动启动 / 按需或常驻）</option>
+                          </select>
+                        </label>
+                        <div className={LABEL} style={{ justifyContent: "flex-end" }}>
+                          <button type="button" className={BTN} disabled={probing} onClick={() => void testCoordinator(coord)}>
+                            {probing ? "检测中…" : "测试协调员连接"}
+                          </button>
+                        </div>
+                      </div>
+                      {mode === "acp" ? (
+                        <div className="team-member">
+                          <div className="team-member-head">
+                            <input className={INPUT} value={coord.name} placeholder="协调员名称（如 Hermes ACP）"
+                              onChange={(e) => setCoord({ ...coord, name: e.target.value })} />
+                            <label className="team-check whitespace-nowrap">
+                              <input type="checkbox" checked={coord.enabled}
+                                onChange={(e) => setCoord({ ...coord, enabled: e.target.checked })} />
+                              {t("Member enabled")}
+                            </label>
+                            <button type="button" className="team-ghost" aria-label={t("Remove member")}
+                              onClick={() => { setDraft({ ...draft, coordinator: null }); setProbeResult(null); }}><Trash2 size={15} /></button>
+                          </div>
+                          <div className="team-dispatch-grid">
+                            <label className={LABEL}>ACP 启动命令
+                              <input className={INPUT} value={acp.command} placeholder="例如 hermes / bun"
+                                onChange={(e) => setCoord({ ...coord, acp: { ...acp, command: e.target.value } })} />
+                            </label>
+                            <label className={LABEL}>命令参数（支持引号）
+                              <input className={INPUT} value={(acp.args ?? []).map((a) => /\s/.test(a) ? `"${a}"` : a).join(" ")} placeholder="例如 acp"
+                                onChange={(e) => {
+                                  const parsed = splitCommandArgs(e.target.value);
+                                  if (parsed.ok) {
+                                    setCoord({ ...coord, acp: { ...acp, args: parsed.args } });
+                                    setNotice(null);
+                                  } else {
+                                    setNotice(parsed.error);
+                                  }
+                                }} />
+                            </label>
+                            <label className={LABEL}>工作目录（最小权限边界）
+                              <input className={INPUT} value={acp.cwd ?? ""} placeholder="留空使用宿主默认目录"
+                                onChange={(e) => { const { cwd: _drop, ...rest } = acp; setCoord({ ...coord, acp: e.target.value ? { ...rest, cwd: e.target.value } : rest }); }} />
+                            </label>
+                            <label className={LABEL}>Agent 类型标识
+                              <input className={INPUT} value={coord.agent_id} placeholder="acp / hermes / codex"
+                                onChange={(e) => setCoord({ ...coord, agent_id: e.target.value })} />
+                            </label>
+                            <label className={LABEL}>生命周期
+                              <select className={INPUT} value={acp.lifecycle ?? "on_demand"}
+                                onChange={(e) => setCoord({ ...coord, acp: { ...acp, lifecycle: e.target.value as "on_demand" | "persistent" } })}>
+                                <option value="on_demand">按需启动（用完即退）</option>
+                                <option value="persistent">常驻复用（断开自动重连）</option>
+                              </select>
+                            </label>
+                            <label className={LABEL}>权限策略（最小权限）
+                              <select className={INPUT} value={acp.permission_mode ?? "read_only"}
+                                onChange={(e) => setCoord({ ...coord, acp: { ...acp, permission_mode: e.target.value as "read_only" | "ask" | "auto_read" } })}>
+                                <option value="read_only">仅只读（自动拒绝权限请求）</option>
+                                <option value="ask">需人工授权（暂停等待批准/拒绝）</option>
+                                <option value="auto_read">自动允许只读操作（allow_once）</option>
+                              </select>
+                            </label>
+                            <label className={LABEL}>首选模型（若协议支持）
+                              <input className={INPUT} value={acp.model ?? ""} placeholder="留空由 Agent 决定"
+                                onChange={(e) => { const { model: _drop, ...rest } = acp; setCoord({ ...coord, acp: e.target.value ? { ...rest, model: e.target.value } : rest }); }} />
+                            </label>
+                            <label className={LABEL}>环境变量名引用（逗号分隔，严禁填密钥或危险变量）
+                              <input className={INPUT} value={(acp.env_refs ?? []).join(", ")} placeholder="如 OPENAI_BASE_URL"
+                                onChange={(e) => {
+                                  const refs = splitList(e.target.value);
+                                  const bad = refs.find((r) => !isSafeEnvRef(r));
+                                  setCoord({ ...coord, acp: { ...acp, env_refs: refs } });
+                                  if (bad) setNotice(`环境变量引用「${bad}」不合法或被禁止（不能为明文密钥、赋值语句或 loader/Ovis 敏感变量）。`);
+                                  else setNotice(null);
+                                }} />
+                            </label>
+                          </div>
+                          <span className="team-hint">通过标准 ACP (JSON-RPC 2.0 over stdio) 协商能力；若 Agent 不支持 loadSession 或模型选择，会给出兼容提示。</span>
+                        </div>
+                      ) : memberEditor(coord, setCoord, () => { setDraft({ ...draft, coordinator: null }); setProbeResult(null); })}
+                      {probeResult !== null && (
+                        <div className={"team-probe-result " + (probeResult.ok ? "is-ok" : "is-err")}>
+                          <div><b>{probeResult.ok ? "连接/能力检测通过" : "检测未通过"}</b> · 模式: {probeResult.mode}{probeResult.protocol_version !== undefined ? ` · 协议 v${probeResult.protocol_version}` : ""}{probeResult.status ? ` · 状态: ${probeResult.status}` : ""}</div>
+                          {probeResult.agent_info?.name && <div>Agent: {probeResult.agent_info.name}{probeResult.agent_info.version ? ` ${probeResult.agent_info.version}` : ""}</div>}
+                          {probeResult.mode === "acp" && probeResult.ok && (
+                            <div>会话恢复 (loadSession): {probeResult.supports_load_session ? "支持" : "不支持（重启后将新开会话）"} · 模型切换: {probeResult.supports_model ? "支持" : "未声明"}</div>
+                          )}
+                          {probeResult.error && <div>{probeResult.error}</div>}
+                          {probeResult.warnings.length > 0 && <div>提示：{probeResult.warnings.join("；")}</div>}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
           </section>
           <section className="team-config-section">
             <div className="team-config-section-head"><User size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Executors")}</span><span className="flex-1" />
@@ -692,7 +871,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 <div className="team-card-actions" onClick={(event) => event.stopPropagation()}>
                   {task.state === "awaiting_confirm" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
-                      onClick={() => { openDetail(task); void confirmAndDispatch(task); }}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
+                      onClick={() => openDetail(task)}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
                   )}
                   {task.state === "awaiting_dispatch" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
@@ -743,12 +922,59 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             {detail.references.length > 0 && (
               <div><div className="team-section-label">{t("References")}</div><p className="team-section-body">{detail.references.join(" · ")}</p></div>
             )}
+            {detail.pending_permission ? (
+              <div className="team-perm-alert" data-testid="team-pending-permission">
+                <div><b>ACP 协调员等待人工授权：</b>{detail.pending_permission.description}</div>
+                <div className="team-detail-actions" style={{ marginTop: 6 }}>
+                  {detail.pending_permission.options.map((opt) => (
+                    <button key={opt.option_id} type="button" className={opt.kind?.startsWith("allow") ? BTN_PRIMARY : BTN} disabled={busy}
+                      onClick={() => void act(`/api/team/tasks/${detail.id}/permission`, { permission_id: detail.pending_permission!.id, option_id: opt.option_id })}>
+                      {opt.name ?? opt.option_id}{opt.kind ? ` (${opt.kind})` : ""}
+                    </button>
+                  ))}
+                  <button type="button" className={BTN} disabled={busy}
+                    onClick={() => void act(`/api/team/tasks/${detail.id}/permission`, { permission_id: detail.pending_permission!.id, action: "cancel" })}>
+                    取消请求
+                  </button>
+                </div>
+              </div>
+            ) : detail.coordinator_waiting_permission && (
+              <p className="team-perm-alert">ACP 协调员等待授权：{detail.coordinator_waiting_permission}</p>
+            )}
             {detail.note !== null && <p className="team-card-note">{detail.note}</p>}
+            {(detail.feedback_history ?? []).length > 0 && (
+              <div>
+                <div className="team-section-label">退回意见与送达回执</div>
+                <div className="team-feedback-list">
+                  {[...(detail.feedback_history ?? [])].reverse().map((fb) => (
+                    <div key={fb.id} className="team-feedback-card">
+                      <div className="team-feedback-top">
+                        <span className={"team-delivery-badge team-delivery-" + fb.delivery_status}>{DELIVERY_LABEL[fb.delivery_status]}</span>
+                        <span className="team-hint">第 {fb.version} 版 · {new Date(fb.created_at).toLocaleString()}</span>
+                        {fb.delivery_receipt && <span className="team-hint">回执: {fb.delivery_receipt}</span>}
+                      </div>
+                      <div>{fb.no_note_explicit ? "（用户明确未附加具体意见，要求重新完善）" : fb.note}</div>
+                      {fb.tags.length > 0 && <div className="team-hint">类型：{fb.tags.join(" / ")}</div>}
+                      {fb.delivered_at && <div className="team-hint">送达：{new Date(fb.delivered_at).toLocaleTimeString()}{fb.acknowledged_at ? ` · 已接收：${new Date(fb.acknowledged_at).toLocaleTimeString()}` : ""}{fb.completed_at ? ` · 已回交：${new Date(fb.completed_at).toLocaleTimeString()}` : ""}</div>}
+                      {fb.coordinator_response && <div className="team-hint"><b>协调员回应</b>：{fb.coordinator_response}</div>}
+                      {fb.failure_reason && <div className="team-inline-err">{fb.failure_reason}</div>}
+                      {detail.state === "refining"
+                        && fb.version === (detail.version ?? 1)
+                        && fb.id === detail.feedback_history?.[detail.feedback_history.length - 1]?.id
+                        && (fb.delivery_status === "failed" || fb.delivery_status === "timeout") && (
+                        <button type="button" className={BTN + " self-start"} disabled={busy}
+                          onClick={() => void act(`/api/team/tasks/${detail.id}/retry-feedback`, { delivery_id: fb.id })}>重发反馈</button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <div><div className="team-section-label">活动时间线</div>
               {(detail.activity ?? [{ at: detail.created_at, kind: "created", text: "需求已创建" }]).map((a, i) => (
-                <p key={i} className="team-section-body">{new Date(a.at).toLocaleString()} · {a.text}</p>
+                <p key={i} className="team-section-body">{new Date(a.at).toLocaleString()} · {a.text}{a.detail ? `（${a.detail}）` : ""}</p>
               ))}
-              {detail.refine_sent_at && <p className="team-section-body">协调员会话 {detail.coordinator_pane_id ?? "—"} · 当前状态 {detail.coordinator_status ?? "未知"} · 发送于 {new Date(detail.refine_sent_at).toLocaleString()}</p>}
+              {detail.refine_sent_at && <p className="team-section-body">协调员模式 {detail.coordinator_mode ?? "session"} · {detail.coordinator_mode === "acp" ? `ACP 会话 ${detail.acp_session_id ?? "初始化中"}` : `会话 ${detail.coordinator_pane_id ?? "—"}`} · 状态 {detail.coordinator_status ?? "未知"}{detail.coordinator_delivery ? ` · 送达状态 ${DELIVERY_LABEL[detail.coordinator_delivery]}` : ""} · 发送于 {new Date(detail.refine_sent_at).toLocaleString()}</p>}
               <button type="button" className={BTN} disabled={busy}
                 onClick={() => { if (window.confirm(`删除需求 ${detail.id}？此操作不可恢复。`)) { void act(`/api/team/tasks/${detail.id}/delete`); setDetailId(null); } }}>删除需求</button>
             </div>
@@ -760,10 +986,6 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 ))}
               </div>
             )}
-            <label className={LABEL}>返工意见（退回协调员时带上）
-              <input className={INPUT} value={reworkNote} placeholder="哪里排得不好、要改什么…"
-                onChange={(event) => setReworkNote(event.target.value)} />
-            </label>
             {detail.plan === null
               ? <>
                   <p className="team-section-body" style={{color:"var(--text-dim)"}}>{t("The coordinator is refining this requirement; the completed plan will appear here for your confirmation.")}</p>
@@ -772,47 +994,45 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 </>
               : <>
                 <div><div className="team-section-label">{t("Refined")}</div><p className="team-section-body">{detail.plan.refined_requirement}</p></div>
-                <div><div className="team-section-label">{t("Execution prompt")}</div><pre className="team-prompt">{detail.plan.prompt}</pre></div>
+                {detail.plan.coordinator_response && (
+                  <div><div className="team-section-label">协调员对上一轮意见的回应</div><p className="team-section-body">{detail.plan.coordinator_response}</p></div>
+                )}
+                {(detail.plan_history ?? []).length > 0 && (() => {
+                  const prev = detail.plan_history![detail.plan_history!.length - 1]!;
+                  const diff = computePlanDiff(prev, detail.plan);
+                  if (diff.length === 0) return null;
+                  return (
+                    <details className="team-diff-box">
+                      <summary className="text-xs cursor-pointer"><b>计划版本差异</b>（v{prev.version} → v{detail.plan.version}，共 {diff.length} 项变更）</summary>
+                      <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3 }}>
+                        {diff.map((d) => (
+                          <div key={d.field} className="team-diff-row">
+                            <b>{d.label}</b>: <span className="team-diff-before">{d.before}</span> → <span className="team-diff-after">{d.after}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  );
+                })()}
                 {detail.plan.constraints.length > 0 && <div><div className="team-section-label">{t("Constraints")}</div><p className="team-section-body">{detail.plan.constraints.join("; ")}</p></div>}
                 {detail.plan.acceptance.length > 0 && <div><div className="team-section-label">{t("Acceptance")}</div><p className="team-section-body">{detail.plan.acceptance.join("; ")}</p></div>}
-                <label className={LABEL}>{t("Executor")}
-                  <select className={INPUT} value={executorId} onChange={(event) => {
-                    const nextId = event.target.value;
-                    setExecutorId(nextId);
-                    const member = (detailTeam?.executors ?? []).find((m) => m.id === nextId);
-                    if (member !== undefined) {
-                      if (member.machine !== machine) setMachine(member.machine);
-                      if (member.workspaces.length > 0 && !member.workspaces.includes(workspace)) setWorkspace(member.workspaces[0] ?? workspace);
-                    }
-                  }}>
-                    {(detailTeam?.executors ?? []).filter((m) => m.enabled).map((m) => (
-                      <option key={m.id} value={m.id}>{m.name} ({m.agent_id} · {m.machine})</option>
-                    ))}
-                  </select>
-                </label>
-                <label className={LABEL}>{t("Target machine")}
-                  <select className={INPUT} value={machine} onChange={(event) => setMachine(event.target.value)}>
-                    {[...new Set([
-                      detail.plan.machine,
-                      ...(machines ?? []).map((item) => item.name),
-                    ])].map((name) => <option key={name} value={name}>{name}</option>)}
-                  </select>
-                </label>
-                <label className={LABEL}>{t("Workspace")}
-                  <select className={INPUT} value={workspace} onChange={(event) => setWorkspace(event.target.value)}>
-                    {[...new Set([
-                      detail.plan.workspace,
-                      ...((detailTeam?.executors ?? []).find((m) => m.id === executorId)?.workspaces ?? []),
-                    ])].map((name) => <option key={name} value={name}>{name}</option>)}
-                  </select>
-                </label>
-                <label className={LABEL}>模型（可选）
-                  <input className={INPUT} value={model} placeholder="使用执行者/会话默认模型，或填写指定模型"
-                    onChange={(event) => setModel(event.target.value)} />
-                </label>
+                {detail.state !== "dispatched" ? (
+                  <TeamDispatchEditor
+                    task={detail}
+                    team={detailTeam}
+                    machines={teamOptions.machines}
+                    agents={teamOptions.agents.length > 0 ? teamOptions.agents : agentKinds}
+                    busy={busy}
+                    onConfirmAndDispatch={(overrides) => confirmAndDispatch(detail, overrides)}
+                    onSaveAndRetry={(overrides) => saveAndRetry(detail, overrides)}
+                  />
+                ) : (
+                  <div><div className="team-section-label">{t("Execution prompt")}</div><pre className="team-prompt">{detail.plan.prompt}</pre></div>
+                )}
                 {detail.dispatch_target !== null && (
                   <span className="text-xs text-text-dim">
                     {t("Dispatched to")}: {detail.dispatch_target.machine} / {detail.dispatch_target.workspace} / {detail.dispatch_target.pane_id ?? "—"}
+                    {detail.plan.model ? ` · 模型: ${detail.plan.model}` : ""}
                   </span>
                 )}
                 {preflight?.taskId === detail.id && (
@@ -892,10 +1112,6 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   </div>
                 )}
                 <div className="team-detail-actions">
-                  {detail.state === "awaiting_confirm" && (
-                    <button type="button" className={BTN_PRIMARY} disabled={busy}
-                      onClick={() => void confirmAndDispatch(detail)}>{t("Confirm and dispatch")}</button>
-                  )}
                   {detail.state === "awaiting_dispatch" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${detail.id}/dispatch`)}>{t("Dispatch")}</button>
@@ -916,7 +1132,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                       onClick={() => void confirmAndDispatch(detail)}>{t("Confirm and dispatch")}</button>
                   )}
                   <button type="button" className={BTN} disabled={busy}
-                    onClick={() => void act(`/api/team/tasks/${detail.id}/return`, { note: reworkNote })}>{t("Back to coordinator")}</button>
+                    onClick={() => openReturnModal(detail)}>{t("Back to coordinator")}</button>
                   {detail.state === "dispatched" && detail.archived_at === null && (
                     <button type="button" className={BTN} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${detail.id}/archive`)}>{t("Archive")}</button>
@@ -958,6 +1174,40 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
               <button type="button" className={BTN} onClick={() => setCreating(false)}>{t("Cancel")}</button>
               <button type="button" className={BTN_PRIMARY} disabled={busy || requirement.trim() === ""}
                 onClick={() => void create()}>{t("Submit requirement")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {returning !== null && (
+        <div className="fixed inset-0 z-[92] flex items-center justify-center" data-testid="team-return-modal">
+          <div className="team-modal-scrim" aria-hidden="true" onClick={() => setReturning(null)} />
+          <div role="dialog" aria-modal="true" aria-label="退回协调者" className="team-modal">
+            <span className="team-modal-title">退回协调者 · {returning.id}</span>
+            <span className="team-hint">原需求与当前计划（{returning.plan ? `v${returning.plan.version} · ${returning.plan.machine}/${returning.plan.workspace}` : "暂无计划"}）将一并保留并投递给协调者。</span>
+            <div className="team-tag-row">
+              {REWORK_TAG_OPTIONS.map((opt) => (
+                <label key={opt.id} className="team-tag-check">
+                  <input type="checkbox" checked={reworkTags.includes(opt.id)}
+                    onChange={(e) => setReworkTags((prev) => e.target.checked ? [...prev, opt.id] : prev.filter((t) => t !== opt.id))} />
+                  {opt.label}
+                </label>
+              ))}
+            </div>
+            <label className={LABEL}>具体修改意见
+              <textarea className={INPUT} rows={4} autoFocus value={reworkNote}
+                placeholder="请说明要调整什么（例如：更换到 XYP 机器上的 codex，补充回滚约束，修改验收标准）…"
+                onChange={(e) => { setReworkNote(e.target.value); if (reworkError) setReworkError(null); }} />
+            </label>
+            <label className="team-check">
+              <input type="checkbox" checked={reworkNoNote}
+                onChange={(e) => { setReworkNoNote(e.target.checked); if (reworkError) setReworkError(null); }} />
+              不附加具体意见，要求协调员重新完善
+            </label>
+            {reworkError && <p className="team-inline-err">{reworkError}</p>}
+            <div className="team-modal-actions">
+              <button type="button" className={BTN} onClick={() => setReturning(null)}>{t("Cancel")}</button>
+              <button type="button" className={BTN_PRIMARY} disabled={busy}
+                onClick={() => void submitReturn()}>提交退回并投递</button>
             </div>
           </div>
         </div>
