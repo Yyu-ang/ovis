@@ -274,6 +274,7 @@ export const CHAT_KO: Record<string, string> = {
   "Show full message": "전체 메시지 보기",
   "Open link": "링크 열기",
   "Sent · waiting for the agent's next turn": "전송됨 · 에이전트의 다음 턴을 기다리는 중",
+  "Sent": "전송됨",
   "Search messages and answers…": "메시지와 답변 검색…",
   "Search in {pane}…": "{pane}의 대화 검색…",
   "Matching messages": "일치하는 메시지",

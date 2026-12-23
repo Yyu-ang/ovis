@@ -6,7 +6,7 @@ import * as commandSends from "../panes/command-sends.ts";
 import * as processStart from "../platform/process-start.ts";
 import type { Client } from "./connections.ts";
 import { holdingCore } from "./holding-core.fake.ts";
-import { type BoxLook, KEYED_POLL_MS, KeyedPaste, LEAVE_MS, SHOW_MAX_MS } from "./keyed-paste.ts";
+import { type BoxLook, KEYED_DEFER_CHARS, KEYED_POLL_MS, KeyedPaste, LEAVE_MS, SHOW_MAX_MS } from "./keyed-paste.ts";
 import { queueBoxHolds, queueBoxShows } from "./native-queue.ts";
 import { attachedFacts, attachedQueue } from "./pending.fake.ts";
 import { HINT, WindowsCodex } from "./windows-codex.fake.ts";
@@ -184,6 +184,18 @@ describe("a message to Codex on Windows", () => {
     using rig = setup({ keyMs: 2 });
     expect(await rig.send(LONG, delivery)).toMatchObject({ ok: true });
     expect(rig.codex.sent).toEqual([LONG]);
+    expect(rig.codex.keys).toEqual(["Enter"]);
+  });
+
+  it("answers a long immediate message at once and types it through the pending queue", async () => {
+    using rig = setup({ keyMs: 0, speed: 8, submitDelayMs: 25 });
+    const many = "x".repeat(KEYED_DEFER_CHARS);
+    expect(await rig.send(many, "immediate")).toMatchObject({ ok: true, pending: { state: "queued", text: many } });
+    for (const deadline = performance.now() + 20_000; rig.codex.sent.length === 0;) {
+      if (performance.now() > deadline) throw new Error(`the queued long message was not typed; keys ${JSON.stringify(rig.codex.keys)} text ${rig.codex.text.length} reads ${rig.reads.limited} prompted ${rig.prompted.length}`);
+      await Bun.sleep(1);
+    }
+    expect(rig.codex.sent).toEqual([many]);
     expect(rig.codex.keys).toEqual(["Enter"]);
   });
 

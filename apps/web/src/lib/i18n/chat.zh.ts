@@ -274,6 +274,7 @@ export const CHAT_ZH: Record<string, string> = {
   "Show full message": "显示完整消息",
   "Open link": "打开链接",
   "Sent · waiting for the agent's next turn": "已发送 · 等待 agent 的下一轮",
+  "Sent": "已发送",
   "Search messages and answers…": "搜索消息和回答…",
   "Search in {pane}…": "搜索 {pane} 的对话…",
   "Matching messages": "匹配的消息",

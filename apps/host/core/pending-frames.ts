@@ -5,7 +5,7 @@
  */
 import { countRuntime } from "../runtime/quality.ts";
 import { agyBinding } from "../panes/agy-selection.ts";
-import { claudeNotReady, InputDraftError, pendingFault, pendingText, submitFraming, WithheldEnterError, type WithheldAction } from "./composer.ts";
+import { claudeNotReady, InputDraftError, OMP_STARTUP_MS, ompStartingUntil, pendingFault, pendingText, submitFraming, WithheldEnterError, type WithheldAction } from "./composer.ts";
 import { type Client, type SocketLike, connectionOf, send } from "./connections.ts";
 import { hostConnection } from "./connection-kinds.ts";
 import { ATTACH_HELD_MESSAGE } from "./terminal-process.ts";
@@ -32,7 +32,7 @@ import type { HarnessTask } from "../agents/common/command-driver.ts";
 import { AGENT_NOT_READY, type PendingContextRead, TARGET_CHANGED, targetChanged, type createPendingTextDispatch } from "./pending-dispatch.ts";
 import { agentLeftItsShell, isKnownShellForeground, isStandaloneCodexCommand, verifyAgyArrival, verifyCodexArrival, verifyOmoArrival, windowsShellIdle, type SubmittedTarget } from "./target-guard.ts";
 import { omoRequiresLivePin, omoSwitchedFrom } from "./omo-target.ts";
-import { takesKeys } from "./keyed-paste.ts";
+import { KEYED_DEFER_CHARS, takesKeys } from "./keyed-paste.ts";
 import { paneSize } from "./paste-watch.ts";
 import type { MessageWriter, Asked, BrowserLease, FirstMessageOwner, Frame, PI_SESSION_UNKNOWN, PendingItem, PendingLease, PendingOwner, PiTypedReceipt, SubmitReply, createPendingDelivery } from "./pending.ts";
 
@@ -66,6 +66,7 @@ export type PendingFramesContext = {
   pinPiSession: (submitted: ReturnType<typeof submittedPi> | undefined, identity: PendingIdentity, confirmed: boolean, processes?: ProcessInfo) => Promise<typeof PI_SESSION_UNKNOWN | undefined>;
   omoUnpinnedFault: (identity: PendingIdentity) => typeof TARGET_CHANGED | undefined;
   typedWhileOmpStarted: (paneId: string) => boolean;
+  lastTyped: ReadonlyMap<string, number>;
   dispatchPendingText: ReturnType<typeof createPendingTextDispatch>;
   authorizePending: (owner: Client, paneId: string, lease: PendingLease) => void;
   replayPendingOutcome: (owner: Client, paneId: string, id: string) => boolean;
@@ -93,7 +94,7 @@ export type PendingFramesContext = {
   LAUNCH_GONE: { code: string; message: string };
 };
 
-export function createPendingFrames({ messageWriter, captureTarget, options, clients, attachments, serialize, laneBusy, authorizeSocket, submitText, queueHeld, cardWaiting, SUBMIT_DEADLINE_MS, commands, PI_RESUME_LIMIT, pending, hasGrant, elapsed, resumeKey, PI_RESUME_MS, completed, submitting, requestBook, requestFingerprint, pendingLease, pendingContext, pinPiSession, omoUnpinnedFault, typedWhileOmpStarted, dispatchPendingText, authorizePending, replayPendingOutcome, draftConfirmations, drainPending, askFirstMessage, pendingRequests, ompWaits, ompStarts, linesTyped, currentIdentity, behindCodexTurn, pushResumed, prunePi, withdrawn, piTyped, discardPiReceipt, bindLaunched, dispatchPending, takenWithPane, FIRST_MESSAGE_OWNER, isClient, agentRuns, TYPED_WHILE_WAITING, LAUNCH_GONE }: PendingFramesContext) {
+export function createPendingFrames({ messageWriter, captureTarget, options, clients, attachments, serialize, laneBusy, authorizeSocket, submitText, queueHeld, cardWaiting, SUBMIT_DEADLINE_MS, commands, PI_RESUME_LIMIT, pending, hasGrant, elapsed, resumeKey, PI_RESUME_MS, completed, submitting, requestBook, requestFingerprint, pendingLease, pendingContext, pinPiSession, omoUnpinnedFault, typedWhileOmpStarted, lastTyped, dispatchPendingText, authorizePending, replayPendingOutcome, draftConfirmations, drainPending, askFirstMessage, pendingRequests, ompWaits, ompStarts, linesTyped, currentIdentity, behindCodexTurn, pushResumed, prunePi, withdrawn, piTyped, discardPiReceipt, bindLaunched, dispatchPending, takenWithPane, FIRST_MESSAGE_OWNER, isClient, agentRuns, TYPED_WHILE_WAITING, LAUNCH_GONE }: PendingFramesContext) {
   // per connection and pane: the message whose Claude paste had its Enter withheld (WithheldEnterError), as pasted and where
   const withheldConfirmations = new WeakMap<SocketLike, Map<string, { text: string; identity: PendingIdentity; pasted: string }>>();
   function matchesTarget({ pane, identity }: Pick<PendingContextRead, "pane" | "identity">, target: string | undefined, agentOnly: boolean): boolean {
@@ -429,6 +430,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
         }
         let sendingAt: string | undefined;
         let behind: PendingMessage | undefined;
+        let deferredTyped = false;
         const queuable = message.typed !== true && message.resend_id === undefined && message.clear_draft === undefined && message.send_anyway !== true
           && message.withheld === undefined;
         const fingerprint = requestFingerprint(message, agentOnly);
@@ -467,6 +469,7 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             if (message.expected_target !== undefined) throw new HerdrError("agent_not_ready", "Wait for this agent to finish starting before sending.");
             if (way?.left) throw new HerdrError("pending_lease_lost", "This message's page left the pane while it waited its turn; nothing was typed");
             const lease = arrived ?? pendingLease(client, message.pane_id);
+            const mark = pending.mark(message.pane_id);
             const context = await pendingContext(client, message.pane_id, lease, undefined, false, false, false, arrival.omoDisplayedSession);
             const confirmedOther = context.identity.agent !== "agy"
               && (context.agentInFront || (context.identity.agent === null
@@ -477,13 +480,14 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             verifyOmoArrival(arrival, context.identity, true);
             if (Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "This message waited too long; nothing was typed");
             typedDuringStart();
+            pending.observe(message.pane_id, context.pane.agent_status, mark);
             const queued = await requestBook(client).run(message.id, fingerprint, async (): Promise<SubmitReply> => {
               const noPiSession = await pinPiSession(submitted, context.identity, context.agentInFront, context.processes);
-              const fault = typedDuringStart() ? TYPED_WHILE_WAITING : noPiSession ?? omoUnpinnedFault(context.identity) ?? (omoSwitchedFrom(arrival.omoDisplayedSession, context.identity) ? TARGET_CHANGED : undefined);
+              const fault = typedDuringStart() || deferredTyped ? TYPED_WHILE_WAITING : noPiSession ?? omoUnpinnedFault(context.identity) ?? (omoSwitchedFrom(arrival.omoDisplayedSession, context.identity) ? TARGET_CHANGED : undefined);
               return { ok: true, pending: pending.enqueue(client, message.pane_id, message.id, pendingText(message.text), lease, context.identity, false, agentOnly, fault).message };
             });
             behind = queued.pending;
-            if (typedDuringStart()) pending.holdQueued(message.pane_id, TYPED_WHILE_WAITING);
+            if (typedDuringStart() || deferredTyped) pending.holdQueued(message.pane_id, TYPED_WHILE_WAITING);
           };
           if (waitsForOmp()) return queueForOmp();
           if (message.typed === true && ompStarts.has(message.pane_id)) linesTyped.set(message.pane_id, (linesTyped.get(message.pane_id) ?? 0) + 1);
@@ -497,6 +501,19 @@ export function createPendingFrames({ messageWriter, captureTarget, options, cli
             requireCodex(current.identity);
           }
           if (waitsForOmp()) return queueForOmp();
+          // A chat message that would hold its submit request for an existing wait — an omp startup report, or
+          // keyed typing into Codex on Windows — is accepted through the same pending queue instead. The request
+          // answers at once and the queue keeps the message's place, its target, and the same type/Enter checks.
+          if (current && queuable && message.typed !== true
+            && (message.expected_target ?? message.pending_target ?? message.clear_draft) === undefined && !message.send_anyway) {
+            const ompUntil = current.identity.agent === "omp"
+              ? await ompStartingUntil(message.pane_id, current.pane, options).catch(() => null) : null;
+            deferredTyped = ompUntil !== null
+              && (lastTyped.get(message.pane_id) ?? -Infinity) >= ompUntil - (options.ompStartupMs ?? OMP_STARTUP_MS);
+            const waitsKeys = takesKeys(current.identity.agent, current.processes) && current.identity.codexSelection === undefined
+              && framed.text.length >= KEYED_DEFER_CHARS;
+            if (ompUntil !== null || waitsKeys) return queueForOmp();
+          }
           // nobody had looked at this Claude when the message came; one sent from an OmO's conversation is for no Claude at all
           const unseen = cold && arrival.omoDisplayedSession === null && localClaude(current?.identity.agent);
           const claude = submittedClaude ?? (unseen ? await claudeGenerationAt(message.pane_id, arrivedAt) : undefined);
