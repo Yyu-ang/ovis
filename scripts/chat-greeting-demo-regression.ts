@@ -206,12 +206,15 @@ await withDemoBrowser({ tempPrefix: "herdr-greeting-demo-", afterTransport: `\n 
         animations: composer.getAnimations().length,
         gap: Math.abs(composer.getBoundingClientRect().bottom - document.querySelector(".pane-frame.is-current .terminal-stack")!.getBoundingClientRect().bottom),
         turns: document.querySelectorAll(".pane-frame.is-current .chat-turn").length,
+        waiting: document.querySelectorAll(".pane-frame.is-current .chat-turn-waiting").length,
         empty: document.querySelectorAll(".pane-frame.is-current .chat-empty").length,
         status: document.querySelector(".pane-frame.is-current .composer-status")!.getAttribute("data-status"),
       };
     });
     assert.equal(sent.held, 0, "the claim waits for the other tab's lock");
-    assert.equal(sent.turns, 0);
+    // The optimistic Sending bubble is the only turn until the PC receipt.
+    assert.equal(sent.turns, 1);
+    assert.equal(sent.waiting, 1);
     assert.notEqual(sent.status, "working");
     assert.equal(sent.greetings, 0, `the greeting goes with the send itself: ${JSON.stringify(sent)}`);
     assert.equal(sent.empty, 0, `"No conversation yet" does not stand in for the greeting while the message is on its way: ${JSON.stringify(sent)}`);
@@ -231,7 +234,7 @@ await withDemoBrowser({ tempPrefix: "herdr-greeting-demo-", afterTransport: `\n 
     await page.locator(".view-switch").getByRole("button", { name: "Chat", exact: true }).click();
     await page.locator(".pane-frame.is-current .terminal-stack.is-chat").waitFor();
     await page.locator(".pane-frame.is-current .chat-frame[data-pane-content]").waitFor({ state: "attached" });
-    assert.equal(await page.locator(".pane-frame.is-current .chat-turn").count(), 0);
+    assert.equal(await page.locator(".pane-frame.is-current .chat-turn-waiting").count(), 1, "the Sending bubble survives leaving and returning");
     assert.equal(await page.locator(".pane-frame.is-current .composer-greeting").count(), 0, "the greeting does not return after a send");
     assert.equal(await page.locator(".pane-frame.is-current .chat-empty").count(), 0, "nor does the empty line stand in for it");
     assert.equal((await geometryOf(page)).transform, "none");
