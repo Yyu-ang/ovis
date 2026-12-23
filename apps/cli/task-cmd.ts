@@ -5,6 +5,7 @@
  * before confirm is refused by the host, and repeat dispatch is idempotent).
  */
 import { readFileSync } from "node:fs";
+import { reportLinkFrom } from "../../packages/protocol/inbox.ts";
 
 export const TASK_USAGE = `Usage: ovis task list
        ovis task create --team <team_id> "需求" [--ref <link>]...
@@ -16,7 +17,7 @@ export const TASK_USAGE = `Usage: ovis task list
        ovis task return <REQ-id> [--note "返工意见"]
        ovis task archive|queue-cancel|queue-up|delete <REQ-id>
        ovis task read <REQ-id>
-       ovis task report <REQ-id> "汇报内容" [--type delivery|progress|finding|decision|blocked|error]
+       ovis task report <REQ-id> "汇报内容" [--type delivery|progress|finding|decision|blocked|error] [--action] [--next <建议>] [--link <label>=<url>]...
 Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
 export const TASK_HELP = `${TASK_USAGE}\nTeam Desk requirement cards: refine, confirm, then dispatch.\n`;
@@ -41,10 +42,10 @@ export async function runTaskCommand(
   }
   const token = (env["OVIS_TOKEN"] ?? "").trim() || undefined;
   const call = async (path: string, init: RequestInit = {}): Promise<{ status: number; body: unknown }> => {
-    const response = await transport!(path, {
-      ...init,
-      headers: { "content-type": "application/json", ...(token === undefined ? {} : { authorization: `Bearer ${token}` }), ...(init.headers ?? {}) },
-    });
+    const headers = new Headers(init.headers);
+    headers.set("content-type", "application/json");
+    if (token !== undefined) headers.set("authorization", `Bearer ${token}`);
+    const response = await transport!(path, { ...init, headers });
     return { status: response.status, body: await response.json().catch(() => null) };
   };
   const flag = (name: string): string | undefined => {
@@ -67,9 +68,31 @@ export async function runTaskCommand(
         return done({ status: 200, body: { task: task.body, linked_reports: (linked.body as any)?.reports ?? [] } });
       }
       case "report": {
-        const words = rest.slice(1).filter((w, i, a) => w !== "--type" && a[i - 1] !== "--type");
+        let type = "progress";
+        let action = false;
+        let nextStep: string | undefined;
+        const links: { label: string; url: string }[] = [];
+        const words: string[] = [];
+        for (let i = 1; i < rest.length; i++) {
+          const arg = rest[i]!;
+          if (arg === "--type") { type = rest[++i] ?? type; }
+          else if (arg === "--action") { action = true; }
+          else if (arg === "--next") { nextStep = rest[++i]; }
+          else if (arg === "--link") {
+            const raw = rest[++i] ?? "";
+            const at = raw.indexOf("=");
+            const link = at > 0 ? reportLinkFrom({ label: raw.slice(0, at), url: raw.slice(at + 1) }) : null;
+            if (link === null) { stderr(TASK_USAGE); return 2; }
+            links.push(link);
+          } else words.push(arg);
+        }
         if (rest[0] === undefined || words.join(" ").trim() === "") { stderr(TASK_USAGE); return 2; }
-        return done(await call("/api/inbox/reports", { method: "POST", body: JSON.stringify({ machine: "local", workspace: "team", ai: "pi", type: flag("--type") ?? "progress", body: words.join(" "), action: false, requirement_id: rest[0] }) }));
+        return done(await call("/api/inbox/reports", { method: "POST", body: JSON.stringify({
+          machine: "local", workspace: "team", ai: "pi", type, body: words.join(" "), action,
+          ...(nextStep === undefined ? {} : { next_step: nextStep }),
+          ...(links.length > 0 ? { links } : {}),
+          requirement_id: rest[0],
+        }) }));
       }
       case "create": {
         const team = flag("--team");

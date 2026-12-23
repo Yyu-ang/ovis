@@ -5,6 +5,8 @@ import { pcServerId, type Machine } from "../../../../packages/protocol/machines
 import {
   REPORT_NEEDS_ACTION_TYPES,
   REPORT_TYPES,
+  reportPriority,
+  safeReportLinkUrl,
   type InboxNotifyPrefs,
   type InboxReport,
   type InboxReportState,
@@ -12,6 +14,7 @@ import {
 } from "../../../../packages/protocol/inbox.ts";
 import { linkSearch, slugOf } from "../lib/deepLink.ts";
 import { getJson, postJson } from "../lib/api.ts";
+import { openExternal } from "../lib/externalLink.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { cn } from "./ui/cn.ts";
@@ -302,7 +305,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
   readonly onJump?: ((target: InboxJumpTarget) => void) | undefined;
 }) {
   const t = useT();
-  const [view, setView] = useState<"all" | "unread" | "pending">("all");
+  const [view, setView] = useState<"all" | "unread" | "pending">("pending");
   const [filterMachine, setFilterMachine] = useState("");
   const [filterWorkspace, setFilterWorkspace] = useState("");
   const [filterAi, setFilterAi] = useState("");
@@ -408,6 +411,17 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
     return next;
   };
 
+  const openLink = (rawUrl: string): void => {
+    setNotice(null);
+    const url = safeReportLinkUrl(rawUrl);
+    if (url === null) { setNotice(t("This link is unavailable.")); return; }
+    try {
+      openExternal(url, "link");
+    } catch {
+      setNotice(t("Could not open the link."));
+    }
+  };
+
   const jump = async (report: InboxReportView): Promise<void> => {
     setNotice(null);
     const result = await navigateToInboxReport(machines, report, {
@@ -472,7 +486,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
         <span className="inbox-head-badge"><Inbox aria-hidden="true" /></span>
         <span className="min-w-0">
           <span className="inbox-title">{t("AI reports")}</span>
-          <span className="inbox-subtitle block">{t("Unread")} {summary?.unread ?? 0} · {t("Pending")} {summary?.pending ?? 0}</span>
+          <span className="inbox-subtitle block">{t("Pending")} {summary?.pending ?? 0} · {t("Needs action")} {summary?.needs_action ?? 0} · {t("Unread")} {summary?.unread ?? 0}</span>
         </span>
         <span className="inbox-head-actions">
           <button type="button" className="inbox-icon-btn" title={t("Refresh")} aria-label={t("Refresh")} onClick={() => { void load(); onChanged?.(); }}>
@@ -498,12 +512,12 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
 
       <div className="inbox-toolbar">
         <div className="inbox-segmented">
-          {(["all", "unread", "pending"] as const).map((option) => (
+          {(["pending", "unread", "all"] as const).map((option) => (
             <button key={option} type="button" aria-pressed={view === option}
               className={cn("inbox-seg", view === option && "is-active")} onClick={() => setView(option)}>
               {option === "all" ? t("All") : option === "unread" ? t("Unread") : t("Pending")}
               {option === "unread" && <span className={cn("inbox-seg-count", (summary?.unread ?? 0) === 0 && "is-quiet")}>{summary?.unread ?? 0}</span>}
-              {option === "pending" && <span className={cn("inbox-seg-count", (summary?.pending ?? 0) === 0 && "is-quiet")}>{summary?.pending ?? 0}</span>}
+              {option === "pending" && <span className={cn("inbox-seg-count", (summary?.pending ?? 0) === 0 && "is-quiet", (summary?.needs_action ?? 0) > 0 && "is-urgent")}>{summary?.pending ?? 0}</span>}
             </button>
           ))}
         </div>
@@ -589,20 +603,40 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
         {loaded && reports.length === 0 && (
           <div className="inbox-empty">
             <span className="inbox-empty-icon"><Inbox aria-hidden="true" /></span>
-            <span className="inbox-empty-title">{view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived ? t("No reports yet.") : t("No reports match these filters.")}</span>
-            <span className="inbox-empty-sub">{t("AI reports sent with ovis report will appear here.")}</span>
+            <span className="inbox-empty-title">{view === "pending" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" ? t("No pending items.") : view === "all" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" && !showArchived ? t("No reports yet.") : t("No reports match these filters.")}</span>
+            <span className="inbox-empty-sub">{view === "pending" && filterMachine === "" && filterWorkspace === "" && filterAi === "" && filterType === "" ? t("Everything is handled. Open All to view history.") : t("AI reports sent with ovis report will appear here.")}</span>
           </div>
         )}
-        {reports.map((report) => (
+        {reports.map((report) => {
+          const priority = reportPriority(report);
+          return (
           <article key={report.id}
-            className={cn("inbox-card", !report.state.read && "is-unread", report.state.needs_action && "is-action")}>
+            className={cn("inbox-card", !report.state.read && "is-unread", priority === 2 && "is-action", priority === 1 && "is-important")}>
             <div className="inbox-card-top">
               <span className="inbox-card-title">{report.workspace}</span>
               <span className={cn("inbox-type", TYPE_CLASS[report.type])}>{typeLabel(report.type)}</span>
+              {priority === 2 && <span className="inbox-priority is-urgent">{t("Needs action")}</span>}
+              {priority === 1 && <span className="inbox-priority is-important">{t("Important delivery")}</span>}
               <span className="inbox-time">{formatTime(report.created_at)}</span>
             </div>
             <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.ai}</span></div>
-            <div className="inbox-body">{report.body.replace(/^[\"\u201c](.*)[\"\u201d]$/s, "$1")}</div>
+            <div className="inbox-body">{report.body.replace(/^["\u201c](.*)["\u201d]$/s, "$1")}</div>
+            {report.next_step !== undefined && (
+              <div className="inbox-next" data-testid="inbox-next">
+                <span className="inbox-next-label">{t("Suggested next step")}</span>
+                <span className="inbox-next-text">{report.next_step}</span>
+              </div>
+            )}
+            {report.links !== undefined && report.links.length > 0 && (
+              <div className="inbox-links">
+                {report.links.map((link, index) => (
+                  <button key={`${link.url}-${index}`} type="button" className="inbox-link-action"
+                    title={link.url} onClick={() => openLink(link.url)}>
+                    <ExternalLink aria-hidden="true" />{link.label}
+                  </button>
+                ))}
+              </div>
+            )}
             {report.requirement_id !== undefined && (
               <button type="button" className="inbox-req-badge" title={t("Open requirement")}
                 onClick={() => {
@@ -614,10 +648,9 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
                 需求 {report.requirement_id}{reqTitles[report.requirement_id] ? ` · ${reqTitles[report.requirement_id]}` : ""}
               </button>
             )}
-            {(!report.state.read || report.state.needs_action || report.state.handled || report.state.archived) && (
+            {(!report.state.read || report.state.handled || report.state.archived) && (
               <div className="inbox-state-row">
                 {!report.state.read && <span className="inbox-state is-unread">{t("Unread")}</span>}
-                {report.state.needs_action && <span className="inbox-state is-action">{t("Needs action")}</span>}
                 {report.state.handled && <span className="inbox-state">{t("Handled")}</span>}
                 {report.state.archived && <span className="inbox-state">{t("Archived")}</span>}
               </div>
@@ -641,7 +674,8 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
               </button>
             </div>
           </article>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

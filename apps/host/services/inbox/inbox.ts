@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from "node:path";
 import {
   defaultInboxNotifyPrefs, inboxNotifyAllowed, inboxNotifyPrefsFrom, isInboxReport, REPORT_DEFAULT_POLL_MS, REPORT_JUMP_LABEL, REPORT_MAX_CHARS,
-  reportInputFrom, reportVisibleLength, type InboxFilter, type InboxNotifyPrefs, type InboxReport, type InboxReportInput,
+  REPORT_NEEDS_ACTION_TYPES, reportInputFrom, reportIsPending, reportPriority, reportVisibleLength, type InboxFilter, type InboxNotifyPrefs, type InboxReport, type InboxReportInput,
 } from "../../../../packages/protocol/inbox.ts";
 import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
 
@@ -47,13 +47,15 @@ export class InboxStore {
   private readonly peers: () => readonly InboxPeer[];
   private readonly pollMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly onReport: ((report: InboxReport) => void) | null;
 
-  constructor(stateDir: string, options: { peers?: () => readonly InboxPeer[]; pollMs?: number; fetch?: typeof fetch } = {}) {
+  constructor(stateDir: string, options: { peers?: () => readonly InboxPeer[]; pollMs?: number; fetch?: typeof fetch; onReport?: (report: InboxReport) => void } = {}) {
     this.path = join(stateDir, "inbox.json");
     this.queuePath = join(stateDir, QUEUE_FILE);
     this.prefsPath = join(stateDir, PREFS_FILE);
     this.peers = options.peers ?? (() => []);
     this.fetchImpl = options.fetch ?? fetch;
+    this.onReport = options.onReport ?? null;
     const envPoll = Number(process.env["OVIS_INBOX_POLL_MS"] ?? "");
     this.pollMs = Math.min(60_000, Math.max(1_000, options.pollMs ?? (Number.isFinite(envPoll) && envPoll > 0 ? envPoll : REPORT_DEFAULT_POLL_MS)));
     this.doc = this.read();
@@ -123,7 +125,14 @@ export class InboxStore {
     if (identity === null) {
       return { ok: false, status: 400, error: { code: "invalid_report", message: `Unknown agent "${rawInput.ai}": reports carry only agents Ovis discovers (Settings → Agents).` } };
     }
-    const input: InboxReportInput = { ...rawInput, ai: identity.ai, ai_id: identity.ai_id };
+    const parsed = reportInputFrom(rawInput);
+    if (parsed === null) {
+      return { ok: false, status: 400, error: { code: "invalid_report", message: "Invalid report fields: check body, next_step (<= 80 chars) and http(s) links (<= 5)." } };
+    }
+    const input: InboxReportInput = {
+      ...parsed, ai: identity.ai, ai_id: identity.ai_id,
+      action: parsed.action || REPORT_NEEDS_ACTION_TYPES.has(parsed.type),
+    };
     const jumpLabel = input.jump_label ?? REPORT_JUMP_LABEL;
     const length = reportVisibleLength({ ...input, jump_label: jumpLabel });
     if (length > REPORT_MAX_CHARS) {
@@ -158,6 +167,7 @@ export class InboxStore {
       this.doc.reports = this.doc.reports.filter((item) => !kill.has(item.id));
     }
     this.save();
+    this.onReport?.(report);
     return { ok: true, outcome: "delivered", report };
   }
 
@@ -168,28 +178,30 @@ export class InboxStore {
     const matched = visible.filter((item) => {
       const read = item.read_at !== null;
       if (filter.view === "unread" && read) return false;
-      if (filter.view === "pending" && !InboxStore.needsAction(item)) return false;
+      if (filter.view === "pending" && !reportIsPending(item)) return false;
       if (filter.machine !== undefined && item.machine !== filter.machine && item.machine_id !== filter.machine) return false;
       if (filter.workspace !== undefined && item.workspace !== filter.workspace && item.workspace_id !== filter.workspace) return false;
       if (filter.ai !== undefined && item.ai !== filter.ai) return false;
       if (filter.type !== undefined && item.type !== filter.type) return false;
       if (filter.requirement_id !== undefined && item.requirement_id !== filter.requirement_id) return false;
       return true;
-    }).sort((a, b) => b.seq - a.seq);
+    }).sort((a, b) => filter.view === "pending"
+      ? reportPriority(b) - reportPriority(a) || b.seq - a.seq
+      : b.seq - a.seq);
     return {
       reports: matched,
       unread: visible.filter((item) => item.read_at === null).length,
-      pending: visible.filter((item) => InboxStore.needsAction(item)).length,
+      pending: visible.filter(reportIsPending).length,
     };
   }
 
   summary(): { unread: number; pending: number; needs_action: number; last_seq: number } {
     const visible = this.doc.reports.filter((item) => item.archived_at === null);
-    const pending = visible.filter((item) => InboxStore.needsAction(item)).length;
+    const pending = visible.filter(reportIsPending).length;
     return {
       unread: visible.filter((item) => item.read_at === null).length,
       pending,
-      needs_action: pending,
+      needs_action: visible.filter((item) => InboxStore.needsAction(item)).length,
       last_seq: this.doc.seq,
     };
   }
@@ -254,6 +266,7 @@ export class InboxStore {
       existing.add(report.id);
       const local: InboxReport = { ...report, seq: ++this.doc.seq };
       this.doc.reports.push(local);
+      this.onReport?.(local);
       added++;
     }
     if (added > 0) this.save();

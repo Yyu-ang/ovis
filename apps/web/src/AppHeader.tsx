@@ -252,7 +252,8 @@ export interface AppHeaderProps {
   /** Files on its Changes, where the folder button opens the list of files alone (lib/panelLists.ts) */
   onOpenChanges?: (() => void) | undefined;
   onOpenPullRequests?: (() => void) | undefined;
-  inboxUnread?: number;
+  inboxPending?: number;
+  inboxNeedsAction?: number;
   inboxOpen?: boolean;
   onToggleInbox?: () => void;
   teamOpen?: boolean;
@@ -268,7 +269,7 @@ export function AppHeader({
   connWord, session, sessionLines, sessionShort, position, actions, herdrPrefixWaiting, pcSwitch, shortcutTitle, isSheetWidth, tabsInHeader, tabSheet,
   toggleTabSheet, closeTabSheet, more, toggleMore, closeMore, moreGroup, closeMoreGroup, groupItems, moreItems, chatShown, preloadFiles, phoneTabRow,
   workspaceTabCount, stripInHeader, statusBarShown, showWaiting, moreBase, moreCrumbGoal, filesBeside, toggleFiles, onOpenChanges,
-  onOpenPullRequests, inboxUnread = 0, inboxOpen = false, onToggleInbox, teamOpen = false, onToggleTeam
+  onOpenPullRequests, inboxPending = 0, inboxNeedsAction = 0, inboxOpen = false, onToggleInbox, teamOpen = false, onToggleTeam
 }: AppHeaderProps) {
   const t = useT();
   const moreButton = <SessionSummaryContext.Consumer>{({ waiting }) => {
@@ -464,15 +465,15 @@ export function AppHeader({
               type="button"
               className={`${HEADER_UTIL_BTN_CLS} header-inbox-button is-icon`}
               data-testid="inbox-toggle"
-              aria-label={inboxUnread > 0 ? `${t("AI reports")} (${inboxUnread})` : t("AI reports")}
+              aria-label={inboxPending > 0 ? `${t("AI reports")} (${t("Pending")} ${inboxPending})` : t("AI reports")}
               title={t("AI reports")}
               aria-expanded={inboxOpen}
               onClick={onToggleInbox}
             >
               <Inbox aria-hidden="true" />
-              {inboxUnread > 0 && (
-                <span className="inbox-unread-badge absolute -top-[var(--space-1)] -right-[var(--space-1)] inline-flex items-center justify-center min-w-[calc(1em*var(--lh-tight))] h-[calc(1em*var(--lh-tight))] px-[var(--space-half)] rounded-pill bg-accent text-bg text-meta font-semibold leading-[var(--lh-tight)] pointer-events-none">
-                  {inboxUnread > 99 ? "99+" : inboxUnread}
+              {inboxPending > 0 && (
+                <span className={`inbox-unread-badge absolute -top-[var(--space-1)] -right-[var(--space-1)] inline-flex items-center justify-center min-w-[calc(1em*var(--lh-tight))] h-[calc(1em*var(--lh-tight))] px-[var(--space-half)] rounded-pill ${inboxNeedsAction > 0 ? "bg-status-blocked text-status-ink" : "bg-accent text-bg"} text-meta font-semibold leading-[var(--lh-tight)] pointer-events-none`}>
+                  {inboxPending > 99 ? "99+" : inboxPending}
                 </span>
               )}
             </button>

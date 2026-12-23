@@ -60,4 +60,6 @@ export const TEAM_JA: Record<string, string> = {
   "Include archived": "アーカイブ済みを表示",
   "Target machine": "対象マシン",
   "Archived card": "アーカイブ済み",
+  "No pending requirement cards.": "未処理の要件カードはありません。",
+  "Open All to view dispatched or archived cards.": "履歴は「すべて」から確認できます。",
 };

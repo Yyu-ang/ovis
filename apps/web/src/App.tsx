@@ -816,7 +816,7 @@ export function App() {
         stripInHeader={stripInHeader} statusBarShown={statusBarShown} showWaiting={showWaiting} moreBase={moreBase}
         moreCrumbGoal={moreCrumbGoal} filesBeside={listPane !== null ? listOpen : filesDocked ? filesBeside : undefined} toggleFiles={toggleFiles} onOpenChanges={listsOn ? () => revealFiles("changes") : undefined}
         onOpenPullRequests={settings.showPullRequests && selectedMachine?.state === "connected" ? () => setPrOverviewOpen(true) : undefined}
-        inboxUnread={inbox.summary?.unread ?? 0} inboxOpen={inboxOpen} onToggleInbox={() => setInboxOpen((open) => !open)} teamOpen={teamOpen} onToggleTeam={() => setTeamOpen((open) => !open)} />
+        inboxPending={inbox.summary?.pending ?? 0} inboxNeedsAction={inbox.summary?.needs_action ?? 0} inboxOpen={inboxOpen} onToggleInbox={() => setInboxOpen((open) => !open)} teamOpen={teamOpen} onToggleTeam={() => setTeamOpen((open) => !open)} />
 
       <PanePressContext.Provider value={pressPane}>
       <PaneOpenContext.Provider value={onRosterOpen}>

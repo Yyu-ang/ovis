@@ -111,3 +111,23 @@
 }
 .inbox-req-badge{display:inline-flex;align-items:center;gap:6px;margin-top:8px;padding:3px 10px;border-radius:999px;border:1px solid color-mix(in srgb,var(--accent,#3b82f6) 45%,transparent);background:color-mix(in srgb,var(--accent,#3b82f6) 12%,transparent);color:var(--text);font-size:12px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .inbox-req-badge:hover{background:color-mix(in srgb,var(--accent,#3b82f6) 22%,transparent)}
+
+
+/* Priority, next-step suggestion and real link actions */
+.inbox-seg-count.is-urgent { background:var(--danger-tint); color:var(--status-blocked); }
+.inbox-priority { flex:none; display:inline-flex; align-items:center; height:21px; padding:0 8px; border-radius:999px;
+  font-size:10.5px; font-weight:700; white-space:nowrap; }
+.inbox-priority.is-urgent { background:var(--danger-tint); color:var(--status-blocked); }
+.inbox-priority.is-important { background:var(--status-done-tint); color:var(--status-done); }
+.inbox-card.is-important { border-color:color-mix(in srgb, var(--status-done) 38%, var(--border)); }
+.inbox-card.is-important::before { background:var(--status-done); }
+.inbox-next { display:flex; align-items:flex-start; gap:8px; padding:9px 11px; border-radius:10px;
+  background:var(--accent-tint); border:1px solid color-mix(in srgb, var(--accent) 26%, transparent); }
+.inbox-next-label { flex:none; font-size:11px; font-weight:700; color:var(--accent); }
+.inbox-next-text { font-size:12.5px; line-height:1.55; color:var(--text); word-break:break-word; }
+.inbox-links { display:flex; flex-wrap:wrap; gap:7px; }
+.inbox-link-action { display:inline-flex; align-items:center; gap:5px; height:30px; padding:0 11px; border-radius:9px;
+  border:1px solid color-mix(in srgb, var(--accent) 32%, transparent); background:var(--bg-elevated);
+  color:var(--accent); font-size:12.5px; font-weight:600; cursor:pointer; transition:background .15s,border-color .15s; }
+.inbox-link-action:hover { background:var(--accent-tint); border-color:var(--accent); }
+.inbox-link-action svg { width:13px; height:13px; }

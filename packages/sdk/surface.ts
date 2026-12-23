@@ -743,7 +743,7 @@ export async function invokeSurface(
       }
       if (toolName === "team.task_create") return post(pathOf("team/tasks"), { team_id: args.team_id, requirement: args.requirement, references: args.references ?? [] });
       if (toolName === "team.plan_submit") return post(pathOf(`team/tasks/${encodeURIComponent(args.id)}/plan`), args.plan);
-      return post(pathOf("inbox/reports"), { machine: args.machine ?? "local", workspace: args.workspace ?? "team", ai: args.ai ?? "pi", type: args.type ?? "progress", body: args.body, action: args.action ?? false, requirement_id: args.id });
+      return post(pathOf("inbox/reports"), { machine: args.machine ?? "local", workspace: args.workspace ?? "team", ai: args.ai ?? "pi", type: args.type ?? "progress", body: args.body, action: args.action ?? false, requirement_id: args.id, ...(args.next_step === undefined ? {} : { next_step: args.next_step }), ...(args.links === undefined ? {} : { links: args.links }) });
     }
 
     default: {
