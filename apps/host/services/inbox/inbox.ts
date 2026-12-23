@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  defaultInboxNotifyPrefs, inboxNotifyAllowed, inboxNotifyPrefsFrom, isInboxReport, REPORT_DEFAULT_POLL_MS, REPORT_JUMP_LABEL, REPORT_MAX_CHARS,
+  defaultInboxNotifyPrefs, inboxNotifyAllowed, inboxNotifyPrefsFrom, isInboxReport, REPORT_DEFAULT_POLL_MS, REPORT_DETAIL_MAX_CHARS, REPORT_JUMP_LABEL, REPORT_MAX_CHARS,
   REPORT_NEEDS_ACTION_TYPES, reportInputFrom, reportIsPending, reportPriority, reportVisibleLength, type InboxFilter, type InboxNotifyPrefs, type InboxReport, type InboxReportInput,
 } from "../../../../packages/protocol/inbox.ts";
 import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
@@ -48,14 +48,16 @@ export class InboxStore {
   private readonly pollMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly onReport: ((report: InboxReport) => void) | null;
+  private readonly onDelivered: ((report: InboxReport) => void) | undefined;
 
-  constructor(stateDir: string, options: { peers?: () => readonly InboxPeer[]; pollMs?: number; fetch?: typeof fetch; onReport?: (report: InboxReport) => void } = {}) {
+  constructor(stateDir: string, options: { peers?: () => readonly InboxPeer[]; pollMs?: number; fetch?: typeof fetch; onReport?: (report: InboxReport) => void; onDelivered?: (report: InboxReport) => void } = {}) {
     this.path = join(stateDir, "inbox.json");
     this.queuePath = join(stateDir, QUEUE_FILE);
     this.prefsPath = join(stateDir, PREFS_FILE);
     this.peers = options.peers ?? (() => []);
     this.fetchImpl = options.fetch ?? fetch;
     this.onReport = options.onReport ?? null;
+    this.onDelivered = options.onDelivered;
     const envPoll = Number(process.env["OVIS_INBOX_POLL_MS"] ?? "");
     this.pollMs = Math.min(60_000, Math.max(1_000, options.pollMs ?? (Number.isFinite(envPoll) && envPoll > 0 ? envPoll : REPORT_DEFAULT_POLL_MS)));
     this.doc = this.read();
@@ -125,9 +127,12 @@ export class InboxStore {
     if (identity === null) {
       return { ok: false, status: 400, error: { code: "invalid_report", message: `Unknown agent "${rawInput.ai}": reports carry only agents Ovis discovers (Settings → Agents).` } };
     }
+    if (rawInput.detail !== undefined && rawInput.detail.length > REPORT_DETAIL_MAX_CHARS) {
+      return { ok: false, status: 400, error: { code: "invalid_report", message: `Long report detail is ${rawInput.detail.length} characters; the limit is ${REPORT_DETAIL_MAX_CHARS}.` } };
+    }
     const parsed = reportInputFrom(rawInput);
     if (parsed === null) {
-      return { ok: false, status: 400, error: { code: "invalid_report", message: "Invalid report fields: check body, next_step (<= 80 chars) and http(s) links (<= 5)." } };
+      return { ok: false, status: 400, error: { code: "invalid_report", message: "Invalid report fields: check body, detail, next_step (<= 80 chars) and http(s) links (<= 5)." } };
     }
     const input: InboxReportInput = {
       ...parsed, ai: identity.ai, ai_id: identity.ai_id,
@@ -168,14 +173,22 @@ export class InboxStore {
     }
     this.save();
     this.onReport?.(report);
+    this.notifyDelivered(report);
     return { ok: true, outcome: "delivered", report };
+  }
+
+  private notifyDelivered(report: InboxReport): void {
+    if (report.requirement_id === undefined || this.onDelivered === undefined) return;
+    try { this.onDelivered(report); } catch { /* a timeline link must not turn a saved report into a failure */ }
   }
 
   private static needsAction(item: InboxReport): boolean { return item.action && item.handled_at === null; }
 
-  list(filter: InboxFilter = {}): { reports: InboxReport[]; unread: number; pending: number } {
+  list(filter: InboxFilter = {}): { reports: InboxReport[]; unread: number; pending: number; total: number } {
     const visible = this.doc.reports.filter((item) => filter.include_archived === true || item.archived_at === null);
+    const query = filter.q?.trim().toLowerCase();
     const matched = visible.filter((item) => {
+      if (filter.id !== undefined && item.id !== filter.id) return false;
       const read = item.read_at !== null;
       if (filter.view === "unread" && read) return false;
       if (filter.view === "pending" && !reportIsPending(item)) return false;
@@ -184,14 +197,22 @@ export class InboxStore {
       if (filter.ai !== undefined && item.ai !== filter.ai) return false;
       if (filter.type !== undefined && item.type !== filter.type) return false;
       if (filter.requirement_id !== undefined && item.requirement_id !== filter.requirement_id) return false;
+      if (query !== undefined && query !== "") {
+        const haystack = `${item.id}\n${item.body}\n${item.detail ?? ""}\n${item.machine}\n${item.machine_id ?? ""}\n${item.workspace}\n${item.ai}\n${item.type}\n${item.requirement_id ?? ""}`.toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
       return true;
     }).sort((a, b) => filter.view === "pending"
       ? reportPriority(b) - reportPriority(a) || b.seq - a.seq
-      : b.seq - a.seq);
+      : filter.order === "oldest" ? a.seq - b.seq : b.seq - a.seq);
+    const offset = filter.offset !== undefined && Number.isSafeInteger(filter.offset) && filter.offset > 0 ? filter.offset : 0;
+    const limit = filter.limit !== undefined && Number.isSafeInteger(filter.limit) && filter.limit > 0 ? filter.limit : undefined;
+    const reports = limit === undefined ? matched.slice(offset) : matched.slice(offset, offset + limit);
     return {
-      reports: matched,
+      reports,
       unread: visible.filter((item) => item.read_at === null).length,
       pending: visible.filter(reportIsPending).length,
+      total: matched.length,
     };
   }
 
@@ -259,6 +280,7 @@ export class InboxStore {
 
   importReports(reports: readonly InboxReport[]): { added: number; duplicate: number } {
     const existing = new Set(this.doc.reports.map((item) => item.id));
+    const imported: InboxReport[] = [];
     let added = 0;
     let duplicate = 0;
     for (const report of reports) {
@@ -267,9 +289,11 @@ export class InboxStore {
       const local: InboxReport = { ...report, seq: ++this.doc.seq };
       this.doc.reports.push(local);
       this.onReport?.(local);
+      imported.push(local);
       added++;
     }
     if (added > 0) this.save();
+    for (const report of imported) this.notifyDelivered(report);
     return { added, duplicate };
   }
 

@@ -27,6 +27,18 @@ type Fail = { readonly ok: false; readonly status: number; readonly error: { rea
 export type TeamOutcome<T> = { readonly ok: true; readonly value: T } | Fail;
 const fail = (status: number, code: string, message: string): Fail => ({ ok: false, status, error: { code, message } });
 
+export interface TeamTaskQuery {
+  readonly include_archived?: boolean;
+  readonly team_id?: string;
+  readonly state?: string;
+  readonly executor_id?: string;
+  readonly machine?: string;
+  readonly workspace?: string;
+  readonly q?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
 interface QueueItem { task_id: string; team_id: string; version: number; rework_note: string | null; enqueued_at: string }
 interface ActivePrepare { task_id: string; version: number; started_at: string; pane_id?: string; resent?: boolean }
 interface TeamDocument {
@@ -97,10 +109,18 @@ export class TeamStore {
     renameSync(tmp, this.path);
   }
 
-  private logActivity(id: string, kind: string, text: string): void {
+  private logActivity(id: string, kind: string, text: string, extra: { report_id?: string; report_type?: string } = {}): void {
     const task = this.task(id); if (task === undefined) return;
-    const activity = [...(task.activity ?? []), { at: new Date().toISOString(), kind, text }].slice(-60);
+    const activity = [...(task.activity ?? []), { at: new Date().toISOString(), kind, text, ...extra }].slice(-60);
     this.replace({ ...task, activity });
+  }
+
+  /** Append a linked inbox report to a card's timeline without changing its state, plan or version. */
+  recordReport(report: { readonly id: string; readonly type: string; readonly body: string; readonly requirement_id?: string }): void {
+    if (report.requirement_id === undefined) return;
+    const task = this.task(report.requirement_id);
+    if (task === undefined) return;
+    this.logActivity(task.id, "report", `[${report.type}] ${report.body}`, { report_id: report.id, report_type: report.type });
   }
 
   deleteTask(id: string): TeamOutcome<{ deleted: string }> {
@@ -132,6 +152,25 @@ export class TeamStore {
         }),
       queue: this.doc.queue ?? [],
     };
+  }
+
+  /** Filtered, paginated requirement cards for AI interfaces; card shape matches state(). */
+  listTasks(query: TeamTaskQuery = {}): { teams: TeamConfig[]; tasks: TeamTask[]; queue: QueueItem[]; total: number } {
+    const full = this.state(query.include_archived === true);
+    const keyword = query.q?.trim().toLowerCase();
+    const matched = full.tasks.filter((task) => {
+      if (query.team_id !== undefined && task.team_id !== query.team_id) return false;
+      if (query.state !== undefined && task.state !== query.state) return false;
+      if (query.executor_id !== undefined && task.plan?.executor_id !== query.executor_id) return false;
+      if (query.machine !== undefined && task.plan?.machine !== query.machine && task.plan?.machine_id !== query.machine && task.dispatch_target?.machine !== query.machine) return false;
+      if (query.workspace !== undefined && task.plan?.workspace !== query.workspace && task.plan?.workspace_id !== query.workspace && task.dispatch_target?.workspace !== query.workspace) return false;
+      if (keyword !== undefined && keyword !== "" && !JSON.stringify(task).toLowerCase().includes(keyword)) return false;
+      return true;
+    });
+    const offset = query.offset !== undefined && Number.isSafeInteger(query.offset) && query.offset > 0 ? query.offset : 0;
+    const limit = query.limit !== undefined && Number.isSafeInteger(query.limit) && query.limit > 0 ? query.limit : undefined;
+    const tasks = limit === undefined ? matched.slice(offset) : matched.slice(offset, offset + limit);
+    return { teams: full.teams, tasks, queue: full.queue, total: matched.length };
   }
 
   queueList(): QueueItem[] { return this.doc.queue ?? []; }

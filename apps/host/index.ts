@@ -37,6 +37,7 @@ import { endLeftoverAcpKeepers } from "./services/acp-leftovers.ts";
 import { driverApprovals } from "./agents/agent-driver.ts";
 import { CodexServers, codexSession } from "./approvals/codex-servers.ts";
 import { SeenStore } from "./services/notify/seen.ts";
+import type { InboxReport } from "../../packages/protocol/inbox.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
 import { TeamStore } from "./services/team/team.ts";
 import type { SeenFinish } from "../../packages/protocol/seen.ts";
@@ -593,6 +594,7 @@ export function createServer(
   const { machines, collector, queueFirstMessage, push } = core;
   const seen = new SeenStore(stateDir, (pc, epoch) => machines?.finishEnded(pc, epoch) ?? false);
   let teamReporter: ((report: import("../../packages/protocol/inbox.ts").InboxReport) => void) | null = null;
+  let linkReport: ((report: InboxReport) => void) | undefined;
   const inbox = new InboxStore(stateDir, {
     peers: () => (machines?.list() ?? []).flatMap((machine) => {
       if (machine.id === LOCAL_MACHINE || !machine.enabled) return [];
@@ -600,8 +602,8 @@ export function createServer(
       return endpoint ? [{ id: machine.id, name: machine.name, url: endpoint.url, token: endpoint.token }] : [];
     }),
     onReport: (report) => teamReporter?.(report),
+    onDelivered: (report) => { linkReport?.(report); },
   });
-  inbox.startSync();
   const localSnapshot = () => machines?.list().find((machine) => machine.id === LOCAL_MACHINE)?.snapshot ?? null;
   const team = new TeamStore(stateDir, {
     localMachineNames: () => {
@@ -659,7 +661,8 @@ export function createServer(
     },
   });
   teamReporter = (report) => team.applyReport(report);
-
+  linkReport = (report) => { team.recordReport(report); };
+  inbox.startSync();
   machines?.subscribe((event) => {
     if (event.type !== "machine-message" || event.machine_id === LOCAL_MACHINE || event.message.type !== "pane-moved") return;
     void seen.moved(event.machine_id, event.message.from, event.message.to).catch((error) => console.warn("seen: could not carry remote reads:", error));
@@ -1183,7 +1186,10 @@ async function startServing(): Promise<void> {
     // Attach sidecars need ~1.2s to release herdr's exclusive client slot; Portal unregisters from
     // its relay, and the pipes it logs to must outlive it
     // herdr-core's adapter answers what the stopping server still asks meanwhile
-    void Promise.all([seenDrained, Bun.sleep(2000), portal?.shutdown(), relay?.shutdown()]).then(async () => {
+    const shutdownGrace = new Promise<void>((resolve) => {
+      AbortSignal.timeout(2000).addEventListener("abort", () => resolve(), { once: true });
+    });
+    void Promise.all([seenDrained, shutdownGrace, portal?.shutdown(), relay?.shutdown()]).then(async () => {
       await herdrCore?.stop({ drain: true });
       process.exit(0);
     });

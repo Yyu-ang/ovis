@@ -5,6 +5,7 @@ import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type { TeamConfig, TeamMember, TeamTask, TeamTaskState } from "../../../../packages/protocol/team-desk.ts";
 import { getJson, postJson } from "../lib/api.ts";
 import { useT } from "../lib/i18n.ts";
+import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { AgentMark } from "./AgentMark.tsx";
 
 interface TeamState { readonly teams: TeamConfig[]; readonly tasks: TeamTask[] }
@@ -34,7 +35,7 @@ const blankTeam = (): TeamConfig => ({
 const splitList = (text: string): string[] => text.split(/[,，、\n]/).map((item) => item.trim()).filter((item) => item !== "");
 
 /**
- * Team Desk （团队需求中心）: requirement cards in a 1–4 column grid, a team
+ * Team Desk (team requirement center): requirement cards in a 1-4 column grid, a team
  * configuration view built from discovered machines/workspaces/sessions, and a
  * detail view. Creating a card hands it to the coordinator automatically; the
  * person reviews the structured plan and confirms before anything dispatches.
@@ -60,6 +61,7 @@ function TeamBoard({ machines }: { readonly machines?: readonly Machine[] | unde
   const [linked, setLinked] = useState<Record<string, { count: number; latest: string; delivery: boolean; items: { id: string; type: string; body: string; created_at: string }[] }>>({});
   const [reworkNote, setReworkNote] = useState("");
   const [wizard, setWizard] = useState<null | { step: number; coordinatorKey: string; picked: Record<string, boolean> }>(null);
+  usePhoneSheetBack(() => setCreating(false), creating);
 
   const load = useCallback(async (): Promise<void> => {
     try {
@@ -672,6 +674,7 @@ export function TeamDeskPanel({ open, onClose, machines }: {
   readonly machines?: readonly Machine[] | undefined;
 }) {
   const t = useT();
+  usePhoneSheetBack(onClose, open);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[80] flex justify-end" data-testid="team-panel">

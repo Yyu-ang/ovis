@@ -489,3 +489,55 @@ describe("OVIS_SDK_SURFACE and invokeSurface", () => {
     ]);
   });
 });
+
+describe("inbox and team SDK dispatch", () => {
+  it("routes inbox list, notifications, archive, preferences and team task tools through existing HTTP endpoints", async () => {
+    const calls: { method: string; path: string; body?: unknown }[] = [];
+    await using client = createOvisClient({ transport: {
+      async fetch(path, init) {
+        const body = init?.body === undefined ? undefined : JSON.parse(init.body as string);
+        calls.push({ method: init?.method ?? "GET", path, ...(body === undefined ? {} : { body }) });
+        if (path.startsWith("/api/team/state")) return Response.json({ tasks: [{ id: "t1" }], queue: [], total: 1 });
+        if (path.startsWith("/api/inbox/reports")) return Response.json({ reports: [{ id: "report-1", detail: "long" }] });
+        if (path.startsWith("/api/machines/")) return Response.json({ reports: [] });
+        return Response.json({ ok: true });
+      },
+      openSocket() { throw new Error("Unexpected socket"); },
+    } });
+    await invokeSurface(client, "inbox.list", { q: "jump", order: "oldest", limit: 10, offset: 5, archived: true });
+    expect(calls[0]).toMatchObject({ method: "GET", path: "/api/inbox/reports?q=jump&order=oldest&archived=1&limit=10&offset=5" });
+    await invokeSurface(client, "inbox.notifications", { machineId: "pc-b", after: 7 });
+    expect(calls[1]).toMatchObject({ method: "GET", path: "/api/machines/pc-b/inbox/notifications?after=7" });
+    await invokeSurface(client, "inbox.preferences_get", {});
+    expect(calls[2]).toMatchObject({ method: "GET", path: "/api/inbox/preferences" });
+    await invokeSurface(client, "inbox.preferences_set", { enabled: true, types: { delivery: true } });
+    expect(calls[3]).toMatchObject({ method: "POST", path: "/api/inbox/preferences", body: { enabled: true, types: { delivery: true } } });
+    await invokeSurface(client, "inbox.archive", { id: "report-1" });
+    expect(calls[4]).toMatchObject({ method: "POST", path: "/api/inbox/mark", body: { id: "report-1", archived: true } });
+    const list = await invokeSurface(client, "team.tasks_list", { team_id: "main", state: "refining", executor_id: "exec1", machine: "PC", workspace: "ovis", q: "jump", archived: true, limit: 2, offset: 1 });
+    expect(list).toMatchObject({ total: 1, tasks: [{ id: "t1" }] });
+    expect(calls[5]?.path).toBe("/api/team/state?team_id=main&state=refining&executor_id=exec1&machine=PC&workspace=ovis&q=jump&archived=1&limit=2&offset=1");
+    await invokeSurface(client, "team.task_report", { id: "REQ-1", body: "short", detail: "long detail", type: "progress" });
+    expect(calls[6]).toMatchObject({ method: "POST", path: "/api/inbox/reports", body: { requirement_id: "REQ-1", body: "short", detail: "long detail", type: "progress", action: false } });
+    await invokeSurface(client, "team.task_report", { id: "REQ-2", body: "need decision", type: "decision" });
+    expect(calls[7]).toMatchObject({ method: "POST", path: "/api/inbox/reports", body: { requirement_id: "REQ-2", type: "decision", action: true } });
+    const read = await invokeSurface(client, "inbox.read", { id: "report-1" });
+    expect(calls[8]).toMatchObject({ method: "GET", path: "/api/inbox/reports?archived=1&id=report-1&include_detail=1" });
+    expect(read).toMatchObject({ id: "report-1", detail: "long" });
+  });
+  it("keeps new read tools in readOnly mode and blocks archive/report writes", async () => {
+    const paths: string[] = [];
+    await using client = createOvisClient({ transport: { async fetch(path) { paths.push(path); return Response.json({}); }, openSocket() { throw new Error("Unexpected socket"); } } });
+    await invokeSurface(client, "inbox.notifications", { after: 0 }, { readOnly: true });
+    await invokeSurface(client, "inbox.preferences_get", {}, { readOnly: true });
+    expect(paths).toEqual(["/api/inbox/notifications?after=0", "/api/inbox/preferences"]);
+    await expect(invokeSurface(client, "inbox.archive", { id: "report-1" }, { readOnly: true })).rejects.toMatchObject({ code: "read_only" });
+    await expect(invokeSurface(client, "team.task_report", { id: "REQ-1", body: "short" }, { readOnly: true })).rejects.toMatchObject({ code: "read_only" });
+    expect(paths).toHaveLength(2);
+    expect(getSurfaceSchema("team.task_report")!.safeParse({ id: "REQ-1", body: "short", detail: "x".repeat(20001) }).success).toBe(false);
+    expect(getSurfaceSchema("team.task_report")!.safeParse({ id: "REQ-1", body: "short", type: "typo" }).success).toBe(false);
+    await expect(invokeSurface(client, "team.task_report", { id: "REQ-1", body: "short", type: "typo" } as never)).rejects.toMatchObject({ code: "invalid_arguments" });
+    expect(getSurfaceSchema("inbox.list")!.safeParse({ offset: -1 }).success).toBe(false);
+    expect(getSurfaceSchema("team.tasks_list")!.safeParse({ limit: 501 }).success).toBe(false);
+  });
+});

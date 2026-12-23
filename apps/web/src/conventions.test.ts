@@ -632,6 +632,8 @@ describe("modals", () => {
     [`${web}/components/ModelPicker.tsx`]: "a popover on a wide window, a sheet on a phone",
     [`${web}/components/TerminalSelectOverlay.tsx`]: "covers one pane, not the page",
     [`${web}/components/MachineDialog.tsx`]: "UiDialog drawn as a <dialog> element",
+    [`${web}/components/InboxPanel.tsx`]: "the existing AI reports side drawer keeps its own layout and already manages phone Back; its board is shared with the standalone inbox page",
+    [`${web}/components/TeamDeskPanel.tsx`]: "the existing Team Desk drawer and new-requirement sheet keep their own layout and manage phone Back; their board is shared with the standalone team page",
   };
   const handMade = under([web], "**/*.{ts,tsx}").filter((name) => name !== DIALOG && name !== TRAP && !/\.test\./.test(name) && HAND_MADE_MODAL.test(stripComments(read(name))));
 

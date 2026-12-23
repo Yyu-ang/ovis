@@ -103,22 +103,24 @@ const SPECS: Readonly<Record<string, Spec>> = {
   },
   report: {
     command: "report", passThrough: true,
-    summary: "Send a short result-first AI report to the Ovis notification center",
-    usage: "ovis report \"结果简述\" [--type delivery|progress|finding|decision|blocked|error] [--action] [--next <建议>] [--link <label>=<url>]... [--requirement <REQ-id>]",
+    summary: "Send a short result-first AI report and optional long detail to the Ovis notification center",
+    usage: "ovis report \"结果简述\" [--type delivery|progress|finding|decision|blocked|error] [--action] [--next <建议>] [--link <label>=<url>]... [--detail <text> | --detail-file <path>] [--requirement <REQ-id>]",
     flags: [
       ["--type <type>", "delivery (default), progress, finding, decision, blocked or error"],
       ["--action", "Mark the report as needing a person's action"],
       ["--next <text>", "Optional concrete next step (<= 80 chars), shown separately from the summary"],
       ["--link <label>=<url>", "Optional real PR/issue/artifact link (http/https), repeatable up to 5"],
+      ["--detail <text>", "Optional long report body (not counted toward the 100-character summary limit)"],
+      ["--detail-file <path>", "Read the optional long report body from a UTF-8 file (alias: --body-file)"],
       ["--requirement <REQ-id>", "Link the report to a Team Desk requirement card"],
       ["--context", "Print the detected machine, workspace, AI, pane and session"],
     ],
-    more: "The visible summary is at most 100 characters (machine + workspace + AI + body + jump label).\n--next and --link are structured fields outside that limit. Prints one JSON line: delivered, queued, duplicate or failed.",
+    more: "The visible summary is at most 100 characters (machine + workspace + AI + body + jump label).\n--next, --link and optional detail (up to 20000 characters) are structured fields outside that limit. Prints one JSON line: delivered, queued, duplicate or failed.",
   },
   task: {
     command: "task", passThrough: true,
     summary: "Team Desk requirement cards: create, refine, dispatch",
-    usage: "ovis task <list|create|prepare|submit-plan|confirm|dispatch> [arguments]",
+    usage: "ovis task <list|read|report|create|prepare|submit-plan|confirm|dispatch> [arguments]",
   },
   inbox: {
     command: "inbox", passThrough: true,

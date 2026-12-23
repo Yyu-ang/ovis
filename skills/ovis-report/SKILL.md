@@ -1,7 +1,7 @@
 ---
 name: ovis-report
 version: 3
-description: Send a short, result-first proactive report to the Ovis notification center (Agent Inbox) when a task is delivered, blocked, needs a decision or PR review, hits an error, or finds something the user must know. Use from any agent session running under Ovis/herdr on any connected PC.
+description: Send a short, result-first proactive report (with optional long detail) to the Ovis notification center (Agent Inbox) when a task is delivered, blocked, needs a decision or PR review, hits an error, or finds something the user must know. Use from any agent session running under Ovis/herdr on any connected PC.
 ---
 
 # Ovis report
@@ -9,6 +9,15 @@ description: Send a short, result-first proactive report to the Ovis notificatio
 `ovis report` sends one short report to the user Ovis notification center (Inbox). Lead with what the
 user needs to know: is the work done, what came out of it, and what must the user do next. Value comes
 first; the 100-character limit only keeps the summary scannable.
+
+```sh
+ovis report "Ovis 看板功能已完成，可以验收。"
+ovis report "两种技术方案需要确认。" --type decision --action
+ovis report "发现主要性能瓶颈集中在数据传输。" --type finding
+ovis report "分析完成，详见长报告。" --type finding --detail-file report.md
+ovis report --context
+ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx
+```
 
 ## Report the result, not the process
 
@@ -31,6 +40,13 @@ first; the 100-character limit only keeps the summary scannable.
 | Decision needed | `ovis report "Confirmation needed: keep or remove the legacy API?" --type decision --next "Choose keep or remove for the legacy API"` |
 | Team Desk requirement | `ovis report "Requirement complete and ready for acceptance." --requirement REQ-xxxxxxxx --type delivery` |
 
+## When not to report
+
+- Ordinary status changes, routine tool output, or every small step.
+- Routine logs, raw stack traces, or unverified content. Put useful detail in the
+  optional long detail rather than bloating the short summary.
+- Anything you have not verified. Never report a result you did not check.
+
 ## Types and when to report
 
 - `delivery`: work is finished or an important artifact is ready. Use `--action` only when the user
@@ -51,6 +67,11 @@ identical reports are deduplicated; use `--dedupe-key` for a stable identity acr
 
 - The visible summary (machine + workspace + AI + body + jump label) must be at most 100 characters;
   the command fails rather than truncating. Shorten the body, not the useful facts.
+- Optional long detail (up to 20000 characters) uses `--detail <text>` or `--detail-file <path>`
+  (alias `--body-file`); keep the body a short point and put the longer explanation in detail.
+  Missing/empty/over-long detail fails cleanly before posting. List/notification output shows
+  only the short summary; read the long detail with `ovis inbox read <id>` (or
+  `ovis task read <REQ-id>` for linked reports).
 - `--next <text>` is an optional next-step suggestion shown separately from the summary (at most 80
   characters). Add it only when there is a concrete next action grounded in this result, such as
   checking a PR, choosing a workspace or inspecting an artifact. It never executes anything. Omit it
@@ -70,6 +91,7 @@ identical reports are deduplicated; use `--dedupe-key` for a stable identity acr
 - Standalone reports carry no requirement id. When executing a Team Desk requirement, add
   `--requirement <REQ-id>` so the report links to that card. An action report on a dispatched
   requirement returns the card to needs_action for the user; it never auto-approves or dispatches.
+  Queued reports and reports synced from another PC still link once delivered.
 - The notification center keeps unhandled items in its default Pending view. Marking a report read
   does not resolve an action item; it leaves Pending only after the user marks it handled or archived.
 

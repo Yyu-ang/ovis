@@ -1,7 +1,13 @@
 import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import type { TeamStore } from "../services/team/team.ts";
 
-/** Team Desk （团队需求中心）: teams, requirement cards, coordinator plans, confirm, dispatch, archive. */
+const TASK_ACTION_PATHS: Readonly<Record<string, string>> = {
+  plan: "/api/team/tasks/:id/plan", confirm: "/api/team/tasks/:id/confirm", dispatch: "/api/team/tasks/:id/dispatch",
+  return: "/api/team/tasks/:id/return", archive: "/api/team/tasks/:id/archive", prepare: "/api/team/tasks/:id/prepare",
+  "queue-cancel": "/api/team/tasks/:id/queue-cancel", "queue-up": "/api/team/tasks/:id/queue-up", delete: "/api/team/tasks/:id/delete",
+};
+
+/** Team Desk (team requirement center): teams, requirement cards, coordinator plans, confirm, dispatch, archive. */
 export async function handleTeamRequest(request: Request, url: URL, pathname: string, store: TeamStore, readOnly: boolean): Promise<Response> {
   setRequestRoute(pathname);
   const mutation = request.method !== "GET" && request.method !== "HEAD";
@@ -11,10 +17,18 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     return isJsonObject(value) ? value as Record<string, unknown> : null;
   };
   const answer = <T,>(outcome: { ok: true; value: T } | { ok: false; status: number; error: { code: string; message: string } }): Response =>
-    outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: outcome.error }, outcome.status);
+    outcome.ok ? jsonResponse(outcome.value) : jsonResponse({ error: { code: outcome.error.code, message: outcome.error.message } }, outcome.status);
 
   if (pathname === "/api/team/state" && request.method === "GET") {
-    return jsonResponse(store.state(url.searchParams.get("archived") === "1"));
+    const q = url.searchParams;
+    const archived = q.get("archived") === "1";
+    const keys = ["team_id", "state", "executor_id", "machine", "workspace", "q", "limit", "offset"];
+    if (!keys.some((key) => q.has(key))) return jsonResponse(store.state(archived));
+    const limit = q.get("limit") === null ? undefined : Number(q.get("limit"));
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)) return badRequest("invalid_filter", "limit must be an integer from 1 to 500");
+    const offset = q.get("offset") === null ? undefined : Number(q.get("offset"));
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) return badRequest("invalid_filter", "offset must be a non-negative integer");
+    return jsonResponse(store.listTasks(teamStateQuery(q, archived, limit, offset)));
   }
   if (pathname === "/api/team/remote-send" && request.method === "POST") {
     const value = await body();
@@ -26,8 +40,12 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     });
     return jsonResponse(result, result.ok ? 200 : 409);
   }
-  const teamMatch = /^\/api\/team\/teams\/([^/]+)$/.exec(pathname);
-  if (teamMatch !== null && request.method === "DELETE") return answer(store.deleteTeam(decodeURIComponent(teamMatch[1]!)));
+  const teamPrefix = "/api/team/teams/";
+  const teamId = pathname.startsWith(teamPrefix) ? pathname.slice(teamPrefix.length) : "";
+  if (teamId !== "" && !teamId.includes("/") && request.method === "DELETE") {
+    setRequestRoute("/api/team/teams/:id");
+    return answer(store.deleteTeam(decodeURIComponent(teamId)));
+  }
   if (pathname === "/api/team/teams" && request.method === "POST") {
     const value = await body();
     if (value === null) return badRequest("invalid_team", "Expected a team object");
@@ -41,10 +59,15 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     const references = Array.isArray(value.references) ? value.references.filter((item): item is string => typeof item === "string") : [];
     return answer(store.createTask(value.team_id, value.requirement, references));
   }
-  const match = /^\/api\/team\/tasks\/([^/]+)(?:\/(plan|confirm|dispatch|return|archive|prepare|queue-cancel|queue-up|delete))?$/.exec(pathname);
-  if (match !== null) {
-    const id = decodeURIComponent(match[1]!);
-    const action = match[2];
+  const taskPrefix = "/api/team/tasks/";
+  const taskRest = pathname.startsWith(taskPrefix) ? pathname.slice(taskPrefix.length) : null;
+  const taskParts = taskRest === null ? [] : taskRest.split("/");
+  const idPart = taskParts[0] ?? "";
+  const action = taskParts.length === 2 ? taskParts[1] : undefined;
+  const knownAction = action === undefined || (action !== undefined && Object.prototype.hasOwnProperty.call(TASK_ACTION_PATHS, action));
+  if (taskParts.length >= 1 && taskParts.length <= 2 && idPart !== "" && knownAction) {
+    const id = decodeURIComponent(idPart);
+    setRequestRoute(action === undefined ? "/api/team/tasks/:id" : TASK_ACTION_PATHS[action] ?? "/api/team/tasks/:id");
     if (action === undefined && request.method === "GET") {
       const task = store.getTask(id);
       return task === null ? jsonResponse({ error: { code: "task_unknown", message: `Unknown task ${id}` } }, 404) : jsonResponse(task);
@@ -75,4 +98,19 @@ export async function handleTeamRequest(request: Request, url: URL, pathname: st
     if (action === "delete") return answer(store.deleteTask(id));
   }
   return jsonResponse({ error: { code: "not_found", message: `No team route ${pathname}` } }, 404);
+}
+
+function teamStateQuery(q: URLSearchParams, include_archived: boolean, limit: number | undefined, offset: number | undefined) {
+  const value = (key: string): string | undefined => { const v = q.get(key); return v === null || v === "" ? undefined : v; };
+  return {
+    include_archived,
+    ...(value("team_id") === undefined ? {} : { team_id: value("team_id")! }),
+    ...(value("state") === undefined ? {} : { state: value("state")! }),
+    ...(value("executor_id") === undefined ? {} : { executor_id: value("executor_id")! }),
+    ...(value("machine") === undefined ? {} : { machine: value("machine")! }),
+    ...(value("workspace") === undefined ? {} : { workspace: value("workspace")! }),
+    ...(value("q") === undefined ? {} : { q: value("q")! }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(offset === undefined ? {} : { offset }),
+  };
 }
