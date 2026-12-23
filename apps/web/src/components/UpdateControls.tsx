@@ -7,6 +7,7 @@ import { useHerdrUpdate } from "../lib/herdrUpdate.ts";
 import { runningAppVersion, runningHerdrVersion, staleClientVersion, versionLabel } from "../lib/runningVersion.ts";
 import { useResolvedLanguage } from "../lib/settingsSelectors.ts";
 import { announcesUpdate, readAnnounced, readOfferClosed, summaryFor, watchAnnounced, watchOfferClosed, writeAnnounced, writeOfferClosed } from "../lib/updateNotes.ts";
+import { formatBytes } from "../lib/bridgeProgress.ts";
 import { describeUpdate } from "../lib/updateProgress.ts";
 import type { UpdatesModel } from "../lib/updates.ts";
 import { useDesktopAppUpdate, type DesktopAppUpdate, type DesktopUpdateLine } from "../lib/desktopUpdate.ts";
@@ -108,7 +109,7 @@ function UpdateProgress({ status, fallback, inline = false }: { status: UpdateSt
   const className = inline
     ? "update-progress max-w-none flex-row items-center gap-3 min-w-0 [&_.bridge-progress-step]:flex-[0_1_auto] [&_.bridge-progress-step]:min-w-0 [&_.bridge-progress-step]:whitespace-nowrap [&_.bridge-progress-step>span:first-child]:min-w-0 [&_.bridge-progress-step>span:first-child]:overflow-hidden [&_.bridge-progress-step>span:first-child]:text-ellipsis [&_.bridge-progress-bar]:flex-[1_1_3rem] [&_.bridge-progress-bar]:min-w-[3rem]"
     : "update-progress max-w-[32rem]";
-  return <ProgressLine className={className} label={label} count={view?.step ?? null} percent={view?.percent ?? null} />;
+  return <ProgressLine className={className} label={label} count={view?.detail ?? view?.step ?? null} percent={view?.percent ?? null} />;
 }
 
 /** The app's own version and check, in About's row (desktop app): the app downloads updates by itself, and this checks now */
@@ -180,8 +181,9 @@ export function UpdateControls({ updates, bridgesFollow = false }: { updates: Up
   const bare = useContext(SettingsBare);
   // the desktop app's own server: the app's row, with its own check, in place of the sentence that updates come with the app
   const desktop = status?.blocked_reason === DESKTOP_APP_UPDATES ? app : null;
+  const availableVersion = `${versionLabel(status?.latest_version, status?.latest_revision) ?? ""}${status?.download_size ? ` · ${formatBytes(status.download_size)}` : ""}`;
   if (bare && !installing && !needsReload && failure === null && !error && !status?.error && (!blocked || desktop) && !tabVersion) {
-    const state = busy ? t("Checking for updates…") : status?.available ? t("Version {version} is available.", { version: versionLabel(status.latest_version, status.latest_revision) ?? "" }) : status?.checked_at ? t("Up to date.") : null;
+    const state = busy ? t("Checking for updates…") : status?.available ? t("Version {version} is available.", { version: availableVersion }) : status?.checked_at ? t("Up to date.") : null;
     return <section className={SETTINGS_UPDATES_CLASS} data-section="updates" tabIndex={-1} aria-labelledby="settings-updates-title">
       <h3 id="settings-updates-title" className="visually-hidden">{t("Updates")}</h3>
       <div className="settings-card">
@@ -207,7 +209,7 @@ export function UpdateControls({ updates, bridgesFollow = false }: { updates: Up
     {tabVersion && reload !== "restart" && <p className="settings-hint">{t("This tab still runs {version} until it is reloaded.", { version: tabVersion })}</p>}
     {installing && !error ? <div role="status"><UpdateProgress status={status} fallback={t(status?.phase === "building" ? "Installing dependencies and building…" : "Restarting the bridge…")} /></div> : <p className="settings-hint" role={error || status?.error || failure === "offer-changed" ? "alert" : "status"}>
       {(failure === "offer-changed" ? t("A newer release was published after you chose this update, so nothing was installed. Check again to review it.") : null) ?? error ?? updateNeeds(status?.error, t) ?? status?.error ?? (restart ? <><span>{t("Ovis was updated on this PC. Restart it there to load the update.")}</span> <ExternalLink kind="link" className="settings-link" href={RESTART_HELP}>{t("How to restart")}</ExternalLink></> : null) ?? blocked ?? (busy ? t("Checking for updates…") :
-        status?.available ? t("Version {version} is available.", { version: versionLabel(status.latest_version, status.latest_revision) ?? "" }) : status?.checked_at ? t("Up to date.") : t("Waiting for an update check…"))}
+        status?.available ? t("Version {version} is available.", { version: availableVersion }) : status?.checked_at ? t("Up to date.") : t("Waiting for an update check…"))}
     </p>}
     {restart && !error && !status?.error && blocked && <p className="settings-hint">{blocked}</p>}
     {!installing && failure === "restart" && <p className="settings-hint">{t("Restart Ovis on this PC to update from here: the server running now cannot install exactly the release shown.")}</p>}

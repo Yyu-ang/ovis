@@ -89,6 +89,7 @@ const otherUses = [
   "android-play.yml/upload/Upload to Google Play",
   "beta.yml/pick/Pick the beta version",
   "beta.yml/pick/Find the nightly APK",
+  "beta-windows.yml/publish/Publish the package, then the manifest",
   "beta.yml/pick/Find the Rust PTY host",
   "beta.yml/host-publish/Attach the binaries to their crate trees' prerelease",
   "beta.yml/tag/Tag the beta",

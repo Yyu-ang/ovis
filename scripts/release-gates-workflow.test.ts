@@ -20,6 +20,8 @@ const checkoutRef = (job: Job): string | undefined => job.steps?.find((step) => 
 const GATED: Record<string, { job: string; published: (workflow: Workflow) => string | undefined; kinds: string }> = {
   // every publishing job of the beta builds needs.pick.outputs.sha: the beta tag installs take the host from, the PTY
   // host and launcher, the desktop beta (which bundles the server) and the Android nightly
+  // the prebuilt Windows package and its feed are the host artifact a workstation installs
+  "beta-windows.yml": { job: "gates", published: () => "${{ github.sha }}", kinds: "host" },
   "beta.yml": { job: "pick", published: (workflow) => workflow.jobs["pick"]!.outputs?.["sha"], kinds: "host,desktop,mobile" },
   // the site and its demo, built from apps/web like the hosted client
   "pages.yml": { job: "build", published: (workflow) => checkoutRef(workflow.jobs["build"]!), kinds: "site" },
