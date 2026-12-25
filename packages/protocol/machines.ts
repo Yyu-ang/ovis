@@ -128,6 +128,8 @@ export interface Machine {
    * runs it; `updating` shows its steps. Not for this server's own PC (Settings → Updates) or a herdr-core machine.
    */
   ovis_update?: PcUpdateOffer | null;
+  /** the PC's own Ovis version and update status, read when connected and refreshed with the offer */
+  ovis_status?: PcUpdateSummary | null;
   /** why this PC's last update from here failed, in plain words; cleared when another one starts or it succeeds */
   update_error?: string | null;
   /**
@@ -160,6 +162,14 @@ export interface PcUpdateOffer {
   revision?: string | null;
   /** `install` only: what it does on that PC, in plain words, for the person to read before they start it */
   steps?: string[];
+}
+/** A compact, roster-safe view of a PC's own Ovis update status. */
+export interface PcUpdateSummary {
+  current_version: string | null;
+  latest_version: string | null;
+  phase: "idle" | "checking" | "building" | "restarting" | "error";
+  available: boolean;
+  error: string | null;
 }
 /**
  * POST /api/machines/install: install Ovis on a PC over SSH with the official installer, pinned to this app's

@@ -587,6 +587,18 @@ function MachineGroup({ machine, headerless = false, offlineFolded = false, canH
     : away === "off" ? t("The relay answered, but the PC did not.")
     // the relay's own words: #4230's reasons for it name the viewing device's network, and this is this server's
     : machineErrorText(machine.error!, t));
+  const ovisStatus = machine.ovis_status ?? null;
+  const ovisOffer = machine.ovis_update ?? null;
+  const ovisCurrent = ovisStatus?.current_version ?? ovisOffer?.current_version ?? machine.remote_ovis?.version ?? null;
+  const ovisLatest = ovisStatus?.latest_version ?? ovisOffer?.latest_version ?? null;
+  const ovisWord = ovisStatus?.phase === "checking" ? t("Checking for updates…")
+    : ovisStatus?.phase === "building" ? t("Updating this PC's Ovis")
+    : ovisStatus?.phase === "restarting" ? t("Restarting the app")
+    : ovisStatus?.phase === "error" ? t("Updating this PC's Ovis failed")
+    : (ovisStatus?.available || ovisOffer) && ovisLatest !== null ? t("Ovis v{version} is available.", { version: ovisLatest })
+    : ovisStatus ? t("Up to date.") : null;
+  const ovisLine = ovisCurrent !== null || ovisWord !== null
+    ? [ovisCurrent !== null ? `Ovis v${ovisCurrent}` : null, ovisWord].filter(Boolean).join(" · ") : null;
   const nextStep = !noticed && machine.kind === "local" && machine.error !== null && saysHerdrAway(machine.error) ? t("Start herdr on this PC, or check HERDR_SOCKET.")
     : ssh !== null ? t("Reconnect or change its address from its menu: right-click its name, or press and hold it.") : null;
   // one request at a time: a double-clicked Disconnect/Connect can otherwise race and leave this
@@ -728,8 +740,9 @@ function MachineGroup({ machine, headerless = false, offlineFolded = false, canH
     {lostWords !== null ? <p className="machine-state visually-hidden p-0" role="status">{lostWords.word}</p>
     : showRecheckLine ? <MachineOffLine word={words} reason={reason} nextStep={machine.kind === "local" && lost === null ? nextStep : null} title={reason ?? words} retryAt={retryDeadline(machine, Date.now())} checking={recheck.checking} failure={recheck.failure} onCheck={row.actions.recheck ? recheck.check : undefined} onAddBack={row.addBack} returnFocus={() => titleButton.current} />
     : quiet ? <p className="machine-state visually-hidden p-0" role="status">{quietWords}</p>
-    : <p className={`machine-state is-${row.word === "failed" ? "error" : row.word}${(online && routeWords === null) || stateWord === null ? " visually-hidden p-0" : " m-0 flex flex-col gap-[calc(var(--hairline)*2)] pt-0 pr-[var(--side-gutter)] pb-2 pl-[var(--machine-indent)] text-xs leading-[var(--lh-tight)]"}`} role={session.errorState ? "alert" : "status"} title={noticed || machine.error === null ? undefined : machineErrorText(machine.error, t)}>
+    : <p className={`machine-state is-${row.word === "failed" ? "error" : row.word}${(((online && routeWords === null) || stateWord === null) && ovisLine === null) ? " visually-hidden p-0" : " m-0 flex flex-col gap-[calc(var(--hairline)*2)] pt-0 pr-[var(--side-gutter)] pb-2 pl-[var(--machine-indent)] text-xs leading-[var(--lh-tight)]"}`} role={session.errorState ? "alert" : "status"} title={noticed || machine.error === null ? undefined : machineErrorText(machine.error, t)}>
       <span className={`machine-state-word font-medium ${row.word === "failed" ? "text-status-blocked" : row.word === "connecting" || row.word === "reconnecting" ? "text-status-working" : "text-text-dim"}`}>{stateWord}</span>
+      {ovisLine !== null && <span className="machine-version text-text-dim">{stateWord !== null && <SpokenBreak />}{ovisLine}</span>}
       {routeWords !== null && <span className="machine-state-detail line-clamp-2 leading-[var(--lh-base)] wrap-anywhere text-text-dim select-text [-webkit-touch-callout:default]">{stateWord !== null && <SpokenBreak />}{routeWords}</span>}
       {!noticed && machine.error && <span className="machine-state-detail line-clamp-2 leading-[var(--lh-base)] wrap-anywhere text-text-dim select-text [-webkit-touch-callout:default]"><SpokenBreak />{sshWords ?? machineErrorText(machine.error, t)}</span>}
       {sshWords !== null && <code className="machine-state-raw font-mono text-meta leading-[var(--lh-base)] wrap-anywhere text-text-dim select-text [-webkit-touch-callout:default]"><SpokenBreak />{machine.error}</code>}

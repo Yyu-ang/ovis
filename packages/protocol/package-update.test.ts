@@ -12,10 +12,12 @@ const marker: PackageMarker = {
   platform: "windows-x64", built_at: "2026-12-01T00:00:00.000Z",
   binary: { file: "ovis-server.exe", sha256: sha, size: 1234 }, components,
 };
+const signature = { algorithm: "ed25519" as const, key_id: "beta-2026-12", value: `${"A".repeat(86)}==` };
 const feed: PackageFeed = {
   schema: PACKAGE_SCHEMA, protocol: PACKAGE_PROTOCOL, channel: PACKAGE_CHANNEL, version: "0.5.20-beta.7", revision,
   published_at: "2026-12-01T00:00:00.000Z", notes: "### Changes\n- One fix.", components,
   assets: { "windows-x64": { file: "ovis-beta-0.5.20-beta.7-windows-x64.tar.gz", sha256: sha, size: 1234 } },
+  signature,
 };
 
 describe("prebuilt package format", () => {
@@ -53,5 +55,15 @@ describe("prebuilt package format", () => {
     expect(readPackageFeed({ ...feed, assets: { "windows-x64": { ...feed.assets["windows-x64"], file: "../x.tar.gz" } } })).toBeNull();
     expect(readPackageFeed({ ...feed, assets: { "windows-x64": { ...feed.assets["windows-x64"], file: "package.zip" } } })).toBeNull();
     expect(readPackageFeed({ ...feed, assets: { "linux-x64": { file: "x.tar.gz", sha256: sha, size: 1 } } })).toBeNull();
+    expect(readPackageFeed({ ...feed, signature: undefined })).toBeNull();
+    expect(readPackageFeed({ ...feed, signature: { ...signature, value: "short" } })).toBeNull();
+  });
+
+  it("reads signed delta entries and rejects unsafe removals", () => {
+    const delta = { from_version: "0.5.19", from_revision: "c".repeat(40), file: "ovis-beta-0.5.20-beta.7-windows-x64-delta-0.5.19.tar.gz", sha256: sha, size: 99, removed: ["dist/old.js"] };
+    const withDelta = { ...feed, deltas: { "windows-x64": [delta] } };
+    expect(readPackageFeed(withDelta)).toEqual(withDelta);
+    expect(readPackageFeed({ ...withDelta, deltas: { "windows-x64": [{ ...delta, removed: ["../escape"] }] } })).toBeNull();
+    expect(readPackageFeed({ ...withDelta, deltas: { "windows-x64": [{ ...delta, from_revision: "main" }] } })).toBeNull();
   });
 });

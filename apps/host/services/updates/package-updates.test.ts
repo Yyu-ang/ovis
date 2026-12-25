@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { PACKAGE_MARKER, readPackageMarker } from "../../../../packages/protocol/package-update.ts";
-import { verifyPackageFiles, writePackageFeed, writePackageMarker } from "../../../../scripts/beta-package.ts";
+import { PACKAGE_MARKER, readPackageMarker, type PackageFeed } from "../../../../packages/protocol/package-update.ts";
+import { verifyPackageFiles, writePackageDelta, writePackageFeed, writePackageMarker } from "../../../../scripts/beta-package.ts";
+import { signPackageFeed } from "./package-signature.ts";
 import { packageReleaseAt, packageRunAt, packageRunFor, packageServeCommand, packageSupervisorCommand, packageUpdates } from "./package-updates.ts";
 import { Updater } from "./updater.ts";
 
@@ -24,20 +25,31 @@ function temp(prefix: string): string {
 
 const sha256 = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
 const revision = "2".repeat(40);
+const pair = generateKeyPairSync("ed25519");
+const privateKey = pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+const publicKey = pair.publicKey.export({ format: "der", type: "spki" }).toString("base64");
+const keyId = "beta-2026-12";
+const testKeys = { [keyId]: publicKey };
 
-function makePackage(options: { version?: string; buildVersion?: string; buildRevision?: string } = {}) {
+function signedFeed(unsigned: Omit<PackageFeed, "signature">): PackageFeed {
+  return { ...unsigned, signature: signPackageFeed(unsigned, keyId, privateKey) };
+}
+
+function makePackage(options: { version?: string; revision?: string; buildVersion?: string; buildRevision?: string; setup?: (src: string) => void } = {}) {
   const scratch = temp("ovis-package-fixture-");
   const src = join(scratch, "src");
   mkdirSync(join(src, "dist"), { recursive: true });
   const version = options.version ?? "0.5.20-beta.7";
+  const pkgRevision = options.revision ?? revision;
   writeFileSync(join(src, "ovis-server.exe"), "fake windows binary\n");
   writeFileSync(join(src, "dist", "index.html"), "<html>ovis</html>");
-  writeFileSync(join(src, "dist", "build.json"), JSON.stringify({ version, revision, dirty: false }));
+  writeFileSync(join(src, "dist", "build.json"), JSON.stringify({ version, revision: pkgRevision, dirty: false }));
   writeFileSync(join(src, "CHANGELOG.md"), "## [0.5.20] - 2026-12-01\n\n- Package change.\n");
-  writePackageMarker(src, version, revision, "windows-x64");
+  writePackageMarker(src, version, pkgRevision, "windows-x64");
+  if (options.setup) options.setup(src);
   if (options.buildVersion !== undefined || options.buildRevision !== undefined) {
     writeFileSync(join(src, "dist", "build.json"), JSON.stringify({
-      version: options.buildVersion ?? version, revision: options.buildRevision ?? revision, dirty: false,
+      version: options.buildVersion ?? version, revision: options.buildRevision ?? pkgRevision, dirty: false,
     }));
   }
   const archive = join(scratch, `ovis-beta-${version}-windows-x64.tar.gz`);
@@ -46,14 +58,14 @@ function makePackage(options: { version?: string; buildVersion?: string; buildRe
   const notesFile = join(scratch, "notes.md");
   writeFileSync(notesFile, "### Changes\n- Packaged the app.\n");
   const feedFile = join(scratch, "ovis-beta-package.json");
-  const feed = writePackageFeed(archive, src, version, revision, notesFile, feedFile);
-  return { scratch, src, archive, feedFile, feed, version, revision };
+  const feed = writePackageFeed(archive, src, version, pkgRevision, notesFile, feedFile, { privateKey, keyId });
+  return { scratch, src, archive, feedFile, feed, version, revision: pkgRevision };
 }
 
 function backendFor(fixture: ReturnType<typeof makePackage>, stateDir: string, root: string) {
   return packageUpdates({
     running: { directory: root, version: "0.5.19", revision: "1".repeat(40) },
-    stateDir, feed: pathToFileURL(fixture.feedFile).href, platform: "windows-x64",
+    stateDir, feed: pathToFileURL(fixture.feedFile).href, platform: "windows-x64", publicKeys: testKeys,
   });
 }
 
@@ -61,7 +73,7 @@ describe("prebuilt package updates", () => {
   it("discovers, verifies and stages a package into a fresh release folder", async () => {
     const fixture = makePackage();
     const stateDir = temp("ovis-package-state-");
-    expect(verifyPackageFiles(fixture.src, fixture.archive, fixture.feedFile).version).toBe(fixture.version);
+    expect(verifyPackageFiles(fixture.src, fixture.archive, fixture.feedFile, testKeys).version).toBe(fixture.version);
     const backend = backendFor(fixture, stateDir, join(fixture.scratch, "source"));
     const signal = new AbortController().signal;
     const asset = fixture.feed.assets["windows-x64"]!;
@@ -132,7 +144,8 @@ describe("prebuilt package updates", () => {
     mkdirSync(root);
     mkdirSync(stateDir);
     writeFileSync(join(stateDir, "config.json"), '{"keep":true}');
-    const brokenFeed = { ...fixture.feed, assets: { "windows-x64": { ...fixture.feed.assets["windows-x64"]!, sha256: "0".repeat(64) } } };
+    const { signature: _signature, ...unsigned } = fixture.feed;
+    const brokenFeed = signedFeed({ ...unsigned, assets: { "windows-x64": { ...fixture.feed.assets["windows-x64"]!, sha256: "0".repeat(64) } } });
     writeFileSync(fixture.feedFile, JSON.stringify(brokenFeed));
     const updater = new Updater({
       root, stateDir, autoUpdate: false, binary: backendFor(fixture, stateDir, root), publish() {},
@@ -150,6 +163,86 @@ describe("prebuilt package updates", () => {
     expect(readdirSync(stateDir).filter((name) => name.startsWith("release-"))).toEqual([]);
     expect(JSON.parse(readFileSync(join(stateDir, "failed.json"), "utf8"))).toEqual({ revision: fixture.revision });
     updater.stop();
+  });
+
+  it("refuses a feed whose signature is not from a trusted key", async () => {
+    const fixture = makePackage();
+    const { signature: _signature, ...unsigned } = fixture.feed;
+    const forged = signedFeed(unsigned);
+    const tampered = { ...forged, notes: "tampered" };
+    writeFileSync(fixture.feedFile, JSON.stringify(tampered));
+    const stateDir = temp("ovis-package-signature-");
+    const backend = backendFor(fixture, stateDir, join(fixture.scratch, "source"));
+    await expect(backend.latest(new AbortController().signal)).rejects.toThrow("signature verification");
+  });
+
+  it("applies a prebuilt file delta from the running package and removes deleted files", async () => {
+    const old = makePackage({ version: "0.5.19", revision: "1".repeat(40), setup: (src) => {
+      writeFileSync(join(src, "dist", "old.js"), "old\n");
+      writeFileSync(join(src, "dist", "shared.js"), "same\n");
+    } });
+    const next = makePackage({ setup: (src) => {
+      writeFileSync(join(src, "dist", "index.html"), "<html>ovis next</html>");
+      writeFileSync(join(src, "dist", "new.js"), "new\n");
+      writeFileSync(join(src, "dist", "shared.js"), "same\n");
+    } });
+    const release = next.scratch;
+    const delta = writePackageDelta(old.feedFile, old.archive, next.src, release, next.version, next.revision, testKeys);
+    const deltaMeta = join(release, "delta.json");
+    const feed = writePackageFeed(next.archive, next.src, next.version, next.revision, join(next.scratch, "notes.md"), next.feedFile,
+      { privateKey, keyId, deltaMeta });
+    expect(feed.deltas?.["windows-x64"]?.[0]).toEqual(delta);
+    expect(verifyPackageFiles(next.src, next.archive, next.feedFile, testKeys).deltas?.["windows-x64"]).toHaveLength(1);
+    const stateDir = temp("ovis-package-delta-state-");
+    const backend = packageUpdates({
+      running: { directory: old.src, version: old.version, revision: old.revision },
+      stateDir, feed: pathToFileURL(next.feedFile).href, platform: "windows-x64", publicKeys: testKeys,
+    });
+    const signal = new AbortController().signal;
+    await backend.latest(signal);
+    const progress: Array<[number, number]> = [];
+    const staged = await backend.stage(next.version, next.revision, signal, (downloaded, size) => progress.push([downloaded, size]));
+    expect(progress.at(-1)).toEqual([delta.size, delta.size]);
+    expect(delta.size).toBeLessThan(feed.assets["windows-x64"]!.size);
+    expect(readFileSync(join(staged.directory, "dist", "index.html"), "utf8")).toContain("ovis next");
+    expect(readFileSync(join(staged.directory, "dist", "new.js"), "utf8")).toBe("new\n");
+    expect(existsSync(join(staged.directory, "dist", "old.js"))).toBe(false);
+    expect(readFileSync(join(staged.directory, "dist", "shared.js"), "utf8")).toBe("same\n");
+    expect(readPackageMarker(JSON.parse(readFileSync(join(staged.directory, PACKAGE_MARKER), "utf8")))?.version).toBe(next.version);
+    expect(readdirSync(stateDir).filter((name) => name.startsWith(".download-"))).toEqual([]);
+  });
+
+  it("resumes a partial archive download with a byte range and verifies the result", async () => {
+    const fixture = makePackage();
+    const asset = fixture.feed.assets["windows-x64"]!;
+    const stateDir = temp("ovis-package-resume-");
+    const archiveBytes = readFileSync(fixture.archive);
+    const half = Math.floor(archiveBytes.length / 2);
+    writeFileSync(join(stateDir, `.download-${asset.sha256}.part`), archiveBytes.subarray(0, half));
+    const feedBytes = readFileSync(fixture.feedFile);
+    let archiveCalls = 0;
+    const fetchFile = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("ovis-beta-package.json")) return new Response(feedBytes, { status: 200 });
+      if (url.endsWith(asset.file)) {
+        archiveCalls += 1;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        expect(headers.range).toBe(`bytes=${half}-`);
+        return new Response(archiveBytes.subarray(half), { status: 206,
+          headers: { "content-range": `bytes ${half}-${archiveBytes.length - 1}/${archiveBytes.length}` } });
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+    const backend = packageUpdates({
+      running: { directory: join(fixture.scratch, "source"), version: "0.5.19", revision: "1".repeat(40) },
+      stateDir, feed: "https://example.invalid/ovis-beta-package.json", platform: "windows-x64", fetchFile, publicKeys: testKeys,
+    });
+    const signal = new AbortController().signal;
+    await backend.latest(signal);
+    const staged = await backend.stage(fixture.version, fixture.revision, signal);
+    expect(archiveCalls).toBe(1);
+    expect(readFileSync(join(staged.directory, "ovis-server.exe"), "utf8")).toContain("fake windows binary");
+    expect(readdirSync(stateDir).filter((name) => name.startsWith(".download-"))).toEqual([]);
   });
 
   it("refuses a package whose built client does not match its manifest, cleaning the staging folder", async () => {
@@ -183,7 +276,8 @@ describe("prebuilt package updates", () => {
     const archiveBytes = gzipSync(tarBytes);
     const malicious = join(fixture.scratch, "ovis-beta-0.5.20-beta.7-windows-x64.tar.gz");
     writeFileSync(malicious, archiveBytes);
-    const feed = { ...fixture.feed, assets: { "windows-x64": { file: "ovis-beta-0.5.20-beta.7-windows-x64.tar.gz", sha256: sha256(archiveBytes), size: archiveBytes.length } } };
+    const { signature: _signature, ...unsigned } = fixture.feed;
+    const feed = signedFeed({ ...unsigned, assets: { "windows-x64": { file: "ovis-beta-0.5.20-beta.7-windows-x64.tar.gz", sha256: sha256(archiveBytes), size: archiveBytes.length } } });
     writeFileSync(fixture.feedFile, JSON.stringify(feed));
     const stateDir = temp("ovis-package-traversal-");
     const backend = backendFor(fixture, stateDir, join(fixture.scratch, "source"));

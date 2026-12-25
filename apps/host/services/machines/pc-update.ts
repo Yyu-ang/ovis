@@ -1,4 +1,4 @@
-import type { PcUpdateOffer } from "../../../../packages/protocol/machines.ts";
+import type { PcUpdateOffer, PcUpdateSummary } from "../../../../packages/protocol/machines.ts";
 import { REVISION, type UpdateStatus, INSTALL_ID } from "../../../../packages/protocol/update.ts";
 import { discard, readCappedJson, REMOTE_LIMITS } from "../../platform/remote-json.ts";
 import { releaseVersion } from "../../platform/build-version.ts";
@@ -12,6 +12,27 @@ const CHANGED = "That PC offers another release now than the one shown. Look at 
 type Endpoint = { url: string; token: string };
 const words = (value: unknown): string | null => typeof value === "string" && value.trim() !== "" ? value.trim().replace(/\s+/g, " ").slice(0, 300) : null;
 const installing = (status: Partial<UpdateStatus> | null): boolean => status?.phase === "building" || status?.phase === "restarting";
+
+export function summaryFromStatus(status: unknown): PcUpdateSummary | null {
+  if (status === null || typeof status !== "object") return null;
+  const told = status as Partial<UpdateStatus>;
+  const phase = told.phase === "checking" || told.phase === "building" || told.phase === "restarting" || told.phase === "error" ? told.phase : "idle";
+  return {
+    current_version: releaseVersion(told.current_version), latest_version: releaseVersion(told.latest_version),
+    phase, available: told.available === true, error: words(told.error),
+  };
+}
+
+/** Ask that PC's own Ovis to check for updates now; the status poll picks up the answer. */
+export async function requestOwnCheck(endpoint: Endpoint, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const response = await fetch(`${endpoint.url}/api/updates/check`, { method: "POST", redirect: "manual", body: "{}",
+      headers: { authorization: `Bearer ${endpoint.token}`, "x-herdr-update": "1", "content-type": "application/json" },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(BRIDGE_ANSWER_MS)]) : AbortSignal.timeout(BRIDGE_ANSWER_MS) });
+    await discard(response);
+    return response.status === 202;
+  } catch { return false; }
+}
 
 export function offerFromStatus(status: unknown): PcUpdateOffer | null {
   if (status === null || typeof status !== "object") return null;
