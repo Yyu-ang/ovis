@@ -10,8 +10,10 @@ import {
   changedAssignments,
   clusterApiHttp,
   clusterApiStub,
+  clusterCommandHttp,
   clusterCommandStub,
   clusterOverviewFixture,
+  commandFailureReason,
   describeSelection,
   effectiveClusterId,
   jumpLinkForSession,
@@ -257,6 +259,29 @@ describe("jump link, local draft and the write stubs", () => {
     await expect(clusterApiStub.saveAssignment(moved)).resolves.toEqual(moved);
     await expect(clusterApiStub.saveCluster(overview.clusters[0]!)).resolves.toEqual(overview.clusters[0]!);
     await expect(clusterCommandStub.sendInstruction("s-63", "run the tests")).resolves.toBeUndefined();
+  });
+
+  it("sends an instruction through POST /api/clusters/send-instruction and reports the host's refusal", async () => {
+    const calls: { path: string; body: unknown }[] = [];
+    let mode: "ok" | "refuse" | "silent" = "ok";
+    const post = spyOn(Api, "postJson").mockImplementation((async (path: string, body: unknown) => {
+      calls.push({ path, body });
+      if (mode === "ok") return { ok: true };
+      if (mode === "silent") return {};
+      throw Object.assign(new Error("failed"), { code: "session_not_found", detail: "The session is closed or no longer open." });
+    }) as never);
+    try {
+      await expect(clusterCommandHttp.sendInstruction("local:pane:a1", "run the tests")).resolves.toBeUndefined();
+      expect(calls).toEqual([{ path: "/api/clusters/send-instruction", body: { sessionId: "local:pane:a1", text: "run the tests" } }]);
+      mode = "refuse";
+      const refused = await clusterCommandHttp.sendInstruction("local:pane:a2", "run").then(() => null, (error: unknown) => error);
+      expect(commandFailureReason(refused)).toEqual({ code: "session_not_found", detail: "The session is closed or no longer open." });
+      mode = "silent";
+      const silent = await clusterCommandHttp.sendInstruction("local:pane:a1", "run").then(() => null, (error: unknown) => error);
+      expect(commandFailureReason(silent).code).toBe("delivery_failed");
+    } finally {
+      post.mockRestore();
+    }
   });
 
   it("reads GET /api/overview's shape as the contract's Overview and drops rows that are not", () => {

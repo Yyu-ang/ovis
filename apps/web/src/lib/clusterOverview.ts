@@ -9,6 +9,7 @@
  */
 import { linkSearch, slugOf } from "./deepLink.ts";
 import { getJson, postJson } from "./api.ts";
+import { t } from "./i18n.ts";
 import {
   SESSION_STATUS_PRIORITY, assignmentBody, clusterBody, validSessionStatus,
   type Assignment, type AssignmentSource, type Cluster, type ClusterSuggestion,
@@ -213,7 +214,7 @@ function columnFor(overview: Overview, id: string, name: string, order: number, 
  */
 export function buildBoard(overview: Overview): OverviewBoard {
   const columns = orderedClusters(overview).map((cluster) => columnFor(overview, cluster.id, cluster.name, cluster.order, cluster.id));
-  const unassigned = columnFor(overview, UNASSIGNED_ID, UNASSIGNED_NAME, Number.MAX_SAFE_INTEGER, null);
+  const unassigned = columnFor(overview, UNASSIGNED_ID, t("Unassigned"), Number.MAX_SAFE_INTEGER, null);
   return { columns, unassigned };
 }
 
@@ -262,7 +263,7 @@ export function nextClusterId(overview: Overview): string {
 export function addCluster(overview: Overview, rawName: string): { overview: Overview; cluster: Cluster } {
   const order = overview.clusters.reduce((max, cluster) => Math.max(max, cluster.order), -1) + 1;
   const id = nextClusterId(overview);
-  const name = rawName.trim() || `New cluster ${overview.clusters.length + 1}`;
+  const name = rawName.trim() || t("New cluster {number}", { number: overview.clusters.length + 1 });
   const cluster: Cluster = { id, name, order };
   return { overview: { ...overview, clusters: [...overview.clusters, cluster] }, cluster };
 }
@@ -333,7 +334,7 @@ function blockedReasonsOf(refs: readonly OverviewSessionRef[]): string[] {
 function clusterNamesOf(overview: Overview, refs: readonly OverviewSessionRef[]): string[] {
   return unique(refs.map((ref) => {
     const clusterId = effectiveClusterId(overview, ref.session.id);
-    return clusterId === null ? UNASSIGNED_NAME : findCluster(overview, clusterId)?.name ?? UNASSIGNED_NAME;
+    return clusterId === null ? t("Unassigned") : findCluster(overview, clusterId)?.name ?? t("Unassigned");
   }));
 }
 
@@ -346,7 +347,7 @@ export function describeSelection(overview: Overview, selection: OverviewSelecti
     if (ref === undefined) return null;
     const assignment = assignmentOf(overview, selection.sessionId);
     const clusterId = assignment?.clusterId ?? null;
-    const clusterName = clusterId === null ? UNASSIGNED_NAME : findCluster(overview, clusterId)?.name ?? UNASSIGNED_NAME;
+    const clusterName = clusterId === null ? t("Unassigned") : findCluster(overview, clusterId)?.name ?? t("Unassigned");
     return {
       kind: "session",
       title: ref.session.title,
@@ -523,14 +524,40 @@ export const clusterApiHttp: ClusterWriteApi = {
   },
 };
 
-/** Sending an instruction to a session from the context menu; the same stub story as the write API. */
+/** Sending an instruction to a session from the context menu or the side panel. */
 export interface ClusterCommandApi {
   sendInstruction(sessionId: string, text: string): Promise<void>;
 }
 
+/** The live route: POST /api/clusters/send-instruction (host delivers through the chat submit channel). */
+export const clusterCommandHttp: ClusterCommandApi = {
+  sendInstruction: async (sessionId, text) => {
+    const answer = await postJson<{ ok?: unknown }>("/api/clusters/send-instruction", { sessionId, text });
+    if (answer?.ok === true) return;
+    throw Object.assign(new Error("The host did not confirm the instruction."), {
+      code: "delivery_failed",
+      detail: "The host did not confirm the instruction.",
+    });
+  },
+};
+
+/** Kept for a page without a host: it remembers nothing and returns at once, so callers must not treat it as sent. */
 export const clusterCommandStub: ClusterCommandApi = {
   sendInstruction: async () => undefined,
 };
+
+/** The reason a command failed, from an ApiError-like object or any thrown value. */
+export function commandFailureReason(error: unknown): { code: string | null; detail: string } {
+  if (typeof error === "object" && error !== null) {
+    const record = error as { code?: unknown; detail?: unknown; message?: unknown };
+    const code = typeof record.code === "string" && record.code !== "" ? record.code : null;
+    const detail = typeof record.detail === "string" && record.detail !== ""
+      ? record.detail
+      : typeof record.message === "string" ? record.message : "";
+    return { code, detail };
+  }
+  return { code: null, detail: error === undefined || error === null ? "" : String(error) };
+}
 
 export type OverviewWrite =
   | { kind: "assignment"; assignment: Assignment }
@@ -644,3 +671,14 @@ export const SESSION_STATUS_LABEL: Record<SessionStatus, string> = {
   green: "Done",
   gray: "Idle",
 };
+
+/** The user's word for a session status, read through the dictionaries at call time. */
+export function sessionStatusLabel(status: SessionStatus): string {
+  switch (status) {
+    case "orange": return t("Exception|cluster status");
+    case "red": return t("Blocked|cluster status");
+    case "blue": return t("Running|cluster status");
+    case "green": return t("Done|cluster status");
+    case "gray": return t("Idle|cluster status");
+  }
+}

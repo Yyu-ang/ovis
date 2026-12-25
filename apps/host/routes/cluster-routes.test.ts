@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HerdrPane, HerdrWorkspace, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
-import { handleClusterRequest, type ClusterRouteSource } from "./cluster-routes.ts";
+import { handleClusterRequest, type ClusterInstruction, type ClusterRouteSource } from "./cluster-routes.ts";
 import { CLUSTERS_FILE, ClusterStore } from "../services/clusters/cluster-store.ts";
 import type { OverviewMachineSource } from "../services/clusters/overview.ts";
 
@@ -19,16 +19,16 @@ const workspace = (workspace_id: string, label: string): HerdrWorkspace => ({
 const snapshot = (workspaces: HerdrWorkspace[], panes: HerdrPane[]): SessionSnapshot =>
   ({ agents: [], layouts: [], panes, protocol: 22, tabs: [], version: "test", workspaces } as SessionSnapshot);
 
-function setup(machines: OverviewMachineSource[], readOnly = false) {
+function setup(machines: OverviewMachineSource[], readOnly = false, deliver?: ClusterRouteSource["deliver"]) {
   const state = mkdtempSync(join(tmpdir(), "ovis-cluster-routes-"));
   const store = new ClusterStore(state);
-  const source: ClusterRouteSource = { machines: () => machines, reports: () => [] };
-  const call = async (method: string, path: string, body?: unknown, options: { readOnly?: boolean } = {}): Promise<{ status: number; json: Record<string, unknown> }> => {
+  const source: ClusterRouteSource = { machines: () => machines, reports: () => [], ...(deliver === undefined ? {} : { deliver }) };
+  const call = async (method: string, path: string, body?: unknown, options: { readOnly?: boolean; grant?: unknown } = {}): Promise<{ status: number; json: Record<string, unknown> }> => {
     const request = new Request(`http://127.0.0.1:7317${path}`, {
       method,
       ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
     });
-    const response = await handleClusterRequest(request, new URL(request.url), new URL(request.url).pathname, store, source, options.readOnly ?? readOnly);
+    const response = await handleClusterRequest(request, new URL(request.url), new URL(request.url).pathname, store, source, options.readOnly ?? readOnly, options.grant);
     return { status: response.status, json: await response.json() as Record<string, unknown> };
   };
   return { state, store, call };
@@ -141,5 +141,125 @@ describe("写接口：新建/拖动/锁定/建议/删除", () => {
     expect((await call("PATCH", "/api/clusters/ghost", { name: "x" })).status).toBe(404);
     expect((await call("POST", "/api/clusters", { name: "B" }, { readOnly: true })).status).toBe(403);
     expect((await call("GET", "/api/clusters", undefined, { readOnly: true })).status).toBe(200);
+  });
+});
+
+describe("POST /api/clusters/send-instruction：真投递到会话", () => {
+  it("本机会话：按 sessionId 找到 pane，把原文与调用方授予交给投递通道", async () => {
+    const calls: ClusterInstruction[] = [];
+    const { call } = setup([{ id: "local", name: "本机", snapshot: localSnapshot() }], false, async (instruction) => {
+      calls.push(instruction);
+      return { ok: true };
+    });
+    const sent = await call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:a1", text: "run the tests" }, { grant: { deviceId: "d1", readOnly: false } });
+    expect(sent.status).toBe(200);
+    expect(sent.json).toEqual({ ok: true });
+    expect(calls).toEqual([{ machineId: "local", sessionId: "local:pane:a1", paneId: "a1", text: "run the tests", grant: { deviceId: "d1", readOnly: false } }]);
+  });
+
+  it("已连接机器的会话：带上该机器 id 与目标 pane", async () => {
+    const calls: ClusterInstruction[] = [];
+    const remote = snapshot([workspace("w2", "docs")], [pane({ pane_id: "b1", workspace_id: "w2", agent: "codex", agent_status: "done", label: "文档" })]);
+    const { call } = setup([
+      { id: "local", name: "本机", snapshot: localSnapshot() },
+      { id: "m2", name: "5090D", snapshot: remote },
+    ], false, async (instruction) => {
+      calls.push(instruction);
+      return { ok: true };
+    });
+    const sent = await call("POST", "/api/clusters/send-instruction", { sessionId: "m2:pane:b1", text: "check the docs" });
+    expect(sent.status).toBe(200);
+    expect(calls).toEqual([{ machineId: "m2", sessionId: "m2:pane:b1", paneId: "b1", text: "check the docs" }]);
+  });
+
+  it("带 agent_session 的会话 id 也能找到目标 pane", async () => {
+    const calls: ClusterInstruction[] = [];
+    const withSession = snapshot([workspace("w1", "ovis")], [
+      pane({ pane_id: "a9", agent: "claude", agent_status: "working", agent_session: { agent: "claude", kind: "session", value: "s-1" } as NonNullable<HerdrPane["agent_session"]> }),
+    ]);
+    const { call } = setup([{ id: "local", name: "本机", snapshot: withSession }], false, async (instruction) => {
+      calls.push(instruction);
+      return { ok: true };
+    });
+    const sent = await call("POST", "/api/clusters/send-instruction", { sessionId: "local:claude:session:s-1", text: "continue" });
+    expect(sent.status).toBe(200);
+    expect(calls[0]).toMatchObject({ machineId: "local", paneId: "a9" });
+  });
+
+  it("空文本、空白、超长、缺字段都 400 invalid_instruction", async () => {
+    const calls: ClusterInstruction[] = [];
+    const { call } = setup([{ id: "local", name: "本机", snapshot: localSnapshot() }], false, async (instruction) => {
+      calls.push(instruction);
+      return { ok: true };
+    });
+    for (const body of [
+      { sessionId: "local:pane:a1", text: "" },
+      { sessionId: "local:pane:a1", text: "   \n\t " },
+      { sessionId: "", text: "hi" },
+      { sessionId: "local:pane:a1" },
+      { text: "hi" },
+      { sessionId: "local:pane:a1", text: "x".repeat(64 * 1024 + 1) },
+      [],
+    ]) {
+      const answer = await call("POST", "/api/clusters/send-instruction", body);
+      expect(answer.status).toBe(400);
+      expect((answer.json["error"] as { code: string }).code).toBe("invalid_instruction");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("会话不存在/已关闭 404 session_not_found，离线机器 503 machine_offline", async () => {
+    const calls: ClusterInstruction[] = [];
+    const { call } = setup([
+      { id: "local", name: "本机", snapshot: localSnapshot() },
+      { id: "m3", name: "XML", snapshot: null },
+    ], false, async (instruction) => {
+      calls.push(instruction);
+      return { ok: true };
+    });
+    const closed = await call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:gone", text: "hi" });
+    expect(closed.status).toBe(404);
+    expect((closed.json["error"] as { code: string }).code).toBe("session_not_found");
+    const terminal = await call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:shell", text: "hi" });
+    expect(terminal.status).toBe(404);
+    const offline = await call("POST", "/api/clusters/send-instruction", { sessionId: "m3:pane:z1", text: "hi" });
+    expect(offline.status).toBe(503);
+    expect((offline.json["error"] as { code: string }).code).toBe("machine_offline");
+    expect(calls).toEqual([]);
+  });
+
+  it("只读设备 403 read_only；非 POST 400；无投递通道 503", async () => {
+    const calls: ClusterInstruction[] = [];
+    const { call } = setup([{ id: "local", name: "本机", snapshot: localSnapshot() }], false, async (instruction) => {
+      calls.push(instruction);
+      return { ok: true };
+    });
+    const readOnly = await call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:a1", text: "hi" }, { readOnly: true });
+    expect(readOnly.status).toBe(403);
+    expect(readOnly.json).toEqual({ error: { code: "read_only", message: "this device can only watch" } });
+    expect((await call("GET", "/api/clusters/send-instruction", undefined, { readOnly: true })).status).toBe(400);
+    expect(calls).toEqual([]);
+    const unavailable = setup([{ id: "local", name: "本机", snapshot: localSnapshot() }]);
+    const answer = await unavailable.call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:a1", text: "hi" });
+    expect(answer.status).toBe(503);
+    expect((answer.json["error"] as { code: string }).code).toBe("delivery_unavailable");
+  });
+
+  it("投递失败按原因映射状态码，未知结果不报成功", async () => {
+    let outcome: Awaited<ReturnType<NonNullable<ClusterRouteSource["deliver"]>>> = { ok: false, code: "agent_not_ready", message: "Wait for this agent to finish starting." };
+    const { call } = setup([{ id: "local", name: "本机", snapshot: localSnapshot() }], false, async () => outcome);
+    const refused = await call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:a1", text: "hi" });
+    expect(refused.status).toBe(409);
+    expect(refused.json).toEqual({ error: { code: "agent_not_ready", message: "Wait for this agent to finish starting." } });
+    outcome = { ok: false, code: "read_only", message: "this connection is in observe mode" };
+    expect((await call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:a1", text: "hi" })).status).toBe(403);
+    outcome = { ok: false, code: "delivery_unknown", message: "Check the terminal.", unknown: true };
+    const unknown = await call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:a1", text: "hi" });
+    expect(unknown.status).toBe(504);
+    expect((unknown.json["error"] as { code: string }).code).toBe("delivery_unknown");
+    const throwing = setup([{ id: "local", name: "本机", snapshot: localSnapshot() }], false, async () => { throw new Error("boom"); });
+    const failed = await throwing.call("POST", "/api/clusters/send-instruction", { sessionId: "local:pane:a1", text: "hi" });
+    expect(failed.status).toBe(502);
+    expect((failed.json["error"] as { code: string }).code).toBe("delivery_failed");
   });
 });

@@ -226,6 +226,13 @@ clusters/order  POST
   wrong  400 method_not_allowed "use POST"
   beside 1 32 31 12 2 2 1 1 1 33 33 2 35 35 31
 
+clusters/send-instruction  POST
+  lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
+  hub    owner guest: sent 75s
+  hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
+  wrong  400 method_not_allowed "use POST"
+  beside 1 32 31 12 2 2 1 1 1 33 33 2 35 35 31
+
 clusters/suggestion  POST
   lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
   hub    owner guest: sent 75s

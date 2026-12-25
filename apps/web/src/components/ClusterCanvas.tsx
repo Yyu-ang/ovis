@@ -7,13 +7,14 @@ import { useState, type DragEvent } from "react";
 import { Folder, Lock } from "lucide-react";
 import {
   SESSION_STATUSES,
-  SESSION_STATUS_LABEL,
+  sessionStatusLabel,
   type BoardColumn,
   type BoardWorkspaceGroup,
   type OverviewBoard,
   type OverviewSelection,
   type OverviewSessionRef,
 } from "../lib/clusterOverview.ts";
+import { t } from "../lib/i18n.ts";
 import "./ClusterOverviewPage.css";
 
 interface CanvasDrag {
@@ -37,7 +38,7 @@ function StatusCounts({ column }: { readonly column: BoardColumn }) {
   return (
     <div className="ov-cluster-counts" data-testid="cluster-counts">
       {SESSION_STATUSES.map((status) => (
-        <span key={status} className={`ov-count ov-status-${status}`} data-status={status} title={SESSION_STATUS_LABEL[status]}>
+        <span key={status} className={`ov-count ov-status-${status}`} data-status={status} title={sessionStatusLabel(status)}>
           <i className="ov-dot" aria-hidden="true" />
           {column.stats.byStatus[status]}
         </span>
@@ -69,13 +70,13 @@ function SessionTile({
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       onContextMenu={(event) => { event.preventDefault(); onMenu({ x: event.clientX, y: event.clientY }); }}
-      title={`${session.title} — ${SESSION_STATUS_LABEL[session.status]}`}
+      title={`${session.title} — ${sessionStatusLabel(session.status)}`}
     >
       <span className="ov-session-title">{session.title}</span>
       <span className="ov-session-meta">
         <i className="ov-dot" aria-hidden="true" />
-        <span className="ov-session-status">{SESSION_STATUS_LABEL[session.status]}</span>
-        {session.blockedReason !== null && <Lock className="ov-session-lock" size={11} aria-label="blocked" />}
+        <span className="ov-session-status">{sessionStatusLabel(session.status)}</span>
+        {session.blockedReason !== null && <Lock className="ov-session-lock" size={11} aria-label={t("Blocked|cluster status")} />}
       </span>
     </button>
   );
@@ -111,7 +112,7 @@ function WorkspaceBox({
         onClick={() => onSelectWorkspace(group.workspaceId)}
         onDragStart={(event) => onDragWorkspaceStart(group.workspaceId, columnId, event)}
         onDragEnd={onDragEnd}
-        title="Drag the workspace box to move its sessions in this cluster"
+        title={t("Drag the workspace box to move its sessions in this cluster")}
       >
         <Folder size={13} aria-hidden="true" />
         <span className="ov-workspace-name">{group.workspaceName}</span>
@@ -187,13 +188,13 @@ export function ClusterCanvas({ board, selection, onSelect, onMoveSession, onMov
         >
           <div className="ov-cluster-title">
             <h2 className="ov-cluster-name">{column.name}</h2>
-            <span className="ov-cluster-total" data-testid="cluster-total">{column.stats.total} {column.stats.total === 1 ? "session" : "sessions"}</span>
+            <span className="ov-cluster-total" data-testid="cluster-total">{column.stats.total === 1 ? t("{count} session", { count: column.stats.total }) : t("{count} sessions", { count: column.stats.total })}</span>
           </div>
           <StatusCounts column={column} />
         </header>
         <div className="ov-cluster-body">
           {column.groups.length === 0
-            ? <p className="ov-empty">Drop a session or workspace here</p>
+            ? <p className="ov-empty">{t("Drop a session or workspace here")}</p>
             : column.groups.map((group) => (
               <WorkspaceBox
                 key={`${column.id}-${group.workspaceId}`}
@@ -218,7 +219,7 @@ export function ClusterCanvas({ board, selection, onSelect, onMoveSession, onMov
     <div className={`ov-canvas${drag !== null ? " is-dragging" : ""}`} data-testid="cluster-canvas" data-drag-kind={drag?.kind ?? ""}>
       {board.columns.map((column) => renderColumn(column, "cluster"))}
       {renderColumn(board.unassigned, "unassigned")}
-      <div className="ov-canvas-hint" aria-hidden="true">Drag a session or a workspace box onto another cluster to move it</div>
+      <div className="ov-canvas-hint" aria-hidden="true">{t("Drag a session or a workspace box onto another cluster to move it")}</div>
     </div>
   );
 }

@@ -84,6 +84,7 @@ export const ROUTES = {
   "clusters/assignments": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "clusters/lock": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "clusters/order": { pc: "api", wait: "short", local: true, watcher: "passes" },
+  "clusters/send-instruction": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "clusters/suggestion": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "commands/artifact": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "commands/exec": { pc: "api", wait: "short", local: true, watcher: "passes" },

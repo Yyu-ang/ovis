@@ -6,6 +6,8 @@ import { handleInboxRequest } from "./inbox-routes.ts";
 import { handleTeamRequest } from "./team-routes.ts";
 import { handleClusterRequest, type ClusterRouteSource } from "./cluster-routes.ts";
 import { clusterOverviewSource } from "../services/clusters/overview-source.ts";
+import { sendClusterInstruction } from "./cluster-send.ts";
+import { LOCAL_MACHINE } from "../../../packages/protocol/machines.ts";
 import { handleSystemRequest } from "../services/system-stats.ts";
 import { USER_FONTS_PATH } from "../../../packages/protocol/user-fonts.ts";
 import { handleUserFontsRequest } from "../services/user-fonts.ts";
@@ -16,7 +18,49 @@ import { NO_ROUTE, stillDrives, type RouteAnswer, type RouteRequest } from "./ro
 /** Machines and reports the #64 clustering overview aggregates over: every PC's roster, with this PC read when no machine list exists. */
 function clusterSource(ctx: RouteRequest["ctx"]): ClusterRouteSource {
   const { core, browserSnapshot, inbox, hostname } = ctx.services;
-  return clusterOverviewSource({ core, browserSnapshot, hostname, reports: () => inbox.list().reports });
+  return {
+    ...clusterOverviewSource({ core, browserSnapshot, hostname, reports: () => inbox.list().reports }),
+    deliver: async (instruction) => {
+      if (instruction.machineId === LOCAL_MACHINE) {
+        return sendClusterInstruction(core.socketHandlers, {
+          paneId: instruction.paneId, text: instruction.text, grant: instruction.grant,
+        });
+      }
+      // a connected PC's session: forward to that PC's own cluster route, with its local session id
+      const endpoint = core.machines?.endpoint(instruction.machineId) ?? null;
+      if (endpoint === null) {
+        return { ok: false, code: "machine_offline", message: "The PC with this session is offline. Nothing was sent." };
+      }
+      const prefix = `${instruction.machineId}:`;
+      const localSessionId = instruction.sessionId.startsWith(prefix)
+        ? `${LOCAL_MACHINE}:${instruction.sessionId.slice(prefix.length)}`
+        : instruction.sessionId;
+      try {
+        const response = await fetch(`${endpoint.url.replace(/\/$/, "")}/api/clusters/send-instruction`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${endpoint.token}` },
+          body: JSON.stringify({ sessionId: localSessionId, text: instruction.text }),
+          signal: AbortSignal.timeout(55_000),
+        });
+        const body = await response.json().catch(() => null) as {
+          ok?: unknown; error?: { code?: unknown; message?: unknown };
+        } | null;
+        if (response.ok && body?.ok === true) return { ok: true };
+        const code = typeof body?.error?.code === "string" && body.error.code !== "" ? body.error.code : "delivery_failed";
+        const message = typeof body?.error?.message === "string" && body.error.message !== ""
+          ? body.error.message
+          : `The other PC refused the instruction (${response.status}).`;
+        if (response.ok) return { ok: false, code: "delivery_unknown", message, unknown: true };
+        if (code === "delivery_unknown") return { ok: false, code, message, unknown: true };
+        return { ok: false, code, message };
+      } catch (error) {
+        const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+        return timedOut
+          ? { ok: false, code: "machine_timeout", message: "The other PC did not answer in time; the instruction may not have been sent.", unknown: true }
+          : { ok: false, code: "machine_offline", message: "The other PC could not be reached; nothing was sent." };
+      }
+    },
+  };
 }
 
 /** What this PC keeps for its browsers: connection reports, telemetry, preferences, finishes seen, its load and fonts. */
@@ -36,7 +80,7 @@ export function serviceRoutes(route: RouteRequest): RouteAnswer | Promise<RouteA
   // #64 work clusters: the clustering overview (machines, workspaces, sessions, five-colour status) and its writes
   if (pathname === "/api/overview" || pathname === "/api/clusters" || pathname.startsWith("/api/clusters/")) {
     setRequestRoute(pathname);
-    return handleClusterRequest(request, url, pathname, ctx.services.clusters, clusterSource(ctx), route.readOnly);
+    return handleClusterRequest(request, url, pathname, ctx.services.clusters, clusterSource(ctx), route.readOnly, route.permissions.terminalGrant(false));
   }
 
   if (pathname === "/api/system") { setRequestRoute(pathname); return handleSystemRequest(request, ctx.services.systemSampler); }
