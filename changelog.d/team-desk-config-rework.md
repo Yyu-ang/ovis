@@ -7,6 +7,7 @@
   is opt-in.
 - "Executor" is now called "Fleet" across the team desk. Requirements and reports share
   one page with requirement and report tabs, cards show their progress and latest report,
-  and `needs_action` cards get a prominent banner and a report-center notification.
+  and `needs_action` cards get a prominent banner; dispatch failures the coordinator can fix go
+  back to it automatically, and a report-center notification appears only when a person must decide.
 - Requirement cards keep three user-facing lifecycle groups (pending, active, done) while
   the detailed internal state stays on the card.

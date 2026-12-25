@@ -170,6 +170,12 @@ interface TeamDocument {
 }
 
 interface FailureInfo { readonly retryable: boolean; readonly hints: readonly string[] }
+/** Dispatch failures the coordinator can fix by picking another target; anything else stays with the person. */
+const AUTO_RETURN_CODES: ReadonlySet<string> = new Set([
+  "machine_not_found", "machine_disabled", "machine_conflict", "workspace_missing", "workspace_forbidden", "workspace_conflict",
+  "agent_unknown", "agent_unavailable", "agent_mismatch", "model_unavailable", "session_missing", "session_create_failed",
+  "session_mismatch", "session_busy", "unauthorized_target", "preflight_failed",
+]);
 const FAILURE_INFO: Record<string, FailureInfo> = {
   machine_not_found: { retryable: false, hints: ["检查团队配置中的目标机器是否存在", "改选在线机器上的舰队后重试"] },
   machine_offline: { retryable: true, hints: ["等待目标机器重新连接后重试", "或改选在线的机器/舰队后重试"] },
@@ -2796,10 +2802,12 @@ export class TeamStore {
     } catch { /* a notification must never block the card */ }
   }
 
-  /** needs_action goes back to the enabled coordinator automatically; only a third failure with no way back notifies a person. */
+  /** Config-class dispatch failures go straight back to the enabled coordinator; genuine person decisions notify instead. */
   private escalateNeedsAction(task: TeamTask): void {
+    const records = task.dispatch_records ?? [];
+    const codes = records.filter((record) => record.state !== "succeeded").map((record) => record.failure?.code ?? "").filter((code) => code !== "");
     const autoReturns = (task.activity ?? []).filter((item) => item.kind === "auto_recover").length;
-    if (autoReturns < 3) {
+    if (autoReturns < 3 && codes.length > 0 && codes.every((code) => AUTO_RETURN_CODES.has(code))) {
       const returned = this.recoverWithCoordinator(task.id);
       if (returned.ok) return;
     }
