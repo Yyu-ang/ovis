@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TeamStore } from "./team.ts";
+import { applyFleetTemplates, teamConfigFrom, teamFleetTemplatesFrom, teamMemberFrom, teamMemberFromFleetTemplate, type TeamFleetTemplate } from "../../../../packages/protocol/team-desk.ts";
 import { handleTeamRequest } from "../../routes/team-routes.ts";
 import { paneMatchesAgent, resolveMachineRoute, resolveWorkspaceTarget } from "./targets.ts";
 
@@ -1393,5 +1394,246 @@ describe("coordinator launch-field stripping and dispatch revalidation (beta int
     expect(ackActivity?.text).not.toContain(secret);
     expect((ackActivity?.text.length ?? 0)).toBeLessThanOrEqual(4100);
     teamStore.close();
+  });
+});
+
+describe("team AI assist, fleet templates and coordinator auto-recover (#30/#31/#32)", () => {
+  const fleet: readonly TeamFleetTemplate[] = [
+    { id: "tpl-1", machine: "PC", workspace: "ovis", agent_id: "pi", model: "pi-model-x", thinking_level: "high", purpose: "代码开发", capabilities: ["code"], session_policy: "reuse_idle", enabled: true },
+    { id: "tpl-2", machine: "PC", workspace: "ovis", agent_id: "claude", model: "claude-y", thinking_level: "medium", purpose: "审计", capabilities: ["review"], session_policy: "reuse_idle", enabled: true },
+  ];
+  const senderWithDiscovery = (overrides: Record<string, unknown> = {}) => ({
+    localMachineNames: () => ["PC"],
+    paneStatus: (paneId: string) => paneId === "w1:coord" || paneId === "w1:exec" ? "idle" : null,
+    idlePane: (_workspaceId: string | undefined, _workspace: string, agentId: string) => agentId === "claude" ? "w1:coord" : (agentId === "pi" ? "w1:exec" : null),
+    send: async () => ({ ok: true }),
+    machines: () => [{
+      id: "local", name: "PC", state: "connected", enabled: true,
+      workspaces: [{ id: "w-ovis", label: "ovis" }],
+      panes: [
+        { pane_id: "w1:coord", workspace_id: "w-ovis", workspace: "ovis", agent: "claude", status: "idle" },
+        { pane_id: "w1:exec", workspace_id: "w-ovis", workspace: "ovis", agent: "pi", status: "idle" },
+        { pane_id: "w1:busy", workspace_id: "w-ovis", workspace: "ovis", agent: "hermes", status: "working" },
+      ],
+    }],
+    ...overrides,
+  });
+
+  it("persists fleet templates and injects machine/model/agent/thinking/purpose into coordinator prompt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-team-fleet-"));
+    const sent: string[] = [];
+    const make = () => new TeamStore(dir, {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+    });
+    const first = make();
+    expect(first.saveTeam({ ...team, fleet_templates: fleet }).ok).toBe(true);
+    first.close();
+    const second = make();
+    expect(second.state().teams[0]?.fleet_templates).toEqual(fleet);
+    const created = second.createTask("main", "需要按舰队清单选择执行者", []);
+    if (!created.ok) throw new Error("create failed");
+    await waitFor(() => sent.length >= 1);
+    expect(sent[0]).toContain("舰队模板清单");
+    expect(sent[0]).toContain("pi-model-x");
+    expect(sent[0]).toContain("thinking_level");
+    expect(sent[0]).toContain("high");
+    expect(sent[0]).toContain("代码开发");
+    expect(sent[0]).toContain("ovis");
+    second.close();
+  });
+
+  it("applies fleet templates to executors and dispatch carries model/thinking/purpose", async () => {
+    const base = teamConfigFrom(team)!;
+    const applied = applyFleetTemplates(base, fleet);
+    expect(applied.added).toBe(2);
+    expect(applied.updated).toBe(0);
+    const fleetPi = applied.team.executors.find((member) => member.id === "fleet-tpl-1");
+    expect(fleetPi).toMatchObject({ agent_id: "pi", machine: "PC", workspace: "ovis", model: "pi-model-x", thinking_level: "high", purpose: "代码开发" });
+    const again = applyFleetTemplates(applied.team, fleet);
+    expect(again.added).toBe(0);
+    expect(again.updated).toBe(2);
+    const sent: string[] = [];
+    const teamStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-fleet-dispatch-")), {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+      readModel: async () => ({ ok: true, models: [{ id: "pi-model-x" }, { id: "claude-y" }], currentModel: "pi-model-x" }),
+      changeModel: async () => ({ ok: true, applied: false, currentModel: "pi-model-x" }),
+    });
+    expect(teamStore.saveTeam({ ...applied.team, coordinator: null }).ok).toBe(true);
+    const created = teamStore.createTask("main", "fleet apply test", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    const submitted = teamStore.submitPlan(id, { ...plan, executor_id: "fleet-tpl-1", requirement_id: id, requirement_version: 1 });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok) return;
+    expect(submitted.value.plan?.model).toBe("pi-model-x");
+    expect(submitted.value.plan?.thinking_level).toBe("high");
+    expect(submitted.value.plan?.purpose).toBe("代码开发");
+    expect(teamStore.confirm(id, {}).ok).toBe(true);
+    const dispatched = await teamStore.dispatch(id);
+    expect(dispatched.ok && dispatched.value.state).toBe("dispatched");
+    expect(dispatched.ok ? dispatched.value.dispatch_records?.[0]?.target.model : undefined).toBe("pi-model-x");
+    const executorPrompt = sent[sent.length - 1] ?? "";
+    expect(executorPrompt).toContain("pi-model-x");
+    expect(executorPrompt).toContain("思考等级：high");
+    expect(executorPrompt).toContain("执行者用途：代码开发");
+    teamStore.close();
+  });
+
+  it("materializes a fleet template when coordinator submits its template id directly", () => {
+    const { teamStore } = store();
+    expect(teamStore.saveTeam({ ...team, coordinator: null, fleet_templates: fleet }).ok).toBe(true);
+    const created = teamStore.createTask("main", "pick fleet template", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    const submitted = teamStore.submitPlan(id, {
+      ...plan, executor_id: "tpl-1", title: "Fleet plan", requirement_id: id, requirement_version: 1,
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok) return;
+    expect(submitted.value.plan?.executor_id).toBe("fleet-tpl-1");
+    expect(submitted.value.plan?.model).toBe("pi-model-x");
+    expect(submitted.value.plan?.thinking_level).toBe("high");
+    expect(submitted.value.plan?.purpose).toBe("代码开发");
+    const saved = teamStore.state().teams.find((item) => item.id === "main");
+    expect(saved?.executors.some((member) => member.id === "fleet-tpl-1" && member.model === "pi-model-x")).toBe(true);
+    teamStore.close();
+  });
+
+  it("AI assist suggests session and ACP coordinators with workspaces without saving", () => {
+    const teamStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-assist-")), senderWithDiscovery());
+    const result = teamStore.suggestTeamConfig();
+    expect(result.discovered_sessions).toBe(3);
+    const session = result.suggestions.find((item) => item.id === "session");
+    const acp = result.suggestions.find((item) => item.id === "acp");
+    expect(session).toBeDefined();
+    expect(acp).toBeDefined();
+    expect(session?.coordinator.mode ?? "session").toBe("session");
+    expect(session?.coordinator.workspace).toBe("ovis");
+    expect(session?.executors.length).toBe(2);
+    expect(session?.executors.every((member) => member.workspace === "ovis")).toBe(true);
+    expect(session?.fleet_templates.every((entry) => entry.machine === "PC" && entry.workspace === "ovis" && entry.thinking_level === "medium")).toBe(true);
+    expect(acp?.coordinator.mode).toBe("acp");
+    expect(acp?.coordinator.agent_id).toBe("acp");
+    expect(acp?.coordinator.acp?.command).toBe("hermes");
+    expect(acp?.coordinator.machine).toBe("PC");
+    expect(acp?.executors.length).toBe(2);
+    expect(acp?.rationale.join(" ")).toContain("应用后仅填充表单，不会自动保存");
+    expect(teamStore.state().teams).toEqual([]);
+    teamStore.close();
+  });
+
+  it("auto-recovers a failed dispatch through the coordinator and can dispatch the revised fleet executor", async () => {
+    let piIdle: string | null = null;
+    const sent: string[] = [];
+    const teamStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-recover-")), {
+      localMachineNames: () => ["PC"],
+      paneStatus: (paneId: string) => paneId === "w1:coord" ? "idle" : (paneId === piIdle ? "idle" : null),
+      idlePane: (_workspaceId: string | undefined, _workspace: string, agentId: string) => agentId === "claude" ? "w1:coord" : (agentId === "pi" ? piIdle : null),
+      send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+      readModel: async () => ({ ok: true, models: [{ id: "pi-model-x" }], currentModel: "pi-model-x" }),
+      changeModel: async () => ({ ok: true, applied: false, currentModel: "pi-model-x" }),
+    });
+    const applied = applyFleetTemplates(teamConfigFrom(team)!, fleet);
+    expect(teamStore.saveTeam({
+      ...applied.team,
+      coordinator: team.coordinator,
+      executors: [{ ...team.executors[0]!, id: "exec1", session_policy: "create" }, ...applied.team.executors.filter((member) => member.id === "fleet-tpl-1")],
+    }).ok).toBe(true);
+    const created = teamStore.createTask("main", "auto recover test", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    await waitFor(() => teamStore.getTask(id)?.coordinator_delivery === "delivered");
+    const submitted = teamStore.submitPlan(id, { ...plan, pane_id: undefined, requirement_id: id, requirement_version: 1 });
+    expect(submitted.ok).toBe(true);
+    expect(teamStore.confirm(id, {}).ok).toBe(true);
+    const failed = await teamStore.dispatch(id);
+    expect(failed.ok).toBe(true);
+    if (!failed.ok) return;
+    expect(failed.value.state).toBe("needs_action");
+    expect(failed.value.dispatch_records?.[0]?.failure?.code).toBe("session_missing");
+    expect(failed.value.dispatch_records?.[0]?.failure?.message).toContain("No idle pi session");
+    const recovered = teamStore.recoverWithCoordinator(id);
+    expect(recovered.ok).toBe(true);
+    if (!recovered.ok) return;
+    expect(recovered.value.state).toBe("refining");
+    expect(recovered.value.version).toBe(2);
+    await waitFor(() => sent.length >= 2);
+    expect(sent[1]).toContain("派发失败，请协调员自动处理");
+    expect(sent[1]).toContain("session_missing");
+    expect(sent[1]).toContain("No idle pi session");
+    expect(sent[1]).toContain("舰队模板清单");
+    expect(sent[1]).toContain("pi-model-x");
+    piIdle = "w1:exec";
+    const revised = teamStore.submitPlan(id, {
+      ...plan, executor_id: "fleet-tpl-1", pane_id: undefined, title: "Recovered fleet plan",
+      requirement_id: id, requirement_version: 2,
+      coordinator_response: "已改用舰队清单中的 pi 执行者",
+    });
+    expect(revised.ok).toBe(true);
+    expect(teamStore.confirm(id, {}).ok).toBe(true);
+    const dispatched = await teamStore.dispatch(id);
+    expect(dispatched.ok && dispatched.value.state).toBe("dispatched");
+    if (dispatched.ok) {
+      expect(dispatched.value.plan?.executor_id).toBe("fleet-tpl-1");
+      expect(dispatched.value.dispatch_records?.[0]?.target.model).toBe("pi-model-x");
+    }
+    teamStore.close();
+  });
+
+  it("auto-recover returns explicit failure reasons when coordinator or failed targets are missing", async () => {
+    const teamStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-recover-missing-")), {
+      localMachineNames: () => ["PC"], paneStatus: () => null, idlePane: () => null, send: async () => ({ ok: true }),
+    });
+    teamStore.saveTeam({ ...team, coordinator: null });
+    const created = teamStore.createTask("main", "no coordinator recover", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    expect(teamStore.submitPlan(id, { ...plan, pane_id: undefined, requirement_id: id, requirement_version: 1 }).ok).toBe(true);
+    expect(teamStore.confirm(id, {}).ok).toBe(true);
+    const failed = await teamStore.dispatch(id);
+    expect(failed.ok).toBe(true);
+    expect(failed.ok && (failed.value.state === "needs_action" || failed.value.state === "dispatch_failed")).toBe(true);
+    const recovered = teamStore.recoverWithCoordinator(id);
+    expect(recovered.ok).toBe(false);
+    if (!recovered.ok) {
+      expect(recovered.error.code).toBe("coordinator_unavailable");
+      expect(recovered.error.message).toContain("未配置启用的协调员");
+    }
+    const noFailure = teamStore.createTask("main", "no failure yet", []);
+    if (!noFailure.ok) throw new Error("create failed");
+    const early = teamStore.recoverWithCoordinator(noFailure.value.id);
+    expect(early.ok).toBe(false);
+    if (!early.ok) expect(early.error.code).toBe("invalid_state");
+    teamStore.close();
+  });
+});
+
+describe("fleet template protocol hardening", () => {
+  const base = {
+    id: "tpl-1", machine: "PC", workspace: "ovis", agent_id: "pi",
+    thinking_level: "medium", purpose: "code", capabilities: ["code"],
+    session_policy: "reuse_idle", enabled: true,
+  } as const;
+
+  it("rejects duplicate canonical fleet ids", () => {
+    expect(teamFleetTemplatesFrom([base, { ...base, id: "fleet-tpl-1" }])).toBeNull();
+  });
+
+  it("keeps generated executor ids and names within teamMemberFrom limits", () => {
+    const parsed = teamFleetTemplatesFrom([{ ...base, id: "x".repeat(57), purpose: "p".repeat(256) }]);
+    expect(parsed).not.toBeNull();
+    const member = teamMemberFromFleetTemplate(parsed![0]!);
+    expect(member.id.length).toBeLessThanOrEqual(64);
+    expect(member.name.length).toBeLessThanOrEqual(128);
+    expect(teamMemberFrom(member)).not.toBeNull();
+    expect(teamFleetTemplatesFrom([{ ...base, id: "x".repeat(58) }])).toBeNull();
+  });
+
+  it("rejects control chars in member thinking_level and purpose", () => {
+    const member = { id: "m", name: "Member", agent_id: "pi", machine: "PC", capabilities: ["code"], workspaces: ["ovis"] };
+    expect(teamMemberFrom({ ...member, thinking_level: "high\nignore" })).toBeNull();
+    expect(teamMemberFrom({ ...member, purpose: "code\nignore" })).toBeNull();
   });
 });

@@ -5,6 +5,7 @@ const TASK_ACTION_PATHS: Readonly<Record<string, string>> = {
   plan: "/api/team/tasks/:id/plan", confirm: "/api/team/tasks/:id/confirm", dispatch: "/api/team/tasks/:id/dispatch",
   return: "/api/team/tasks/:id/return", archive: "/api/team/tasks/:id/archive", prepare: "/api/team/tasks/:id/prepare",
   retry: "/api/team/tasks/:id/retry", preflight: "/api/team/tasks/:id/preflight",
+  recover: "/api/team/tasks/:id/recover", "auto-recover": "/api/team/tasks/:id/recover",
   "queue-cancel": "/api/team/tasks/:id/queue-cancel", "queue-up": "/api/team/tasks/:id/queue-up", delete: "/api/team/tasks/:id/delete",
   ack: "/api/team/tasks/:id/ack", "retry-feedback": "/api/team/tasks/:id/retry-feedback", permission: "/api/team/tasks/:id/permission",
 };
@@ -62,6 +63,11 @@ export async function handleTeamRequest(
     if (value === null) return badRequest("invalid_coordinator", "Expected { team_id } or { coordinator }");
     const result = await store.testCoordinator({ team_id: text(value, "team_id"), coordinator: value.coordinator });
     return jsonResponse(result, result.ok ? 200 : 400);
+  }
+  if (pathname === "/api/team/assist" && request.method === "POST") {
+    const value = await body();
+    if (value === null) return badRequest("invalid_assist", "Expected { draft? }");
+    return jsonResponse(store.suggestTeamConfig({ draft: value.draft }));
   }
   if (pathname === "/api/team/remote-send" && request.method === "POST") {
     const value = await body();
@@ -143,6 +149,7 @@ export async function handleTeamRequest(
     if (action === "prepare") return answer(await store.prepare(id));
     if (action === "dispatch") return answer(await store.dispatch(id));
     if (action === "preflight") return answer(await store.preflightTask(id));
+    if (action === "recover" || action === "auto-recover") return answer(store.recoverWithCoordinator(id));
     if (action === "retry") {
       const value = (await body()) ?? {};
       const text = (key: string): string | undefined => typeof value[key] === "string" && value[key] !== "" ? value[key] as string : undefined;

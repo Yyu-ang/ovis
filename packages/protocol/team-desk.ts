@@ -70,6 +70,24 @@ export interface TeamMember {
   readonly workspace?: string;
   readonly start_command?: string;
   readonly model?: string;
+  readonly thinking_level?: string;
+  readonly purpose?: string;
+}
+
+/** One reusable fleet template row: machine/model/agent/thinking level/purpose. */
+export interface TeamFleetTemplate {
+  readonly id: string;
+  readonly machine: string;
+  readonly machine_id?: string;
+  readonly workspace: string;
+  readonly workspace_id?: string;
+  readonly agent_id: string;
+  readonly model?: string;
+  readonly thinking_level: string;
+  readonly purpose: string;
+  readonly capabilities: readonly string[];
+  readonly session_policy: "reuse_idle" | "create";
+  readonly enabled: boolean;
 }
 
 export interface TeamPreferences {
@@ -84,6 +102,8 @@ export interface TeamConfig {
   readonly coordinator: TeamMember | null;
   readonly executors: readonly TeamMember[];
   readonly preferences: TeamPreferences;
+  /** Editable fleet template list persisted with the team; coordinators pick executors from it. */
+  readonly fleet_templates?: readonly TeamFleetTemplate[];
 }
 
 export interface TeamPlanTarget {
@@ -112,6 +132,8 @@ export interface TeamTaskPlan {
   readonly pane_id?: string;
   readonly agent_id?: string;
   readonly model?: string;
+  readonly thinking_level?: string;
+  readonly purpose?: string;
   readonly session_policy?: "reuse_idle" | "create";
   readonly start_command?: string;
   readonly launch_args?: readonly string[];
@@ -303,6 +325,25 @@ export interface CoordinatorProbeResult {
   readonly warnings: readonly string[];
   readonly error?: string;
   readonly code?: string;
+}
+
+export interface TeamAssistSuggestion {
+  readonly id: string;
+  readonly mode: TeamMemberMode;
+  readonly title: string;
+  readonly summary: string;
+  readonly rationale: readonly string[];
+  readonly warnings: readonly string[];
+  readonly coordinator: TeamMember;
+  readonly executors: readonly TeamMember[];
+  readonly fleet_templates: readonly TeamFleetTemplate[];
+}
+
+export interface TeamAssistResult {
+  readonly generated_at: string;
+  readonly discovered_sessions: number;
+  readonly suggestions: readonly TeamAssistSuggestion[];
+  readonly note?: string;
 }
 
 export interface PlanDiffEntry {
@@ -516,9 +557,12 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
   const paneId = optStr(value, "pane_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
   const workspace = optStr(value, "workspace", 256); const startCommand = optStr(value, "start_command", 2000);
   const model = optStr(value, "model", 256);
-  if (paneId === null || workspaceId === null || workspace === null || startCommand === null || model === null) return null;
+  const thinkingLevel = optStr(value, "thinking_level", 64); const purpose = optStr(value, "purpose", 256);
+  if (paneId === null || workspaceId === null || workspace === null || startCommand === null || model === null
+    || thinkingLevel === null || purpose === null) return null;
   if (id === null || name === null || agentId === null || machine === null || machineId === null || capabilities === null || workspaces === null) return null;
   if (startCommand !== undefined && hasControlChars(startCommand)) return null;
+  if ((thinkingLevel !== undefined && hasControlChars(thinkingLevel)) || (purpose !== undefined && hasControlChars(purpose))) return null;
   if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
   if (value.enabled !== undefined && typeof value.enabled !== "boolean") return null;
   if (value.mode !== undefined && value.mode !== "session" && value.mode !== "acp") return null;
@@ -543,7 +587,95 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
     ...(workspace === undefined ? {} : { workspace }),
     ...(startCommand === undefined ? {} : { start_command: startCommand }),
     ...(model === undefined ? {} : { model }),
+    ...(thinkingLevel === undefined ? {} : { thinking_level: thinkingLevel }),
+    ...(purpose === undefined ? {} : { purpose }),
   };
+}
+
+const softText = (value: unknown, max: number): string | null => {
+  if (value === undefined) return "";
+  if (typeof value !== "string") return null;
+  if (value.length > max || hasControlChars(value)) return null;
+  return value.trim();
+};
+
+export function teamFleetTemplateFrom(value: unknown): TeamFleetTemplate | null {
+  if (!isObject(value)) return null;
+  // Leave room for the `fleet-` executor-id prefix under teamMemberFrom's 64-char id limit.
+  const id = str(value, "id", 57); const machine = str(value, "machine", 256);
+  const workspace = str(value, "workspace", 256); const agentId = str(value, "agent_id", 64);
+  const machineId = optStr(value, "machine_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
+  const model = optStr(value, "model", 256);
+  const thinkingLevel = softText(value.thinking_level, 64); const purpose = softText(value.purpose, 256);
+  const capabilities = strList(value, "capabilities", 20, 200);
+  if (id === null || machine === null || workspace === null || agentId === null
+    || machineId === null || workspaceId === null || model === null || thinkingLevel === null || purpose === null || capabilities === null) return null;
+  if (hasControlChars(machine) || hasControlChars(workspace) || hasControlChars(agentId)) return null;
+  if (model !== undefined && (hasControlChars(model) || /\s/.test(model))) return null;
+  if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
+  if (value.enabled !== undefined && typeof value.enabled !== "boolean") return null;
+  return {
+    id, machine, workspace, agent_id: agentId,
+    ...(machineId === undefined ? {} : { machine_id: machineId }),
+    ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+    ...(model === undefined ? {} : { model }),
+    thinking_level: thinkingLevel, purpose, capabilities,
+    session_policy: value.session_policy === "create" ? "create" : "reuse_idle",
+    enabled: value.enabled !== false,
+  };
+}
+
+export function teamFleetTemplatesFrom(value: unknown): readonly TeamFleetTemplate[] | null {
+  if (!Array.isArray(value) || value.length > 50) return null;
+  const out: TeamFleetTemplate[] = [];
+  const seen = new Set<string>();
+  for (const row of value) {
+    const entry = teamFleetTemplateFrom(row);
+    if (entry === null) return null;
+    const canonicalId = entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`;
+    if (seen.has(entry.id) || seen.has(canonicalId)) return null;
+    seen.add(entry.id); seen.add(canonicalId);
+    out.push(entry);
+  }
+  return out;
+}
+
+export function teamMemberFromFleetTemplate(entry: TeamFleetTemplate, existingId?: string): TeamMember {
+  const id = existingId ?? (entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`);
+  const name = `${entry.agent_id} · ${entry.purpose || entry.workspace}`.slice(0, 128);
+  return {
+    id, name, agent_id: entry.agent_id, machine: entry.machine,
+    ...(entry.machine_id === undefined ? {} : { machine_id: entry.machine_id }),
+    capabilities: entry.capabilities.length > 0 ? entry.capabilities : (entry.purpose !== "" ? [entry.purpose] : []),
+    workspaces: [entry.workspace],
+    ...(entry.workspace_id === undefined ? {} : { workspace_id: entry.workspace_id }),
+    workspace: entry.workspace,
+    ...(entry.model === undefined ? {} : { model: entry.model }),
+    ...(entry.thinking_level === "" ? {} : { thinking_level: entry.thinking_level }),
+    ...(entry.purpose === "" ? {} : { purpose: entry.purpose }),
+    session_policy: entry.session_policy, enabled: entry.enabled,
+  };
+}
+
+/** Merge enabled fleet templates into a team as executors, replacing only fleet-derived members. */
+export function applyFleetTemplates(team: TeamConfig, templates: readonly TeamFleetTemplate[]): {
+  readonly team: TeamConfig; readonly added: number; readonly updated: number; readonly removed: number;
+} {
+  const keptNonFleet = team.executors.filter((member) => !member.id.startsWith("fleet-"));
+  const room = Math.max(0, 50 - keptNonFleet.length);
+  const generated = templates.filter((entry) => entry.enabled).slice(0, room).map((entry) => ({ entry, member: teamMemberFromFleetTemplate(entry) }));
+  const generatedIds = new Set(generated.map((item) => item.member.id));
+  const existingById = new Map(team.executors.map((member) => [member.id, member]));
+  const kept = team.executors.filter((member) => !member.id.startsWith("fleet-") || generatedIds.has(member.id));
+  let added = 0; let updated = 0; let removed = 0;
+  for (const member of team.executors) if (member.id.startsWith("fleet-") && !generatedIds.has(member.id)) removed += 1;
+  const next: TeamMember[] = [...kept.filter((member) => !member.id.startsWith("fleet-")), ...generated.map(({ member }) => {
+    const prev = existingById.get(member.id);
+    if (prev === undefined) { added += 1; return member; }
+    updated += 1;
+    return member;
+  })];
+  return { team: { ...team, executors: next, fleet_templates: [...templates] }, added, updated, removed };
 }
 
 export function teamConfigFrom(value: unknown): TeamConfig | null {
@@ -559,9 +691,12 @@ export function teamConfigFrom(value: unknown): TeamConfig | null {
     if (member === null) return null;
     executors.push(member);
   }
+  const fleet = value.fleet_templates === undefined ? undefined : teamFleetTemplatesFrom(value.fleet_templates);
+  if (fleet === null) return null;
   const prefs = isObject(value.preferences) ? value.preferences : {};
   return {
     id, name, coordinator, executors,
+    ...(fleet === undefined ? {} : { fleet_templates: fleet }),
     preferences: {
       reuse_idle_session: prefs.reuse_idle_session !== false,
       allow_new_session: prefs.allow_new_session !== false,
@@ -602,6 +737,8 @@ export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | nu
   const paneId = optStr(value, "pane_id", 128);
   const agentId = optStr(value, "agent_id", 64);
   const model = optStr(value, "model", 256);
+  const thinkingLevel = optStr(value, "thinking_level", 64);
+  const purpose = optStr(value, "purpose", 256);
   const startCommand = optStr(value, "start_command", 2000);
   const envRef = optStr(value, "env_ref", 64);
   const coordResponse = optStr(value, "coordinator_response", 4000);
@@ -609,7 +746,8 @@ export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | nu
   const launchArgs = value.launch_args === undefined ? undefined : strList(value, "launch_args", 20, 256);
   if (title === null || summary === null || refined === null || prompt === null || executorId === null
     || machine === null || workspace === null || machineId === null || workspaceId === null || paneId === null
-    || agentId === null || model === null || startCommand === null || envRef === null || coordResponse === null
+    || agentId === null || model === null || thinkingLevel === null || purpose === null
+    || startCommand === null || envRef === null || coordResponse === null
     || constraints === null || acceptance === null || launchArgs === null) return null;
   if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
   if (envRef !== undefined && !isSafeEnvRef(envRef)) return null;
@@ -635,6 +773,8 @@ export function teamPlanFrom(value: unknown, version: number): TeamTaskPlan | nu
     ...(paneId === undefined ? {} : { pane_id: paneId }),
     ...(agentId === undefined ? {} : { agent_id: agentId }),
     ...(model === undefined ? {} : { model }),
+    ...(thinkingLevel === undefined ? {} : { thinking_level: thinkingLevel }),
+    ...(purpose === undefined ? {} : { purpose }),
     ...(value.session_policy === undefined ? {} : { session_policy: value.session_policy }),
     ...(startCommand === undefined ? {} : { start_command: startCommand }),
     ...(launchArgs === undefined ? {} : { launch_args: launchArgs }),
@@ -662,6 +802,8 @@ export function computePlanDiff(prev: TeamTaskPlan | null, next: TeamTaskPlan | 
   compare("pane_id", "目标会话", prev.pane_id ?? "", next.pane_id ?? "");
   compare("agent_id", "Agent", prev.agent_id ?? "", next.agent_id ?? "");
   compare("model", "模型", prev.model ?? "", next.model ?? "");
+  compare("thinking_level", "思考等级", prev.thinking_level ?? "", next.thinking_level ?? "");
+  compare("purpose", "用途", prev.purpose ?? "", next.purpose ?? "");
   compare("session_policy", "会话策略", prev.session_policy ?? "", next.session_policy ?? "");
   compare("start_command", "启动命令", prev.start_command ?? "", next.start_command ?? "");
   compare("launch_args", "启动参数", (prev.launch_args ?? []).join(" "), (next.launch_args ?? []).join(" "));
