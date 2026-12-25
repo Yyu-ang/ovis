@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as Api from "./api.ts";
 import {
   OVERVIEW_DRAFT_KEY,
   SESSION_STATUSES,
@@ -7,6 +8,7 @@ import {
   assignmentOf,
   buildBoard,
   changedAssignments,
+  clusterApiHttp,
   clusterApiStub,
   clusterCommandStub,
   clusterOverviewFixture,
@@ -16,6 +18,7 @@ import {
   moveSession,
   moveWorkspace,
   overlayDraft,
+  parseOverviewResponse,
   parseDraft,
   saveDraft,
   type DraftStorage,
@@ -51,8 +54,12 @@ describe("cluster overview fixture and board", () => {
     const first = clusterOverviewFixture();
     const second = clusterOverviewFixture();
     expect(first).not.toBe(second);
-    first.clusters[0]!.name = "changed";
-    expect(second.clusters[0]!.name).toBe("ovis release");
+    expect(first.clusters).not.toBe(second.clusters);
+    expect(first.assignments[0]).not.toBe(second.assignments[0]);
+    const moved = moveSession(first, "s-63", "c-notes", NOW);
+    expect(moved).not.toBe(first);
+    expect(effectiveClusterId(second, "s-63")).toBe("c-ovis");
+    expect(effectiveClusterId(first, "s-63")).toBe("c-ovis");
   });
 
   it("draws a workspace whose sessions sit in two clusters once under each, holding only its own sessions", () => {
@@ -244,10 +251,80 @@ describe("jump link, local draft and the write stubs", () => {
       .toEqual([]);
   });
 
-  it("resolves the write and command stubs so the page saves without the data layer", async () => {
+  it("answers the write and command stubs with what they were given, so the page saves without a host", async () => {
     const overview = clusterOverviewFixture();
-    await expect(clusterApiStub.saveAssignment(moveSession(overview, "s-63", "c-tools", NOW).assignments[0]!)).resolves.toBeUndefined();
-    await expect(clusterApiStub.saveCluster(overview.clusters[0]!)).resolves.toBeUndefined();
+    const moved = moveSession(overview, "s-63", "c-tools", NOW).assignments[0]!;
+    await expect(clusterApiStub.saveAssignment(moved)).resolves.toEqual(moved);
+    await expect(clusterApiStub.saveCluster(overview.clusters[0]!)).resolves.toEqual(overview.clusters[0]!);
     await expect(clusterCommandStub.sendInstruction("s-63", "run the tests")).resolves.toBeUndefined();
+  });
+
+  it("reads GET /api/overview's shape as the contract's Overview and drops rows that are not", () => {
+    const fixture = clusterOverviewFixture();
+    expect(parseOverviewResponse(fixture)).toEqual({ clusters: fixture.clusters, assignments: fixture.assignments, machines: fixture.machines });
+    expect(parseOverviewResponse(null)).toBeNull();
+    expect(parseOverviewResponse({ clusters: [], machines: [] })).toBeNull();
+    const messy = parseOverviewResponse({
+      clusters: [{ id: "c1", name: "one", order: 0 }, { id: "", name: "bad", order: 1 }],
+      assignments: [
+        { sessionId: "s1", clusterId: "c1", locked: false, source: "agent", updatedAt: "t", suggestion: null },
+        { sessionId: "s2", clusterId: null, locked: false, source: "bogus", updatedAt: "t", suggestion: null },
+      ],
+      machines: [{
+        id: "m1", name: "M", workspaces: [{ id: "w1", name: "W", sessions: [
+          { id: "s1", title: "T", status: "blue", lastActivity: null, blockedReason: null, latestReport: null },
+          { id: "s2", title: "bad", status: "purple", lastActivity: "x", blockedReason: null, latestReport: null },
+        ] }],
+      }],
+    })!;
+    expect(messy.clusters.map((cluster) => cluster.id)).toEqual(["c1"]);
+    expect(messy.assignments.map((assignment) => assignment.sessionId)).toEqual(["s1"]);
+    expect(messy.machines[0]?.workspaces[0]?.sessions.map((session) => session.id)).toEqual(["s1"]);
+    expect(messy.machines[0]?.workspaces[0]?.sessions[0]?.lastActivity).toBeNull();
+  });
+
+  it("calls the host's cluster routes with the contract's bodies", async () => {
+    const calls: { path: string; body: unknown }[] = [];
+    const fixture = clusterOverviewFixture();
+    const get = spyOn(Api, "getJson").mockImplementation((async (path: string) => {
+      calls.push({ path, body: undefined });
+      return fixture;
+    }) as never);
+    const post = spyOn(Api, "postJson").mockImplementation((async (path: string, body: unknown) => {
+      calls.push({ path, body });
+      if (path === "/api/clusters/assign") {
+        const move = body as { sessionId: string; clusterId: string | null; locked: boolean; source: "user" };
+        return { assignment: { ...move, updatedAt: "2026-12-26T09:30:00.000Z", suggestion: null }, applied: true };
+      }
+      if (path === "/api/clusters/assignments") {
+        const moves = (body as { moves: { sessionId: string; clusterId: string | null }[] }).moves;
+        return { assignments: moves.map((move) => ({ ...move, locked: true, source: "user", updatedAt: "2026-12-26T09:30:00.000Z", suggestion: null })), applied: true };
+      }
+      if (path === "/api/clusters") return { cluster: { id: "c_abc123", name: (body as { name: string }).name, order: 3 } };
+      throw new Error(`unexpected route ${path}`);
+    }) as never);
+    try {
+      const live = await clusterApiHttp.fetchOverview!();
+      expect(live.clusters).toHaveLength(3);
+      const saved = await clusterApiHttp.saveAssignment({ sessionId: "s-64-data", clusterId: "c-ovis", locked: true, source: "user", updatedAt: NOW, suggestion: null });
+      expect(saved.updatedAt).toBe("2026-12-26T09:30:00.000Z");
+      const many = await clusterApiHttp.saveAssignments!([
+        { sessionId: "s-63", clusterId: "c-notes", locked: true, source: "user", updatedAt: NOW, suggestion: null },
+        { sessionId: "s-64-ui", clusterId: "c-notes", locked: true, source: "user", updatedAt: NOW, suggestion: null },
+      ]);
+      expect(many.map((assignment) => assignment.sessionId)).toEqual(["s-63", "s-64-ui"]);
+      const created = await clusterApiHttp.saveCluster({ id: "cluster-4", name: "release train", order: 3 });
+      expect(created).toEqual({ id: "c_abc123", name: "release train", order: 3 });
+      expect(calls.map((call) => call.path)).toEqual(["/api/overview", "/api/clusters/assign", "/api/clusters/assignments", "/api/clusters"]);
+      expect(calls[1]?.body).toEqual({ sessionId: "s-64-data", clusterId: "c-ovis", locked: true, source: "user" });
+      expect(calls[2]?.body).toEqual({ moves: [
+        { sessionId: "s-63", clusterId: "c-notes", locked: true, source: "user" },
+        { sessionId: "s-64-ui", clusterId: "c-notes", locked: true, source: "user" },
+      ] });
+      expect(calls[3]?.body).toEqual({ name: "release train" });
+    } finally {
+      get.mockRestore();
+      post.mockRestore();
+    }
   });
 });

@@ -39,6 +39,15 @@
 .ov-top-actions { display: flex; align-items: center; gap: var(--space-3); flex: none; }
 .ov-save { font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap; }
 .ov-save-failed { color: var(--status-blocked); }
+.ov-source {
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  font-size: var(--fs-2xs);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.ov-source-live { color: var(--status-done); border-color: color-mix(in srgb, var(--status-done) 45%, var(--border)); }
 .ov-new, .ov-new-submit, .ov-action, .ov-composer-send {
   display: inline-flex;
   align-items: center;

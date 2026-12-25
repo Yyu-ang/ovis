@@ -8,7 +8,6 @@ import { Folder, Lock } from "lucide-react";
 import {
   SESSION_STATUSES,
   SESSION_STATUS_LABEL,
-  UNASSIGNED_ID,
   type BoardColumn,
   type BoardWorkspaceGroup,
   type OverviewBoard,

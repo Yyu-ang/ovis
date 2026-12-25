@@ -13,8 +13,8 @@ import {
   addCluster,
   browserDraftStorage,
   buildBoard,
+  clusterApiHttp,
   changedAssignments,
-  clusterApiStub,
   clusterCommandStub,
   clusterOverviewFixture,
   describeSelection,
@@ -27,7 +27,9 @@ import {
   overlayDraft,
   saveDraft,
   sessionIndex,
+  type Assignment,
   type BoardStats,
+  type Cluster,
   type ClusterCommandApi,
   type ClusterWriteApi,
   type DraftStorage,
@@ -142,11 +144,12 @@ function Legend({ overview }: { readonly overview: Overview }) {
 }
 
 export function ClusterOverviewPage({
-  overview: provided, writeApi = clusterApiStub, commandApi = clusterCommandStub, storage, now = () => new Date().toISOString(),
+  overview: provided, writeApi = clusterApiHttp, commandApi = clusterCommandStub, storage, now = () => new Date().toISOString(),
 }: ClusterOverviewPageProps = {}) {
   const persists = provided === undefined;
   const draftStorage = persists ? (storage === undefined ? browserDraftStorage() : storage) : null;
   const [overview, setOverview] = useState<Overview>(() => provided ?? overlayDraft(clusterOverviewFixture(), loadDraft(persists && storage !== undefined ? storage : browserDraftStorage())));
+  const [source, setSource] = useState<"fixture" | "live">("fixture");
   const [selection, setSelection] = useState<OverviewSelection>(null);
   const [menu, setMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
   const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
@@ -155,8 +158,25 @@ export function ClusterOverviewPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
   const pendingWrites = useRef(0);
+  const overviewRef = useRef(overview);
+  overviewRef.current = overview;
 
   useEffect(() => { document.title = "Cluster overview · Ovis"; }, []);
+
+  // the live overview (GET /api/overview) wins over the fixture; a host without the route leaves the fixture up
+  useEffect(() => {
+    const fetchOverview = writeApi.fetchOverview;
+    if (!persists || fetchOverview === undefined) return;
+    let live = true;
+    void fetchOverview.call(writeApi).then((remote) => {
+      if (!live) return;
+      setOverview(remote);
+      setSource("live");
+      saveDraft(draftStorage, remote);
+    }).catch(() => undefined);
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (menu === null) return;
@@ -170,18 +190,65 @@ export function ClusterOverviewPage({
   const board = useMemo(() => buildBoard(overview), [overview]);
   const detail = useMemo(() => describeSelection(overview, selection), [overview, selection]);
 
+  /** What the data layer answered, folded back into the page's own state. */
+  const reconcile = (outcome: SaveOutcome): void => {
+    const current = overviewRef.current;
+    let next = current;
+    for (const rename of outcome.renames ?? []) {
+      if (rename.to === undefined || rename.to === null) continue;
+      next = {
+        ...next,
+        clusters: next.clusters.map((cluster) => cluster.id === rename.from ? rename.to : cluster),
+        assignments: next.assignments.map((assignment) => assignment.clusterId === rename.from ? { ...assignment, clusterId: rename.to.id } : assignment),
+      };
+    }
+    if (outcome.assignments !== undefined && outcome.assignments.length > 0) {
+      const saved = new Map(outcome.assignments.map((assignment) => [assignment.sessionId, assignment]));
+      next = { ...next, assignments: next.assignments.map((assignment) => saved.get(assignment.sessionId) ?? assignment) };
+    }
+    if (next !== current) {
+      setOverview(next);
+      overviewRef.current = next;
+      saveDraft(draftStorage, next);
+    }
+    const renamed = selection?.kind === "cluster" && outcome.renames !== undefined
+      ? outcome.renames.find((rename) => rename.from === selection.clusterId)
+      : undefined;
+    if (renamed !== undefined) setSelection({ kind: "cluster", clusterId: renamed.to.id });
+  };
+
   const runWrites = (writes: OverviewWrite[]): void => {
     if (writes.length === 0) return;
     pendingWrites.current += 1;
     setSaveState("saving");
-    void Promise.all(writes.map((write) => write.kind === "assignment" ? writeApi.saveAssignment(write.assignment) : writeApi.saveCluster(write.cluster)))
-      .then(() => {
+    const assignments = writes.flatMap((write) => write.kind === "assignment" ? [write.assignment] : []);
+    const clusters = writes.flatMap((write) => write.kind === "cluster" ? [write.cluster] : []);
+    const jobs: Promise<SaveOutcome>[] = [];
+    if (assignments.length > 0) {
+      const batch = writeApi.saveAssignments;
+      if (assignments.length > 1 && batch !== undefined) {
+        jobs.push(batch.call(writeApi, assignments).then((saved) => ({ assignments: saved })));
+      } else {
+        jobs.push(Promise.all(assignments.map((assignment) => writeApi.saveAssignment(assignment))).then((saved) => ({ assignments: saved })));
+      }
+    }
+    for (const cluster of clusters) {
+      const localId = cluster.id;
+      jobs.push(writeApi.saveCluster(cluster).then((saved) => ({ renames: [{ from: localId, to: saved }] })));
+    }
+    void Promise.all(jobs)
+      .then((outcomes) => {
+        reconcile({
+          assignments: outcomes.flatMap((outcome) => outcome.assignments ?? []),
+          renames: outcomes.flatMap((outcome) => outcome.renames ?? []),
+        });
         pendingWrites.current -= 1;
         if (pendingWrites.current === 0) setSaveState("saved");
       })
       .catch(() => {
         pendingWrites.current -= 1;
         setSaveState("failed");
+        setNotice("Could not reach the data layer; the change is kept on this page.");
       });
   };
 
@@ -216,6 +283,8 @@ export function ClusterOverviewPage({
   const createCluster = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     const { overview: next, cluster } = addCluster(overview, clusterName);
+    if (next === overview) return;
+    setNotice(null);
     setOverview(next);
     saveDraft(draftStorage, next);
     runWrites([{ kind: "cluster", cluster }]);
@@ -258,6 +327,7 @@ export function ClusterOverviewPage({
           </div>
         </div>
         <div className="ov-top-actions">
+          <span className={`ov-source ov-source-${source}`} data-testid="ov-source" data-source={source}>{source === "live" ? "Live overview" : "Fixture overview"}</span>
           <span className={`ov-save ov-save-${saveState}`} data-testid="ov-save-state" data-state={saveState}>{SAVE_LABEL[saveState]}</span>
           {creating ? (
             <form className="ov-new-form" onSubmit={createCluster}>
@@ -375,4 +445,9 @@ export function ClusterOverviewPage({
       )}
     </div>
   );
+}
+
+interface SaveOutcome {
+  readonly assignments?: readonly Assignment[];
+  readonly renames?: readonly { readonly from: string; readonly to: Cluster }[];
 }

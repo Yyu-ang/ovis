@@ -2,7 +2,7 @@
  * The cluster overview page (#64) on the fixture: the board it draws, picking out a selection for the
  * summary panel, a new cluster, a move, and the two context-menu actions (jump and instruction).
  */
-import { afterEach, beforeEach, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, expect, it } from "bun:test";
 import { act } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { clusterOverviewFixture, type ClusterCommandApi, type ClusterWriteApi } from "../lib/clusterOverview.ts";
@@ -13,14 +13,15 @@ const savedAssignments: { sessionId: string; clusterId: string | null }[] = [];
 const savedClusters: { id: string; name: string }[] = [];
 const sent: { sessionId: string; text: string }[] = [];
 const writeApi: ClusterWriteApi = {
-  saveAssignment: async (assignment) => { savedAssignments.push({ sessionId: assignment.sessionId, clusterId: assignment.clusterId }); },
-  saveCluster: async (cluster) => { savedClusters.push({ id: cluster.id, name: cluster.name }); },
+  saveAssignment: async (assignment) => { savedAssignments.push({ sessionId: assignment.sessionId, clusterId: assignment.clusterId }); return assignment; },
+  saveCluster: async (cluster) => { savedClusters.push({ id: cluster.id, name: cluster.name }); return cluster; },
 };
 const commandApi: ClusterCommandApi = { sendInstruction: async (sessionId, text) => { sent.push({ sessionId, text }); } };
 
-const click = (element: Element) => act(async () => { element.dispatchEvent(new page.window.MouseEvent("click", { bubbles: true })); });
-const contextMenu = (element: Element) => act(async () => { element.dispatchEvent(new page.window.MouseEvent("contextmenu", { bubbles: true, clientX: 30, clientY: 40 })); });
-const submit = (form: Element) => act(async () => { form.dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true })); });
+const fire = (element: Element, event: Event) => act(async () => { element.dispatchEvent(event); });
+const click = (element: Element) => fire(element, new page.window.MouseEvent("click", { bubbles: true }) as unknown as Event);
+const contextMenu = (element: Element) => fire(element, new page.window.MouseEvent("contextmenu", { bubbles: true, clientX: 30, clientY: 40 }) as unknown as Event);
+const submit = (form: Element) => fire(form, new page.window.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
 
 beforeEach(async () => {
   savedAssignments.length = 0;
@@ -90,7 +91,7 @@ it("moves a session to another cluster from the summary panel and saves the assi
   const select = page.one<HTMLSelectElement>('[data-testid="ov-move-select"]');
   await act(async () => {
     select.value = "c-ovis";
-    select.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+    select.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
   });
   expect(savedAssignments).toEqual([{ sessionId: "s-64-data", clusterId: "c-ovis" }]);
   expect(page.one('[data-testid="ov-cluster"][data-cluster-id="c-ovis"] [data-testid="cluster-total"]').textContent).toBe("5 sessions");

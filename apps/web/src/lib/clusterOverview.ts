@@ -8,64 +8,23 @@
  *   Overview   { clusters[], assignments[], machines[{ id, name, workspaces[{ id, name, sessions[...] }] }] }
  */
 import { linkSearch, slugOf } from "./deepLink.ts";
+import { getJson, postJson } from "./api.ts";
+import {
+  SESSION_STATUS_PRIORITY, assignmentBody, clusterBody, validSessionStatus,
+  type Assignment, type AssignmentSource, type Cluster, type ClusterSuggestion,
+  type Overview, type OverviewMachine, type OverviewSession, type OverviewWorkspace, type SessionStatus,
+} from "../../../../packages/protocol/cluster-overview.ts";
 
-export type SessionStatus = "orange" | "red" | "blue" | "green" | "gray";
+// the contract's own types, so this page and the data layer cannot drift apart
+export type { Assignment, AssignmentSource, Cluster, ClusterSuggestion, Overview, OverviewMachine, OverviewSession, OverviewWorkspace, SessionStatus };
+export type AssignmentSuggestion = ClusterSuggestion;
 
-/** The five states a session can paint: orange error > red blocked > blue running > green done > gray idle. */
-export const SESSION_STATUSES: readonly SessionStatus[] = ["orange", "red", "blue", "green", "gray"];
+/** The five states a session can paint, in the contract's priority order: orange > red > blue > green > gray. */
+export const SESSION_STATUSES: readonly SessionStatus[] = SESSION_STATUS_PRIORITY;
 
 /** A cluster's id stands for "no cluster" in drop targets and selects, never in a stored Assignment. */
 export const UNASSIGNED_ID = "unassigned";
 export const UNASSIGNED_NAME = "Unassigned";
-
-export interface Cluster {
-  id: string;
-  name: string;
-  order: number;
-}
-
-export interface AssignmentSuggestion {
-  clusterId: string;
-  reason: string;
-}
-
-export interface Assignment {
-  sessionId: string;
-  /** null means 待归类: the session is drawn in the unassigned column and nowhere else. */
-  clusterId: string | null;
-  /** a move the user made by hand: an agent's later suggestion must not undo it. */
-  locked: boolean;
-  source: "user" | "agent" | "script";
-  updatedAt: string;
-  suggestion: AssignmentSuggestion | null;
-}
-
-export interface OverviewSession {
-  id: string;
-  title: string;
-  status: SessionStatus;
-  lastActivity: string;
-  blockedReason: string | null;
-  latestReport: string | null;
-}
-
-export interface OverviewWorkspace {
-  id: string;
-  name: string;
-  sessions: OverviewSession[];
-}
-
-export interface OverviewMachine {
-  id: string;
-  name: string;
-  workspaces: OverviewWorkspace[];
-}
-
-export interface Overview {
-  clusters: Cluster[];
-  assignments: Assignment[];
-  machines: OverviewMachine[];
-}
 
 /**
  * The fixture the page is built and accepted on: two PCs, five workspaces, ten sessions. The `ovis`
@@ -229,7 +188,7 @@ export function statsOf(sessions: readonly { status: SessionStatus }[]): BoardSt
 
 /** The status a selection is known by when it is several sessions: the gravest one wins. */
 export function dominantStatus(counts: Record<SessionStatus, number>): SessionStatus | null {
-  for (const status of ["red", "orange", "blue", "green", "gray"] as const) if (counts[status] > 0) return status;
+  for (const status of SESSION_STATUSES) if (counts[status] > 0) return status;
   return null;
 }
 
@@ -349,7 +308,7 @@ function latestOf(refs: readonly OverviewSessionRef[]): OverviewSessionRef | nul
   let latest: OverviewSessionRef | null = null;
   let latestAt = Number.NEGATIVE_INFINITY;
   for (const ref of refs) {
-    const at = Date.parse(ref.session.lastActivity);
+    const at = ref.session.lastActivity === null ? Number.NaN : Date.parse(ref.session.lastActivity);
     if (!Number.isNaN(at) && at > latestAt) { latest = ref; latestAt = at; }
   }
   return latest;
@@ -360,7 +319,8 @@ function unique(values: readonly string[]): string[] {
 }
 
 function reportOf(refs: readonly OverviewSessionRef[]): string | null {
-  for (const ref of [...refs].sort((a, b) => Date.parse(b.session.lastActivity) - Date.parse(a.session.lastActivity))) {
+  const at = (ref: OverviewSessionRef): number => ref.session.lastActivity === null ? Number.NEGATIVE_INFINITY : Date.parse(ref.session.lastActivity);
+  for (const ref of [...refs].sort((a, b) => at(b) - at(a))) {
     if (ref.session.latestReport !== null) return ref.session.latestReport;
   }
   return null;
@@ -469,15 +429,98 @@ export function jumpLinkForSession(overview: Overview, sessionId: string): strin
   });
 }
 
-/** The data layer's write routes. Until they exist the page calls the stub and keeps its local draft. */
+/**
+ * The data layer's routes as the page uses them (apps/host/routes/cluster-routes.ts, #64):
+ *   GET  /api/overview            -> Overview
+ *   POST /api/clusters/assign     -> { assignment, applied }
+ *   POST /api/clusters/assignments-> { assignments, applied } (one workspace drag, one call)
+ *   POST /api/clusters            -> { cluster } (the store hands out the cluster id)
+ * The stub answers with what it was given: the fixture page runs on it, and so does a host without the routes.
+ */
 export interface ClusterWriteApi {
-  saveAssignment(assignment: Assignment): Promise<void>;
-  saveCluster(cluster: Cluster): Promise<void>;
+  fetchOverview?(): Promise<Overview>;
+  saveAssignment(assignment: Assignment): Promise<Assignment>;
+  saveAssignments?(assignments: readonly Assignment[]): Promise<Assignment[]>;
+  saveCluster(cluster: Cluster): Promise<Cluster>;
 }
 
 export const clusterApiStub: ClusterWriteApi = {
-  saveAssignment: async () => undefined,
-  saveCluster: async () => undefined,
+  saveAssignment: async (assignment) => assignment,
+  saveCluster: async (cluster) => cluster,
+};
+
+function machineOf(value: unknown): OverviewMachine | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record["id"] !== "string" || typeof record["name"] !== "string" || !Array.isArray(record["workspaces"])) return null;
+  const workspaces: OverviewWorkspace[] = [];
+  for (const raw of record["workspaces"]) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const ws = raw as Record<string, unknown>;
+    if (typeof ws["id"] !== "string" || typeof ws["name"] !== "string" || !Array.isArray(ws["sessions"])) continue;
+    const sessions: OverviewSession[] = [];
+    for (const rawSession of ws["sessions"]) {
+      if (typeof rawSession !== "object" || rawSession === null) continue;
+      const row = rawSession as Record<string, unknown>;
+      if (typeof row["id"] !== "string" || typeof row["title"] !== "string" || !validSessionStatus(row["status"])) continue;
+      sessions.push({
+        id: row["id"],
+        title: row["title"],
+        status: row["status"],
+        lastActivity: typeof row["lastActivity"] === "string" ? row["lastActivity"] : null,
+        blockedReason: typeof row["blockedReason"] === "string" ? row["blockedReason"] : null,
+        latestReport: typeof row["latestReport"] === "string" ? row["latestReport"] : null,
+      });
+    }
+    workspaces.push({ id: ws["id"], name: ws["name"], sessions });
+  }
+  return { id: record["id"], name: record["name"], workspaces };
+}
+
+/** GET /api/overview's body as the contract's Overview, or null when it is not one. Bad rows are dropped, not trusted. */
+export function parseOverviewResponse(value: unknown): Overview | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record["clusters"]) || !Array.isArray(record["assignments"]) || !Array.isArray(record["machines"])) return null;
+  const clusters: Cluster[] = [];
+  for (const raw of record["clusters"]) { const cluster = clusterBody(raw); if (cluster !== null) clusters.push(cluster); }
+  const assignments: Assignment[] = [];
+  for (const raw of record["assignments"]) { const assignment = assignmentBody(raw); if (assignment !== null) assignments.push(assignment); }
+  const machines: OverviewMachine[] = [];
+  for (const raw of record["machines"]) { const machine = machineOf(raw); if (machine !== null) machines.push(machine); }
+  return { clusters, assignments, machines };
+}
+
+/** The live routes: the host's cluster routes (#64, merged in beta). */
+export const clusterApiHttp: ClusterWriteApi = {
+  fetchOverview: async () => {
+    const overview = parseOverviewResponse(await getJson<unknown>("/api/overview"));
+    if (overview === null) throw new Error("the overview response is not shaped like the cluster overview contract");
+    return overview;
+  },
+  saveAssignment: async (assignment) => {
+    const answer = await postJson<{ assignment?: unknown }>("/api/clusters/assign", {
+      sessionId: assignment.sessionId, clusterId: assignment.clusterId, locked: assignment.locked, source: assignment.source,
+    });
+    const saved = assignmentBody(answer?.assignment);
+    if (saved === null) throw new Error("the assign response carried no assignment");
+    return saved;
+  },
+  saveAssignments: async (assignments) => {
+    const answer = await postJson<{ assignments?: unknown }>("/api/clusters/assignments", {
+      moves: assignments.map((assignment) => ({ sessionId: assignment.sessionId, clusterId: assignment.clusterId, locked: assignment.locked, source: assignment.source })),
+    });
+    if (!Array.isArray(answer?.assignments)) throw new Error("the assignments response carried no assignments");
+    const saved: Assignment[] = [];
+    for (const raw of answer.assignments) { const assignment = assignmentBody(raw); if (assignment !== null) saved.push(assignment); }
+    return saved;
+  },
+  saveCluster: async (cluster) => {
+    const answer = await postJson<{ cluster?: unknown }>("/api/clusters", { name: cluster.name });
+    const saved = clusterBody(answer?.cluster);
+    if (saved === null) throw new Error("the cluster response carried no cluster");
+    return saved;
+  },
 };
 
 /** Sending an instruction to a session from the context menu; the same stub story as the write API. */
@@ -501,8 +544,8 @@ export interface DraftStorage {
 export const OVERVIEW_DRAFT_KEY = "ovis.cluster-overview.draft.v1";
 
 export interface OverviewDraft {
-  clusters: Cluster[];
-  assignments: Assignment[];
+  clusters: readonly Cluster[];
+  assignments: readonly Assignment[];
 }
 
 export function draftOf(overview: Overview): OverviewDraft {
