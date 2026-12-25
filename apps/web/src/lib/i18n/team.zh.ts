@@ -84,4 +84,11 @@ export const TEAM_ZH: Record<string, string> = {
   "Target machine is offline; cannot locate its session.": "目标机器离线，无法确认会话状态。",
   "The dispatched session and its workspace are closed.": "原派发会话与工作区均已关闭，无法跳转。",
   "Cannot locate the target machine or workspace for this requirement.": "无法在当前设备定位目标机器或工作区。",
+
+  "Current team": "当前团队",
+  "Requirement center": "需求中心",
+  "Report center": "汇报中心",
+  "Needs you ({count})": "需你处理 {count} 项：",
+  "Dispatch results are uncertain or could not be handled automatically; confirm before continuing.": "派发结果不确定或无法自动处理，需要你确认后才能继续。",
+  "Open first item": "打开第一条处理",
 };

@@ -572,7 +572,8 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
   if (id === null || agentId === null || machine === null || machineId === null || capabilities === null || workspacesRaw === null) return null;
   // A blank display name falls back to the agent id; a configured workspace implies the allowed list.
   const rawName = typeof value["name"] === "string" ? value["name"].trim() : "";
-  const name = rawName !== "" && rawName.length <= 128 ? rawName : agentId;
+  if (rawName.length > 128) return null;
+  const name = rawName !== "" ? rawName : agentId;
   const workspaces = workspacesRaw.length > 0 || workspace === undefined ? workspacesRaw : [workspace];
   if (startCommand !== undefined && hasControlChars(startCommand)) return null;
   if ((thinkingLevel !== undefined && hasControlChars(thinkingLevel)) || (purpose !== undefined && hasControlChars(purpose))) return null;

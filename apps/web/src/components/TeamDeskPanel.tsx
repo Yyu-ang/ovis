@@ -768,7 +768,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
               }} />
           </label>
           <label className={LABEL}>{t("Target machine")}
-            <input className={INPUT} list="team-member-machines" value={member.machine} placeholder="如 XYP"
+            <input className={INPUT} list="team-member-machines" value={member.machine} placeholder="如 我的开发机"
               onChange={(event) => {
                 const next = event.target.value;
                 const row = (machines ?? []).find((item) => item.name === next);
@@ -1035,7 +1035,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 })()}
           </section>
           <section className="team-config-section" data-testid="team-fleet-members">
-            <div className="team-config-section-head"><User size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Executors")}舰队</span><span className="flex-1" />
+            <div className="team-config-section-head"><User size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Executors")}</span><span className="flex-1" />
               <button type="button" className={BTN}
                 onClick={() => setDraft({ ...draft, executors: [...draft.executors, blankMember(`executor-${draft.executors.length + 1}-${Date.now().toString(36)}`)] })}>
                 <Plus size={14} />{t("Add member")}
@@ -1068,7 +1068,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   <button type="button" className="team-ghost" aria-label="删除模板" onClick={() => updateFleetTemplates((entries) => entries.filter((_, at) => at !== index))}><Trash2 size={15} /></button>
                 </div>
                 <div className="team-fleet-grid">
-                  <label className={LABEL}>机器<input className={INPUT} list="team-fleet-machines" value={entry.machine} placeholder="如 XYP / 5090D" onChange={(event) => updateFleetEntry(index, { machine: event.target.value })} /></label>
+                  <label className={LABEL}>机器<input className={INPUT} list="team-fleet-machines" value={entry.machine} placeholder="如 开发机 / 渲染机" onChange={(event) => updateFleetEntry(index, { machine: event.target.value })} /></label>
                   <label className={LABEL}>工作区<input className={INPUT} list="team-fleet-workspaces" value={entry.workspace} placeholder="如 ovis" onChange={(event) => updateFleetEntry(index, { workspace: event.target.value })} /></label>
                   <label className={LABEL}>Agent<input className={INPUT} list="team-fleet-agents" value={entry.agent_id} placeholder="如 pi / claude / codex / hermes" onChange={(event) => updateFleetEntry(index, { agent_id: event.target.value })} /></label>
                   <label className={LABEL}>模型<input className={INPUT} value={entry.model ?? ""} placeholder="留空使用 Agent 默认模型" onChange={(event) => updateFleetEntry(index, { model: event.target.value })} /></label>
@@ -1115,7 +1115,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
         </span>
         {state.teams.length > 0 && (
           <label className="team-switcher" data-testid="team-switcher-label">
-            <span className="team-switcher-caption">当前团队</span>
+            <span className="team-switcher-caption">{t("Current team")}</span>
             <select className="team-switcher-select" data-testid="team-switcher" value={teamId} onChange={(event) => setTeamId(event.target.value)} aria-label={t("Team")}>
               {state.teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
@@ -1138,7 +1138,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
       <div className="team-segmented team-view-tabs" role="tablist">
         <button type="button" role="tab" aria-selected={view === "tasks"} aria-pressed={view === "tasks"}
           className={"team-seg" + (view === "tasks" ? " is-active" : "")} onClick={() => setView("tasks")}>
-          <ClipboardList size={14} aria-hidden="true" />需求中心
+          <ClipboardList size={14} aria-hidden="true" />{t("Requirement center")}
           <span className="team-seg-count">{state.tasks.filter((task) => teamId === "" || task.team_id === teamId).length}</span>
         </button>
         <button type="button" role="tab" aria-selected={view === "reports"} aria-pressed={view === "reports"}
@@ -1146,7 +1146,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             setView("reports");
             void getJson<InboxSummary>("/api/inbox/summary").then(setInboxSummary).catch(() => undefined);
           }}>
-          <Bell size={14} aria-hidden="true" />汇报中心
+          <Bell size={14} aria-hidden="true" />{t("Report center")}
           {inboxSummary !== null && inboxSummary.unread + inboxSummary.needs_action > 0 && (
             <span className="team-seg-count is-urgent">{inboxSummary.unread + inboxSummary.needs_action}</span>
           )}
@@ -1163,8 +1163,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
       {urgentTasks.length > 0 && (
         <div className="team-needs-action" data-testid="team-needs-action">
           <Bell size={15} aria-hidden="true" />
-          <span><b>需你处理 {urgentTasks.length} 项：</b>派发结果不确定或无法自动处理的需求，需要你确认后才能继续。</span>
-          <button type="button" className={BTN} onClick={() => { setDetailId(urgentTasks[0]!.id); }}>打开第一条处理</button>
+          <span><b>{t("Needs you ({count})", { count: urgentTasks.length })}</b>{t("Dispatch results are uncertain or could not be handled automatically; confirm before continuing.")}</span>
+          <button type="button" className={BTN} onClick={() => { setDetailId(urgentTasks[0]!.id); }}>{t("Open first item")}</button>
         </div>
       )}
       <div className="team-toolbar">
@@ -1655,7 +1655,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             </div>
             <label className={LABEL}>具体修改意见
               <textarea className={INPUT} rows={4} autoFocus value={reworkNote}
-                placeholder="请说明要调整什么（例如：更换到 XYP 机器上的 codex，补充回滚约束，修改验收标准）…"
+                placeholder="请说明要调整什么（例如：更换到另一台机器上的 codex，补充回滚约束，修改验收标准）…"
                 onChange={(e) => { setReworkNote(e.target.value); if (reworkError) setReworkError(null); }} />
             </label>
             <label className="team-check">
