@@ -42,7 +42,7 @@ describe("webAiSessionOfPanel", () => {
 });
 
 describe("parseWebAiSession", () => {
-  const session = { id: "bp_1", url: WEB_AI_URL, views: ["web", "chat"] };
+  const session: WebAiSession = { id: "bp_1", url: WEB_AI_URL, views: ["web", "chat"] };
   it("parses a session", () => {
     expect(parseWebAiSession(session)).toEqual(session);
     expect(parseWebAiSession({ id: "bp_1", url: "https://chatgpt.com/c/abc", views: ["web", "chat"] })).toEqual({ id: "bp_1", url: "https://chatgpt.com/c/abc", views: ["web", "chat"] });
