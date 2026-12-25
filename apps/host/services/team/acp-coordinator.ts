@@ -31,7 +31,15 @@ interface JsonRpcMessage {
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
+  method: string;
+  /** Idle window: reset by session activity. Null = fixed total timeout. */
+  idleMs: number | null;
+  /** Absolute deadline (epoch ms); Infinity when no cap. */
+  deadlineAt: number;
+  /** While an ask-mode permission waits on the user, both clocks pause. */
+  suspendedAt: number | null;
+  absoluteMs: number;
 }
 interface InitializeResult {
   protocolVersion?: number;
@@ -41,8 +49,12 @@ interface InitializeResult {
 export class AcpTimeoutError extends Error {
   readonly code = "acp_timeout";
   readonly timedOut = true;
-  constructor(method: string, timeoutMs: number) {
-    super(`ACP timeout after ${timeoutMs}ms waiting for ${method}`);
+  constructor(method: string, timeoutMs: number, kind: "total" | "idle" | "absolute" = "total") {
+    super(kind === "idle"
+      ? `ACP timeout after ${timeoutMs}ms idle waiting for ${method}`
+      : kind === "absolute"
+        ? `ACP timeout after ${timeoutMs}ms (absolute cap) waiting for ${method}`
+        : `ACP timeout after ${timeoutMs}ms waiting for ${method}`);
     this.name = "AcpTimeoutError";
   }
 }
@@ -93,6 +105,14 @@ interface PendingPermission {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+/**
+ * session/prompt uses timeout_ms as an IDLE window, not a total budget: a
+ * refining turn streams thought/tool/message updates for minutes (Hermes
+ * measured >350s of continuous updates), so a fixed 120s total timeout
+ * killed healthy turns. Activity resets the idle clock; an absolute cap of
+ * 5x the idle window still bounds a turn that streams forever.
+ */
+const PROMPT_ABSOLUTE_CAP_FACTOR = 5;
 const PROBE_TIMEOUT_MS = 30_000;
 const MAX_STDERR_TAIL = 1600;
 const MAX_ACP_STDOUT_BUFFER = 1_000_000;
@@ -385,7 +405,7 @@ class AcpSessionConn {
       const pending = this.pending.get(msg.id);
       if (pending === undefined) return;
       this.pending.delete(msg.id);
-      clearTimeout(pending.timer);
+      if (pending.timer !== null) clearTimeout(pending.timer);
       if (msg.error !== undefined) {
         pending.reject(new Error(this.redact(msg.error.message ?? `ACP error ${String(msg.error.code ?? "")}`)));
       } else {
@@ -398,8 +418,13 @@ class AcpSessionConn {
       const updateSession = typeof msg.params["sessionId"] === "string" ? msg.params["sessionId"] : undefined;
       // Drop late or mismatched session updates so timed-out turns never bleed into a later turn.
       if (turn === null || turn.cancelled || (updateSession !== undefined && updateSession !== turn.sessionId)) return;
+      this.touchPending(turn.requestId);
       const text = extractTextFromUpdate(msg.params);
-      if (!turn.sawUpdate) {
+      const updateKind = asObject(msg.params["update"])?.["sessionUpdate"];
+      const meaningful = updateKind === "agent_message_chunk" || updateKind === "agent_message"
+        || updateKind === "agent_thought_chunk" || updateKind === "tool_call"
+        || updateKind === "tool_call_update" || updateKind === "plan";
+      if (meaningful && !turn.sawUpdate) {
         turn.sawUpdate = true;
         turn.callbacks?.onUpdate?.({ phase: "acknowledged", sessionId: turn.sessionId, requestId: turn.requestId });
       }
@@ -423,6 +448,7 @@ class AcpSessionConn {
         this.write({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } });
         return;
       }
+      this.touchPending(turn.requestId);
       const desc = describePermissionRequest(params, this.secretValues);
       const rawOpts = rawPermissionOptions(params);
       if (turn.permissionMode === "auto_read" && isReadOnlyPermission(params)) {
@@ -430,6 +456,7 @@ class AcpSessionConn {
         return;
       }
       if (turn.permissionMode === "ask") {
+        this.suspendPending(turn.requestId);
         const permId = `perm-${randomUUID().slice(0, 8)}`;
         const publicOpts = toPublicPermissionOptions(rawOpts);
         this.pendingPermissions.set(permId, {
@@ -480,6 +507,7 @@ class AcpSessionConn {
       result = { outcome: { outcome: "cancelled" } };
       outcome = "cancelled";
     }
+    this.resumePending(turn.requestId);
     this.pendingPermissions.delete(permissionId);
     this.write({ jsonrpc: "2.0", id: entry.rpcId, result });
     entry.callbacks?.onPermissionResolved?.({ id: permissionId, outcome, description: entry.description });
@@ -506,7 +534,7 @@ class AcpSessionConn {
     const pending = this.pending.get(turn.requestId);
     if (pending !== undefined) {
       this.pending.delete(turn.requestId);
-      clearTimeout(pending.timer);
+      if (pending.timer !== null) clearTimeout(pending.timer);
       pending.reject(new Error("ACP turn cancelled"));
     }
   }
@@ -518,22 +546,67 @@ class AcpSessionConn {
 
   private failAll(error: Error): void {
     for (const [id, pending] of this.pending) {
-      clearTimeout(pending.timer);
+      if (pending.timer !== null) clearTimeout(pending.timer);
       pending.reject(error);
       this.pending.delete(id);
     }
   }
 
-  request(method: string, params: Record<string, unknown>, timeoutMs: number, onSend?: (id: number) => void): Promise<unknown> {
+  private schedulePending(id: number, pending: PendingCall): void {
+    if (pending.timer !== null) { clearTimeout(pending.timer); pending.timer = null; }
+    if (pending.suspendedAt !== null) return;
+    const now = Date.now();
+    const absoluteLeft = pending.deadlineAt - now;
+    const idleMs = pending.idleMs;
+    const delay = idleMs === null ? absoluteLeft : Math.min(idleMs, absoluteLeft);
+    const kind = idleMs !== null && absoluteLeft > idleMs ? "idle" as const : (idleMs === null ? "total" as const : "absolute" as const);
+    pending.timer = setTimeout(() => {
+      this.pending.delete(id);
+      pending.reject(new AcpTimeoutError(pending.method, kind === "idle" ? (idleMs ?? 0) : pending.absoluteMs, kind));
+    }, Math.max(0, delay));
+    (pending.timer as { unref?: () => void }).unref?.();
+  }
+
+  /** Session activity proves the turn is alive: restart its idle clock. */
+  private touchPending(id: number): void {
+    const pending = this.pending.get(id);
+    if (pending === undefined || pending.idleMs === null || pending.suspendedAt !== null) return;
+    this.schedulePending(id, pending);
+  }
+
+  private suspendPending(id: number): void {
+    const pending = this.pending.get(id);
+    if (pending === undefined || pending.suspendedAt !== null) return;
+    pending.suspendedAt = Date.now();
+    if (pending.timer !== null) { clearTimeout(pending.timer); pending.timer = null; }
+  }
+
+  private resumePending(id: number): void {
+    const pending = this.pending.get(id);
+    if (pending === undefined || pending.suspendedAt === null) return;
+    if (Number.isFinite(pending.deadlineAt)) pending.deadlineAt += Date.now() - pending.suspendedAt;
+    pending.suspendedAt = null;
+    this.schedulePending(id, pending);
+  }
+
+  request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    onSend?: (id: number) => void,
+    opts?: { idleTimeoutMs?: number; absoluteTimeoutMs?: number },
+  ): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("ACP process is closed"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new AcpTimeoutError(method, timeoutMs));
-      }, timeoutMs);
-      (timer as { unref?: () => void }).unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      const idleMs = opts?.idleTimeoutMs ?? null;
+      const absoluteMs = opts?.absoluteTimeoutMs ?? timeoutMs;
+      const pending: PendingCall = {
+        resolve, reject, timer: null, method, idleMs,
+        deadlineAt: Date.now() + absoluteMs, suspendedAt: null, absoluteMs,
+      };
+      this.pending.set(id, pending);
+      this.schedulePending(id, pending);
       this.write({ jsonrpc: "2.0", id, method, params });
       onSend?.(id);
     });
@@ -593,6 +666,7 @@ class AcpSessionConn {
           turn.requestId = id;
           callbacks?.onPromptSent?.({ sessionId, requestId: id });
         },
+        { idleTimeoutMs: timeoutMs, absoluteTimeoutMs: timeoutMs * PROMPT_ABSOLUTE_CAP_FACTOR },
       );
       if (turn.cancelled) throw new Error("ACP turn cancelled");
       if (turn.truncated) throw new Error(`ACP turn text exceeded ${MAX_ACP_TURN_TEXT} chars; refusing to parse a truncated plan`);

@@ -20,6 +20,7 @@ const leakAgent = join(dir, "mock-acp-leak.ts");
 const autoReadAgent = join(dir, "mock-acp-autoread.ts");
 const errTimeoutTextAgent = join(dir, "mock-acp-err-timeout-text.ts");
 const timeoutStderrAgent = join(dir, "mock-acp-timeout-stderr.ts");
+const streamAgent = join(dir, "mock-acp-stream.ts");
 
 writeFileSync(fullAgent, `
 import readline from "node:readline";
@@ -127,6 +128,33 @@ rl.on("line", (line) => {
     }
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ title: "Fresh", summary: "ok", refined_requirement: "ok", prompt: cancelled ? "BAD" : "GOOD", constraints: [], acceptance: [], executor_id: "exec1", machine: "PC", workspace: "ovis" }) } } } });
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`);
+
+writeFileSync(streamAgent, `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-stream-1" } });
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    const forever = text.includes("stream-forever");
+    let n = 0;
+    const iv = setInterval(() => {
+      n++;
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking " + n } } } });
+      if (!forever && n >= 20) {
+        clearInterval(iv);
+        const plan = { title: "Streamed", summary: "ok", refined_requirement: "ok", prompt: "p", constraints: [], acceptance: [], executor_id: "exec1", machine: "PC", workspace: "ovis" };
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(plan) } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }
+    }, forever ? 100 : 150);
   }
 });
 `);
@@ -358,6 +386,47 @@ describe("AcpCoordinatorClient", () => {
     expect(second.text).not.toContain("STALE_BLEED");
     expect(second.text).not.toContain("WRONG_SESSION");
     expect(second.plan?.prompt).toBe("GOOD");
+  });
+
+  it("prompt timeout is idle-based: a turn streaming past timeout_ms completes", async () => {
+    const started = Date.now();
+    const res = await client.runPrompt({
+      teamId: "t-stream",
+      config: { command: process.execPath, args: ["run", streamAgent], timeout_ms: 1000 },
+      prompt: "stream please",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.plan?.title).toBe("Streamed");
+    expect(Date.now() - started).toBeGreaterThan(2500);
+  });
+
+  it("prompt absolute cap still bounds a turn that streams forever", async () => {
+    const started = Date.now();
+    const res = await client.runPrompt({
+      teamId: "t-stream-forever",
+      config: { command: process.execPath, args: ["run", streamAgent], timeout_ms: 400 },
+      prompt: "stream-forever",
+    });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("acp_timeout");
+    expect(res.reason).toContain("absolute cap");
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  it("ask-mode permission wait pauses the prompt timeout clocks", async () => {
+    let seenPermId = "";
+    const runPromise = client.runPrompt({
+      teamId: "t-ask-slow",
+      config: { command: process.execPath, args: ["run", askAgent], permission_mode: "ask", timeout_ms: 600 },
+      prompt: "needs approval",
+      callbacks: { onPermissionRequest: (req) => { seenPermId = req.id; } },
+    });
+    for (let i = 0; i < 40 && seenPermId === ""; i++) await new Promise((r) => setTimeout(r, 25));
+    expect(seenPermId).not.toBe("");
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(client.resolvePermission("t-ask-slow", seenPermId, { option_id: "allow_once_id" }).ok).toBe(true);
+    const done = await runPromise;
+    expect(done.ok).toBe(true);
   });
 
   it("does not misclassify agent error containing word timeout as client AcpTimeoutError", async () => {
