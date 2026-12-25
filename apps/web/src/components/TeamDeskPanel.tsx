@@ -1358,7 +1358,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 {linked[task.id] !== undefined && (
                   <p className="team-linked">
                     <span className="team-linked-type">{REPORT_TYPE_LABEL[linked[task.id]!.latestType] ?? linked[task.id]!.latestType}</span>
-                    关联汇报 {linked[task.id]!.count} 条{linked[task.id]!.delivery ? " · 已交付" : ""}：{linked[task.id]!.latest}
+                    <span className="team-linked-text">关联汇报 {linked[task.id]!.count} 条{linked[task.id]!.delivery ? " · 已交付" : ""}：{linked[task.id]!.latest}</span>
                     <button type="button" className="team-ghost" onClick={(event) => { event.stopPropagation(); setView("reports"); }}>查看汇报</button>
                   </p>
                 )}

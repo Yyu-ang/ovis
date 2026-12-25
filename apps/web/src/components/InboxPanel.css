@@ -1,5 +1,5 @@
 /* AI 汇报中心 — 与主界面同族的设计层：分层表面、状态色、主次按钮。 */
-.inbox-root { display:flex; flex-direction:column; flex:1; min-height:0; background:
+.inbox-root { display:flex; flex-direction:column; flex:1; min-width:0; min-height:0; background:
   radial-gradient(560px 220px at 50% -80px, var(--accent-tint), transparent 70%), var(--bg-panel); }
 .inbox-head { display:flex; align-items:center; gap:12px; padding:18px 20px 14px; }
 .inbox-head-badge { width:38px; height:38px; flex:none; display:grid; place-items:center; border-radius:11px;
