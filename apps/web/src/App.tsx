@@ -746,16 +746,17 @@ export function App() {
   }, [selectTarget]);
   const machineIds = useMemo(() => machines.map((machine) => machine.id), [machines]);
   const onRosterOpen = useCallback((machineId: string, paneId: string | null, focusInput = true): void => { selectTarget(machineId, paneId, undefined, false, focusInput); }, [selectTarget]);
-  const onTeamJump = useCallback((machineId: string, paneId: string): void => {
+  const onTeamJump = useCallback((machineId: string, paneId: string, degraded = false): void => {
     selectTarget(machineId, paneId, undefined, false, true);
     setTeamOpen(false);
+    if (degraded) setHeaderNote("pane-closed");
     void load();
-  }, [selectTarget, load]);
+  }, [selectTarget, load, setHeaderNote]);
   useEffect(() => {
     const openPane = (event: Event): void => {
-      const detail = (event as CustomEvent<{ machineId?: unknown; paneId?: unknown }>).detail;
+      const detail = (event as CustomEvent<{ machineId?: unknown; paneId?: unknown; degraded?: unknown }>).detail;
       if (typeof detail?.machineId === "string" && typeof detail.paneId === "string" && detail.paneId !== "") {
-        onTeamJump(detail.machineId, detail.paneId);
+        onTeamJump(detail.machineId, detail.paneId, detail.degraded === true);
       }
     };
     window.addEventListener("ovis:open-pane", openPane);

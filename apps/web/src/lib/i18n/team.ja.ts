@@ -79,4 +79,9 @@ export const TEAM_JA: Record<string, string> = {
   "Open session": "セッションを開く",
   "Created session": "セッションを自動作成",
   "Reused idle session": "待機中のセッションを再利用",
+  "Jump to session": "会話へジャンプ",
+  "Target machine is not available here.": "対象マシンを利用できません。",
+  "Target machine is offline; cannot locate its session.": "対象マシンがオフラインのため、セッションを確認できません。",
+  "The dispatched session and its workspace are closed.": "配信先のセッションとワークスペースはどちらも閉じられています。",
+  "Cannot locate the target machine or workspace for this requirement.": "この PC で対象マシンまたはワークスペースが見つかりません。",
 };
