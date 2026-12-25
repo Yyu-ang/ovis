@@ -40,6 +40,7 @@ import { SeenStore } from "./services/notify/seen.ts";
 import type { InboxReport } from "../../packages/protocol/inbox.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
 import { TeamStore } from "./services/team/team.ts";
+import { ClusterStore } from "./services/clusters/cluster-store.ts";
 import { resolveReportAgent } from "../../packages/protocol/report-agent.ts";
 import { canonicalAgentId, paneMatchesAgent, paneReadiness, paneReadyStatus, resolveMachineRoute, resolveWorkspaceTarget } from "./services/team/targets.ts";
 import type { TeamDispatchTarget } from "../../packages/protocol/team-desk.ts";
@@ -671,6 +672,7 @@ export function createServer(
     const resolved = resolveHostMachine({ machine: target.machine, ...(target.machine_id === undefined ? {} : { machine_id: target.machine_id }) });
     return resolved.ok && resolved.machine.id === LOCAL_MACHINE;
   };
+  const clusters = new ClusterStore(stateDir);
   const team = new TeamStore(stateDir, {
     localMachineNames,
     paneStatus: (paneId) => {
@@ -1152,7 +1154,7 @@ export function createServer(
       ...(options.herdrCoreInstaller ? { installer: options.herdrCoreInstaller } : {}),
       ...(options.herdrImport ? { importFrom: options.herdrImport } : {}),
     }) : null,
-    options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), dispatch: handleRequest, hostname, token, bridgeToken, bootId, devices, joins, accountMailbox, accountHolds, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, cliProxyRoutes, usageLogin, usage, usageAccounts, peerUsageSync, systemSampler, fontsDir: join(stateDir, "fonts"), voice, browserSnapshot, core, seen, inbox, team, piReader, orderSequence, clientConnectionLog, requestLog, auditLog, portalStartup,
+    options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), dispatch: handleRequest, hostname, token, bridgeToken, bootId, devices, joins, accountMailbox, accountHolds, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, cliProxyRoutes, usageLogin, usage, usageAccounts, peerUsageSync, systemSampler, fontsDir: join(stateDir, "fonts"), voice, browserSnapshot, core, seen, inbox, team, clusters, piReader, orderSequence, clientConnectionLog, requestLog, auditLog, portalStartup,
     accountMove,
     browserPanels,
     browserControls,
