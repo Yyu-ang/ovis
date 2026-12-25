@@ -161,6 +161,35 @@ describe("TeamStore coordinator queue, rework, anti-cross-talk", () => {
     expect(teamStore.submitPlan(b.value.id, { ...plan, requirement_id: b.value.id, requirement_version: 1 }).ok).toBe(false);
     expect(teamStore.submitPlan(b.value.id, { ...plan, requirement_id: b.value.id, requirement_version: 2 }).ok).toBe(true);
   });
+  it("external submit-plan dequeues a queued card so it stops showing a queue position", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-team-ext-"));
+    const sent: string[] = [];
+    const sender = {
+      localMachineNames: () => ["PC"],
+      paneStatus: () => "idle",
+      idlePane: () => "w1:p1",
+      send: async (_pane: string, prompt: string) => { sent.push(prompt); return { ok: true }; },
+    };
+    const teamStore = new TeamStore(dir, sender);
+    teamStore.saveTeam(team);
+    const a = teamStore.createTask("main", "first", []);
+    const b = teamStore.createTask("main", "second", []);
+    if (!a.ok || !b.ok) throw new Error("create failed");
+    await waitFor(() => sent.length >= 1 && !teamStore.queueList().some((item) => item.task_id === a.value.id));
+    expect(teamStore.state().tasks.find((t) => t.id === b.value.id)?.queue_position).toBe(1);
+    const submitted = teamStore.submitPlan(b.value.id, {
+      ...plan, requirement_id: b.value.id, requirement_version: 1,
+    });
+    expect(submitted.ok && submitted.value.state).toBe("awaiting_confirm");
+    expect(teamStore.queueList().some((item) => item.task_id === b.value.id)).toBe(false);
+    expect(teamStore.state().tasks.find((t) => t.id === b.value.id)?.queue_position).toBeNull();
+    expect(teamStore.state().queue.some((item) => item.task_id === b.value.id)).toBe(false);
+    // Reloading persisted state must not resurrect the stale entry or re-send the card.
+    const reloaded = new TeamStore(dir, sender);
+    expect(reloaded.getTask(b.value.id)?.state).toBe("awaiting_confirm");
+    expect(reloaded.state().tasks.find((t) => t.id === b.value.id)?.queue_position).toBeNull();
+    expect(sent.filter((item) => item.includes(b.value.id)).length).toBe(0);
+  });
   it("queue cancel and move-up work", async () => {
     const { teamStore } = store();
     teamStore.saveTeam(team);

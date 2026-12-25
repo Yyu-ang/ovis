@@ -293,6 +293,12 @@ export class TeamStore {
     this.readyTimeoutMs = options.readyTimeoutMs ?? 12_000;
     this.doc = this.read();
     this.doc.queue ??= [];
+    // A plan submitted externally while a card was queued leaves a stale queue entry.
+    // Drop entries for cards that are no longer refining so they cannot reappear as
+    // "position N in queue" or be sent back to the coordinator on a later pump.
+    this.doc.queue = this.doc.queue.filter((item, index, all) =>
+      all.findIndex((other) => other.task_id === item.task_id) === index
+      && this.task(item.task_id)?.state === "refining");
     this.doc.active ??= {};
     this.doc.delivery_receipts ??= {};
     this.doc.remote_deliveries ??= {};
@@ -522,8 +528,9 @@ export class TeamStore {
   }
 
   state(includeArchived = false): { teams: TeamConfig[]; tasks: TeamTask[]; queue: QueueItem[] } {
+    const queue = (this.doc.queue ?? []).filter((item) => this.task(item.task_id)?.state === "refining");
     const positions = new Map<string, number>();
-    (this.doc.queue ?? []).forEach((item, index) => positions.set(item.task_id, index + 1));
+    queue.forEach((item, index) => positions.set(item.task_id, index + 1));
     return {
       teams: this.doc.teams,
       tasks: this.doc.tasks
@@ -557,7 +564,7 @@ export class TeamStore {
             refine_sent_at: isActive ? active.started_at : (task.refine_sent_at ?? null),
           };
         }),
-      queue: this.doc.queue ?? [],
+      queue,
     };
   }
 
@@ -838,6 +845,13 @@ export class TeamStore {
       coordinator_delivery: feedbackHistory.length > 0 ? "plan_submitted" : task.coordinator_delivery ?? null,
       coordinator_waiting_permission: null, pending_permission: null, updated_at: now,
     };
+    // External coordinators call submit-plan directly while the requirement can still be
+    // queued. Dequeue it on success so state().queue_position and the Team Desk panel
+    // agree with the new awaiting_confirm state.
+    const queue = this.doc.queue ?? [];
+    if (queue.some((item) => item.task_id === id)) {
+      this.doc.queue = queue.filter((item) => item.task_id !== id);
+    }
     this.replace(next);
     this.logActivity(id, "plan", `协调员已回交方案 v${linked.version}（需求第 ${expectedVersion} 版），待确认`, {
       version: expectedVersion, ...(linked.coordinator_response ? { detail: linked.coordinator_response } : {}),
@@ -848,12 +862,16 @@ export class TeamStore {
 
   private finishActive(teamId: string, taskId: string, version?: number): void {
     const active = this.doc.active?.[teamId];
+    let cleared = false;
     if (active !== undefined && active.task_id === taskId && (version === undefined || active.version === version)) {
       this.clearWatchdog(teamId);
       delete this.doc.active![teamId];
       this.save();
+      cleared = true;
     }
-    if (!this.closed) void this.pump(teamId).catch(() => {});
+    if (!this.closed && (cleared || (this.doc.queue ?? []).some((item) => item.team_id === teamId))) {
+      void this.pump(teamId).catch(() => {});
+    }
   }
 
   /** Person confirms (or saves edited dispatch config in needs_action) without losing recommended_plan. */
@@ -1281,7 +1299,7 @@ export class TeamStore {
     const head = this.doc.queue.find((item) => item.team_id === teamId);
     if (head === undefined) return;
     const task = this.task(head.task_id);
-    if (task === undefined || task.archived_at !== null) {
+    if (task === undefined || task.archived_at !== null || task.state !== "refining") {
       this.doc.queue = this.doc.queue.filter((item) => item !== head);
       this.save();
       return this.pumpInner(teamId);

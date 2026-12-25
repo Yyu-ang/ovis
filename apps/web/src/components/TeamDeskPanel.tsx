@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ArrowUpDown, ArrowUpRight, ClipboardList, Clock, Folder, Monitor, Plus, Search, Send, Settings2, SlidersHorizontal, Sparkles, Trash2, User, X } from "lucide-react";
 import "./TeamDeskPanel.css";
-import type { Machine } from "../../../../packages/protocol/machines.ts";
+import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
 import {
   computePlanDiff,
   isSafeEnvRef,
@@ -18,6 +18,7 @@ import {
 } from "../../../../packages/protocol/team-desk.ts";
 import { TeamDispatchEditor, type TeamMachineOption } from "./TeamDispatchEditor.tsx";
 import { getJson, postJson } from "../lib/api.ts";
+import { linkSearch, slugOf, workspacePane } from "../lib/deepLink.ts";
 import { apiFetch } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
@@ -94,13 +95,110 @@ const formatTeamTime = (iso: string): string => {
   return sameDay ? date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : date.toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 };
 
+export interface TeamJumpSource {
+  readonly machine?: string | undefined;
+  readonly machine_id?: string | undefined;
+  readonly workspace?: string | undefined;
+  readonly workspace_id?: string | undefined;
+  readonly pane_id?: string | undefined;
+}
+export type TeamJumpReason = "machine" | "offline" | "workspace";
+export type TeamJumpTarget =
+  | { readonly kind: "pane"; readonly machineId: string; readonly paneId: string; readonly workspaceId: string | null }
+  | { readonly kind: "workspace"; readonly machineId: string; readonly paneId: string; readonly workspaceId: string }
+  | { readonly kind: "missing"; readonly machineId: string | null; readonly paneId: null; readonly workspaceId: string | null; readonly reason: TeamJumpReason };
+
+/**
+ * Three-tier jump resolution for a dispatched requirement against the live roster:
+ * the dispatched session while it still exists; the same workspace (its focused pane)
+ * when the session has closed; missing when the workspace or machine is gone too,
+ * so the panel stays put and says why instead of opening a wrong session.
+ */
+export function resolveTeamJumpTarget(machines: readonly Machine[], source: TeamJumpSource): TeamJumpTarget {
+  const machineKey = source.machine_id?.trim() ?? "";
+  const machineName = source.machine?.trim() ?? "";
+  const target = machines.find((item) =>
+    (machineKey !== "" && (item.id === machineKey || pcServerId(item) === machineKey))
+    || (machineName !== "" && item.name === machineName));
+  if (target === undefined) return { kind: "missing", machineId: null, paneId: null, workspaceId: null, reason: "machine" };
+  const snapshot = target.snapshot;
+  if (snapshot === null || snapshot === undefined) {
+    return { kind: "missing", machineId: target.id, paneId: null, workspaceId: source.workspace_id ?? null, reason: "offline" };
+  }
+  const workspaceKey = source.workspace_id?.trim() ?? "";
+  const workspaceName = source.workspace?.trim() ?? "";
+  const workspace = snapshot.workspaces.find((item) =>
+    (workspaceKey !== "" && item.workspace_id === workspaceKey)
+    || (workspaceName !== "" && item.label.trim() === workspaceName));
+  const pane = source.pane_id === undefined || source.pane_id === ""
+    ? undefined
+    : snapshot.panes.find((item) => item.pane_id === source.pane_id);
+  if (pane !== undefined && (workspace === undefined || pane.workspace_id === workspace.workspace_id)) {
+    return { kind: "pane", machineId: target.id, paneId: pane.pane_id, workspaceId: pane.workspace_id };
+  }
+  if (workspace !== undefined) {
+    const paneId = workspacePane(snapshot, workspace.workspace_id);
+    if (paneId !== null) return { kind: "workspace", machineId: target.id, paneId, workspaceId: workspace.workspace_id };
+  }
+  return { kind: "missing", machineId: target.id, paneId: null, workspaceId: workspace?.workspace_id ?? null, reason: "workspace" };
+}
+
+/** The primary dispatched target of a task: the preferred succeeded record, else the stored dispatch target. */
+export function taskJumpSource(task: Pick<TeamTask, "dispatch_target" | "dispatch_records">): TeamJumpSource | null {
+  const succeeded = (task.dispatch_records ?? []).filter((record) => record.state === "succeeded");
+  const primary = succeeded.find((record) => record.target_id === "t1") ?? succeeded[0];
+  if (primary !== undefined) {
+    return {
+      machine: primary.target.machine,
+      machine_id: primary.target.machine_id,
+      workspace: primary.target.workspace,
+      workspace_id: primary.target.workspace_id ?? primary.session?.workspace_id,
+      pane_id: primary.session?.pane_id ?? primary.pane_id ?? primary.target.pane_id,
+    };
+  }
+  if (task.dispatch_target !== null) {
+    return { machine: task.dispatch_target.machine, workspace: task.dispatch_target.workspace, pane_id: task.dispatch_target.pane_id };
+  }
+  return null;
+}
+
+/** A single dispatch record's own jump source (multi-target tasks jump to that record's session). */
+export function recordJumpSource(record: TeamDispatchRecord): TeamJumpSource {
+  return {
+    machine: record.session?.machine ?? record.target.machine,
+    machine_id: record.target.machine_id,
+    workspace: record.session?.workspace ?? record.target.workspace,
+    workspace_id: record.session?.workspace_id ?? record.target.workspace_id,
+    pane_id: record.session?.pane_id ?? record.pane_id ?? record.target.pane_id,
+  };
+}
+
+/** Deep link for the standalone team page: swaps to the main app in place without a reload. */
+export function teamJumpSearch(machines: readonly Machine[], source: TeamJumpSource): string | null {
+  const target = resolveTeamJumpTarget(machines, source);
+  if (target.kind === "missing") return null;
+  const machine = machines.find((item) => item.id === target.machineId);
+  if (machine === undefined) return null;
+  const workspaceId = target.workspaceId;
+  const label = workspaceId === null ? undefined : machine.snapshot?.workspaces.find((item) => item.workspace_id === workspaceId)?.label;
+  const slug = label === undefined ? "" : slugOf(label);
+  return linkSearch({
+    machine: target.machineId,
+    workspace: workspaceId,
+    workspaceSlug: slug.length > 0 ? slug : null,
+    pane: target.kind === "pane" ? target.paneId : (source.pane_id ?? null),
+    view: null,
+    settings: null,
+  });
+}
+
 /**
  * Team Desk (team requirement center): requirement cards in a 1-4 column grid, a team
  * configuration view built from discovered machines/workspaces/sessions, and a
  * detail view. Creating a card hands it to the coordinator automatically; the
  * person reviews the structured plan and confirms before anything dispatches.
  */
-function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[] | undefined; readonly onJump?: ((machineId: string, paneId: string) => void) | undefined }) {
+function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[] | undefined; readonly onJump?: ((machineId: string, paneId: string, degraded?: boolean) => void) | undefined }) {
   const t = useT();
   const [state, setState] = useState<TeamState>({ teams: [], tasks: [] });
   const [teamId, setTeamId] = useState("");
@@ -222,6 +320,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   }, [configuring, draft, state.teams, teamId]);
   const team = state.teams.find((item) => item.id === teamId);
   const detail = state.tasks.find((task) => task.id === detailId) ?? null;
+  const detailJump = detail === null ? null : taskJumpSource(detail);
   const detailTeam = detail === null ? team : state.teams.find((item) => item.id === detail.team_id);
   const activeTasks = state.tasks.filter((task) =>
     (teamId === "" || task.team_id === teamId) && task.archived_at === null && task.state !== "dispatched");
@@ -266,13 +365,26 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     return true;
   });
   const cards = sortTeamTasks(filteredCards, sort, taskMachine);
-  const jumpToSession = (record: TeamDispatchRecord): void => {
-    const paneId = record.session?.pane_id ?? record.pane_id;
-    if (paneId === undefined || paneId === "") return;
-    const targetMachine = record.session?.machine ?? record.target.machine_id ?? record.target.machine;
-    const machineId = (machines ?? []).find((item) => item.id === targetMachine || item.name === targetMachine)?.id ?? targetMachine;
-    if (onJump !== undefined) onJump(machineId, paneId);
-    else window.dispatchEvent(new CustomEvent("ovis:open-pane", { detail: { machineId, paneId } }));
+  const jumpToSource = (source: TeamJumpSource | null): void => {
+    if (source === null) return;
+    const roster = machines ?? [];
+    const target = resolveTeamJumpTarget(roster, source);
+    if (target.kind === "missing") {
+      setNotice(target.reason === "machine" ? t("Target machine is not available here.")
+        : target.reason === "offline" ? t("Target machine is offline; cannot locate its session.")
+        : t("The dispatched session and its workspace are closed."));
+      return;
+    }
+    setNotice(null);
+    const degraded = target.kind === "workspace";
+    if (onJump !== undefined) { onJump(target.machineId, target.paneId, degraded); return; }
+    const search = teamJumpSearch(roster, source);
+    if (search !== null && typeof window !== "undefined") {
+      window.history.pushState(window.history.state, "", `${window.location.pathname}${search}${window.location.hash}`);
+      window.dispatchEvent(new CustomEvent("ovis:open-main"));
+      return;
+    }
+    setNotice(t("Cannot locate the target machine or workspace for this requirement."));
   };
 
   const create = async (): Promise<void> => {
@@ -844,6 +956,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           )}
           {cards.map((task) => {
             const executor = state.teams.find((item) => item.id === task.team_id)?.executors.find((m) => m.id === task.plan?.executor_id);
+            const jumpSource = taskJumpSource(task);
             return (
               <article key={task.id} className={"team-card" + (task.state === "needs_action" ? " is-urgent" : "")} onClick={() => openDetail(task)}>
                 <div className="team-card-top">
@@ -906,6 +1019,10 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   {task.state === "refining" && (
                     <button type="button" className={BTN} disabled={busy}
                       onClick={() => void act(`/api/team/tasks/${task.id}/prepare`)}>{t("Ask coordinator again")}</button>
+                  )}
+                  {task.state === "dispatched" && jumpSource !== null && (
+                    <button type="button" className={BTN_PRIMARY} data-testid={"task-jump-" + task.id} disabled={busy}
+                      onClick={() => jumpToSource(jumpSource)}><ArrowUpRight size={15} aria-hidden="true" />{t("Jump to session")}</button>
                   )}
                   <button type="button" className={BTN} disabled={busy}
                     onClick={() => { if (window.confirm(`删除需求 ${task.id}？此操作不可恢复。`)) void act(`/api/team/tasks/${task.id}/delete`); }}>删除</button>
@@ -1045,10 +1162,17 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   <div><div className="team-section-label">{t("Execution prompt")}</div><pre className="team-prompt">{detail.plan.prompt}</pre></div>
                 )}
                 {detail.dispatch_target !== null && (
-                  <span className="text-xs text-text-dim">
-                    {t("Dispatched to")}: {detail.dispatch_target.machine} / {detail.dispatch_target.workspace} / {detail.dispatch_target.pane_id ?? "—"}
-                    {detail.plan.model ? ` · 模型: ${detail.plan.model}` : ""}
-                  </span>
+                  <div className="team-dispatch-session" data-testid="detail-dispatched">
+                    <span className="text-xs text-text-dim">
+                      {t("Dispatched to")}: {detail.dispatch_target.machine} / {detail.dispatch_target.workspace} / {detail.dispatch_target.pane_id ?? "—"}
+                      {detail.plan.model ? ` · 模型: ${detail.plan.model}` : ""}
+                    </span>
+                    {detailJump !== null && (
+                      <button type="button" className={BTN} data-testid="detail-jump" onClick={() => jumpToSource(detailJump)}>
+                        <ArrowUpRight size={14} aria-hidden="true" />{t("Jump to session")}
+                      </button>
+                    )}
+                  </div>
                 )}
                 {preflight?.taskId === detail.id && (
                   <div className="team-preflight-box">
@@ -1093,7 +1217,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                             <span>{record.session.action === "created" ? t("Created session") : t("Reused idle session")} · {record.session.session_id}</span>
                             {(record.session.pane_id ?? record.pane_id) !== undefined && (
                               <button type="button" className={BTN} data-testid={"dispatch-jump-" + record.target_id}
-                                onClick={() => jumpToSession(record)}>
+                                onClick={() => jumpToSource(recordJumpSource(record))}>
                                 {t("Open session")}
                               </button>
                             )}
@@ -1102,7 +1226,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                         {record.session === undefined && record.pane_id !== undefined && record.pane_id !== "" && (
                           <div className="team-dispatch-session">
                             <span>会话 · {record.pane_id}</span>
-                            <button type="button" className={BTN} onClick={() => jumpToSession(record)}>{t("Open session")}</button>
+                            <button type="button" className={BTN} data-testid={"dispatch-jump-" + record.target_id}
+                              onClick={() => jumpToSource(recordJumpSource(record))}>{t("Open session")}</button>
                           </div>
                         )}
                         {record.failure !== undefined && (
@@ -1235,7 +1360,7 @@ export function TeamDeskPanel({ open, onClose, machines, onJump }: {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly machines?: readonly Machine[] | undefined;
-  readonly onJump?: ((machineId: string, paneId: string) => void) | undefined;
+  readonly onJump?: ((machineId: string, paneId: string, degraded?: boolean) => void) | undefined;
 }) {
   const t = useT();
   usePhoneSheetBack(onClose, open);
