@@ -42,8 +42,8 @@
   border:1px solid color-mix(in srgb, var(--status-blocked) 35%, transparent); }
 .team-main { display:flex; min-height:0; flex:1; }
 .team-scroll { flex:1; min-width:0; overflow-y:auto; padding:2px 24px 24px; display:flex; flex-direction:column; gap:16px; }
-.team-grid { display:grid; gap:14px; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); grid-auto-rows:1fr; }
-.team-card { position:relative; display:flex; flex-direction:column; gap:8px; padding:18px; border-radius:16px;
+.team-grid { display:grid; gap:14px; grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr)); grid-auto-rows:1fr; }
+.team-card { position:relative; display:flex; flex-direction:column; gap:8px; padding:18px; border-radius:16px; min-width:0;
   border:1px solid var(--border); background:var(--bg-elevated);
   transition:transform .15s, box-shadow .15s, border-color .15s; cursor:pointer; }
 .team-card:hover { transform:translateY(-2px); box-shadow:var(--shadow-card); border-color:var(--border-strong); }
@@ -72,7 +72,7 @@
 .team-meta-row b { color:var(--text); font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .team-card-note { margin:0; font-size:12px; line-height:1.55; padding:8px 11px; border-radius:9px;
   background:var(--notice-tint); color:var(--notice); }
-.team-card-actions { display:flex; gap:8px; margin-top:4px; }
+.team-card-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:4px; }
 .team-card-actions .team-primary { flex:1; }
 .team-coordinator-bar { display:flex; align-items:center; gap:10px; padding:13px 18px; border-radius:14px;
   border:1px solid var(--border); background:var(--bg-elevated); font-size:13px; color:var(--text-dim); }
@@ -137,7 +137,7 @@ textarea.team-input { line-height:1.6; resize:vertical; }
   .team-notice { margin-left:16px; margin-right:16px; }
   .team-detail { position:absolute; inset:0; width:100%; z-index:5; }
   .team-member-grid { grid-template-columns:1fr; }
-  .team-grid { grid-template-columns:1fr; }
+  .team-grid { grid-template-columns:minmax(0,1fr); }
 }
 .team-badge { flex:none; white-space:nowrap; }
 .team-detail-title { flex:1; min-width:0; }
