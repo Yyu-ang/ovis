@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HerdrPane, HerdrWorkspace, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
+import type { HerdrPane, HerdrWorkspace, SessionSnapshot } from "../../../packages/protocol/protocol.ts";
 import { handleClusterRequest, type ClusterRouteSource } from "./cluster-routes.ts";
 import { CLUSTERS_FILE, ClusterStore } from "../services/clusters/cluster-store.ts";
 import type { OverviewMachineSource } from "../services/clusters/overview.ts";

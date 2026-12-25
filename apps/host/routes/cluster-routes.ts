@@ -1,5 +1,5 @@
-import type { InboxReport } from "../../../../packages/protocol/inbox.ts";
-import type { AssignmentSource } from "../../../../packages/protocol/cluster-overview.ts";
+import type { InboxReport } from "../../../packages/protocol/inbox.ts";
+import type { AssignmentSource } from "../../../packages/protocol/cluster-overview.ts";
 import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import type { AssignInput, ClusterStore } from "../services/clusters/cluster-store.ts";
 import { syncOverview, type OverviewMachineSource } from "../services/clusters/overview.ts";

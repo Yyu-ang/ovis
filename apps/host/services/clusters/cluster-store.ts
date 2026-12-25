@@ -142,11 +142,12 @@ export class ClusterStore {
     const name = rawName.trim();
     if (name === "" || [...name].length > MAX_CLUSTER_NAME_CHARS) return { ok: false, error: "invalid_name" };
     if (this.clusters.some((cluster) => cluster.name === name && cluster.id !== id)) return { ok: false, error: "duplicate_name" };
-    const found = this.clusters.find((cluster) => cluster.id === id);
-    if (found === undefined) return { ok: false, error: "cluster_unknown" };
-    found.name = name;
+    const index = this.clusters.findIndex((cluster) => cluster.id === id);
+    if (index === -1) return { ok: false, error: "cluster_unknown" };
+    const renamed: Cluster = { ...this.clusters[index]!, name };
+    this.clusters[index] = renamed;
     this.persist();
-    return { ok: true, cluster: cloneCluster(found) };
+    return { ok: true, cluster: cloneCluster(renamed) };
   }
 
   /** 删除聚类：其下会话回到待归类（保留用户锁定），指向它的建议一并清掉。 */
