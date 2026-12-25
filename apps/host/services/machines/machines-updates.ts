@@ -6,7 +6,7 @@ import { CHANGED_OFFER, MachineActionRequired } from "./machine-setup.ts";
 import { ADDRESS_PC_UPDATES, DEFAULT_SESSION_ONLY, HC_MACHINE_MANAGED, INSTALL_FROM_CARD, type JobState, NOT_BRIDGE_APPROVED, NOT_CONNECT_APPROVED, OWN_UPDATES_AT_ONCE, pastThisApp, PcUpdateRefused, type Runtime, TERMINAL } from "./machines-parts.ts";
 import type { MachineManager } from "./machines.ts";
 import { appRelease, INSTALLER } from "./pc-install.ts";
-import { followOwnUpdate, offerFromStatus, OwnUpdateCancelled, readOwnStatus } from "./pc-update.ts";
+import { followOwnUpdate, offerFromStatus, OwnUpdateCancelled, readOwnStatus, requestOwnCheck, summaryFromStatus } from "./pc-update.ts";
 
 /**
  * The MachineManager this group belongs to, as far as the group uses it. Each member is read or called on the manager
@@ -71,22 +71,36 @@ export class MachineUpdates {
     const target = runtime.machine.target;
     const own = runtime.machine.kind === "address" || runtime.machine.kind === "ssh" && !!target && !!runtime.ownOvisAt && sameSshSession(runtime.ownOvisAt, target);
     if (!own) return;
+    let checked = false;
     const read = async () => {
       const endpoint = runtime.endpoint;
       if (runtime.offerReading === generation || !endpoint || generation !== runtime.generation || this.manager.stopped) return;
       runtime.offerReading = generation;
       let offer: PcUpdateOffer | null = null;
       let revision: string | undefined;
+      let summary = runtime.machine.ovis_status ?? null;
       // a server too old to answer the bridge token here offers nothing
       try {
-        const status = await readOwnStatus(endpoint);
+        let status: Awaited<ReturnType<typeof readOwnStatus>> = null;
+        if (!checked) {
+          checked = true;
+          await requestOwnCheck(endpoint);
+          for (let attempt = 0; attempt < 10; attempt++) {
+            status = await readOwnStatus(endpoint);
+            if (status?.phase !== "checking") break;
+            await Bun.sleep(400);
+          }
+        } else status = await readOwnStatus(endpoint);
         offer = offerFromStatus(status);
+        summary = summaryFromStatus(status);
         if (offer && typeof status?.latest_revision === "string") revision = status.latest_revision;
       } catch { }
       finally { if (runtime.offerReading === generation) runtime.offerReading = undefined; }
       if (generation !== runtime.generation || this.manager.stopped) return;
       runtime.offerRevision = revision;
-      if (JSON.stringify(offer) !== JSON.stringify(runtime.ownOffer ?? null)) { runtime.ownOffer = offer; this.manager.emit(); }
+      const changed = JSON.stringify(offer) !== JSON.stringify(runtime.ownOffer ?? null)
+        || JSON.stringify(summary) !== JSON.stringify(runtime.machine.ovis_status ?? null);
+      if (changed) { runtime.ownOffer = offer; runtime.machine.ovis_status = summary; this.manager.emit(); }
     };
     void read();
     runtime.offerTimer = setInterval(() => void read(), this.manager.ownOfferMs);

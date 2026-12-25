@@ -162,7 +162,9 @@ describe("watchOwnOffer: the offer a PC's own Ovis makes", () => {
     const asked: Asked[] = [];
     const state = { answer };
     restored(spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL, init?: RequestInit) => {
-      asked.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/api/updates/check")) return new Response(null, { status: 202 });
+      asked.push({ url, auth: new Headers(init?.headers).get("authorization") });
       return state.answer();
     }) as unknown as typeof fetch));
     return { asked, state };
@@ -209,6 +211,7 @@ describe("watchOwnOffer: the offer a PC's own Ovis makes", () => {
     const runtime = add("address", { kind: "address", address: "https://pc.invalid:7317", state: "connected" }, { endpoint: { url: OWN_URL, token: "tok" } });
     const ended = reads(runtime);
     inside.watchOwnOffer(runtime, runtime.generation);
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(asked).toHaveLength(1);
     runtime.generation += 1;
     answer.resolve(status());

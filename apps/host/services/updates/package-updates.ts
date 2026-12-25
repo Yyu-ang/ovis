@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, statfsSync, writeSync } from "node:fs";
+import { closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, statfsSync, statSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hostPackagePlatform, PACKAGE_FEED_LIMIT, PACKAGE_FEED_FILE, PACKAGE_MARKER, PACKAGE_RELEASE_TAG, readPackageFeed, readPackageMarker, type PackageAsset, type PackageFeed, type PackageMarker, type PackagePlatform } from "../../../../packages/protocol/package-update.ts";
+import { hostPackagePlatform, PACKAGE_FEED_LIMIT, PACKAGE_FEED_FILE, PACKAGE_MARKER, PACKAGE_PUBLIC_KEYS, PACKAGE_RELEASE_TAG, readPackageFeed, readPackageMarker, safePackagePath, type PackageAsset, type PackageFeed, type PackageMarker, type PackagePlatform } from "../../../../packages/protocol/package-update.ts";
+import { verifyPackageFeedSignature } from "./package-signature.ts";
 import { REVISION } from "../../../../packages/protocol/update.ts";
 import { builtVersion, packageVersion, stampedRevision, stampedVersion } from "../../platform/build-version.ts";
 import { ShownFailure } from "../../platform/shown-failure.ts";
@@ -107,6 +108,8 @@ export interface PackageUpdateOptions {
   feed?: string;
   platform?: PackagePlatform | null;
   fetchFile?: typeof fetch;
+  /** trusted signing keys, by key id; defaults to the keys built into the updater */
+  publicKeys?: Readonly<Record<string, string>>;
 }
 
 function hashFile(path: string): { sha256: string; size: number } {
@@ -182,12 +185,33 @@ async function fetchBytes(url: string, limit: number, signal: AbortSignal, fetch
   return Buffer.concat(chunks);
 }
 
-async function downloadArchive(url: string, dest: string, asset: PackageAsset, signal: AbortSignal, fetchFile: typeof fetch,
+function hashExisting(path: string, expectedSize: number): ReturnType<typeof createHash> {
+  const fd = openSync(path, constants.O_RDONLY);
+  const hash = createHash("sha256");
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size !== expectedSize) throw new Error(`${path} is not the expected partial download`);
+    const buffer = Buffer.alloc(1024 * 1024);
+    let readTotal = 0;
+    for (;;) {
+      const read = readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      readTotal += read;
+      if (readTotal > expectedSize) throw new Error(`${path} is larger than expected`);
+      hash.update(buffer.subarray(0, read));
+    }
+    if (readTotal !== expectedSize) throw new Error(`${path} ended before the expected offset`);
+    return hash;
+  } finally { closeSync(fd); }
+}
+
+async function downloadOnce(url: string, dest: string, asset: PackageAsset, signal: AbortSignal, fetchFile: typeof fetch,
   onProgress?: (downloaded: number, size: number) => void): Promise<void> {
   const suggested = (downloaded: number) => onProgress?.(downloaded, asset.size);
   signal.throwIfAborted();
-  suggested(0);
   if (url.startsWith("file://")) {
+    rmSync(dest, { force: true });
+    suggested(0);
     const source = openSync(fileURLToPath(url), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     const target = openSync(dest, "w", 0o600);
     const hash = createHash("sha256");
@@ -212,12 +236,20 @@ async function downloadArchive(url: string, dest: string, asset: PackageAsset, s
       return;
     } finally { closeSync(source); closeSync(target); }
   }
+  let offset = 0;
+  try {
+    const existing = statSync(dest);
+    if (existing.isFile() && existing.size > 0 && existing.size < asset.size) offset = existing.size;
+    else rmSync(dest, { force: true });
+  } catch { rmSync(dest, { force: true }); }
+  suggested(offset);
   const secure = new URL(url).protocol === "https:";
   let at = url;
   let response: Response | null = null;
   for (let hops = 0; hops <= MAX_REDIRECTS; hops++) {
-    response = await fetchFile(at, { redirect: "manual", signal: requestSignal(signal),
-      headers: { accept: "application/octet-stream", "user-agent": "ovis-updater" } });
+    const headers: Record<string, string> = { accept: "application/octet-stream", "user-agent": "ovis-updater" };
+    if (offset > 0) headers.range = `bytes=${offset}-`;
+    response = await fetchFile(at, { redirect: "manual", signal: requestSignal(signal), headers });
     if (response.status < 300 || response.status > 399) break;
     const location = response.headers.get("location");
     try { await response.body?.cancel(); } catch { }
@@ -227,11 +259,26 @@ async function downloadArchive(url: string, dest: string, asset: PackageAsset, s
     response = null;
   }
   if (response === null) throw new Error(`${url} gave no answer`);
+  if (response.status === 416 && offset > 0) {
+    try { await response.body?.cancel(); } catch { }
+    rmSync(dest, { force: true });
+    throw new Error(`${url}: partial download range was refused`);
+  }
   if (!response.ok || !response.body) throw new Error(`${url}: HTTP ${response.status}`);
-  const target = openSync(dest, "w", 0o600);
-  const hash = createHash("sha256");
+  let append = false;
+  if (offset > 0 && response.status === 206) {
+    const range = response.headers.get("content-range") ?? "";
+    if (!range.startsWith(`bytes ${offset}-`)) {
+      try { await response.body.cancel(); } catch { }
+      rmSync(dest, { force: true });
+      throw new Error(`${url}: partial download answered with another byte range`);
+    }
+    append = true;
+  }
+  let hash = append ? hashExisting(dest, offset) : createHash("sha256");
+  const target = openSync(dest, append ? "a" : "w", 0o600);
   try {
-    let total = 0;
+    let total = append ? offset : 0;
     for await (const chunk of response.body) {
       signal.throwIfAborted();
       total += chunk.length;
@@ -240,10 +287,40 @@ async function downloadArchive(url: string, dest: string, asset: PackageAsset, s
       writeSync(target, chunk);
       suggested(total);
     }
+    if (total < asset.size) throw new Error(`${asset.file} ended at ${total} of ${asset.size} bytes`);
     if (total !== asset.size) throw integrity(`${asset.file} is ${total} bytes, not the ${asset.size} its manifest names`);
     if (hash.digest("hex") !== asset.sha256) throw integrity(`${asset.file} does not match its manifest SHA-256`);
     suggested(total);
   } finally { closeSync(target); }
+}
+
+function wait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal.aborted) { rejectPromise(signal.reason ?? new Error("Update cancelled")); return; }
+    const abort = () => { clearTimeout(timer); rejectPromise(signal.reason ?? new Error("Update cancelled")); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolvePromise(); }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function downloadArchive(url: string, dest: string, asset: PackageAsset, signal: AbortSignal, fetchFile: typeof fetch,
+  onProgress?: (downloaded: number, size: number) => void): Promise<void> {
+  let last: unknown = new Error(`${asset.file} could not be downloaded`);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try { await downloadOnce(url, dest, asset, signal, fetchFile, onProgress); return; }
+    catch (error) {
+      last = error;
+      const permanent = error instanceof ShownFailure || signal.aborted
+        || (error instanceof Error && /: HTTP (?!408|429)4\d\d/.test(error.message));
+      if (permanent) {
+        if (error instanceof ShownFailure || !signal.aborted) rmSync(dest, { force: true });
+        throw error;
+      }
+      if (attempt < 3) await wait(200 * attempt, signal);
+      else throw error;
+    }
+  }
+  throw last;
 }
 
 const WINDOWS_RESERVED_NAMES = new Set(["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"]);
@@ -342,6 +419,7 @@ function verifyPackage(directory: string, feed: PackageFeed, platform: PackagePl
 export function packageUpdates(options: PackageUpdateOptions): BinaryUpdates {
   const feedUrl = options.feed ?? packageFeedUrl();
   const fetchFile = options.fetchFile ?? fetch;
+  const publicKeys = options.publicKeys ?? PACKAGE_PUBLIC_KEYS;
   const platform = options.platform === undefined ? hostPackagePlatform(process.platform, process.arch) : options.platform;
   let cached: { feed: PackageFeed; url: string; fetchedAt: number } | null = null;
 
@@ -355,6 +433,8 @@ export function packageUpdates(options: PackageUpdateOptions): BinaryUpdates {
     const feed = readPackageFeed(parsed);
     if (feed === null) throw new ShownFailure(`${feedUrl} is not a supported package manifest; nothing was installed.`,
       "The update source returned an invalid package manifest, so nothing was installed.");
+    if (!verifyPackageFeedSignature(feed, publicKeys)) throw new ShownFailure(`${feedUrl} failed signature verification: no signature from a trusted release key; nothing was installed.`,
+      "The update manifest failed signature verification, so nothing was installed.");
     cached = { feed, url: feedUrl, fetchedAt: Date.now() };
     return feed;
   };
@@ -384,16 +464,31 @@ export function packageUpdates(options: PackageUpdateOptions): BinaryUpdates {
       if (!asset) throw new ShownFailure(`The ${version} package has no ${platform} archive; nothing was installed.`,
         "This PC's platform has no prebuilt update in this release, so nothing was installed.");
       mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
+      const runningMarker = packageReleaseAt(options.running.directory);
+      const delta = runningMarker && runningMarker.platform === platform
+        ? (feed.deltas?.[platform] ?? []).find((entry) => entry.from_version === runningMarker.version && entry.from_revision === runningMarker.revision)
+        : undefined;
+      const chosen: PackageAsset = delta ?? asset;
+      const part = join(options.stateDir, `.download-${chosen.sha256}.part`);
       const directory = mkdtempSync(join(options.stateDir, "release-"));
-      const archive = join(directory, ".package.tar.gz");
       try {
-        const url = new URL(asset.file, cached?.url ?? feedUrl).href;
-        await downloadArchive(url, archive, asset, signal, fetchFile, onProgress);
-        await unpackPackage(archive, directory, signal);
-        rmSync(archive, { force: true });
+        const url = new URL(chosen.file, cached?.url ?? feedUrl).href;
+        await downloadArchive(url, part, chosen, signal, fetchFile, onProgress);
+        if (delta) {
+          for (const name of delta.removed) {
+            if (!safePackagePath(name) || name.split(/[/\\]/).includes("..")) throw integrity(`the delta removes an unsafe path: ${name}`);
+          }
+          for (const entry of readdirSync(options.running.directory)) {
+            cpSync(join(options.running.directory, entry), join(directory, entry), { recursive: true, force: true });
+          }
+          for (const name of delta.removed) rmSync(join(directory, name), { recursive: true, force: true });
+        }
+        await unpackPackage(part, directory, signal);
+        rmSync(part, { force: true });
         verifyPackage(directory, feed, platform);
         return { directory, fresh: true };
       } catch (error) {
+        if (error instanceof ShownFailure || signal.aborted) { try { rmSync(part, { force: true }); } catch { } }
         try { rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { }
         throw error;
       }

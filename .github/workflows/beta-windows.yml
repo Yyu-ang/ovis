@@ -76,10 +76,29 @@ jobs:
       - name: Stage the prebuilt server package
         run: bun scripts/beta-package.ts stage windows-x64 out
 
-      - name: Assemble the package and channel manifest
+      - name: Download the previous package for an incremental delta
+        id: previous
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: beta-packages
+        run: |
+          set -euo pipefail
+          mkdir -p prev release
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          if gh release download "$RELEASE_TAG" --pattern ovis-beta-package.json --dir prev --clobber; then
+            prev_file="$(bun -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(f.assets?.["windows-x64"]?.file ?? "")' prev/ovis-beta-package.json)"
+            if [ -n "$prev_file" ] && gh release download "$RELEASE_TAG" --pattern "$prev_file" --dir prev --clobber; then
+              echo "file=$prev_file" >> "$GITHUB_OUTPUT"
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Assemble the package and signed channel manifest
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          OVIS_PACKAGE_SIGNING_KEY: ${{ secrets.OVIS_PACKAGE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           bun scripts/beta-package.ts marker out "$VERSION" "$GITHUB_SHA" windows-x64
@@ -95,7 +114,16 @@ jobs:
           mkdir -p release
           archive="release/ovis-beta-${VERSION}-windows-x64.tar.gz"
           tar -czf "$archive" -C out .
-          bun scripts/beta-package.ts feed "$archive" out "$VERSION" "$GITHUB_SHA" notes.md release/ovis-beta-package.json
+          delta_meta=""
+          if [[ "${{ steps.previous.outputs.ready }}" == "true" ]]; then
+            bun scripts/beta-package.ts delta prev/ovis-beta-package.json "prev/${{ steps.previous.outputs.file }}" out release "$VERSION" "$GITHUB_SHA"
+            delta_meta="release/delta.json"
+          fi
+          if [[ -n "$delta_meta" ]]; then
+            bun scripts/beta-package.ts feed "$archive" out "$VERSION" "$GITHUB_SHA" notes.md release/ovis-beta-package.json "$delta_meta"
+          else
+            bun scripts/beta-package.ts feed "$archive" out "$VERSION" "$GITHUB_SHA" notes.md release/ovis-beta-package.json
+          fi
           bun scripts/beta-package.ts verify out "$archive" release/ovis-beta-package.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -130,5 +158,7 @@ jobs:
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "Ovis Windows beta packages" --notes "Rolling prerelease of prebuilt Windows x64 beta packages. Workstations download ovis-beta-package.json, verify the versioned archive's size and SHA-256, then install it without a local toolchain."
           fi
-          gh release upload "$RELEASE_TAG" "$archive" --clobber
+          shopt -s nullglob
+          deltas=(release/*-delta-*.tar.gz)
+          gh release upload "$RELEASE_TAG" "$archive" "${deltas[@]}" --clobber
           gh release upload "$RELEASE_TAG" release/ovis-beta-package.json --clobber
