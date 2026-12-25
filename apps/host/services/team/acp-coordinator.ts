@@ -280,7 +280,7 @@ function reportedModelOf(sessionObj: Record<string, unknown> | null): string | u
 
 function acpFailureMessage(message: string, config: TeamAcpConfig, stderr = ""): string {
   const raw = `${message}${stderr}`.trim();
-  const missing = /\bENOENT\b|not recognized|not found|cannot find/i.test(raw);
+  const missing = /\bENOENT\b|is not recognized as an internal or external command|cannot find the file/i.test(raw);
   const hint = missing
     ? `Check that ACP command "${config.command}" is installed and available on PATH.`
     : `ACP command: "${config.command}"`;
