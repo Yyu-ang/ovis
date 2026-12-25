@@ -304,6 +304,9 @@ export const APPROVED_COMMANDS: ReadonlySet<string> = new Set([
   "macos|curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
   "linux|curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
   "windows|irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex",
+  "macos|npm install -g @tencent-ai/codebuddy-code",
+  "linux|npm install -g @tencent-ai/codebuddy-code",
+  "windows|npm install -g @tencent-ai/codebuddy-code",
 ]);
 
 /** An allowed address: HTTPS, a host, and a path on it, so a prefix can never stand for a whole host. */

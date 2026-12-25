@@ -6,6 +6,7 @@ import type { AgentInstallState } from "./agent-catalog.ts";
  */
 export const AGENT_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   claude: "Claude Code",
+  codebuddy: "CodeBuddy",
   codex: "Codex",
   copilot: "GitHub Copilot",
   opencode: "OpenCode",

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { teamConfigFrom, teamFleetTemplateFrom, teamMemberFrom, teamMemberFromFleetTemplate } from "./team-desk.ts";
+import { resolveReportAgent } from "./report-agent.ts";
 
 const base = { id: "m1", name: "Pi", agent_id: "pi", machine: "PC", capabilities: [], workspaces: ["ovis"] };
 
@@ -37,5 +38,15 @@ describe("issue #46 team config defaults", () => {
 
   it("still rejects an ACP coordinator without its ACP config", () => {
     expect(teamMemberFrom({ ...base, agent_id: "acp", mode: "acp", machine: "PC" })).toBeNull();
+  });
+
+  it("accepts codebuddy as a supported agent and defaults to a new session", () => {
+    expect(resolveReportAgent("codebuddy")?.ai_id).toBe("codebuddy");
+    const parsed = teamMemberFrom({ ...base, agent_id: "codebuddy", name: "CodeBuddy 舰队", purpose: "代码开发" });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.agent_id).toBe("codebuddy");
+    expect(parsed?.name).toBe("CodeBuddy 舰队");
+    expect(parsed?.purpose).toBe("代码开发");
+    expect(parsed?.session_policy).toBe("create");
   });
 });

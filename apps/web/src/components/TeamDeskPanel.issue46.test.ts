@@ -43,4 +43,12 @@ describe("issue #46 team desk", () => {
     expect(teamDraftError(draft({ executors: [member({ workspaces: [] })] }))).toContain("工作区");
     expect(teamDraftError(draft({ executors: [member({ workspaces: ["ovis"], workspace: "ovis" })] }))).toBeNull();
   });
+
+  it("saves a codebuddy fleet member with a custom name, purpose and new-session default", () => {
+    const saved = normalizeMemberForSave(member({ name: "代码舰队", agent_id: "codebuddy", workspace: "ovis", purpose: "代码开发", session_policy: "reuse_idle" }));
+    expect(saved.agent_id).toBe("codebuddy");
+    expect(saved.name).toBe("代码舰队");
+    expect(saved.purpose).toBe("代码开发");
+    expect(saved.session_policy).toBe("create");
+  });
 });
