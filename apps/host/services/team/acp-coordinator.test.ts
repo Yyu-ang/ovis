@@ -298,7 +298,7 @@ describe("AcpCoordinatorClient", () => {
     const r2 = await client.runPrompt({
       teamId: "t-full",
       config: { command: process.execPath, args: ["run", fullAgent], lifecycle: "persistent", model: "m1" },
-      prompt: '返工意见：改执行者 requirement_id: "REQ-1", requirement_version: 2',
+      prompt: '返工意见：改舰队 requirement_id: "REQ-1", requirement_version: 2',
       existingSessionId: r1.session_id ?? null,
       callbacks: { onSessionReady: (info) => reusedFlags.push(info.reused) },
     });

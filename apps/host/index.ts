@@ -887,7 +887,7 @@ export function createServer(
       push("workspace", true, `工作区 ${ws.label} 存在且可访问`);
       const agentId = context.agent_id !== "" ? context.agent_id : (target.agent_id ?? "");
       if (agentId === "") {
-        push("agent", false, "执行者未配置 Agent", "agent_unknown");
+        push("agent", false, "舰队未配置 Agent", "agent_unknown");
         return result(false, "agent_unknown", "Executor has no configured agent_id", false);
       }
       const hasExistingAgentSession = snapshot.panes.some((pane) => pane.workspace_id === ws.workspace_id && paneMatchesAgent(pane, agentId));
@@ -952,6 +952,25 @@ export function createServer(
       } catch (error) {
         return { ok: false, reason: `herdr pane run failed: ${error instanceof Error ? error.message : String(error)}`, code: "delivery_failed", retryable: true };
       }
+    },
+  }, {
+    notify: (notice) => {
+      const task = notice.task;
+      const teamConfig = team.state().teams.find((item) => item.id === task.team_id);
+      const coord = teamConfig?.coordinator ?? null;
+      const aiId = coord === null ? "" : coord.agent_id;
+      const ai = resolveReportAgent(aiId) !== null ? aiId : "hermes";
+      const failedTarget = (task.dispatch_records ?? []).find((item) => item.failure !== undefined)?.target;
+      const machine = failedTarget?.machine ?? localMachineRow()?.name ?? "local";
+      const workspace = failedTarget?.workspace ?? "team";
+      const base = {
+        machine, workspace, ai, type: "blocked" as const, action: true,
+        detail: notice.message, requirement_id: task.id,
+        next_step: "打开需求卡处理",
+        dedupe_key: `team:${task.id}:${notice.failureCode}`,
+      };
+      const posted = inbox.post({ ...base, body: `${task.id} 需处理`, jump_label: "处理" });
+      if (!posted.ok) inbox.post({ ...base, body: "需处理", jump_label: "处理" });
     },
   });
   teamReporter = (report) => team.applyReport(report);

@@ -34,6 +34,13 @@ export interface TeamMachineOption {
   }[];
 }
 
+/** A card that truly needs a person's decision (e.g. uncertain delivery, no coordinator) is reported here. */
+export interface TeamNeedsActionNotice {
+  readonly task: TeamTask;
+  readonly message: string;
+  readonly failureCode: string;
+}
+
 export interface TeamSendResult {
   ok: boolean;
   reason?: string;
@@ -164,29 +171,29 @@ interface TeamDocument {
 
 interface FailureInfo { readonly retryable: boolean; readonly hints: readonly string[] }
 const FAILURE_INFO: Record<string, FailureInfo> = {
-  machine_not_found: { retryable: false, hints: ["检查团队配置中的目标机器是否存在", "改选在线机器上的执行者后重试"] },
-  machine_offline: { retryable: true, hints: ["等待目标机器重新连接后重试", "或改选在线的机器/执行者后重试"] },
+  machine_not_found: { retryable: false, hints: ["检查团队配置中的目标机器是否存在", "改选在线机器上的舰队后重试"] },
+  machine_offline: { retryable: true, hints: ["等待目标机器重新连接后重试", "或改选在线的机器/舰队后重试"] },
   machine_reconnecting: { retryable: true, hints: ["目标机器正在重连，稍后重试", "或改选其他在线机器"] },
   machine_disabled: { retryable: false, hints: ["在机器列表中启用目标机器后重试", "或改选其他机器"] },
-  machine_conflict: { retryable: false, hints: ["目标机器 ID 与名称指向不同机器，请重新选择目标机器", "确认机器列表后更新执行者配置"] },
+  machine_conflict: { retryable: false, hints: ["目标机器 ID 与名称指向不同机器，请重新选择目标机器", "确认机器列表后更新舰队配置"] },
   workspace_missing: { retryable: false, hints: ["确认目标工作区未被删除或重命名", "或选择其他可用工作区后重试"] },
-  workspace_forbidden: { retryable: false, hints: ["在团队配置中为执行者添加该工作区授权", "或改选已获授权的执行者/工作区后重试"] },
-  workspace_conflict: { retryable: false, hints: ["工作区 ID 与名称指向不同工作区，请重新选择目标工作区", "确认工作区列表后更新执行者配置"] },
-  agent_unknown: { retryable: false, hints: ["在团队配置中为执行者选择有效的 AI 客户端", "或改选其他执行者"] },
-  agent_unavailable: { retryable: false, hints: ["在目标机器安装或启用该 Agent 后重试", "或改选其他可用执行者"] },
+  workspace_forbidden: { retryable: false, hints: ["在团队配置中为舰队添加该工作区授权", "或改选已获授权的舰队/工作区后重试"] },
+  workspace_conflict: { retryable: false, hints: ["工作区 ID 与名称指向不同工作区，请重新选择目标工作区", "确认工作区列表后更新舰队配置"] },
+  agent_unknown: { retryable: false, hints: ["在团队配置中为舰队选择有效的 AI 客户端", "或改选其他舰队"] },
+  agent_unavailable: { retryable: false, hints: ["在目标机器安装或启用该 Agent 后重试", "或改选其他可用舰队"] },
   agent_mismatch: { retryable: false, hints: ["指定 Pane 当前运行的不是目标 Agent", "请改选该 Agent 的空闲会话或修正目标配置"] },
-  model_unavailable: { retryable: false, hints: ["通过 /api/pane/model 支持的会话选择可用模型", "或改选其他空闲会话/执行者后重试"] },
-  session_busy: { retryable: false, hints: ["等待当前会话空闲后重试", "或改选其他空闲会话/执行者"] },
-  session_missing: { retryable: false, hints: ["在目标工作区打开一个该 Agent 的空闲会话后重试", "或改选其他已有空闲会话的执行者/工作区"] },
+  model_unavailable: { retryable: false, hints: ["通过 /api/pane/model 支持的会话选择可用模型", "或改选其他空闲会话/舰队后重试"] },
+  session_busy: { retryable: false, hints: ["等待当前会话空闲后重试", "或改选其他空闲会话/舰队"] },
+  session_missing: { retryable: false, hints: ["在目标工作区打开一个该 Agent 的空闲会话后重试", "或改选其他已有空闲会话的舰队/工作区"] },
   session_create_failed: { retryable: false, hints: ["检查启动命令是否正确、Agent 是否已安装", "确认工作区可访问后重试"] },
-  session_not_ready: { retryable: true, hints: ["保留当前会话等待 Agent 就绪后重试，不会重复创建", "或改选其他空闲会话/执行者"] },
+  session_not_ready: { retryable: true, hints: ["保留当前会话等待 Agent 就绪后重试，不会重复创建", "或改选其他空闲会话/舰队"] },
   session_mismatch: { retryable: false, hints: ["会话身份或工作区与目标不一致，已拒绝投递", "请改选匹配的空闲会话或修正目标配置"] },
   peer_unreachable: { retryable: true, hints: ["确认目标机器在线且 Ovis 已连接，稍后重试", "或改选其他机器"] },
   delivery_timeout: { retryable: true, hints: ["确认目标机器连接后重试（复用同一幂等键，不会重复执行）", "或改选其他机器/工作区"] },
   delivery_unknown: { retryable: true, hints: ["先用同一目标重试（复用幂等键）；如仍不确定，确认上一次未执行后再选择新目标重试"] },
   delivery_failed: { retryable: true, hints: ["检查目标会话状态后重试", "或改选其他目标"] },
   no_dispatch_channel: { retryable: false, hints: ["确认本机 Ovis 已连接并启用团队派发通道"] },
-  unauthorized_target: { retryable: false, hints: ["选择该机器/工作区已授权的执行者后重试"] },
+  unauthorized_target: { retryable: false, hints: ["选择该机器/工作区已授权的舰队后重试"] },
   preflight_failed: { retryable: false, hints: ["根据预检结果修复目标后重试"] },
 };
 
@@ -284,14 +291,16 @@ export class TeamStore {
   private readonly remoteInFlight = new Set<string>();
   private readonly dispatchTimeoutMs: number;
   private readonly readyTimeoutMs: number;
+  private readonly notify: ((notice: TeamNeedsActionNotice) => void) | undefined;
   private closed = false;
 
-  constructor(stateDir: string, sender: TeamDispatchSender | null = null, options: { readonly dispatchTimeoutMs?: number; readonly readyTimeoutMs?: number; readonly acpClient?: AcpCoordinatorRunner } = {}) {
+  constructor(stateDir: string, sender: TeamDispatchSender | null = null, options: { readonly dispatchTimeoutMs?: number; readonly readyTimeoutMs?: number; readonly acpClient?: AcpCoordinatorRunner; readonly notify?: (notice: TeamNeedsActionNotice) => void } = {}) {
     this.path = join(stateDir, "team-desk.json");
     this.sender = sender;
     this.acp = options.acpClient ?? new AcpCoordinatorClient();
     this.dispatchTimeoutMs = options.dispatchTimeoutMs ?? 15_000;
     this.readyTimeoutMs = options.readyTimeoutMs ?? 12_000;
+    this.notify = options.notify;
     this.doc = this.read();
     this.doc.queue ??= [];
     // A plan submitted externally while a card was queued leaves a stale queue entry.
@@ -622,7 +631,7 @@ export class TeamStore {
     } else {
       return { ok: false, mode: "session", code: "missing_input", warnings: [], error: "Provide team_id or coordinator config." };
     }
-    if (!isAllowedAgent(coordinator)) return { ok: false, mode: coordinator.mode ?? "session", code: "unknown_agent", warnings: [], error: `Unknown agent "${coordinator.agent_id}".` };
+    if (!isAllowedAgent(coordinator)) return { ok: false, mode: coordinator.mode ?? "session", code: "unknown_agent", warnings: [], error: `未知 Agent「${coordinator.agent_id || "（未填写）"}」：请选择已支持的 Agent（pi / claude / codex / hermes 等），或使用 ACP 模式。` };
     if (coordinator.mode === "acp") {
       if (coordinator.acp === undefined) return { ok: false, mode: "acp", code: "missing_acp_config", warnings: [], error: "ACP coordinator requires acp.command." };
       if (this.sender !== null) {
@@ -670,7 +679,7 @@ export class TeamStore {
     const memberOf = (d: DiscoveredPane, id: string): TeamMember => ({
       id, name: `${d.agent} · ${d.workspace}`, agent_id: d.agent, machine: d.machine, machine_id: d.machineId,
       pane_id: d.pane, workspace_id: d.workspaceId, workspace: d.workspace,
-      capabilities: inferCaps(d.agent), workspaces: [d.workspace], session_policy: "reuse_idle", enabled: true,
+      capabilities: inferCaps(d.agent), workspaces: [d.workspace], session_policy: "create", enabled: true,
     });
     const coordinatorPane = sorted[0];
     const executorPanes = sorted.filter((item) => item.key !== coordinatorPane?.key).slice(0, 8);
@@ -678,12 +687,12 @@ export class TeamStore {
     const templates: TeamFleetTemplate[] = executorPanes.map((item, index) => ({
       id: `tpl-${index + 1}`, machine: item.machine, machine_id: item.machineId, workspace: item.workspace, workspace_id: item.workspaceId,
       agent_id: item.agent, thinking_level: "medium", purpose: inferCaps(item.agent).join(" / "),
-      capabilities: inferCaps(item.agent), session_policy: "reuse_idle", enabled: true,
+      capabilities: inferCaps(item.agent), session_policy: "create", enabled: true,
     }));
     const suggestedExecutors = templates.map((entry) => teamMemberFromFleetTemplate(entry));
     const warnings: string[] = [];
-    if (discovered.length === 0) warnings.push("暂未发现会话；将给出 ACP 协调员建议，执行者可在保存前手动补充或先打开会话。");
-    if (busyExecutors > 0) warnings.push(`${busyExecutors} 个建议执行者会话当前忙碌，派发时可能需等待空闲或改选其他会话。`);
+    if (discovered.length === 0) warnings.push("暂未发现会话；将给出 ACP 协调员建议，舰队可在保存前手动补充或先打开会话。");
+    if (busyExecutors > 0) warnings.push(`${busyExecutors} 个建议舰队会话当前忙碌，派发时可能需等待空闲或改选其他会话。`);
     const suggestions: TeamAssistSuggestion[] = [];
     const draftCoordinator = draft?.coordinator ?? null;
     const sessionCoordinator = coordinatorPane !== undefined ? memberOf(coordinatorPane, "coordinator")
@@ -693,12 +702,12 @@ export class TeamStore {
         coordinatorPane !== undefined
           ? `协调员建议：${coordinatorPane.agent} @ ${coordinatorPane.machine} / ${coordinatorPane.workspace}（状态 ${coordinatorPane.status}，优先选择空闲会话）`
           : `沿用当前表单中的会话协调员：${sessionCoordinator.name}`,
-        `执行者建议：基于发现的 ${discovered.length} 个会话生成 ${suggestedExecutors.length} 个候选（含机器/工作区/Agent）`,
-        "已同步生成舰队模板清单，协调员完善方案时会从清单挑选执行者。",
+        `舰队建议：基于发现的 ${discovered.length} 个会话生成 ${suggestedExecutors.length} 个候选（含机器/工作区/Agent）`,
+        "已同步生成舰队模板清单，协调员完善方案时会从清单挑选舰队。",
       ];
       suggestions.push({
         id: "session", mode: "session", title: "会话协调员方案",
-        summary: `协调员 ${sessionCoordinator.agent_id} @ ${sessionCoordinator.machine}/${sessionCoordinator.workspace ?? "默认工作区"}，执行者 ${suggestedExecutors.length} 个`,
+        summary: `协调员 ${sessionCoordinator.agent_id} @ ${sessionCoordinator.machine}/${sessionCoordinator.workspace ?? "默认工作区"}，舰队 ${suggestedExecutors.length} 个`,
         rationale, warnings: [...warnings], coordinator: sessionCoordinator, executors: suggestedExecutors, fleet_templates: templates,
       });
     }
@@ -707,23 +716,23 @@ export class TeamStore {
     const draftAcp = draftCoordinator !== null && (draftCoordinator.mode ?? "session") === "acp" && draftCoordinator.acp !== undefined ? draftCoordinator : null;
     const acpCoordinator: TeamMember = draftAcp ?? {
       id: "coordinator-acp", name: "Hermes ACP", agent_id: "acp", machine: localName, capabilities: [], workspaces: [],
-      session_policy: "reuse_idle", enabled: true, mode: "acp",
+      session_policy: "create", enabled: true, mode: "acp",
       acp: { command: "hermes", args: ["acp"], lifecycle: "on_demand", permission_mode: "read_only" },
     };
     const acpRationale = [
       `协调员使用 ACP 模式（agent_id=${acpCoordinator.agent_id}，命令 ${acpCoordinator.acp?.command ?? "hermes"} ${(acpCoordinator.acp?.args ?? ["acp"]).join(" ")}，生命周期 ${acpCoordinator.acp?.lifecycle ?? "on_demand"}，权限 ${acpCoordinator.acp?.permission_mode ?? "read_only"}）`,
-      discovered.length > 0 ? `执行者复用发现的 ${suggestedExecutors.length} 个会话（含机器/工作区/Agent）` : "尚未发现终端会话，可先用 ACP 协调员，再补充执行者/舰队清单",
+      discovered.length > 0 ? `舰队复用发现的 ${suggestedExecutors.length} 个会话（含机器/工作区/Agent）` : "尚未发现终端会话，可先用 ACP 协调员，再补充舰队/舰队清单",
       "应用后仅填充表单，不会自动保存；可先点「测试协调员连接」验证 ACP 命令。",
     ];
     suggestions.push({
       id: "acp", mode: "acp", title: "ACP 协调员方案",
-      summary: `ACP 协调员 ${acpCoordinator.name} @ ${acpCoordinator.machine}，执行者 ${suggestedExecutors.length} 个`,
+      summary: `ACP 协调员 ${acpCoordinator.name} @ ${acpCoordinator.machine}，舰队 ${suggestedExecutors.length} 个`,
       rationale: acpRationale, warnings: [...warnings, "ACP 协调员目前仅支持本机；请确认命令/参数可用或在应用后调整。"],
       coordinator: acpCoordinator, executors: suggestedExecutors, fleet_templates: templates,
     });
     return {
       generated_at: new Date().toISOString(), discovered_sessions: discovered.length, suggestions,
-      ...(discovered.length === 0 ? { note: "未发现会话，可先应用 ACP 协调员建议并手动补充执行者/舰队清单。" } : {}),
+      ...(discovered.length === 0 ? { note: "未发现会话，可先应用 ACP 协调员建议并手动补充舰队/舰队清单。" } : {}),
     };
   }
 
@@ -746,19 +755,19 @@ export class TeamStore {
     const team = this.doc.teams.find((item) => item.id === task.team_id);
     const coordinator = team?.coordinator ?? null;
     if (team === undefined || coordinator === null || !coordinator.enabled) {
-      return fail(409, "coordinator_unavailable", "团队未配置启用的协调员，无法自动处理。请在团队配置中启用协调员，或手动更换执行者/工作区后重试派发。");
+      return fail(409, "coordinator_unavailable", "团队未配置启用的协调员，无法自动处理。请在团队配置中启用协调员，或手动更换舰队/工作区后重试派发。");
     }
     const lines = failed.map((record) => {
       const code = record.failure?.code ?? record.preflight?.code ?? "dispatch_failed";
       const message = record.failure?.message ?? record.preflight?.message ?? "派发失败";
       const target = record.target;
-      return `- 目标 ${record.target_id}（执行者 ${target.executor_id} / ${target.machine} / ${target.workspace}${target.model === undefined ? "" : ` / 模型 ${target.model}`}${target.agent_id === undefined ? "" : ` / Agent ${target.agent_id}`}）：${code} ${message}`;
+      return `- 目标 ${record.target_id}（舰队 ${target.executor_id} / ${target.machine} / ${target.workspace}${target.model === undefined ? "" : ` / 模型 ${target.model}`}${target.agent_id === undefined ? "" : ` / Agent ${target.agent_id}`}）：${code} ${message}`;
     });
     const fleetLine = (team.fleet_templates ?? []).length > 0
       ? `可用舰队模板清单：${JSON.stringify(team.fleet_templates!.filter((entry) => entry.enabled).map((entry) => ({ id: entry.id, machine: entry.machine, workspace: entry.workspace, agent_id: entry.agent_id, model: entry.model ?? "", thinking_level: entry.thinking_level, purpose: entry.purpose })))}`
-      : "团队暂无舰队模板清单，请从已启用执行者中选择其他可行目标，或在方案中明确无法自动恢复的原因。";
+      : "团队暂无舰队模板清单，请从已启用舰队中选择其他可行目标，或在方案中明确无法自动恢复的原因。";
     const note = [
-      "派发失败，请协调员自动处理并重新提交可执行方案：优先从舰队模板清单/已启用执行者中选择其他可用机器、工作区或会话策略；如无法恢复，请在 summary 中明确失败原因与需要人工补充的条件。",
+      "派发失败，请协调员自动处理并重新提交可执行方案：优先从舰队模板清单/已启用舰队中选择其他可用机器、工作区或会话策略；如无法恢复，请在 summary 中明确失败原因与需要人工补充的条件。",
       fleetLine,
       `失败原因：\n${lines.join("\n")}`,
     ].join("\n");
@@ -799,15 +808,15 @@ export class TeamStore {
 
   saveTeam(value: unknown): TeamOutcome<TeamConfig> {
     const team = teamConfigFrom(value);
-    if (team === null) return fail(400, "invalid_team", "Expected { id, name, coordinator?, executors[], fleet_templates? } with valid agent_id and acp config when mode=acp");
+    if (team === null) return fail(400, "invalid_team", "团队配置无效：请检查团队名称、每位成员的 Agent 类型 / 目标机器 / 名称，以及 ACP 模式的启动命令与环境变量引用。");
     for (const member of [...(team.coordinator ? [team.coordinator] : []), ...team.executors]) {
       if (!isAllowedAgent(member)) {
-        return fail(400, "unknown_agent", `Unknown agent "${member.agent_id}" for member ${member.name}: pick an agent Ovis discovers (Settings → Agents) or use mode="acp" with agent_id="acp".`);
+        return fail(400, "unknown_agent", `未知 Agent「${member.agent_id || "（未填写）"}」（成员 ${member.name}）：请选择 Ovis 已支持的 Agent（pi / claude / codex / hermes 等），或使用 ACP 模式（agent_id 固定为 acp）。`);
       }
     }
     for (const entry of team.fleet_templates ?? []) {
       if (resolveReportAgent(entry.agent_id) === null) {
-        return fail(400, "unknown_agent", `Unknown agent "${entry.agent_id}" in fleet template ${entry.id}: pick an agent Ovis discovers (Settings → Agents).`);
+        return fail(400, "unknown_agent", `舰队模板 ${entry.id} 中的 Agent「${entry.agent_id || "（未填写）"}」不受支持，请选择已支持的 Agent。`);
       }
     }
     const normalize = (member: TeamMember): TeamMember => member.mode === "acp" ? { ...member, agent_id: "acp" } : member;
@@ -1074,7 +1083,7 @@ export class TeamStore {
     }
     const hasOverride = override.executor_id !== undefined || override.machine !== undefined || override.machine_id !== undefined
       || override.workspace !== undefined || override.workspace_id !== undefined || override.pane_id !== undefined
-      || override.agent_id !== undefined || override.model !== undefined || override.session_policy !== undefined
+      || override.agent_id !== undefined || override.model !== undefined || override.thinking_level !== undefined || override.session_policy !== undefined
       || override.start_command !== undefined || override.launch_args !== undefined || override.env_ref !== undefined
       || override.prompt !== undefined || override.refined_requirement !== undefined
       || override.constraints !== undefined || override.acceptance !== undefined;
@@ -1084,16 +1093,16 @@ export class TeamStore {
       const team = this.doc.teams.find((item) => item.id === task.team_id);
       const targetExecutorId = override.executor_id ?? plan.executor_id;
       const executor = team?.executors.find((member) => member.id === targetExecutorId && member.enabled);
-      if (executor === undefined) return fail(400, "executor_unknown", "所选执行者不是该团队已启用的成员。");
+      if (executor === undefined) return fail(400, "executor_unknown", "所选舰队不是该团队已启用的成员。");
 
       // Strict machine + machine_id validation against executor (never let conflicting ID/name slip through).
       const reqMachineId = override.machine_id?.trim() || undefined;
       const reqMachine = override.machine?.trim() || undefined;
       if (reqMachineId !== undefined && executor.machine_id !== undefined && reqMachineId !== executor.machine_id) {
-        return fail(400, "machine_mismatch", `所选机器 ID ${reqMachineId} 与执行者「${executor.name}」的机器 ID ${executor.machine_id} 不匹配，请先切换执行者。`);
+        return fail(400, "machine_mismatch", `所选机器 ID ${reqMachineId} 与舰队成员「${executor.name}」的机器 ID ${executor.machine_id} 不匹配，请先切换舰队。`);
       }
       if (reqMachine !== undefined && reqMachine !== executor.machine) {
-        return fail(400, "machine_mismatch", `执行者「${executor.name}」位于机器 ${executor.machine}，与所选机器 ${reqMachine} 不匹配，请先切换该机器上的执行者。`);
+        return fail(400, "machine_mismatch", `舰队成员「${executor.name}」位于机器 ${executor.machine}，与所选机器 ${reqMachine} 不匹配，请先切换该机器上的舰队成员。`);
       }
       const targetMachine = reqMachine ?? executor.machine;
       const nextMachineId = reqMachineId ?? executor.machine_id;
@@ -1104,7 +1113,7 @@ export class TeamStore {
         : (override.workspace !== undefined && targetWorkspace !== plan.workspace ? undefined : plan.workspace_id);
       if (executor.workspaces.length > 0 && !executor.workspaces.includes(targetWorkspace)
         && !(targetWorkspaceId !== undefined && executor.workspaces.includes(targetWorkspaceId))) {
-        return fail(400, "workspace_not_allowed", `工作区「${targetWorkspace}」不在执行者「${executor.name}」允许范围内（${executor.workspaces.join(", ")}）。`);
+        return fail(400, "workspace_not_allowed", `工作区「${targetWorkspace}」不在舰队成员「${executor.name}」允许范围内（${executor.workspaces.join(", ")}）。`);
       }
       if (override.agent_id !== undefined && override.agent_id !== "" && override.agent_id !== executor.agent_id && resolveReportAgent(override.agent_id) === null) {
         return fail(400, "unknown_agent", `不支持的 Agent 类型：${override.agent_id}`);
@@ -1113,6 +1122,11 @@ export class TeamStore {
       const nextModel = override.model === undefined ? plan.model : (override.model.trim() === "" ? undefined : override.model.trim());
       if (nextModel !== undefined && (nextModel.length > 256 || hasControlChars(nextModel) || /\s/.test(nextModel))) {
         return fail(400, "invalid_model", "模型名称不能为空白、包含控制字符或超过 256 字符。");
+      }
+      const nextThinking = override.thinking_level === undefined ? plan.thinking_level
+        : (override.thinking_level.trim() === "" ? undefined : override.thinking_level.trim());
+      if (nextThinking !== undefined && (nextThinking.length > 64 || hasControlChars(nextThinking))) {
+        return fail(400, "invalid_thinking_level", "思考等级不能包含控制字符或超过 64 字符。");
       }
       const nextEnvRef = override.env_ref === undefined ? plan.env_ref : (override.env_ref.trim() === "" ? undefined : override.env_ref.trim());
       if (nextEnvRef !== undefined && !isSafeEnvRef(nextEnvRef)) {
@@ -1164,6 +1178,7 @@ export class TeamStore {
       setOpt("workspace_id", targetWorkspaceId);
       setOpt("pane_id", nextPaneId);
       setOpt("model", nextModel);
+      setOpt("thinking_level", nextThinking);
       setOpt("start_command", nextStartCommand);
       setOpt("launch_args", nextLaunchArgs);
       setOpt("env_ref", nextEnvRef);
@@ -1454,14 +1469,14 @@ export class TeamStore {
       ? `返工意见（本轮必须解决）：${head.rework_note}`
       : (feedback?.no_note_explicit ? "返工说明：用户明确未附加具体意见，请重新审视并完善方案。" : null);
     return [
-      `[Ovis 协调员注入包] 你是团队「${team.name}」的协调员。职责：完善需求、推荐执行者与工作区；边界：只完善不派发、确认前不改目标项目、不用聊天文本交方案。`,
+      `[Ovis 协调员注入包] 你是团队「${team.name}」的协调员。职责：完善需求、推荐舰队与工作区；边界：只完善不派发、确认前不改目标项目、不用聊天文本交方案。`,
       `这是独立需求 ${task.id}（第 ${version} 版），与你之前处理过的任何需求无关，不要引用、合并或串用其他需求的内容。`,
       `原始需求：${task.requirement}`,
       ...(task.references.length > 0 ? [`参考资料：${task.references.join(" | ")}`] : []),
       ...(reworkLine ? [reworkLine] : []),
       ...(task.plan !== null ? [`上一版方案（供返工对照，不要照抄）：${JSON.stringify({ title: task.plan.title, summary: task.plan.summary, executor_id: task.plan.executor_id, machine: task.plan.machine, workspace: task.plan.workspace })}`] : []),
-      `团队可用执行者（只能推荐启用的，工作区须在其允许范围）：${JSON.stringify(team.executors.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name, agent_id: m.agent_id, machine: m.machine, model: m.model ?? "", thinking_level: m.thinking_level ?? "", purpose: m.purpose ?? "", capabilities: m.capabilities, workspaces: m.workspaces })))}`,
-      ...((team.fleet_templates ?? []).length > 0 ? [`舰队模板清单（协调员必须从清单中选择执行者配置，不要凭空发明机器/模型/Agent/思考等级/用途；executor_id 可填清单条目的 id 或 fleet-<id>，系统会按清单生成执行者配置，仍需用户确认后派发）：${JSON.stringify(team.fleet_templates!.filter((entry) => entry.enabled).map((entry) => ({ id: entry.id, executor_id: entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`, machine: entry.machine, workspace: entry.workspace, agent_id: entry.agent_id, model: entry.model ?? "", thinking_level: entry.thinking_level, purpose: entry.purpose })))}`] : []),
+      `团队可用舰队（只能推荐启用的，工作区须在其允许范围）：${JSON.stringify(team.executors.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name, agent_id: m.agent_id, machine: m.machine, model: m.model ?? "", thinking_level: m.thinking_level ?? "", purpose: m.purpose ?? "", capabilities: m.capabilities, workspaces: m.workspaces })))}`,
+      ...((team.fleet_templates ?? []).length > 0 ? [`舰队模板清单（协调员必须从清单中选择舰队配置，不要凭空发明机器/模型/Agent/思考等级/用途；executor_id 可填清单条目的 id 或 fleet-<id>，系统会按清单生成舰队配置，仍需用户确认后派发）：${JSON.stringify(team.fleet_templates!.filter((entry) => entry.enabled).map((entry) => ({ id: entry.id, executor_id: entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`, machine: entry.machine, workspace: entry.workspace, agent_id: entry.agent_id, model: entry.model ?? "", thinking_level: entry.thinking_level, purpose: entry.purpose })))}`] : []),
       ...(team.coordinator?.mode === "acp"
         ? [`请直接回复一个结构化 JSON 方案（可用 \`\`\`json 代码块），不要调用任何工具、不要运行命令、不要写文件、也不要调用 ovis task submit-plan；本注入包已包含完善所需的全部信息，无法确定的事项写进 summary。`]
         : [`收到后可先回执：ovis task ack ${task.id}${head.feedback_id ? ` --delivery ${head.feedback_id}` : ""} --version ${version}；只读调查后回交：ovis task submit-plan ${task.id} --file <plan.json>`]),
@@ -2525,7 +2540,7 @@ export class TeamStore {
     const checkedAt = iso();
     const isPrimary = plan !== undefined && target.executor_id === plan.executor_id
       && target.machine === plan.machine && target.workspace === plan.workspace;
-    const policy = (isPrimary ? plan.session_policy : undefined) ?? executor?.session_policy ?? "reuse_idle";
+    const policy = (isPrimary ? plan.session_policy : undefined) ?? executor?.session_policy ?? "create";
     const launch = formatShellCommand(
       (isPrimary ? plan.start_command : undefined) ?? executor?.start_command,
       isPrimary ? plan.launch_args : undefined, process.platform);
@@ -2543,7 +2558,7 @@ export class TeamStore {
       ...(launch.command === undefined ? {} : { start_command: launch.command }),
       session_policy: policy,
       allow_reuse_idle: policy !== "create"
-        && (executor?.session_policy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true)),
+        && (executor?.session_policy === "reuse_idle" || team?.preferences.reuse_idle_session === true),
       allow_new_session: policy === "create" || executor?.session_policy === "create"
         || (team?.preferences.allow_new_session ?? true),
     };
@@ -2769,7 +2784,26 @@ export class TeamStore {
     if (task === undefined) throw new Error(`Task ${id} disappeared during dispatch`);
     const final = this.deriveTask(task);
     this.replace(final);
-    return final;
+    return this.task(id) ?? final;
+  }
+
+  private notifyNeedsAction(task: TeamTask): void {
+    if (this.notify === undefined) return;
+    const record = (task.dispatch_records ?? []).find((item) => item.failure !== undefined);
+    const message = record?.failure?.message ?? task.note ?? "派发未能自动处理";
+    try {
+      this.notify({ task, message, failureCode: record?.failure?.code ?? "needs_action" });
+    } catch { /* a notification must never block the card */ }
+  }
+
+  /** needs_action goes back to the enabled coordinator automatically; only a third failure with no way back notifies a person. */
+  private escalateNeedsAction(task: TeamTask): void {
+    const autoReturns = (task.activity ?? []).filter((item) => item.kind === "auto_recover").length;
+    if (autoReturns < 3) {
+      const returned = this.recoverWithCoordinator(task.id);
+      if (returned.ok) return;
+    }
+    this.notifyNeedsAction(task);
   }
 
   private async dispatchOne(taskId: string, plan: TeamTaskPlan, dispatchId: string): Promise<void> {
@@ -2860,9 +2894,9 @@ export class TeamStore {
           return;
         }
         const isPrimaryTarget = target.executor_id === plan.executor_id && target.machine === plan.machine && target.workspace === plan.workspace;
-        const effectivePolicy = (isPrimaryTarget ? plan.session_policy : undefined) ?? executor?.session_policy ?? "reuse_idle";
+        const effectivePolicy = (isPrimaryTarget ? plan.session_policy : undefined) ?? executor?.session_policy ?? "create";
         const contextAllowsReuse = effectivePolicy !== "create"
-          && (executor?.session_policy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true));
+          && (executor?.session_policy === "reuse_idle" || team?.preferences.reuse_idle_session === true);
         const contextAllowsNew = effectivePolicy === "create" || executor?.session_policy === "create"
           || (team?.preferences.allow_new_session ?? true);
         const launch = formatShellCommand(
@@ -3132,13 +3166,13 @@ export class TeamStore {
         return;
       }
       if (executor === undefined) {
-        await this.failRecord(taskId, dispatchId, "agent_unknown", `执行者 ${target.executor_id} 已不在团队中`, target, false, preflight);
+        await this.failRecord(taskId, dispatchId, "agent_unknown", `舰队 ${target.executor_id} 已不在团队中`, target, false, preflight);
         return;
       }
       const isPrimaryTarget = target.executor_id === plan.executor_id && target.machine === plan.machine && target.workspace === plan.workspace;
-      const effectivePolicy = (isPrimaryTarget ? plan.session_policy : undefined) ?? executor.session_policy;
+      const effectivePolicy = (isPrimaryTarget ? plan.session_policy : undefined) ?? executor.session_policy ?? "create";
       const localAllowsReuse = effectivePolicy !== "create"
-        && (executor.session_policy === "reuse_idle" || (team?.preferences.reuse_idle_session ?? true));
+        && (executor.session_policy === "reuse_idle" || team?.preferences.reuse_idle_session === true);
       const localAllowsNew = effectivePolicy === "create" || executor.session_policy === "create"
         || (team?.preferences.allow_new_session ?? true);
       const launch = formatShellCommand(
@@ -3559,11 +3593,11 @@ export class TeamStore {
 
   private executorPrompt(task: TeamTask, plan: TeamTaskPlan): string {
     return [
-      `[Ovis 执行者注入包] 你是团队需求 ${task.id}（第 ${task.version ?? 1} 版）的执行者。这是独立需求，与其他需求无关。`,
+      `[Ovis 舰队成员注入包] 你是团队需求 ${task.id}（第 ${task.version ?? 1} 版）的舰队成员。这是独立需求，与其他需求无关。`,
       `原始需求：${task.requirement}`,
       ...(plan.model ? [`目标模型（按执行环境支持情况应用）：${plan.model}`] : []),
       ...(plan.thinking_level ? [`思考等级：${plan.thinking_level}`] : []),
-      ...(plan.purpose ? [`执行者用途：${plan.purpose}`] : []),
+      ...(plan.purpose ? [`舰队成员用途：${plan.purpose}`] : []),
       ...(plan.env_ref ? [`环境配置引用：${plan.env_ref}`] : []),
       `验收要求：${plan.acceptance.join("；") || "见执行提示词"}`,
       `回报方式：完成/进展/阻塞时用 ovis report "简短内容" --requirement ${task.id} 回报（交付用 --type delivery，需要用户决策用 --type decision --action，并用 --next 给具体下一步、--link "查看 PR=https://..." 附真实链接）；不要只在会话里说。`,
@@ -3574,7 +3608,9 @@ export class TeamStore {
 
   private replace(task: TeamTask): void {
     const at = this.doc.tasks.findIndex((item) => item.id === task.id);
+    const previous = at >= 0 ? this.doc.tasks[at]?.state : undefined;
     if (at >= 0) this.doc.tasks[at] = task;
     this.save();
+    if (task.state === "needs_action" && previous !== "needs_action") this.escalateNeedsAction(task);
   }
 }
