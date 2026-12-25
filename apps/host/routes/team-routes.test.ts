@@ -204,15 +204,15 @@ describe("handleTeamRequest auth and validation", () => {
     store.close();
   });
 
-  it("exposes AI assist suggestions without saving and routes auto-recover errors", async () => {
+  it("requires a prompt for AI assist and routes safe errors without saving", async () => {
     const store = makeStore();
     expect((await call(store, "POST", "/api/team/teams", team)).status).toBe(200);
     const assist = await call(store, "POST", "/api/team/assist", { draft: team });
-    expect(assist.status).toBe(200);
-    const suggestions = assist.body.suggestions as { id: string; mode: string }[];
-    expect(Array.isArray(suggestions)).toBe(true);
-    expect(suggestions.some((item) => item.mode === "acp")).toBe(true);
-    expect(assist.body.discovered_sessions).toBe(0);
+    expect(assist.status).toBe(400);
+    expect((assist.body.error as { code?: string })?.code).toBe("prompt_required");
+    const noCoordinator = await call(store, "POST", "/api/team/assist", { draft: { ...team, coordinator: null }, prompt: "用空闲会话做代码开发" });
+    expect(noCoordinator.status).toBe(409);
+    expect((noCoordinator.body.error as { code?: string })?.code).toBe("coordinator_required");
     const state = await call(store, "GET", "/api/team/state", undefined);
     expect((state.body.teams as unknown[]).length).toBe(1);
     const created = await call(store, "POST", "/api/team/tasks", { team_id: "main", requirement: "route recover" });

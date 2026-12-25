@@ -14,7 +14,6 @@ import {
   type PlanDispatchOverrides,
   type TeamAcpConfig,
   type TeamAssistResult,
-  type TeamAssistSuggestion,
   type TeamConfig,
   type TeamFleetTemplate,
   type TeamMember,
@@ -84,6 +83,19 @@ const BTN = "team-btn";
 const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
 const LABEL = "team-field";
+const ASSIST_TEMPLATES_KEY = "ovis:team-assist-prompt-templates";
+interface AssistPromptTemplate { readonly id: string; readonly name: string; readonly text: string }
+function loadAssistTemplates(): AssistPromptTemplate[] {
+  try {
+    const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(ASSIST_TEMPLATES_KEY);
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is AssistPromptTemplate => item !== null && typeof item === "object"
+      && typeof (item as AssistPromptTemplate).id === "string" && typeof (item as AssistPromptTemplate).name === "string"
+      && typeof (item as AssistPromptTemplate).text === "string");
+  } catch { return []; }
+}
 const PROVISION_ORDER: Record<string, number> = {
   prepare: 0, create: 1, ready: 2, deliver: 3, started: 4, failed: 5,
 };
@@ -385,6 +397,10 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const [reworkError, setReworkError] = useState<string | null>(null);
   const [assistResult, setAssistResult] = useState<TeamAssistResult | null>(null);
   const [assistLoading, setAssistLoading] = useState(false);
+  const [assistPrompt, setAssistPrompt] = useState("");
+  const [assistTemplates, setAssistTemplates] = useState<AssistPromptTemplate[]>(() => loadAssistTemplates());
+  const [assistError, setAssistError] = useState<string | null>(null);
+  const [assistBefore, setAssistBefore] = useState<TeamConfig | null>(null);
   usePhoneSheetBack(() => setCreating(false), creating);
 
   const load = useCallback(async (): Promise<void> => {
@@ -674,7 +690,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
       };
       const saved = await postJson<TeamConfig>("/api/team/teams", payload);
       setTeamId(saved.id);
-      setConfiguring(false); setDraft(null); setAssistResult(null);
+      setConfiguring(false); setDraft(null); setAssistResult(null); setAssistBefore(null); setAssistError(null);
       await load();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t("Could not save the team."));
@@ -683,29 +699,41 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
 
   const runAssist = async (): Promise<void> => {
     if (draft === null) return;
-    setAssistLoading(true); setNotice(null);
+    const prompt = assistPrompt.trim();
+    if (prompt === "") { setAssistError("请输入提示词：说明希望如何配置团队与舰队，再点「生成配置」。"); return; }
+    setAssistLoading(true); setAssistError(null); setNotice(null);
+    const before = draft;
     try {
-      const result = await postJson<TeamAssistResult>("/api/team/assist", { draft });
+      const result = await postJson<TeamAssistResult>("/api/team/assist", { draft, prompt });
+      if (result.config === undefined) throw new Error(result.note ?? "协调员未返回可用的团队配置。");
+      setAssistBefore(before);
+      setDraft(result.config);
       setAssistResult(result);
-      if (result.suggestions.length === 0) setNotice(result.note ?? "暂无可应用的配置建议。");
+      setNotice("协调员已生成配置预览：下方表单已填入结果并可直接修改；确认无误后点「确认保存生成配置」或右上角「保存配置」。");
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : t("Could not update the card."));
+      setAssistResult(null);
+      setAssistError(`生成失败：${error instanceof Error ? error.message : String(error)}`);
     } finally { setAssistLoading(false); }
   };
 
-  const applyAssistSuggestion = (suggestion: TeamAssistSuggestion): void => {
-    const keepsExistingLists = suggestion.executors.length === 0 && suggestion.fleet_templates.length === 0;
-    setDraft((prev) => {
-      if (prev === null) return prev;
-      return {
-        ...prev, coordinator: suggestion.coordinator,
-        executors: keepsExistingLists ? prev.executors : suggestion.executors,
-        ...(keepsExistingLists
-          ? (prev.fleet_templates === undefined ? {} : { fleet_templates: prev.fleet_templates })
-          : { fleet_templates: suggestion.fleet_templates }),
-      };
-    });
-    setNotice(`已应用建议「${suggestion.title}」到表单${keepsExistingLists ? "（未发现新会话，已保留原舰队清单）" : ""}（尚未保存），请核对后点「保存配置」。`);
+  const saveAssistTemplate = (): void => {
+    const text = assistPrompt.trim();
+    if (text === "") { setAssistError("提示词为空：先输入一段提示词，再保存为模板。"); return; }
+    const name = text.replace(/\s+/g, " ").slice(0, 24);
+    const next = [...assistTemplates.filter((item) => item.text !== text), {
+      id: `prompt-${Date.now().toString(36)}`, name, text,
+    }].slice(-10);
+    setAssistTemplates(next);
+    try { localStorage.setItem(ASSIST_TEMPLATES_KEY, JSON.stringify(next)); } catch { /* storage may be unavailable */ }
+    setAssistError(null);
+    setNotice(`已保存提示词模板「${name}」，下次可从模板下拉框直接选择。`);
+  };
+
+  const discardAssist = (): void => {
+    if (assistBefore === null) return;
+    setDraft(assistBefore);
+    setAssistBefore(null); setAssistResult(null); setAssistError(null);
+    setNotice("已放弃本次生成结果，恢复生成前的表单内容。");
   };
 
   const updateFleetTemplates = (updater: (entries: TeamFleetTemplate[]) => TeamFleetTemplate[]): void => {
@@ -916,28 +944,47 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           <section className="team-config-section team-assist" data-testid="team-assist">
             <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">AI 协助配置</span><span className="flex-1" />
               <button type="button" className={BTN_PRIMARY} disabled={assistLoading || busy} onClick={() => void runAssist()}>
-                {assistLoading ? "分析中…" : "AI 协助配置"}
+                {assistLoading ? "协调员生成中…" : "生成配置"}
               </button>
             </div>
-            <span className="team-config-section-sub">根据发现的会话/Agent 给出协调员、舰队成员（含 ACP 模式、工作区）建议；一键应用只填表单，不会自动保存，需人工确认后点「保存配置」。</span>
-            {assistResult !== null && (
-              <div className="team-assist-list">
-                <span className="team-hint">发现 {assistResult.discovered_sessions} 个会话{assistResult.note ? ` · ${assistResult.note}` : ""}</span>
-                {assistResult.suggestions.map((suggestion) => (
-                  <div key={suggestion.id} className="team-assist-card" data-testid={`team-assist-${suggestion.id}`}>
-                    <div className="team-assist-head">
-                      <b>{suggestion.title}</b>
-                      <span className="team-badge team-badge-awaiting_dispatch">{suggestion.mode === "acp" ? "ACP 模式" : "会话模式"}</span>
-                      <span className="flex-1" />
-                      <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => applyAssistSuggestion(suggestion)}>一键应用到表单</button>
-                    </div>
-                    <div className="team-assist-summary">{suggestion.summary}</div>
-                    <div className="team-hint">协调员：{suggestion.coordinator.name} · {suggestion.coordinator.agent_id} · {suggestion.coordinator.machine} / {suggestion.coordinator.workspace ?? "默认工作区"}{suggestion.mode === "acp" ? ` · ACP ${suggestion.coordinator.acp?.command ?? "hermes"} ${(suggestion.coordinator.acp?.args ?? ["acp"]).join(" ")}` : ""}</div>
-                    <div className="team-hint">舰队：{suggestion.executors.length === 0 ? "暂无" : suggestion.executors.map((member) => `${member.agent_id}@${member.machine}/${member.workspace ?? "—"}`).join(" · ")}</div>
-                    {suggestion.rationale.length > 0 && <ul className="team-assist-reasons">{suggestion.rationale.map((line, index) => <li key={index}>{line}</li>)}</ul>}
-                    {suggestion.warnings.length > 0 && <div className="team-inline-err">{suggestion.warnings.join("；")}</div>}
-                  </div>
-                ))}
+            <span className="team-config-section-sub">写一段提示词说明你希望如何配置团队与舰队（机器、工作区、Agent、模型、分工等）；协调员会结合已发现会话和舰队清单生成配置，结果只填入下方可编辑表单，不会自动保存，需你确认后点保存。</span>
+            <div className="team-assist-prompt-row">
+              <textarea className={INPUT + " team-assist-prompt"} data-testid="team-assist-prompt" rows={4}
+                value={assistPrompt} disabled={assistLoading || busy}
+                placeholder="例如：用本机空闲的 claude 会话做协调员；舰队用 ovis 工作区的 pi 做代码开发、codex 做审查，思考等级都用 high。"
+                onChange={(event) => setAssistPrompt(event.target.value)} />
+              <div className="team-assist-template-row">
+                <select className={INPUT} data-testid="team-assist-templates" value="" disabled={assistTemplates.length === 0 || assistLoading}
+                  aria-label="提示词模板"
+                  onChange={(event) => {
+                    const found = assistTemplates.find((item) => item.id === event.target.value);
+                    if (found !== undefined) { setAssistPrompt(found.text); setAssistError(null); }
+                  }}>
+                  <option value="">{assistTemplates.length === 0 ? "暂无已保存的提示词模板" : "选择已保存的提示词模板…"}</option>
+                  {assistTemplates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select>
+                <button type="button" className={BTN} disabled={assistLoading || busy || assistPrompt.trim() === ""} onClick={saveAssistTemplate}>保存为模板</button>
+              </div>
+            </div>
+            {assistError !== null && <div className="team-inline-err" data-testid="team-assist-error">{assistError}</div>}
+            {assistResult?.config !== undefined && (
+              <div className="team-assist-card" data-testid="team-assist-preview">
+                <div className="team-assist-head">
+                  <b>协调员生成结果预览</b>
+                  <span className="team-badge team-badge-awaiting_dispatch">来自 {assistResult.coordinator_name ?? "协调员"} · {assistResult.coordinator_mode === "acp" ? "ACP 模式" : "会话模式"}</span>
+                </div>
+                {assistResult.summary !== undefined && assistResult.summary !== "" && <div className="team-assist-summary">{assistResult.summary}</div>}
+                <div className="team-hint">团队名称：{assistResult.config.name} · 已参考发现 {assistResult.discovered_sessions} 个会话</div>
+                <div className="team-hint">舰队成员（{assistResult.config.executors.length}）：{assistResult.config.executors.length === 0 ? "暂无" : assistResult.config.executors.map((member) => `${member.name}（${member.agent_id}@${member.machine}/${member.workspace ?? "—"}${member.model ? ` · ${member.model}` : ""}${member.thinking_level ? ` · ${member.thinking_level}` : ""}）`).join("；")}</div>
+                <div className="team-hint">舰队模板（{(assistResult.config.fleet_templates ?? []).length}）：{(assistResult.config.fleet_templates ?? []).length === 0 ? "暂无" : (assistResult.config.fleet_templates ?? []).map((entry) => `${entry.agent_id}@${entry.machine}/${entry.workspace}${entry.model ? ` · ${entry.model}` : ""} · ${entry.thinking_level}`).join("；")}</div>
+                {(assistResult.rationale ?? []).length > 0 && <ul className="team-assist-reasons">{(assistResult.rationale ?? []).map((line, index) => <li key={index}>{line}</li>)}</ul>}
+                {(assistResult.warnings ?? []).length > 0 && <div className="team-hint">提示：{(assistResult.warnings ?? []).join("；")}</div>}
+                <div className="team-assist-confirm-row">
+                  <span className="team-hint">下方表单已是可编辑预览，改完再确认保存。</span>
+                  <span className="flex-1" />
+                  <button type="button" className={BTN} disabled={busy} onClick={discardAssist}>放弃生成结果</button>
+                  <button type="button" className={BTN_PRIMARY} data-testid="team-assist-confirm-save" disabled={busy} onClick={() => void saveDraft()}>确认保存生成配置</button>
+                </div>
               </div>
             )}
           </section>

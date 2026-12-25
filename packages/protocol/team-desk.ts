@@ -345,6 +345,15 @@ export interface TeamAssistResult {
   readonly discovered_sessions: number;
   readonly suggestions: readonly TeamAssistSuggestion[];
   readonly note?: string;
+  /** Prompt the user asked the coordinator to turn into a team configuration. */
+  readonly prompt?: string;
+  /** Coordinator-generated editable team configuration (not saved until the person confirms). */
+  readonly config?: TeamConfig;
+  readonly summary?: string;
+  readonly rationale?: readonly string[];
+  readonly warnings?: readonly string[];
+  readonly coordinator_name?: string;
+  readonly coordinator_mode?: TeamMemberMode;
 }
 
 export interface PlanDiffEntry {

@@ -204,6 +204,26 @@ const FAILURE_INFO: Record<string, FailureInfo> = {
 };
 
 const failureInfo = (code: string): FailureInfo => FAILURE_INFO[code] ?? FAILURE_INFO.preflight_failed!;
+
+/** Extract a JSON object reply from a coordinator answer (fenced or inline). */
+function extractCoordinatorJson(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  if (trimmed === "") return null;
+  const candidates: string[] = [];
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenced.exec(trimmed)) !== null) { if (match[1]) candidates.push(match[1].trim()); }
+  candidates.push(trimmed);
+  const first = trimmed.indexOf("{"); const last = trimmed.lastIndexOf("}");
+  if (first >= 0 && last > first) candidates.push(trimmed.slice(first, last + 1));
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch { /* try next candidate */ }
+  }
+  return null;
+}
 const iso = (): string => new Date().toISOString();
 
 const MAX_PLAN_HISTORY = 10;
@@ -747,6 +767,202 @@ export class TeamStore {
     return {
       generated_at: new Date().toISOString(), discovered_sessions: discovered.length, suggestions,
       ...(discovered.length === 0 ? { note: "未发现会话，可先应用 ACP 协调员建议并手动补充舰队/舰队清单。" } : {}),
+    };
+  }
+
+  /**
+   * Ask the enabled coordinator agent to turn a user-written configuration prompt into a team
+   * configuration, grounded in the fleet list and discovered sessions. Never saves the result.
+   */
+  async generateTeamConfig(input: { readonly draft?: unknown; readonly prompt?: unknown } = {}): Promise<TeamOutcome<TeamAssistResult>> {
+    const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    if (prompt === "") return fail(400, "prompt_required", "请输入提示词：说明希望如何配置团队与舰队，再点生成。");
+    if (prompt.length > 8000) return fail(400, "prompt_too_long", "提示词过长（最多 8000 字符），请精简后重试。");
+    const base = input.draft === undefined ? null : teamConfigFrom(input.draft);
+    if (base === null) return fail(400, "invalid_draft", "当前团队草稿无效，先修正表单后再让协调员生成配置。");
+    const coordinator = base.coordinator;
+    if (coordinator === null || !coordinator.enabled) {
+      return fail(409, "coordinator_required", "还没有启用的协调员：请先在下方配置协调员（推荐 ACP 模式，如 Hermes ACP），再生成配置。");
+    }
+    if ((coordinator.mode ?? "session") !== "acp" || coordinator.acp === undefined) {
+      return fail(409, "coordinator_session_unsupported", "会话协调员不会直接回传配置；请把协调员切换到 ACP 模式（例如 Hermes ACP）后再让协调员生成配置。");
+    }
+    if (this.sender !== null) {
+      const route = resolveTeamMachineRoute(coordinator, this.sender.localMachineNames(), this.sender.peers?.() ?? []);
+      if (!route.ok) return fail(502, "coordinator_failed", `协调员生成失败：${route.message}`);
+      if (route.kind !== "local") return fail(502, "coordinator_failed", `协调员生成失败：ACP 协调员目前只能在本机运行，目标机器 ${coordinator.machine} 是远端机器。`);
+    }
+
+    const machines = this.sender?.machines?.() ?? [];
+    const localNames = this.sender?.localMachineNames() ?? [];
+    type DiscoveredPane = {
+      readonly key: string; readonly machine: string; readonly machineId: string;
+      readonly workspace: string; readonly workspaceId: string; readonly agent: string; readonly pane: string; readonly status: string;
+    };
+    const discovered: DiscoveredPane[] = machines.flatMap((machine) => machine.enabled ? machine.panes.filter((pane) => pane.agent !== "").map((pane) => ({
+      key: `${machine.id}:${pane.pane_id}`, machine: machine.name, machineId: machine.id,
+      workspace: pane.workspace, workspaceId: pane.workspace_id, agent: pane.agent, pane: pane.pane_id, status: pane.status,
+    })) : []);
+    const machineFacts = machines.map((machine) => ({
+      id: machine.id, name: machine.name, enabled: machine.enabled, state: machine.state,
+      workspaces: machine.workspaces.map((workspace) => workspace.label),
+    }));
+    const existingTemplates = (base.fleet_templates ?? []).map((entry) => ({
+      id: entry.id, machine: entry.machine, workspace: entry.workspace, agent_id: entry.agent_id,
+      model: entry.model ?? "", thinking_level: entry.thinking_level, purpose: entry.purpose,
+      capabilities: entry.capabilities, session_policy: entry.session_policy, enabled: entry.enabled,
+    }));
+    const discoveredAgents = [...new Set(discovered.map((pane) => pane.agent))];
+    const coordinatorPrompt = [
+      "[Ovis 团队配置生成] 你是团队协调员。用户提供了一段提示词，请据此生成或调整团队与会话（舰队）配置。",
+      "请直接回复一个 JSON 配置对象，不要调用任何工具、不要运行命令、不要写文件。",
+      `用户提示词（必须遵循）：${prompt}`,
+      `可用机器（严格只能使用这里的机器）：${JSON.stringify(machineFacts)}`,
+      `已发现会话（只能使用这里真实存在的机器/工作区/Agent；可为空）：${JSON.stringify(discovered.map((pane) => ({
+        machine: pane.machine, workspace: pane.workspace, agent: pane.agent, status: pane.status, pane_id: pane.pane,
+      })))}`,
+      `本机名称：${JSON.stringify(localNames)}`,
+      `已发现的 Agent：${JSON.stringify(discoveredAgents)}`,
+      `现有舰队模板清单（可保留/修改/复用）：${JSON.stringify(existingTemplates)}`,
+      `现有协调员（保持不变，不需要你生成）：${JSON.stringify({ id: coordinator.id, name: coordinator.name, agent_id: coordinator.agent_id, machine: coordinator.machine, mode: coordinator.mode })}`,
+      "输出 JSON 字段：name（团队名，可沿用现名）、summary（一句话说明）、rationale（字符串数组，说明为什么这样配置）、fleet_templates（数组：id, machine, workspace, agent_id, model 可选, thinking_level, purpose, capabilities, session_policy, enabled）、executors（数组：id 可选, name 可选, agent_id, machine, workspace, capabilities, workspaces, session_policy, enabled, model 可选, thinking_level 可选, purpose 可选）、preferences（reuse_idle_session, allow_new_session, allow_new_workspace）。",
+      "硬性约束：machine 必须来自可用机器列表；workspace 必须来自该机器已发现的工作区/模板；agent_id 必须来自已发现会话、现有模板或 Ovis 已支持的 Agent（pi / claude / codex / hermes 等）；严禁编造不存在的机器、工作区、Agent 或会话。若提示词要求无法满足，仍返回 JSON，并在 summary/rationale 中说明缺少什么。至少给出一个可用的舰队模板或舰队成员。",
+    ].join("\n");
+    let outcome;
+    try {
+      outcome = await this.acp.runPrompt({
+        teamId: `config-assist:${base.id}`,
+        config: coordinator.acp,
+        prompt: coordinatorPrompt,
+      });
+    } catch (error) {
+      return fail(502, "coordinator_failed", `协调员生成失败：${redactSensitiveText(error instanceof Error ? error.message : String(error))}`);
+    }
+    if (!outcome.ok) {
+      const reason = redactSensitiveText(outcome.reason ?? "coordinator unavailable");
+      return fail(502, outcome.code ?? "coordinator_failed", `协调员${outcome.timed_out ? "生成超时" : "生成失败"}：${reason}`);
+    }
+    const raw = extractCoordinatorJson(outcome.text ?? "");
+    if (raw === null) {
+      const preview = redactSensitiveText((outcome.text ?? "").slice(0, 200));
+      return fail(422, "invalid_config_json", `协调员没有返回可解析的配置 JSON${preview === "" ? "（回复为空）" : `：${preview}`}`);
+    }
+
+    const machineByName = new Map(machines.map((machine) => [machine.name, machine]));
+    const allowedMachineNames = new Set<string>([...machines.map((machine) => machine.name), ...localNames]);
+    const workspacesOf = (machineName: string): string[] => {
+      const machine = machineByName.get(machineName);
+      if (machine === undefined) return [];
+      return [...new Set([...machine.workspaces.map((workspace) => workspace.label), ...machine.panes.map((pane) => pane.workspace)])].filter((name) => name !== "");
+    };
+    const problems: string[] = [];
+    const rawExecutors = Array.isArray(raw["executors"]) ? raw["executors"] as unknown[] : [];
+    const rawTemplates = Array.isArray(raw["fleet_templates"]) ? raw["fleet_templates"] as unknown[] : (Array.isArray(raw["templates"]) ? raw["templates"] as unknown[] : []);
+    const checkTarget = (kind: string, index: number, value: unknown): Record<string, unknown> | null => {
+      if (value === null || typeof value !== "object" || Array.isArray(value)) { problems.push(`${kind} 第 ${index + 1} 项不是对象`); return null; }
+      const obj = value as Record<string, unknown>;
+      const machine = typeof obj["machine"] === "string" ? obj["machine"].trim() : "";
+      const workspace = typeof obj["workspace"] === "string" ? obj["workspace"].trim() : "";
+      const agent = typeof obj["agent_id"] === "string" ? obj["agent_id"].trim() : "";
+      if (machine === "" || !allowedMachineNames.has(machine)) problems.push(`${kind} 第 ${index + 1} 项引用了不存在的机器「${machine || "（空）"}」`);
+      else {
+        const allowedWorkspaces = workspacesOf(machine);
+        if (workspace === "") problems.push(`${kind} 第 ${index + 1} 项缺少工作区`);
+        else if (allowedWorkspaces.length > 0 && !allowedWorkspaces.includes(workspace)) problems.push(`${kind} 第 ${index + 1} 项的工作区「${workspace}」不在机器「${machine}」的已发现工作区中`);
+      }
+      if (agent === "") problems.push(`${kind} 第 ${index + 1} 项缺少 Agent`);
+      else if (resolveReportAgent(agent) === null) problems.push(`${kind} 第 ${index + 1} 项使用了系统不支持的 Agent「${agent}」`);
+      const paneId = typeof obj["pane_id"] === "string" ? obj["pane_id"].trim() : "";
+      if (paneId !== "" && !discovered.some((pane) => pane.pane === paneId && pane.machine === machine)) {
+        problems.push(`${kind} 第 ${index + 1} 项绑定了不存在的会话「${paneId}」`);
+      }
+      return obj;
+    };
+    const executors: Record<string, unknown>[] = [];
+    rawExecutors.forEach((value, index) => {
+      const obj = checkTarget("舰队成员", index, value);
+      if (obj === null) return;
+      const machine = typeof obj["machine"] === "string" ? obj["machine"].trim() : "";
+      const workspace = typeof obj["workspace"] === "string" ? obj["workspace"].trim() : "";
+      const agent = typeof obj["agent_id"] === "string" ? obj["agent_id"].trim() : "";
+      const machineRow = machineByName.get(machine);
+      const workspaces = Array.isArray(obj["workspaces"])
+        ? (obj["workspaces"] as unknown[]).filter((item): item is string => typeof item === "string" && item !== "" && workspacesOf(machine).includes(item))
+        : [];
+      const capabilities = Array.isArray(obj["capabilities"])
+        ? (obj["capabilities"] as unknown[]).filter((item): item is string => typeof item === "string" && item.trim() !== "") : [];
+      executors.push({
+        ...obj,
+        id: typeof obj["id"] === "string" && obj["id"].trim() !== "" ? obj["id"].trim() : `exec-${index + 1}`,
+        name: typeof obj["name"] === "string" && obj["name"].trim() !== "" ? obj["name"].trim() : `${agent} · ${workspace}`,
+        agent_id: agent, machine, workspace, capabilities,
+        workspaces: workspaces.length > 0 && workspaces.includes(workspace) ? workspaces : [workspace],
+        ...(machineRow === undefined ? {} : { machine_id: machineRow.id }),
+        session_policy: obj["session_policy"] === "reuse_idle" ? "reuse_idle" : "create",
+        enabled: obj["enabled"] !== false,
+      });
+    });
+    const fleetTemplates: Record<string, unknown>[] = [];
+    rawTemplates.forEach((value, index) => {
+      const obj = checkTarget("舰队模板", index, value);
+      if (obj === null) return;
+      const machine = typeof obj["machine"] === "string" ? obj["machine"].trim() : "";
+      const workspace = typeof obj["workspace"] === "string" ? obj["workspace"].trim() : "";
+      const agent = typeof obj["agent_id"] === "string" ? obj["agent_id"].trim() : "";
+      const machineRow = machineByName.get(machine);
+      const capabilities = Array.isArray(obj["capabilities"])
+        ? (obj["capabilities"] as unknown[]).filter((item): item is string => typeof item === "string" && item.trim() !== "") : [];
+      fleetTemplates.push({
+        ...obj,
+        id: typeof obj["id"] === "string" && obj["id"].trim() !== "" ? obj["id"].trim() : `tpl-${index + 1}`,
+        machine, workspace, agent_id: agent,
+        ...(machineRow === undefined ? {} : { machine_id: machineRow.id }),
+        thinking_level: typeof obj["thinking_level"] === "string" ? obj["thinking_level"].trim() : "medium",
+        purpose: typeof obj["purpose"] === "string" ? obj["purpose"].trim() : "",
+        capabilities,
+        session_policy: obj["session_policy"] === "reuse_idle" ? "reuse_idle" : "create",
+        enabled: obj["enabled"] !== false,
+      });
+    });
+    if (problems.length > 0) {
+      return fail(422, "invalid_generated_config", `协调员返回的配置不可用：${[...new Set(problems)].slice(0, 4).join("；")}。请调整提示词或切换协调员后重试。`);
+    }
+    if (executors.length === 0 && fleetTemplates.length === 0) {
+      return fail(422, "empty_generated_config", "协调员没有生成任何舰队成员或舰队模板：请在提示词里写清要使用的会话/机器/工作区后重试。");
+    }
+    const rawPreferences = raw["preferences"] !== null && typeof raw["preferences"] === "object" && !Array.isArray(raw["preferences"])
+      ? raw["preferences"] as Record<string, unknown> : {};
+    const candidate = {
+      id: base.id,
+      name: typeof raw["name"] === "string" && raw["name"].trim() !== "" ? raw["name"].trim() : base.name,
+      coordinator,
+      executors,
+      fleet_templates: fleetTemplates,
+      preferences: {
+        reuse_idle_session: base.preferences.reuse_idle_session,
+        allow_new_session: typeof rawPreferences["allow_new_session"] === "boolean" ? rawPreferences["allow_new_session"] : base.preferences.allow_new_session,
+        allow_new_workspace: typeof rawPreferences["allow_new_workspace"] === "boolean" ? rawPreferences["allow_new_workspace"] : base.preferences.allow_new_workspace,
+      },
+    };
+    const config = teamConfigFrom(candidate);
+    if (config === null) return fail(422, "invalid_generated_config", "协调员返回的配置未通过团队配置校验，请调整提示词后重试。");
+    const rationale = Array.isArray(raw["rationale"])
+      ? (raw["rationale"] as unknown[]).filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => redactSensitiveText(item.trim())) : [];
+    const summary = typeof raw["summary"] === "string" ? redactSensitiveText(raw["summary"].trim()) : "";
+    return {
+      ok: true,
+      value: {
+        generated_at: new Date().toISOString(),
+        discovered_sessions: discovered.length,
+        suggestions: [],
+        prompt,
+        config,
+        summary,
+        rationale,
+        warnings: outcome.warnings,
+        coordinator_name: coordinator.name,
+        coordinator_mode: coordinator.mode ?? "acp",
+      },
     };
   }
 
