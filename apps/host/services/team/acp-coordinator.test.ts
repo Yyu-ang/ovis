@@ -407,7 +407,7 @@ describe("AcpCoordinatorClient", () => {
 
     const missing = await client.probe({ command: "definitely-nonexistent-acp-bin-xyz" });
     expect(missing.ok).toBe(false);
-    expect(missing.code).toBe("acp_probe_failed");
+    expect(missing.code).toBe("acp_spawn_failed");
     expect(missing.error).toContain("definitely-nonexistent-acp-bin-xyz");
     expect(missing.error).toContain("installed and available on PATH");
   });

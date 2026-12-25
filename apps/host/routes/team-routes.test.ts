@@ -93,9 +93,67 @@ process.stdin.on("data", (chunk: string) => {
     });
     expect(res.status).toBe(400);
     expect(res.body.ok).toBe(false);
-    expect(res.body.code).toBe("acp_probe_failed");
+    expect(res.body.code).toBe("acp_spawn_failed");
     expect(String(res.body.error)).toContain("ovis-no-such-acp-command-xyz");
     expect(String(res.body.error)).toContain("installed and available on PATH");
+    store.close();
+  });
+
+  it("returns missing_acp_config when mode=acp has no acp.command", async () => {
+    const store = makeStore();
+    const res = await call(store, "POST", "/api/team/coordinator/test", {
+      coordinator: { ...team.coordinator, id: "missing-config", name: "Missing config", agent_id: "acp", mode: "acp", acp: {} },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.code).toBe("missing_acp_config");
+    expect(String(res.body.error)).toContain("acp.command");
+    store.close();
+  });
+
+  it("returns a readable code and reason when the command is not an ACP agent", async () => {
+    const store = makeStore();
+    const res = await call(store, "POST", "/api/team/coordinator/test", {
+      coordinator: {
+        ...team.coordinator, id: "non-acp", name: "Non ACP", agent_id: "acp",
+        mode: "acp", acp: { command: process.execPath, args: ["-e", "process.exit(0)"], lifecycle: "on_demand", permission_mode: "read_only" },
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.code).toBe("acp_probe_failed");
+    expect(String(res.body.error)).toContain("ACP process exited");
+    expect(String(res.body.error)).toContain(process.execPath);
+    store.close();
+  });
+
+  it("returns a readable code and reason for a remote ACP coordinator", async () => {
+    const store = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-routes-remote-")), {
+      localMachineNames: () => ["PC"],
+      peers: () => [{ id: "peer-1", name: "REMOTE", url: "http://127.0.0.1:1", token: "tok" }],
+      paneStatus: () => "idle", idlePane: () => "w1:p1", send: async () => ({ ok: true }),
+    });
+    const res = await call(store, "POST", "/api/team/coordinator/test", {
+      coordinator: {
+        ...team.coordinator, id: "remote-acp", name: "Remote ACP", agent_id: "acp", machine: "REMOTE", machine_id: "peer-1",
+        mode: "acp", acp: { command: "hermes", args: ["acp"] },
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.code).toBe("acp_remote_unsupported");
+    expect(String(res.body.error)).toContain("REMOTE");
+    store.close();
+  });
+
+  it("normalizes mode=acp coordinator agent_id to acp when saved", async () => {
+    const store = makeStore();
+    const res = await call(store, "POST", "/api/team/teams", {
+      ...team,
+      coordinator: { ...team.coordinator, agent_id: "hermes", mode: "acp", acp: { command: "hermes", args: ["acp"] } },
+    });
+    expect(res.status).toBe(200);
+    expect((res.body.coordinator as { agent_id?: string }).agent_id).toBe("acp");
     store.close();
   });
 });
