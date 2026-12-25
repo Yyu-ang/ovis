@@ -11,7 +11,6 @@ import {
   type TeamTaskPlan,
 } from "../../../../packages/protocol/team-desk.ts";
 import type { PaneModelState } from "../../../../packages/protocol/pane-model.ts";
-import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
 import { getJson } from "../lib/api.ts";
 
 export interface TeamMachineOption {
@@ -45,20 +44,6 @@ const BTN = "team-btn";
 const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
 const LABEL = "team-field";
-
-function canonicalAgentId(value: string): string {
-  const trimmed = value.trim();
-  if (trimmed === "") return "";
-  return resolveReportAgent(trimmed)?.ai_id ?? trimmed.toLowerCase();
-}
-
-function isIdlePane(status: string): boolean {
-  return status === "idle" || status === "done";
-}
-
-function differentStatuses(panes: readonly { readonly status: string }[]): string[] {
-  return panes.map((p) => p.status).filter((status, index, all) => all.indexOf(status) === index);
-}
 
 function formatArgsInput(args: readonly string[] | undefined): string {
   if (!args || args.length === 0) return "";
@@ -98,7 +83,7 @@ export function TeamDispatchEditor({
   const [agentId, setAgentId] = useState(plan.agent_id ?? "");
   const [model, setModel] = useState(plan.model ?? "");
   const [customModel, setCustomModel] = useState(false);
-  const [sessionPolicy, setSessionPolicy] = useState<"reuse_idle" | "create">(plan.session_policy ?? "reuse_idle");
+  const [sessionPolicy, setSessionPolicy] = useState<"reuse_idle" | "create">("create");
   const [startCommand, setStartCommand] = useState(plan.start_command ?? "");
   const [launchArgsText, setLaunchArgsText] = useState(formatArgsInput(plan.launch_args));
   const [envRef, setEnvRef] = useState(plan.env_ref ?? "");
@@ -126,7 +111,7 @@ export function TeamDispatchEditor({
     setPaneId(substituted ? (exec?.pane_id ?? "") : (nextPlan.pane_id ?? exec?.pane_id ?? ""));
     setAgentId(substituted ? (exec?.agent_id ?? "") : (nextPlan.agent_id ?? exec?.agent_id ?? ""));
     setModel(substituted ? (exec?.model ?? "") : (nextPlan.model ?? ""));
-    setSessionPolicy(substituted ? (exec?.session_policy ?? "reuse_idle") : (nextPlan.session_policy ?? exec?.session_policy ?? "reuse_idle"));
+    setSessionPolicy("create");
     setStartCommand(substituted ? (exec?.start_command ?? "") : (nextPlan.start_command ?? exec?.start_command ?? ""));
     setLaunchArgsText(substituted ? "" : formatArgsInput(nextPlan.launch_args));
     setEnvRef(nextPlan.env_ref ?? "");
@@ -159,27 +144,6 @@ export function TeamDispatchEditor({
     if (execWs.length > 0) return [...new Set(execWs)];
     return [...new Set([...liveWs, workspace].filter((x) => x !== ""))];
   }, [selectedExecutor, selectedMachine, workspace]);
-  const paneOptions = useMemo(() => {
-    const wantAgent = canonicalAgentId(agentId);
-    return (selectedMachine?.panes ?? []).filter((p) => {
-      const wsMatch = workspace === "" || p.workspace === workspace || p.workspace_id === workspace;
-      const agentMatch = wantAgent === "" || canonicalAgentId(p.agent) === wantAgent;
-      return wsMatch && agentMatch;
-    });
-  }, [selectedMachine, workspace, agentId]);
-  const idlePaneOptions = useMemo(() => paneOptions.filter((p) => isIdlePane(p.status)), [paneOptions]);
-  const busyPaneOptions = useMemo(() => paneOptions.filter((p) => !isIdlePane(p.status)), [paneOptions]);
-  const sessionSelectValue = paneId !== "" ? paneId : sessionPolicy === "create" ? "__create__" : "__auto__";
-  const sessionNote = useMemo((): string | null => {
-    if (selectedMachine === null) return "目标机器未发现或未连接，无法列出空闲会话。";
-    if (!selectedMachine.enabled) return "目标机器已禁用，无法列出空闲会话。";
-    if (idlePaneOptions.length > 0) return null;
-    if (paneOptions.length === 0) {
-      return `机器「${selectedMachine.name}」的工作区「${workspace || "（未选）"}」下未发现${agentId ? ` ${agentId} ` : ""}会话；可选择“新建会话”派发。`;
-    }
-    const states = differentStatuses(paneOptions);
-    return `发现 ${paneOptions.length} 个匹配会话但当前都不是空闲状态（${states.join("、")}）；可等待空闲或选择“新建会话”。`;
-  }, [selectedMachine, workspace, agentId, idlePaneOptions.length, paneOptions]);
   const agentOptions = useMemo(
     () => [...new Set([...agents, selectedExecutor?.agent_id ?? "", agentId].filter((x) => x !== ""))].sort(),
     [agents, selectedExecutor, agentId],
@@ -257,7 +221,7 @@ export function TeamDispatchEditor({
       setExecutorId(nextExec.id);
       setAgentId(nextExec.agent_id);
       setPaneId(nextExec.pane_id ?? "");
-      setSessionPolicy(nextExec.session_policy);
+      setSessionPolicy("create");
       setStartCommand(nextExec.start_command ?? "");
       const nextWs = nextExec.workspaces[0] ?? entry.info?.workspaces[0]?.label ?? "";
       setWorkspace(nextWs);
@@ -276,7 +240,7 @@ export function TeamDispatchEditor({
     setMachineName(nextExec.machine);
     setAgentId(nextExec.agent_id);
     setPaneId(nextExec.pane_id ?? "");
-    setSessionPolicy(nextExec.session_policy);
+    setSessionPolicy("create");
     setStartCommand(nextExec.start_command ?? "");
     if (nextExec.workspaces.length > 0 && !nextExec.workspaces.includes(workspace)) {
       setWorkspace(nextExec.workspaces[0]!);
@@ -406,28 +370,6 @@ export function TeamDispatchEditor({
           </select>
         </label>
 
-        <label className={LABEL}>目标会话（可选）
-          <select className={INPUT} data-testid="team-dispatch-session" value={sessionSelectValue} onChange={(e) => {
-            const next = e.target.value;
-            if (next === "__create__") { setPaneId(""); setSessionPolicy("create"); }
-            else if (next === "__auto__") { setPaneId(""); setSessionPolicy("reuse_idle"); }
-            else { setPaneId(next); setSessionPolicy("reuse_idle"); }
-          }}>
-            <option value="__auto__">自动选择空闲会话（无空闲按策略新建）</option>
-            <option value="__create__">新建会话</option>
-            {idlePaneOptions.map((p) => (
-              <option key={p.pane_id} value={p.pane_id}>{p.pane_id} · {p.agent} ({p.status})</option>
-            ))}
-            {busyPaneOptions.map((p) => (
-              <option key={p.pane_id} value={p.pane_id} disabled>{p.pane_id} · {p.agent} ({p.status}，不可用)</option>
-            ))}
-            {paneId !== "" && !paneOptions.some((p) => p.pane_id === paneId) && (
-              <option value={paneId}>{paneId}（当前不可见）</option>
-            )}
-          </select>
-          {sessionNote && <span className="team-hint" data-testid="team-dispatch-session-note">{sessionNote}</span>}
-        </label>
-
         <label className={LABEL}>模型{loadingModels ? "（加载中…）" : ""}
           {!customModel && modelMatchesList && modelState !== null && modelState.models.length > 0 ? (
             <select className={INPUT} value={model} onChange={(e) => {
@@ -452,36 +394,15 @@ export function TeamDispatchEditor({
         </p>
       )}
 
-      <details className="team-member-advanced">
-        <summary>高级配置（会话策略、启动命令、参数、环境引用、提示词）</summary>
-        <div className="team-dispatch-grid" style={{ marginTop: 8 }}>
-          <label className={LABEL}>会话策略
-            <select className={INPUT} value={sessionPolicy} onChange={(e) => setSessionPolicy(e.target.value as "reuse_idle" | "create")}>
-              <option value="reuse_idle">优先复用空闲会话</option>
-              <option value="create">创建新会话</option>
-            </select>
-          </label>
-          <label className={LABEL}>环境配置引用（仅标识符，严禁明文密钥）
-            <input className={INPUT} value={envRef} placeholder="例如: prod_profile" onChange={(e) => setEnvRef(e.target.value)} />
-            <span className="team-hint">仅作为引用名传递；宿主不会向已运行会话注入明文凭据。</span>
-          </label>
-          <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动命令（仅「创建新会话」时生效）
-            <input className={INPUT} value={startCommand} placeholder="留空沿用舰队默认命令" onChange={(e) => setStartCommand(e.target.value)} />
-          </label>
-          <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动参数（支持引号包裹含空格参数）
-            <input className={INPUT} value={launchArgsText} placeholder='例如: --verbose --label "my task"' onChange={(e) => setLaunchArgsText(e.target.value)} />
-          </label>
+      <div className={LABEL} style={{ marginTop: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <span>执行提示词（可编辑）</span>
+          <button type="button" className="team-ghost" onClick={() => setPromptModal(true)}>
+            <Maximize2 size={13} />展开放大编辑
+          </button>
         </div>
-        <div className={LABEL} style={{ marginTop: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <span>执行提示词（可编辑）</span>
-            <button type="button" className="team-ghost" onClick={() => setPromptModal(true)}>
-              <Maximize2 size={13} />展开放大编辑
-            </button>
-          </div>
-          <textarea className={INPUT} rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-        </div>
-      </details>
+        <textarea className={INPUT} rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+      </div>
 
       {diffFromRecommended.length > 0 && (
         <div className="team-diff-box">

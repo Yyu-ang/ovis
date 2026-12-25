@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowUpDown, ArrowUpRight, Bell, ClipboardList, Clock, Folde
 import "./TeamDeskPanel.css";
 import { InboxBoard, type InboxSummary } from "./InboxPanel.tsx";
 import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
+import { SUPPORTED_AGENT_KINDS } from "../../../../packages/protocol/supported-agents.ts";
 import {
   applyFleetTemplates,
   authorizeTeamTarget,
@@ -121,7 +122,7 @@ export function normalizeMemberForSave(member: TeamMember): TeamMember {
   const startCommand = rawStart?.trim() ?? "";
   const purpose = rawPurpose?.trim() ?? "";
   return {
-    ...rest, name, agent_id: agentId, workspaces,
+    ...rest, name, agent_id: agentId, workspaces, session_policy: "create",
     ...(workspace === "" ? {} : { workspace }),
     ...(model === "" ? {} : { model }),
     ...(thinking === "" ? {} : { thinking_level: thinking }),
@@ -791,11 +792,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
       ...member.workspaces,
       ...(currentWorkspace === "" ? [] : [currentWorkspace]),
     ])].sort();
-    const agentChoices = [...new Set([...agentKinds, ...(member.agent_id === "" ? [] : [member.agent_id]), "pi", "claude", "codex", "hermes"])].sort();
-    const sessionsHere = discovered.filter((item) =>
-      (member.machine === "" || item.machine === member.machine)
-      && (currentWorkspace === "" || item.workspace === currentWorkspace));
-    const boundSession = member.pane_id === undefined ? "" : (discovered.find((item) => item.pane === member.pane_id)?.key ?? `pane:${member.pane_id}`);
+    const agentChoices = [...new Set([...SUPPORTED_AGENT_KINDS, ...agentKinds, ...(member.agent_id === "" ? [] : [member.agent_id])])].sort();
     const machineHint = member.machine.trim() === "" ? ""
       : machineRow === undefined ? "未在已添加的机器中找到这个名字"
       : !machineRow.enabled ? "该机器已停用"
@@ -805,7 +802,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
       <div className="team-member">
         <div className="team-member-head">
           {member.agent_id !== "" && <AgentMark agent={member.agent_id} size={20} />}
-          <input className={INPUT} value={member.name} placeholder="成员名称（留空自动用 Agent · 工作区）" aria-label={t("Member name")}
+          <input className={INPUT} value={member.name} placeholder="成员名称（可自定义，留空自动用 Agent · 工作区）" aria-label={t("Member name")}
             onChange={(event) => onChange({ ...member, name: event.target.value })} />
           <label className="team-check whitespace-nowrap">
             <input type="checkbox" checked={member.enabled}
@@ -846,32 +843,6 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
               {agentChoices.map((kind) => <option key={kind} value={kind}>{kind}</option>)}
             </select>
           </label>
-          <label className={LABEL}>{t("Pick a discovered session")}
-            <select className={INPUT} value={boundSession} onChange={(event) => {
-              const key = event.target.value;
-              if (key === "") { const { pane_id: _drop, ...rest } = member; onChange(rest); return; }
-              const found = discovered.find((item) => item.key === key);
-              if (found === undefined) return;
-              onChange({
-                ...member, agent_id: found.agent, machine: found.machine, machine_id: found.machineId,
-                pane_id: found.pane, workspace_id: found.workspaceId, workspace: found.workspace,
-                workspaces: member.workspaces.includes(found.workspace) ? member.workspaces : [...member.workspaces, found.workspace],
-                name: member.name === "" ? `${found.agent} · ${found.workspace}` : member.name,
-              });
-            }}>
-              <option value="">
-                {discovered.length === 0 ? t("No discovered sessions on connected PCs")
-                  : sessionsHere.length === 0 ? "这台机器/工作区下没有发现会话：不绑定，按会话策略自动处理"
-                  : t("Choose machine / workspace / session…")}
-              </option>
-              {sessionsHere.map((item) => (
-                <option key={item.key} value={item.key}>{item.machine} / {item.workspace} / {item.agent} ({item.status})</option>
-              ))}
-              {boundSession !== "" && !sessionsHere.some((item) => item.key === boundSession) && (
-                <option value={boundSession}>当前绑定：{boundSession.replace(/^pane:/, "pane ")}</option>
-              )}
-            </select>
-          </label>
           <label className={LABEL}>模型（可选）
             <input className={INPUT} value={member.model ?? ""} placeholder="留空用 Agent 默认模型"
               onChange={(event) => onChange({ ...member, model: event.target.value })} />
@@ -880,32 +851,14 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             <input className={INPUT} list="team-thinking-levels" value={member.thinking_level ?? ""} placeholder={THINKING_LEVELS.slice(0, 4).join(" / ")}
               onChange={(event) => onChange({ ...member, thinking_level: event.target.value })} />
           </label>
-          <label className={LABEL}>{t("Session policy")}
-            <select className={INPUT} value={member.session_policy}
-              onChange={(event) => onChange({ ...member, session_policy: event.target.value as TeamMember["session_policy"] })}>
-              <option value="create">{t("Create a new session")}（默认）</option>
-              <option value="reuse_idle">{t("Reuse an idle session")}</option>
-            </select>
-          </label>
-          <label className={LABEL}>{t("Start command (optional)")}
-            <input className={INPUT} value={member.start_command ?? ""} placeholder="codex / claude / pi …"
-              onChange={(event) => onChange({ ...member, start_command: event.target.value })} />
-          </label>
-          <label className={LABEL}>{t("Capabilities (comma separated)")}
-            <input className={INPUT} value={member.capabilities.join(", ")}
-              onChange={(event) => onChange({ ...member, capabilities: splitList(event.target.value) })} />
-          </label>
-          <label className={LABEL}>{t("Allowed workspaces (comma separated)")}
-            <input className={INPUT} value={member.workspaces.join(", ")}
-              onChange={(event) => onChange({ ...member, workspaces: splitList(event.target.value) })} />
+          <label className={LABEL}>用途
+            <input className={INPUT} value={member.purpose ?? ""} placeholder="如 代码开发 / 审计 / 科研计算"
+              onChange={(event) => onChange({ ...member, purpose: event.target.value })} />
           </label>
         </div>
-        <span className="team-hint">会话策略默认创建新会话；已有会话只是可选绑定，不绑定也不影响保存。启动命令用于「通过指令运行其他 Agent」：创建新会话时先启动该命令再下发任务（如 codex --full-auto）；绑定已有会话时不需要。</span>
+        <span className="team-hint">直接填写工作区、机器、Agent、模型、思考等级和用途即可保存；默认创建新会话。</span>
         <datalist id="team-member-workspaces">{workspaceChoices.map((name) => <option key={name} value={name} />)}</datalist>
         <datalist id="team-member-machines">{(machines ?? []).map((machine) => <option key={machine.id} value={machine.name} />)}</datalist>
-        {(member.pane_id !== undefined || member.workspace !== undefined) && (
-          <span className="team-member-foot"><Monitor aria-hidden="true" size={14} />{member.machine} / {member.workspace ?? "—"} / {member.pane_id ?? "—"}</span>
-        )}
       </div>
     );
   };
@@ -1122,7 +1075,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 <Plus size={14} />{t("Add member")}
               </button>
             </div>
-            <span className="team-config-section-sub">舰队成员实际执行需求（协调员只做规划与派发建议）。每人可直接填工作区、目标机器、Agent 类型、模型和思考等级；已有会话只作为可选绑定。</span>
+            <span className="team-config-section-sub">舰队成员实际执行需求（协调员只做规划与派发建议）。每人可直接填名称、工作区、目标机器、Agent、模型、思考等级和用途；默认创建新会话。</span>
             {draft.executors.length === 0 && <span className="team-hint">还没有舰队成员：点「添加成员」手工填写，或先用上方「AI 协助配置」生成建议。</span>}
             {draft.executors.map((member, index) => (
               <div key={member.id}>
@@ -1160,7 +1113,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             ))}
             <datalist id="team-fleet-machines">{(machines ?? []).map((row) => <option key={row.id} value={row.name} />)}</datalist>
             <datalist id="team-fleet-workspaces">{((machines ?? []).flatMap((row) => row.snapshot?.workspaces ?? []).map((ws) => ws.label).filter((label, index, list) => list.indexOf(label) === index)).map((label) => <option key={label} value={label} />)}</datalist>
-            <datalist id="team-fleet-agents">{[...new Set([...agentKinds, "pi", "claude", "codex", "hermes"])].map((kind) => <option key={kind} value={kind} />)}</datalist>
+            <datalist id="team-fleet-agents">{[...new Set([...SUPPORTED_AGENT_KINDS, ...agentKinds])].map((kind) => <option key={kind} value={kind} />)}</datalist>
           </section>
           <section className="team-config-section">
             <div className="team-config-section-head"><Settings2 size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Dispatch preferences")}</span></div>
