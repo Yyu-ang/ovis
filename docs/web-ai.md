@@ -63,4 +63,4 @@ Ovis 通过 Herdr 管理终端 AI。本文档记录 Web AI 会话（首个验证
 
 - packages/protocol/web-ai.ts — Web AI 地址、视图、会话类型与从面板列表取出会话
 - packages/protocol/web-ai.test.ts — 这些纯逻辑的测试
-- 复用：packages/protocol/browser-panel.ts、packages/protocol/browser-control.ts、apps/host/services/browser/browser-panels.ts、apps/host/services/browser/browser-control.ts
+- 实施交接单（完整计划）：docs/web-ai-implementation-plan.md
