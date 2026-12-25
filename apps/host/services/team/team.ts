@@ -601,6 +601,16 @@ export class TeamStore {
   async testCoordinator(input: { team_id?: string | undefined; coordinator?: unknown }): Promise<CoordinatorProbeResult> {
     let coordinator: TeamMember | null = null;
     if (input.coordinator !== undefined) {
+      const raw = input.coordinator !== null && typeof input.coordinator === "object" && !Array.isArray(input.coordinator)
+        ? input.coordinator as Record<string, unknown> : null;
+      if (raw !== null && raw["mode"] === "acp") {
+        const acpRaw = raw["acp"];
+        const acpObj = acpRaw !== null && typeof acpRaw === "object" && !Array.isArray(acpRaw) ? acpRaw as Record<string, unknown> : null;
+        const command = acpObj?.["command"];
+        if (acpObj === null || typeof command !== "string" || command.trim() === "") {
+          return { ok: false, mode: "acp", code: "missing_acp_config", warnings: [], error: "ACP coordinator requires acp.command." };
+        }
+      }
       coordinator = teamMemberFrom(input.coordinator);
       if (coordinator === null) {
         return { ok: false, mode: "session", code: "invalid_coordinator", warnings: [], error: "Coordinator config is invalid (check id, name, agent_id, machine, and acp.command/env_refs when mode=acp)." };
@@ -800,14 +810,20 @@ export class TeamStore {
         return fail(400, "unknown_agent", `Unknown agent "${entry.agent_id}" in fleet template ${entry.id}: pick an agent Ovis discovers (Settings → Agents).`);
       }
     }
-    const at = this.doc.teams.findIndex((item) => item.id === team.id);
+    const normalize = (member: TeamMember): TeamMember => member.mode === "acp" ? { ...member, agent_id: "acp" } : member;
+    const normalized: TeamConfig = {
+      ...team,
+      coordinator: team.coordinator === null ? null : normalize(team.coordinator),
+      executors: team.executors.map(normalize),
+    };
+    const at = this.doc.teams.findIndex((item) => item.id === normalized.id);
     const prev = at >= 0 ? this.doc.teams[at]! : null;
-    if (prev !== null && !sameAcpConfig(prev.coordinator, team.coordinator)) {
-      this.acp.closeTeam?.(team.id);
+    if (prev !== null && !sameAcpConfig(prev.coordinator, normalized.coordinator)) {
+      this.acp.closeTeam?.(normalized.id);
     }
-    if (at >= 0) this.doc.teams[at] = team; else this.doc.teams.push(team);
+    if (at >= 0) this.doc.teams[at] = normalized; else this.doc.teams.push(normalized);
     this.save();
-    return { ok: true, value: team };
+    return { ok: true, value: normalized };
   }
 
   createTask(teamId: string, requirement: string, references: readonly string[]): TeamOutcome<TeamTask> {

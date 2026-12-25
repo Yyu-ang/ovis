@@ -726,9 +726,11 @@ export class AcpCoordinatorClient implements AcpCoordinatorRunner {
       };
     } catch (error) {
       const stderr = error instanceof AcpTimeoutError ? conn.stderrSummary : "";
+      const message = error instanceof Error ? error.message : String(error);
+      const spawnFailed = /^ACP process error:|\bENOENT\b|Executable not found in \$PATH/i.test(message);
       return {
-        ok: false, mode: "acp", code: error instanceof AcpTimeoutError ? "acp_timeout" : "acp_probe_failed", warnings,
-        error: acpFailureMessage(error instanceof Error ? error.message : String(error), config, stderr),
+        ok: false, mode: "acp", code: spawnFailed ? "acp_spawn_failed" : error instanceof AcpTimeoutError ? "acp_timeout" : "acp_probe_failed", warnings,
+        error: acpFailureMessage(message, config, stderr),
       };
     } finally {
       this.disposeConn(conn);

@@ -124,6 +124,37 @@ const formatTeamTime = (iso: string): string => {
   const sameDay = new Date().toDateString() === date.toDateString();
   return sameDay ? date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : date.toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 };
+const probeModeOf = (value: TeamMember["mode"]): "session" | "acp" => value === "acp" ? "acp" : "session";
+
+/** Parse coordinator probe HTTP/network failures into a displayable result; old builds answer 404 No team route. */
+export function coordinatorProbeFailure(status: number, mode: TeamMember["mode"], body: unknown, revision?: string | null): CoordinatorProbeResult {
+  const record = body !== null && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
+  const rawError = record?.["error"];
+  const detail = rawError !== null && typeof rawError === "object" && !Array.isArray(rawError) ? rawError as Record<string, unknown> : null;
+  const rawCode = typeof record?.["code"] === "string" ? record["code"]
+    : typeof detail?.["code"] === "string" ? detail["code"] : undefined;
+  const message = typeof record?.["message"] === "string" ? record["message"]
+    : detail !== null && typeof detail["message"] === "string" ? detail["message"]
+      : typeof rawError === "string" ? rawError : `Coordinator probe failed (HTTP ${status})`;
+  const resolvedMode = probeModeOf(mode);
+  if (message.includes("No team route /api/team/coordinator/test") && (rawCode === undefined || rawCode === "not_found" || status === 404)) {
+    const rev = typeof revision === "string" && revision.trim() !== "" ? revision : "未知";
+    return {
+      ok: false, mode: resolvedMode, warnings: [], code: rawCode ?? "not_found",
+      error: `当前运行的 Ovis 版本不支持协调员检测，请先升级到含该接口的版本。当前运行 revision: ${rev}。${message}`,
+    };
+  }
+  return { ok: false, mode: resolvedMode, warnings: [], error: message, ...(rawCode === undefined ? {} : { code: rawCode }) };
+}
+
+async function currentWebUiRevision(): Promise<string | null> {
+  try {
+    const res = await apiFetch("/api/health");
+    if (!res.ok) return null;
+    const data = await res.json() as { web_ui?: { revision?: unknown } };
+    return typeof data?.web_ui?.revision === "string" && data.web_ui.revision.trim() !== "" ? data.web_ui.revision : null;
+  } catch { return null; }
+}
 
 export interface TeamJumpSource {
   readonly machine?: string | undefined;
@@ -480,11 +511,13 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
 
   const testCoordinator = async (coordinator: TeamMember): Promise<void> => {
     setProbing(true); setProbeResult(null);
+    const payload: TeamMember = coordinator.mode === "acp" ? { ...coordinator, agent_id: "acp" } : coordinator;
+    const mode = payload.mode ?? "session";
     try {
       const res = await apiFetch("/api/team/coordinator/test", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ coordinator }),
+        body: JSON.stringify({ coordinator: payload }),
       });
       const data: unknown = await res.json().catch(() => null);
       const record = data !== null && typeof data === "object" ? data as Record<string, unknown> : null;
@@ -492,13 +525,14 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
         setProbeResult(record as unknown as CoordinatorProbeResult);
         return;
       }
-      const error = record?.["error"];
-      const detail = error !== null && typeof error === "object" ? error as Record<string, unknown> : null;
-      const message = detail !== null && typeof detail["message"] === "string" ? detail["message"]
-        : typeof error === "string" ? error : `Coordinator probe failed (HTTP ${res.status})`;
-      setProbeResult({ ok: false, mode: coordinator.mode ?? "session", warnings: [], error: message });
+      const probeText = typeof record?.["message"] === "string" ? record["message"] : "";
+      const revision = probeText.includes("No team route /api/team/coordinator/test") ? await currentWebUiRevision() : null;
+      setProbeResult(coordinatorProbeFailure(res.status, mode, data, revision));
     } catch (error) {
-      setProbeResult({ ok: false, mode: coordinator.mode ?? "session", warnings: [], error: error instanceof Error ? error.message : String(error) });
+      const message = error instanceof Error ? error.message : String(error);
+      const code = error !== null && typeof error === "object" && typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : undefined;
+      const revision = message.includes("No team route /api/team/coordinator/test") ? await currentWebUiRevision() : null;
+      setProbeResult(coordinatorProbeFailure(0, mode, { ...(code === undefined ? {} : { code }), message }, revision));
     } finally { setProbing(false); }
   };
 
@@ -525,7 +559,9 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     if (draft === null) return;
     setNotice(null); setBusy(true);
     try {
-      const saved = await postJson<TeamConfig>("/api/team/teams", draft);
+      const coordinator = draft.coordinator !== null && draft.coordinator.mode === "acp"
+        ? { ...draft.coordinator, agent_id: "acp" } : draft.coordinator;
+      const saved = await postJson<TeamConfig>("/api/team/teams", { ...draft, coordinator });
       setTeamId(saved.id);
       setConfiguring(false); setDraft(null); setAssistResult(null);
       await load();
@@ -819,7 +855,10 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   const coord = draft.coordinator;
                   const mode = coord.mode ?? "session";
                   const acp: TeamAcpConfig = coord.acp ?? { command: "hermes", args: ["acp"], lifecycle: "on_demand", permission_mode: "read_only" };
-                  const setCoord = (next: TeamMember): void => { setDraft({ ...draft, coordinator: next }); setProbeResult(null); };
+                  const setCoord = (next: TeamMember): void => {
+                    const normalized = next.mode === "acp" ? { ...next, agent_id: "acp" } : next;
+                    setDraft({ ...draft, coordinator: normalized }); setProbeResult(null);
+                  };
                   return (
                     <div className="flex flex-col gap-2">
                       <div className="team-dispatch-grid">
@@ -827,7 +866,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                           <select className={INPUT} value={mode} onChange={(e) => {
                             const nextMode = e.target.value as "session" | "acp";
                             if (nextMode === "acp") {
-                              setCoord({ ...coord, mode: "acp", agent_id: coord.agent_id || "acp", machine: coord.machine || (machines?.[0]?.name ?? "local"), acp });
+                              setCoord({ ...coord, mode: "acp", agent_id: "acp", machine: coord.machine || (machines?.[0]?.name ?? "local"), acp });
                             } else {
                               const { acp: _drop, ...rest } = coord;
                               setCoord({ ...rest, mode: "session" });
@@ -838,7 +877,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                           </select>
                         </label>
                         <div className={LABEL} style={{ justifyContent: "flex-end" }}>
-                          <button type="button" className={BTN} disabled={probing} onClick={() => void testCoordinator(coord)}>
+                          <button type="button" className={BTN} disabled={probing} onClick={() => void testCoordinator(mode === "acp" ? { ...coord, agent_id: "acp" } : coord)}>
                             {probing ? "检测中…" : "测试协调员连接"}
                           </button>
                         </div>
@@ -877,10 +916,9 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                               <input className={INPUT} value={acp.cwd ?? ""} placeholder="留空使用宿主默认目录"
                                 onChange={(e) => { const { cwd: _drop, ...rest } = acp; setCoord({ ...coord, acp: e.target.value ? { ...rest, cwd: e.target.value } : rest }); }} />
                             </label>
-                            <label className={LABEL}>Agent 类型标识
-                              <input className={INPUT} value={coord.agent_id} placeholder="acp / hermes / codex"
-                                onChange={(e) => setCoord({ ...coord, agent_id: e.target.value })} />
-                            </label>
+                            <div className={LABEL}>Agent 类型标识
+                              <div className="team-hint">acp（固定；实际执行的是 acp.command）</div>
+                            </div>
                             <label className={LABEL}>生命周期
                               <select className={INPUT} value={acp.lifecycle ?? "on_demand"}
                                 onChange={(e) => setCoord({ ...coord, acp: { ...acp, lifecycle: e.target.value as "on_demand" | "persistent" } })}>
@@ -911,6 +949,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                                 }} />
                             </label>
                           </div>
+                          <span className="team-hint">实际执行的是 acp.command：<code>{acp.command || "（未填写）"}{(acp.args ?? []).length > 0 ? " " + (acp.args ?? []).join(" ") : ""}</code>；Agent 类型固定为 <code>acp</code>。</span>
                           <span className="team-hint">通过标准 ACP (JSON-RPC 2.0 over stdio) 协商能力；若 Agent 不支持 loadSession 或模型选择，会给出兼容提示。</span>
                         </div>
                       ) : memberEditor(coord, setCoord, () => { setDraft({ ...draft, coordinator: null }); setProbeResult(null); })}
@@ -921,6 +960,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                           {probeResult.mode === "acp" && probeResult.ok && (
                             <div>会话恢复 (loadSession): {probeResult.supports_load_session ? "支持" : "不支持（重启后将新开会话）"} · 模型切换: {probeResult.supports_model ? "支持" : "未声明"}</div>
                           )}
+                          {probeResult.code && <div>错误码：<code>{probeResult.code}</code></div>}
                           {probeResult.error && <div>{probeResult.error}</div>}
                           {probeResult.warnings.length > 0 && <div>提示：{probeResult.warnings.join("；")}</div>}
                         </div>
