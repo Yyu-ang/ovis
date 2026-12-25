@@ -4,6 +4,7 @@ import "./TeamDeskPanel.css";
 import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
 import {
   applyFleetTemplates,
+  authorizeTeamTarget,
   computePlanDiff,
   isSafeEnvRef,
   splitCommandArgs,
@@ -17,6 +18,7 @@ import {
   type TeamFleetTemplate,
   type TeamMember,
   type TeamTask,
+  type TeamTaskPlan,
   type TeamTaskState,
   type TeamDispatchRecord,
 } from "../../../../packages/protocol/team-desk.ts";
@@ -261,6 +263,19 @@ export function teamJumpSearch(machines: readonly Machine[], source: TeamJumpSou
   });
 }
 
+/** Why confirming the stored plan as-is must go to the dispatch editor instead of POSTing /confirm:
+ * a stale plan would fail team authorization (issue #49). */
+export function planConfirmProblem(team: TeamConfig | undefined, plan: TeamTaskPlan): string | null {
+  for (const target of [plan, ...(plan.targets ?? [])]) {
+    const check = authorizeTeamTarget(team, target);
+    if (check.ok) continue;
+    return target === plan
+      ? `${check.message}，请在派发配置中重新选择后再确认派发。`
+      : `方案的附加派发目标已失效（${check.message}），请退回协调员重新提交方案。`;
+  }
+  return null;
+}
+
 /**
  * Team Desk (team requirement center): requirement cards in a 1-4 column grid, a team
  * configuration view built from discovered machines/workspaces/sessions, and a
@@ -476,6 +491,16 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   };
 
   const confirmAndDispatch = async (task: TeamTask, overrides: PlanDispatchOverrides = {}): Promise<void> => {
+    // The stored plan can outlive its executor (team config edited since the coordinator replied).
+    // Confirm as-is would fail team authorization, so open the dispatch editor to pick a valid member (#49).
+    if (Object.keys(overrides).length === 0 && task.plan !== null) {
+      const problem = planConfirmProblem(state.teams.find((item) => item.id === task.team_id), task.plan);
+      if (problem !== null) {
+        openDetail(task);
+        setNotice(problem);
+        return;
+      }
+    }
     const confirmed = await act(`/api/team/tasks/${task.id}/confirm`, overrides);
     if (confirmed !== null && confirmed.state === "awaiting_dispatch") {
       const dispatched = await act(`/api/team/tasks/${task.id}/dispatch`);
@@ -1200,7 +1225,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 <div className="team-meta">
                   <span className="team-meta-row">
                     {executor !== undefined ? <AgentMark agent={executor.agent_id} size={15} /> : <User aria-hidden="true" />}
-                    {t("Executor")} <b>{executor?.name ?? "—"}</b>
+                    {t("Executor")} <b>{executor?.name ?? task.plan?.executor_id ?? "—"}</b>
                   </span>
                   <span className="team-meta-row"><Monitor aria-hidden="true" />{t("Target machine")} <b>{task.plan?.machine ?? executor?.machine ?? "—"}</b></span>
                   <span className="team-meta-row"><Folder aria-hidden="true" />{t("Workspace")} <b>{task.plan?.workspace ?? "—"}</b></span>

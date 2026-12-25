@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Maximize2, RefreshCw, Save, Send, X } from "lucide-react";
 import {
+  authorizeTeamTarget,
   computePlanDiff,
   isSafeEnvRef,
   splitCommandArgs,
@@ -49,6 +50,19 @@ function formatArgsInput(args: readonly string[] | undefined): string {
   return args.map((arg) => (/\s|"/.test(arg) ? `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : arg)).join(" ");
 }
 
+/** The plan's own executor while it is still an enabled team member, otherwise the closest enabled
+ * member (same machine, then any), so the dispatch editor never starts on a stale executor (#49). */
+export function defaultDispatchExecutor(
+  plan: TeamTaskPlan, enabledExecutors: readonly TeamConfig["executors"][number][],
+): TeamConfig["executors"][number] | undefined {
+  const usable = enabledExecutors.filter((m) => m.enabled);
+  const exact = usable.find((m) => m.id === plan.executor_id);
+  if (exact !== undefined) return exact;
+  return usable.find((m) => plan.machine_id !== undefined && m.machine_id === plan.machine_id)
+    ?? usable.find((m) => m.machine === plan.machine)
+    ?? usable[0];
+}
+
 /**
  * Issue #8: Editable dispatch configuration preview shown before confirming or retrying a failed dispatch.
  * Uses coordinator recommendation as default, links machine (by id when available) → executor → workspace → pane/model,
@@ -85,17 +99,21 @@ export function TeamDispatchEditor({
   // creates a new team/executor identity, which would throw away edits still in progress.
   useEffect(() => {
     const nextPlan = task.plan!;
-    const exec = enabledExecutors.find((m) => m.id === nextPlan.executor_id);
-    setMachineId(nextPlan.machine_id ?? exec?.machine_id ?? "");
-    setMachineName(nextPlan.machine);
-    setExecutorId(nextPlan.executor_id);
-    setWorkspace(nextPlan.workspace);
-    setPaneId(nextPlan.pane_id ?? exec?.pane_id ?? "");
-    setAgentId(nextPlan.agent_id ?? exec?.agent_id ?? "");
-    setModel(nextPlan.model ?? "");
-    setSessionPolicy(nextPlan.session_policy ?? exec?.session_policy ?? "reuse_idle");
-    setStartCommand(nextPlan.start_command ?? exec?.start_command ?? "");
-    setLaunchArgsText(formatArgsInput(nextPlan.launch_args));
+    const exec = defaultDispatchExecutor(nextPlan, enabledExecutors);
+    // The plan can outlive its executor or the executor's machine/workspace authorization (team config
+    // edited since the coordinator replied); realign with a valid member so confirm passes (#49).
+    const substituted = exec !== undefined && (exec.id !== nextPlan.executor_id || !authorizeTeamTarget(team, nextPlan).ok);
+    setMachineId(substituted ? (exec?.machine_id ?? "") : (nextPlan.machine_id ?? exec?.machine_id ?? ""));
+    setMachineName(substituted ? (exec?.machine ?? nextPlan.machine) : nextPlan.machine);
+    setExecutorId(exec?.id ?? nextPlan.executor_id);
+    setWorkspace(substituted && exec !== undefined && exec.workspaces.length > 0 && !exec.workspaces.includes(nextPlan.workspace)
+      ? (exec.workspaces[0] ?? nextPlan.workspace) : nextPlan.workspace);
+    setPaneId(substituted ? (exec?.pane_id ?? "") : (nextPlan.pane_id ?? exec?.pane_id ?? ""));
+    setAgentId(substituted ? (exec?.agent_id ?? "") : (nextPlan.agent_id ?? exec?.agent_id ?? ""));
+    setModel(substituted ? (exec?.model ?? "") : (nextPlan.model ?? ""));
+    setSessionPolicy(substituted ? (exec?.session_policy ?? "reuse_idle") : (nextPlan.session_policy ?? exec?.session_policy ?? "reuse_idle"));
+    setStartCommand(substituted ? (exec?.start_command ?? "") : (nextPlan.start_command ?? exec?.start_command ?? ""));
+    setLaunchArgsText(substituted ? "" : formatArgsInput(nextPlan.launch_args));
     setEnvRef(nextPlan.env_ref ?? "");
     setPrompt(nextPlan.prompt);
     setCustomModel(false);
@@ -306,6 +324,7 @@ export function TeamDispatchEditor({
 
   const modelMatchesList = model === "" || (modelState?.models.some((m) => m.id === model) ?? false);
   const allSameAsRec = diffFromRecommended.length === 0;
+  const planBlocked = !authorizeTeamTarget(team, plan).ok;
 
   return (
     <section className="team-dispatch-box" data-testid="team-dispatch-editor">
@@ -386,6 +405,12 @@ export function TeamDispatchEditor({
           {modelNote && <span className="team-hint">{modelNote}</span>}
         </label>
       </div>
+
+      {planBlocked && selectedExecutor !== null && (
+        <p className="team-hint" data-testid="team-dispatch-stale-note">
+          原方案推荐的执行者「{plan.executor_id}」或其机器/工作区已不通过团队校验，已默认改为「{selectedExecutor.name}」；确认前可再调整。
+        </p>
+      )}
 
       <details className="team-member-advanced">
         <summary>高级配置（会话策略、启动命令、参数、环境引用、提示词）</summary>
