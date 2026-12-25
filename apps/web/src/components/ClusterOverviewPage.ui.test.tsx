@@ -1,0 +1,118 @@
+/**
+ * The cluster overview page (#64) on the fixture: the board it draws, picking out a selection for the
+ * summary panel, a new cluster, a move, and the two context-menu actions (jump and instruction).
+ */
+import { afterEach, beforeEach, expect, it, mock } from "bun:test";
+import { act } from "react";
+import { openPage, type Page } from "../lib/page.fixture.ts";
+import { clusterOverviewFixture, type ClusterCommandApi, type ClusterWriteApi } from "../lib/clusterOverview.ts";
+import { ClusterOverviewPage } from "./ClusterOverviewPage.tsx";
+
+let page: Page;
+const savedAssignments: { sessionId: string; clusterId: string | null }[] = [];
+const savedClusters: { id: string; name: string }[] = [];
+const sent: { sessionId: string; text: string }[] = [];
+const writeApi: ClusterWriteApi = {
+  saveAssignment: async (assignment) => { savedAssignments.push({ sessionId: assignment.sessionId, clusterId: assignment.clusterId }); },
+  saveCluster: async (cluster) => { savedClusters.push({ id: cluster.id, name: cluster.name }); },
+};
+const commandApi: ClusterCommandApi = { sendInstruction: async (sessionId, text) => { sent.push({ sessionId, text }); } };
+
+const click = (element: Element) => act(async () => { element.dispatchEvent(new page.window.MouseEvent("click", { bubbles: true })); });
+const contextMenu = (element: Element) => act(async () => { element.dispatchEvent(new page.window.MouseEvent("contextmenu", { bubbles: true, clientX: 30, clientY: 40 })); });
+const submit = (form: Element) => act(async () => { form.dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true })); });
+
+beforeEach(async () => {
+  savedAssignments.length = 0;
+  savedClusters.length = 0;
+  sent.length = 0;
+  page = openPage();
+  page.setGlobals({ CustomEvent: page.window.CustomEvent });
+  await page.render(
+    <ClusterOverviewPage overview={clusterOverviewFixture()} writeApi={writeApi} commandApi={commandApi} now={() => "2026-12-26T09:00:00Z"} />,
+  );
+});
+
+afterEach(async () => { await page.close(); });
+
+it("draws a box per cluster with its name, session count and per-status counts", () => {
+  const clusters = page.container.querySelectorAll('[data-testid="ov-cluster"]');
+  expect(clusters.length).toBe(3);
+  const release = page.one('[data-testid="ov-cluster"][data-cluster-id="c-ovis"]');
+  expect(release.querySelector(".ov-cluster-name")?.textContent).toBe("ovis release");
+  expect(release.querySelector('[data-testid="cluster-total"]')?.textContent).toBe("4 sessions");
+  const counts = release.querySelector('[data-testid="cluster-counts"]')!;
+  expect(counts.querySelector('[data-status="blue"]')?.textContent?.trim()).toBe("2");
+  expect(counts.querySelector('[data-status="red"]')?.textContent?.trim()).toBe("1");
+  expect(page.one('[data-testid="ov-unassigned"]').querySelector('[data-testid="cluster-total"]')?.textContent).toBe("2 sessions");
+});
+
+it("shows a workspace box under every cluster that holds one of its sessions", () => {
+  const boxes = page.container.querySelectorAll('[data-workspace-id="w-ovis"]');
+  expect([...boxes].map((box) => box.getAttribute("data-cluster-id")).sort()).toEqual(["c-ovis", "c-tools", "unassigned"]);
+  const inTools = page.one('[data-testid="ov-workspace"][data-workspace-id="w-ovis"][data-cluster-id="c-tools"]');
+  expect(inTools.querySelectorAll('[data-testid="ov-session"]').length).toBe(1);
+  const inRelease = page.one('[data-testid="ov-workspace"][data-workspace-id="w-ovis"][data-cluster-id="c-ovis"]');
+  expect(inRelease.querySelectorAll('[data-testid="ov-session"]').length).toBe(2);
+});
+
+it("fills the summary panel from the selected session, workspace and cluster", async () => {
+  await click(page.one('[data-session-id="s-edge"]'));
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("edge pairing test");
+  expect(page.one('[data-testid="ov-detail-machine"]').textContent).toBe("Office-PC");
+  expect(page.one('[data-testid="ov-detail-status"]').textContent).toContain("Blocked");
+  expect(page.one('[data-testid="ov-detail-blocked"]').textContent).toContain("waiting for the user to confirm");
+  expect(page.one('[data-testid="ov-detail-report"]').textContent).toContain("needs a human confirmation");
+
+  await click(page.one('[data-testid="ov-workspace"][data-workspace-id="w-ovis"][data-cluster-id="c-ovis"] .ov-workspace-head'));
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("ovis");
+  expect(page.one('[data-testid="ov-detail-cluster"]').textContent).toContain("ovis release");
+  expect(page.one('[data-testid="ov-detail-cluster"]').textContent).toContain("word toolchain");
+
+  await click(page.one('[data-testid="ov-cluster"][data-cluster-id="c-ovis"] .ov-cluster-head'));
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("ovis release");
+  expect(page.one('[data-testid="ov-detail-machine"]').textContent).toContain("Build-PC");
+  expect(page.one('[data-testid="ov-detail-machine"]').textContent).toContain("Office-PC");
+});
+
+it("creates a new cluster from the top bar and saves it through the write API", async () => {
+  await click(page.one('[data-testid="ov-new-cluster"]'));
+  await page.type(page.one('[data-testid="ov-new-cluster-input"]'), "release train");
+  await submit(page.one('[data-testid="ov-new-cluster-input"]').closest("form")!);
+  const created = page.one('[data-testid="ov-cluster"][data-cluster-id="cluster-4"]');
+  expect(created.querySelector(".ov-cluster-name")?.textContent).toBe("release train");
+  expect(savedClusters).toEqual([{ id: "cluster-4", name: "release train" }]);
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("release train");
+});
+
+it("moves a session to another cluster from the summary panel and saves the assignment at once", async () => {
+  await click(page.one('[data-session-id="s-64-data"]'));
+  const select = page.one<HTMLSelectElement>('[data-testid="ov-move-select"]');
+  await act(async () => {
+    select.value = "c-ovis";
+    select.dispatchEvent(new page.window.Event("change", { bubbles: true }));
+  });
+  expect(savedAssignments).toEqual([{ sessionId: "s-64-data", clusterId: "c-ovis" }]);
+  expect(page.one('[data-testid="ov-cluster"][data-cluster-id="c-ovis"] [data-testid="cluster-total"]').textContent).toBe("5 sessions");
+  expect(page.one('[data-cluster-id="c-ovis"] [data-session-id="s-64-data"]')).toBeTruthy();
+});
+
+it("opens the two context-menu actions; send instruction calls the command API and shows a notice", async () => {
+  await contextMenu(page.one('[data-session-id="s-tray"]'));
+  const menu = page.one('[data-testid="ov-context-menu"]');
+  expect(menu.textContent).toContain("Jump to session");
+  expect(menu.textContent).toContain("Send instruction");
+  await click(page.one('[data-testid="ov-menu-send"]'));
+  expect(page.container.querySelector('[data-testid="ov-context-menu"]')).toBeNull();
+  await page.type(page.one('[data-testid="ov-instruction-text"]'), "re-run the tray test");
+  await submit(page.one('[data-testid="ov-instruction-form"]'));
+  await act(async () => { await Promise.resolve(); });
+  expect(sent).toEqual([{ sessionId: "s-tray", text: "re-run the tray test" }]);
+  expect(page.one('[data-testid="ov-notice"]').textContent).toContain("Instruction sent");
+});
+
+it("jumps to a session from the context menu by pushing the main app's address", async () => {
+  await contextMenu(page.one('[data-session-id="s-tray"]'));
+  await click(page.one('[data-testid="ov-menu-jump"]'));
+  expect(page.window.location.search).toBe("?machine=pc-office&ws=w-word-word-mcp-rust&pane=s-tray&view=chat");
+});

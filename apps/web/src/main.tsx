@@ -13,6 +13,7 @@ import "./styles.css";
 import { App } from "./App.tsx";
 import { InboxPage } from "./components/InboxPanel.tsx";
 import { TeamDeskPage } from "./components/TeamDeskPanel.tsx";
+import { ClusterOverviewPage } from "./components/ClusterOverviewPage.tsx";
 import { AppCrash, CrashProbe } from "./components/AppCrash.tsx";
 import { LazySurface } from "./components/LazySurface.tsx";
 import { loadChatView } from "./components/chatViewLoader.ts";
@@ -62,6 +63,7 @@ const initialSettings = startupSettings();
 const query = new URLSearchParams(pageSearch());
 const inboxOnly = query.get("inbox") === "1";
 const teamOnly = query.get("team") === "1";
+const overviewOnly = query.get("overview") === "1";
 if (signInReturn === null && reader === null && !query.get("settings")) {
   const view = query.get("view");
   const coarse = window.matchMedia?.("(pointer: coarse)").matches === true;
@@ -86,8 +88,8 @@ window.addEventListener("unhandledrejection", (event) => console.error("Ovis: un
 // blank, and an installed web app has no reload button: AppCrash offers one. It sits outside
 // SettingsProvider, which may be what threw.
 function RootSurface() {
-  // ?inbox=1 / ?team=1 standalone pages swap to the main app in place on jump: no reload.
-  const [standalone, setStandalone] = useState(inboxOnly || teamOnly);
+  // ?inbox=1 / ?team=1 / ?overview=1 standalone pages swap to the main app in place on jump: no reload.
+  const [standalone, setStandalone] = useState(inboxOnly || teamOnly || overviewOnly);
   useEffect(() => {
     const openMain = (): void => setStandalone(false);
     window.addEventListener("ovis:open-main", openMain);
@@ -97,6 +99,7 @@ function RootSurface() {
   if (reader !== null) return <LazySurface mode="page"><FileReader target={reader} /></LazySurface>;
   if (standalone && inboxOnly) return <InboxPage />;
   if (standalone && teamOnly) return <TeamDeskPage />;
+  if (standalone && overviewOnly) return <ClusterOverviewPage />;
   return <App />;
 }
 
