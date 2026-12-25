@@ -23,6 +23,7 @@ import type { ShellAgentLocator } from "../agents/shell-agents.ts";
 import type { AgentDetector } from "../panes/agent-catalog-detect.ts";
 import type { KeyPair } from "../../../packages/crypto/vendor/paseo-e2ee/e2ee.ts";
 import type { StateFolderHold } from "../platform/state-folder.ts";
+import type { ClassifyHostConfig } from "../services/classify/runner.ts";
 
 export type ServerOptions = {
   profile?: "machine";
@@ -135,4 +136,6 @@ export type ServerOptions = {
   sidecar?: boolean | (() => boolean);
   shellAgents?: ShellAgentLocator;
   agentDetector?: AgentDetector;
+  /** #64 classification wiring: executor (default dedicated Agent), tick/patrol intervals, ACP config. */
+  classify?: ClassifyHostConfig;
 };

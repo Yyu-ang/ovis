@@ -41,6 +41,11 @@ import type { InboxReport } from "../../packages/protocol/inbox.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
 import { TeamStore } from "./services/team/team.ts";
 import { ClusterStore } from "./services/clusters/cluster-store.ts";
+import { clusterOverviewSource } from "./services/clusters/overview-source.ts";
+import { AcpCoordinatorClient } from "./services/team/acp-coordinator.ts";
+import { createClusterClassificationAdapter } from "./services/classify/cluster-bridge.ts";
+import { classifyHostConfigFromEnv, createHostClassificationRuntime } from "./services/classify/runner.ts";
+import { startClassificationTicker } from "./services/classify/ticker.ts";
 import { resolveReportAgent } from "../../packages/protocol/report-agent.ts";
 import { canonicalAgentId, paneMatchesAgent, paneReadiness, paneReadyStatus, resolveMachineRoute, resolveWorkspaceTarget } from "./services/team/targets.ts";
 import type { TeamDispatchTarget } from "../../packages/protocol/team-desk.ts";
@@ -978,6 +983,27 @@ export function createServer(
   teamReporter = (report) => team.applyReport(report);
   linkReport = (report) => { team.recordReport(report); };
   inbox.startSync();
+  // #64 classification wiring: ClusterStore + the same multi-machine source as GET /api/overview,
+  // tick scheduled here and cleared on stop; a failed tick only logs.
+  const classifyAcp = new AcpCoordinatorClient();
+  const classifySource = clusterOverviewSource({ core, browserSnapshot, hostname, reports: () => inbox.list().reports });
+  const classificationAdapter = createClusterClassificationAdapter({
+    store: clusters,
+    machines: classifySource.machines,
+    reports: classifySource.reports ?? (() => inbox.list().reports),
+    stateDir,
+  });
+  const classificationRuntime = createHostClassificationRuntime({
+    config: options.classify ?? {},
+    adapter: classificationAdapter,
+    acp: classifyAcp,
+    teams: () => team.state().teams,
+  });
+  const classificationTicker = options.profile === "machine" ? null : startClassificationTicker({
+    service: classificationRuntime.service,
+    intervalMs: classificationRuntime.tickIntervalMs,
+    executor: classificationRuntime.executor,
+  });
   machines?.subscribe((event) => {
     if (event.type !== "machine-message" || event.machine_id === LOCAL_MACHINE || event.message.type !== "pane-moved") return;
     void seen.moved(event.machine_id, event.message.from, event.message.to).catch((error) => console.warn("seen: could not carry remote reads:", error));
@@ -1033,6 +1059,8 @@ export function createServer(
   async function stopHost(stopBridges?: () => void): Promise<void> {
     accountMove?.stop();
     accountMailbox.stop();
+    classificationTicker?.stop();
+    classifyAcp.close();
     inbox.stop();
     team.close();
     accountRows?.stop();
@@ -1445,6 +1473,7 @@ async function startServing(): Promise<void> {
         codexStatuslineHome: () => defaultCodexHome(capabilities().spawner === "core" ? answeredTerminalEnv(startEnv) : null),
       }),
       desktopActivity: process.env["OVIS_DESKTOP_APP"] === "1",
+      classify: classifyHostConfigFromEnv(startEnv),
       ...(lanConfig !== null && !("error" in lanConfig) ? { lanHttps: lanConfig } : {}) });
     ownership?.listening(instance.port, instance.hostname);
     if (profile) {

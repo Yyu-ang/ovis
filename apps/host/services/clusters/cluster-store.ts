@@ -274,6 +274,19 @@ export class ClusterStore {
   }
 
   /**
+   * 自动归类（#64 集成接线）专用：只更新某条既有归类的 suggestion 字段，不改 clusterId / locked / source。
+   * 用户锁定项的建议由此写入或清除（null = 清掉旧建议），归类逻辑永远不直接改动用户选择。
+   */
+  setSuggestion(sessionId: string, suggestion: ClusterSuggestion | null): Assignment | null {
+    const existing = this.assignments.get(sessionId);
+    if (existing === undefined) return null;
+    const next: Assignment = { ...existing, suggestion };
+    this.assignments.set(sessionId, next);
+    this.persist();
+    return cloneAssignment(next);
+  }
+
+  /**
    * 关闭的会话自动移除：`active` 按机器给出当前仍在的会话 id 集合。只清理快照已知的机器；
    * 机器离线（不在 active 里）时保留其历史归类。返回被移除的 sessionId。
    */
