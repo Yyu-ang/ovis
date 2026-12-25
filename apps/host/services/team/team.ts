@@ -1461,7 +1461,7 @@ export class TeamStore {
       `团队可用执行者（只能推荐启用的，工作区须在其允许范围）：${JSON.stringify(team.executors.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name, agent_id: m.agent_id, machine: m.machine, model: m.model ?? "", thinking_level: m.thinking_level ?? "", purpose: m.purpose ?? "", capabilities: m.capabilities, workspaces: m.workspaces })))}`,
       ...((team.fleet_templates ?? []).length > 0 ? [`舰队模板清单（协调员必须从清单中选择执行者配置，不要凭空发明机器/模型/Agent/思考等级/用途；executor_id 可填清单条目的 id 或 fleet-<id>，系统会按清单生成执行者配置，仍需用户确认后派发）：${JSON.stringify(team.fleet_templates!.filter((entry) => entry.enabled).map((entry) => ({ id: entry.id, executor_id: entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`, machine: entry.machine, workspace: entry.workspace, agent_id: entry.agent_id, model: entry.model ?? "", thinking_level: entry.thinking_level, purpose: entry.purpose })))}`] : []),
       ...(team.coordinator?.mode === "acp"
-        ? [`请直接回复一个结构化 JSON 方案（可用 \`\`\`json 代码块），或调用 ovis task submit-plan ${task.id} --file <plan.json>。`]
+        ? [`请直接回复一个结构化 JSON 方案（可用 \`\`\`json 代码块），不要调用任何工具、不要运行命令、不要写文件、也不要调用 ovis task submit-plan；本注入包已包含完善所需的全部信息，无法确定的事项写进 summary。`]
         : [`收到后可先回执：ovis task ack ${task.id}${head.feedback_id ? ` --delivery ${head.feedback_id}` : ""} --version ${version}；只读调查后回交：ovis task submit-plan ${task.id} --file <plan.json>`]),
       `plan.json 字段：title, summary, refined_requirement, prompt（完整执行提示词）, constraints[], acceptance[], executor_id, machine, workspace, coordinator_response（可选，说明如何回应返工意见）, 以及必须原样回显的 requirement_id: "${task.id}", requirement_version: ${version}（版本对不上会被拒绝，防串需求）。`,
       `无法确定的关键事项写进 summary 说明，不要猜。回交后停下等用户确认。`,
