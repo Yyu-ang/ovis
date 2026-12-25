@@ -79,4 +79,9 @@ export const TEAM_KO: Record<string, string> = {
   "Open session": "세션 열기",
   "Created session": "세션 자동 생성",
   "Reused idle session": "유휴 세션 재사용",
+  "Jump to session": "대화로 이동",
+  "Target machine is not available here.": "대상 컴퓨터를 사용할 수 없습니다.",
+  "Target machine is offline; cannot locate its session.": "대상 컴퓨터가 오프라인이라 세션을 확인할 수 없습니다.",
+  "The dispatched session and its workspace are closed.": "배포된 세션과 작업 공간이 모두 닫혀 있습니다.",
+  "Cannot locate the target machine or workspace for this requirement.": "이 PC에서 대상 컴퓨터나 작업 공간을 찾을 수 없습니다.",
 };

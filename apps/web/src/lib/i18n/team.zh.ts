@@ -79,4 +79,9 @@ export const TEAM_ZH: Record<string, string> = {
   "Open session": "打开会话",
   "Created session": "自动创建会话",
   "Reused idle session": "复用空闲会话",
+  "Jump to session": "跳转到对话",
+  "Target machine is not available here.": "目标机器不可用，无法跳转。",
+  "Target machine is offline; cannot locate its session.": "目标机器离线，无法确认会话状态。",
+  "The dispatched session and its workspace are closed.": "原派发会话与工作区均已关闭，无法跳转。",
+  "Cannot locate the target machine or workspace for this requirement.": "无法在当前设备定位目标机器或工作区。",
 };
