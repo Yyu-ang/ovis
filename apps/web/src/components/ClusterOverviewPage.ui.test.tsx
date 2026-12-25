@@ -117,3 +117,37 @@ it("jumps to a session from the context menu by pushing the main app's address",
   await click(page.one('[data-testid="ov-menu-jump"]'));
   expect(page.window.location.search).toBe("?machine=pc-office&ws=w-word-word-mcp-rust&pane=s-tray&view=chat");
 });
+
+async function sendInstructionWith(nextCommandApi?: ClusterCommandApi): Promise<string> {
+  await page.close();
+  page = openPage();
+  page.setGlobals({ CustomEvent: page.window.CustomEvent });
+  await page.render(
+    <ClusterOverviewPage overview={clusterOverviewFixture()} writeApi={writeApi} {...(nextCommandApi === undefined ? {} : { commandApi: nextCommandApi })} now={() => "2026-12-26T09:00:00Z"} />,
+  );
+  await contextMenu(page.one('[data-session-id="s-tray"]'));
+  await click(page.one('[data-testid="ov-menu-send"]'));
+  await page.type(page.one('[data-testid="ov-instruction-text"]'), "re-run the tray test");
+  await submit(page.one('[data-testid="ov-instruction-form"]'));
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  return page.one('[data-testid="ov-notice"]').textContent ?? "";
+}
+
+it("shows the host's reason when the instruction fails and never claims success", async () => {
+  const refusing: ClusterCommandApi = {
+    sendInstruction: async () => {
+      throw Object.assign(new Error("refused"), { code: "session_not_found", detail: "The session is closed or no longer open." });
+    },
+  };
+  const notice = await sendInstructionWith(refusing);
+  expect(notice).toContain("Could not send the instruction");
+  expect(notice).toContain("The session is closed or no longer open.");
+  expect(notice).not.toContain("Instruction sent");
+});
+
+it("marks a fixture instruction as not delivered when no host is connected", async () => {
+  const notice = await sendInstructionWith();
+  expect(notice).toContain("Fixture mode");
+  expect(notice).toContain("not sent");
+  expect(notice).not.toContain("Instruction sent");
+});

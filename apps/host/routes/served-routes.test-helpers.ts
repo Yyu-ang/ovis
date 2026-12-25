@@ -49,6 +49,7 @@ export const SERVED: Readonly<Record<RoutePath, string>> = {
   "clusters/assignments": "POST",
   "clusters/lock": "POST",
   "clusters/order": "POST",
+  "clusters/send-instruction": "POST",
   "clusters/suggestion": "POST",
   "commands/artifact": "POST",
   "commands/exec": "POST",

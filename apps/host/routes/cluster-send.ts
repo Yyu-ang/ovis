@@ -6,10 +6,10 @@
  * whether typing started (`ok`), nothing was or will be typed (`ok: false`), or the PC cannot
  * tell (`unknown: true`, which callers must not report as success).
  */
-import { withoutTrailingBreaks } from "../../../../packages/protocol/launch-rules.ts";
-import type { ServerMessage } from "../../../../packages/protocol/protocol.ts";
-import { inputReady, submitFrame, submitReceipts } from "../../../../packages/protocol/submit.ts";
-import { submitNotTyped } from "../../../../packages/protocol/submit-outcome.ts";
+import { withoutTrailingBreaks } from "../../../packages/protocol/launch-rules.ts";
+import type { ServerMessage } from "../../../packages/protocol/protocol.ts";
+import { inputReady, submitFrame, submitReceipts } from "../../../packages/protocol/submit.ts";
+import { submitNotTyped } from "../../../packages/protocol/submit-outcome.ts";
 import { markHostConnection } from "../core/connection-kinds.ts";
 import { connectionData, type Client } from "../core/connections.ts";
 import type { SocketGrant } from "../services/access/permission-manager.ts";

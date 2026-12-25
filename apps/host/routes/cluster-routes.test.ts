@@ -175,7 +175,7 @@ describe("POST /api/clusters/send-instruction：真投递到会话", () => {
   it("带 agent_session 的会话 id 也能找到目标 pane", async () => {
     const calls: ClusterInstruction[] = [];
     const withSession = snapshot([workspace("w1", "ovis")], [
-      pane({ pane_id: "a9", agent: "claude", agent_status: "working", agent_session: { agent: "claude", kind: "session", value: "s-1" } as HerdrPane["agent_session"] }),
+      pane({ pane_id: "a9", agent: "claude", agent_status: "working", agent_session: { agent: "claude", kind: "session", value: "s-1" } as NonNullable<HerdrPane["agent_session"]> }),
     ]);
     const { call } = setup([{ id: "local", name: "本机", snapshot: withSession }], false, async (instruction) => {
       calls.push(instruction);

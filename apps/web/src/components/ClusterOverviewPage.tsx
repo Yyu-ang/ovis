@@ -8,15 +8,16 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowUpRight, Folder, LayoutGrid, Lock, Plus, Send, X } from "lucide-react";
 import {
   SESSION_STATUSES,
-  SESSION_STATUS_LABEL,
   UNASSIGNED_ID,
   addCluster,
   browserDraftStorage,
   buildBoard,
   clusterApiHttp,
   changedAssignments,
-  clusterCommandStub,
+  clusterCommandHttp,
   clusterOverviewFixture,
+  commandFailureReason,
+  sessionStatusLabel,
   describeSelection,
   effectiveClusterId,
   jumpLinkForSession,
@@ -39,6 +40,7 @@ import {
   type OverviewWrite,
   type SessionStatus,
 } from "../lib/clusterOverview.ts";
+import { t } from "../lib/i18n.ts";
 import { ClusterCanvas } from "./ClusterCanvas.tsx";
 import "./ClusterOverviewPage.css";
 
@@ -52,12 +54,19 @@ export interface ClusterOverviewPageProps {
   readonly now?: () => string;
 }
 
-const SAVE_LABEL: Record<"idle" | "saving" | "saved" | "failed", string> = {
-  idle: "All changes saved",
-  saving: "Saving…",
-  saved: "All changes saved",
-  failed: "Could not reach the data layer; kept locally",
-};
+type SaveState = "idle" | "saving" | "saved" | "failed";
+
+function saveLabel(state: SaveState): string {
+  if (state === "saving") return t("Saving…|cluster overview");
+  if (state === "failed") return t("Could not reach the data layer; kept locally");
+  return t("All changes saved");
+}
+
+function detailKindLabel(kind: OverviewDetail["kind"]): string {
+  if (kind === "session") return t("Session");
+  if (kind === "workspace") return t("Workspace");
+  return t("Cluster");
+}
 
 function formatWhen(value: string | null): string {
   if (value === null || value === "") return "—";
@@ -72,7 +81,7 @@ function StatsRow({ stats }: { readonly stats: BoardStats }) {
       {SESSION_STATUSES.map((status) => (
         <span key={status} className={`ov-count ov-status-${status}`}>
           <i className="ov-dot" aria-hidden="true" />
-          {SESSION_STATUS_LABEL[status]} {stats.byStatus[status]}
+          {sessionStatusLabel(status)} {stats.byStatus[status]}
         </span>
       ))}
     </div>
@@ -83,38 +92,38 @@ function DetailPanel({ detail, status }: { readonly detail: OverviewDetail; read
   return (
     <div className="ov-detail" data-testid="ov-detail">
       <div className="ov-detail-head">
-        <span className="ov-detail-kind">{detail.kind}</span>
-        {status !== null && <span className={`ov-detail-status ov-status-${status}`} data-testid="ov-detail-status"><i className="ov-dot" aria-hidden="true" />{SESSION_STATUS_LABEL[status]}</span>}
+        <span className="ov-detail-kind">{detailKindLabel(detail.kind)}</span>
+        {status !== null && <span className={`ov-detail-status ov-status-${status}`} data-testid="ov-detail-status"><i className="ov-dot" aria-hidden="true" />{sessionStatusLabel(status)}</span>}
       </div>
       <h2 className="ov-detail-title" data-testid="ov-detail-title">{detail.title}</h2>
-      {detail.sessionCount > 1 && <div className="ov-detail-count">{detail.sessionCount} sessions</div>}
+      {detail.sessionCount > 1 && <div className="ov-detail-count">{t("{count} sessions", { count: detail.sessionCount })}</div>}
       <StatsRow stats={detail.statusCounts} />
 
       <dl className="ov-fields">
-        <dt>Machine</dt>
+        <dt>{t("Machine")}</dt>
         <dd data-testid="ov-detail-machine">{detail.machineNames.join(", ") || "—"}</dd>
-        <dt>{detail.kind === "cluster" ? "Workspaces" : "Workspace"}</dt>
+        <dt>{detail.kind === "cluster" ? t("Workspaces here") : t("Workspace")}</dt>
         <dd data-testid="ov-detail-workspace">{detail.workspaceNames.join(", ") || "—"}</dd>
-        <dt>Cluster</dt>
+        <dt>{t("Cluster")}</dt>
         <dd data-testid="ov-detail-cluster">{detail.clusterNames.join(", ") || "—"}</dd>
-        <dt>Last activity</dt>
+        <dt>{t("Last activity")}</dt>
         <dd data-testid="ov-detail-activity">{formatWhen(detail.lastActivity)}</dd>
-        <dt>Blocked reason</dt>
+        <dt>{t("Blocked reason")}</dt>
         <dd data-testid="ov-detail-blocked">
-          {detail.blockedReasons.length === 0 ? "None" : (
+          {detail.blockedReasons.length === 0 ? t("None") : (
             <ul className="ov-reasons">{detail.blockedReasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
           )}
         </dd>
-        <dt>Latest report</dt>
+        <dt>{t("Latest report")}</dt>
         <dd data-testid="ov-detail-report">{detail.latestReport ?? "—"}</dd>
       </dl>
 
       {detail.kind === "session" && (
         <div className="ov-assignment" data-testid="ov-detail-assignment">
-          <span>Source: {detail.source ?? "—"}</span>
-          {detail.locked === true && <span className="ov-lock-tag"><Lock size={11} aria-hidden="true" />Locked by hand</span>}
+          <span>{t("Source: {source}", { source: detail.source ?? "—" })}</span>
+          {detail.locked === true && <span className="ov-lock-tag"><Lock size={11} aria-hidden="true" />{t("Locked by hand")}</span>}
           {detail.suggestion !== null && (
-            <p className="ov-suggestion">Agent suggests “{detail.suggestion.reason}”</p>
+            <p className="ov-suggestion">{t("Agent suggests “{reason}”", { reason: detail.suggestion.reason })}</p>
           )}
         </div>
       )}
@@ -125,43 +134,44 @@ function DetailPanel({ detail, status }: { readonly detail: OverviewDetail; read
 function Legend({ overview }: { readonly overview: Overview }) {
   return (
     <div className="ov-legend" data-testid="ov-legend">
-      <h2 className="ov-legend-title">Select something on the canvas</h2>
+      <h2 className="ov-legend-title">{t("Select something on the canvas")}</h2>
       <p className="ov-legend-copy">
-        Click a session, a workspace box or a cluster to see its machine, status, recent activity, blocked reason and latest report here.
-        Drag a session or a workspace box onto another cluster to move it; right-click a session for its actions.
+        {t("Click a session, a workspace box or a cluster to see its machine, status, recent activity, blocked reason and latest report here. Drag a session or a workspace box onto another cluster to move it; right-click a session for its actions.")}
       </p>
       <div className="ov-legend-statuses">
         {SESSION_STATUSES.map((status) => (
           <span key={status} className={`ov-legend-row ov-status-${status}`}>
             <i className="ov-dot" aria-hidden="true" />
-            {SESSION_STATUS_LABEL[status]}
+            {sessionStatusLabel(status)}
           </span>
         ))}
       </div>
-      <p className="ov-legend-foot">{overview.machines.length} machines · {overview.clusters.length} clusters</p>
+      <p className="ov-legend-foot">{t("{machines} machines · {clusters} clusters", { machines: overview.machines.length, clusters: overview.clusters.length })}</p>
     </div>
   );
 }
 
 export function ClusterOverviewPage({
-  overview: provided, writeApi = clusterApiHttp, commandApi = clusterCommandStub, storage, now = () => new Date().toISOString(),
+  overview: provided, writeApi = clusterApiHttp, commandApi, storage, now = () => new Date().toISOString(),
 }: ClusterOverviewPageProps = {}) {
   const persists = provided === undefined;
   const draftStorage = persists ? (storage === undefined ? browserDraftStorage() : storage) : null;
   const [overview, setOverview] = useState<Overview>(() => provided ?? overlayDraft(clusterOverviewFixture(), loadDraft(persists && storage !== undefined ? storage : browserDraftStorage())));
   const [source, setSource] = useState<"fixture" | "live">("fixture");
+  // an injected command API (tests, other feeds) wins; without one only the live overview delivers, the fixture says it did not
+  const commands: ClusterCommandApi | null = commandApi ?? (source === "live" ? clusterCommandHttp : null);
   const [selection, setSelection] = useState<OverviewSelection>(null);
   const [menu, setMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
   const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
   const [creating, setCreating] = useState(false);
   const [clusterName, setClusterName] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
+  const [saveState, setSaveState] = useState<SaveState>("idle");
   const pendingWrites = useRef(0);
   const overviewRef = useRef(overview);
   overviewRef.current = overview;
 
-  useEffect(() => { document.title = "Cluster overview · Ovis"; }, []);
+  useEffect(() => { document.title = t("Cluster overview · Ovis"); }, []);
 
   // the live overview (GET /api/overview) wins over the fixture; a host without the route leaves the fixture up
   useEffect(() => {
@@ -248,7 +258,7 @@ export function ClusterOverviewPage({
       .catch(() => {
         pendingWrites.current -= 1;
         setSaveState("failed");
-        setNotice("Could not reach the data layer; the change is kept on this page.");
+        setNotice(t("Could not reach the data layer; the change is kept on this page."));
       });
   };
 
@@ -295,7 +305,7 @@ export function ClusterOverviewPage({
 
   const jumpToSession = (sessionId: string): void => {
     const link = jumpLinkForSession(overview, sessionId);
-    if (link === null) { setNotice("That session is no longer on the canvas."); return; }
+    if (link === null) { setNotice(t("That session is no longer on the canvas.")); return; }
     window.history.pushState(window.history.state, "", `${window.location.pathname}${link}${window.location.hash}`);
     window.dispatchEvent(new CustomEvent("ovis:open-main"));
   };
@@ -306,9 +316,32 @@ export function ClusterOverviewPage({
     const text = instruction.text.trim();
     if (text === "") return;
     const sessionId = instruction.sessionId;
-    void commandApi.sendInstruction(sessionId, text)
-      .then(() => setNotice(`Instruction sent to the session.`))
-      .catch(() => setNotice("Could not send the instruction."))
+    if (commands === null) {
+      setNotice(t("Fixture mode: the instruction was not sent because no host is connected."));
+      setInstruction(null);
+      return;
+    }
+    void commands.sendInstruction(sessionId, text)
+      .then(() => setNotice(t("Instruction sent to the session.")))
+      .catch((error: unknown) => {
+        const { code, detail } = commandFailureReason(error);
+        const reason = code === "session_not_found"
+          ? t("The session is closed or no longer open.")
+          : code === "machine_offline"
+            ? t("The PC with this session is offline. Nothing was sent.")
+            : code === "machine_timeout"
+              ? t("The PC did not answer in time; the instruction may not have been sent.")
+              : code === "read_only"
+                ? t("This device can only watch.")
+                : code === "delivery_unknown"
+                  ? t("The session did not confirm the instruction; check the terminal before sending again.")
+                  : code === "delivery_failed"
+                    ? t("The host did not confirm the instruction.")
+                    : detail !== ""
+                      ? detail
+                      : t("The host refused the instruction.");
+        setNotice(t("Could not send the instruction: {reason}", { reason }));
+      })
       .finally(() => setInstruction(null));
   };
 
@@ -322,13 +355,13 @@ export function ClusterOverviewPage({
         <div className="ov-brand">
           <span className="ov-brand-mark" aria-hidden="true"><LayoutGrid size={17} /></span>
           <div className="ov-brand-text">
-            <h1>Cluster overview</h1>
-            <p>Work sessions grouped by cluster, across every machine</p>
+            <h1>{t("Cluster overview")}</h1>
+            <p>{t("Work sessions grouped by cluster, across every machine")}</p>
           </div>
         </div>
         <div className="ov-top-actions">
-          <span className={`ov-source ov-source-${source}`} data-testid="ov-source" data-source={source}>{source === "live" ? "Live overview" : "Fixture overview"}</span>
-          <span className={`ov-save ov-save-${saveState}`} data-testid="ov-save-state" data-state={saveState}>{SAVE_LABEL[saveState]}</span>
+          <span className={`ov-source ov-source-${source}`} data-testid="ov-source" data-source={source}>{source === "live" ? t("Live overview") : t("Fixture overview")}</span>
+          <span className={`ov-save ov-save-${saveState}`} data-testid="ov-save-state" data-state={saveState}>{saveLabel(saveState)}</span>
           {creating ? (
             <form className="ov-new-form" onSubmit={createCluster}>
               <input
@@ -336,17 +369,17 @@ export function ClusterOverviewPage({
                 data-testid="ov-new-cluster-input"
                 value={clusterName}
                 onChange={(event) => setClusterName(event.target.value)}
-                placeholder="Cluster name"
-                aria-label="New cluster name"
+                placeholder={t("Cluster name")}
+                aria-label={t("New cluster name")}
                 autoFocus
                 maxLength={60}
               />
-              <button type="submit" className="ov-new-submit" data-testid="ov-new-cluster-submit">Create</button>
-              <button type="button" className="ov-new-cancel" onClick={() => { setCreating(false); setClusterName(""); }} aria-label="Cancel new cluster"><X size={13} /></button>
+              <button type="submit" className="ov-new-submit" data-testid="ov-new-cluster-submit">{t("Create")}</button>
+              <button type="button" className="ov-new-cancel" onClick={() => { setCreating(false); setClusterName(""); }} aria-label={t("Cancel new cluster")}><X size={13} /></button>
             </form>
           ) : (
             <button type="button" className="ov-new" data-testid="ov-new-cluster" onClick={() => setCreating(true)}>
-              <Plus size={14} aria-hidden="true" />New cluster
+              <Plus size={14} aria-hidden="true" />{t("New cluster")}
             </button>
           )}
         </div>
@@ -355,7 +388,7 @@ export function ClusterOverviewPage({
       {notice !== null && (
         <div className="ov-notice" role="status" data-testid="ov-notice">
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss notice"><X size={12} /></button>
+          <button type="button" onClick={() => setNotice(null)} aria-label={t("Dismiss notice|cluster overview")}><X size={12} /></button>
         </div>
       )}
 
@@ -375,7 +408,7 @@ export function ClusterOverviewPage({
           {instruction !== null ? (
             <form className="ov-composer" onSubmit={sendInstruction} data-testid="ov-instruction-form">
               <label className="ov-composer-label" htmlFor="ov-instruction-text">
-                Send an instruction to <strong>{sessionIndex(overview).get(instruction.sessionId)?.session.title ?? instruction.sessionId}</strong>
+                {t("Send an instruction to")} <strong>{sessionIndex(overview).get(instruction.sessionId)?.session.title ?? instruction.sessionId}</strong>
               </label>
               <textarea
                 id="ov-instruction-text"
@@ -384,14 +417,14 @@ export function ClusterOverviewPage({
                 value={instruction.text}
                 onChange={(event) => setInstruction({ sessionId: instruction.sessionId, text: event.target.value })}
                 rows={4}
-                placeholder="e.g. Re-run the failing tests and report back"
+                placeholder={t("e.g. Re-run the failing tests and report back")}
                 autoFocus
               />
               <div className="ov-composer-actions">
                 <button type="submit" className="ov-composer-send" data-testid="ov-instruction-send" disabled={instruction.text.trim() === ""}>
-                  <Send size={13} aria-hidden="true" />Send
+                  <Send size={13} aria-hidden="true" />{t("Send")}
                 </button>
-                <button type="button" className="ov-composer-cancel" onClick={() => setInstruction(null)}>Cancel</button>
+                <button type="button" className="ov-composer-cancel" onClick={() => setInstruction(null)}>{t("Cancel")}</button>
               </div>
             </form>
           ) : null}
@@ -401,20 +434,20 @@ export function ClusterOverviewPage({
           {selection?.kind === "session" && (
             <div className="ov-actions">
               <button type="button" className="ov-action" onClick={() => jumpToSession(selection.sessionId)}>
-                <ArrowUpRight size={13} aria-hidden="true" />Jump to session
+                <ArrowUpRight size={13} aria-hidden="true" />{t("Jump to session|cluster overview")}
               </button>
               <button type="button" className="ov-action" onClick={() => setInstruction({ sessionId: selection.sessionId, text: "" })}>
-                <Send size={13} aria-hidden="true" />Send instruction
+                <Send size={13} aria-hidden="true" />{t("Send instruction")}
               </button>
               <label className="ov-move-field">
-                <span>Move to</span>
+                <span>{t("Move to")}</span>
                 <select
                   className="ov-move-select"
                   data-testid="ov-move-select"
                   value={effectiveClusterId(overview, selection.sessionId) ?? UNASSIGNED_ID}
                   onChange={(event) => moveSessionToColumn(selection.sessionId, event.target.value)}
                 >
-                  <option value={UNASSIGNED_ID}>Unassigned</option>
+                  <option value={UNASSIGNED_ID}>{t("Unassigned")}</option>
                   {orderedClusters(overview).map((cluster) => <option key={cluster.id} value={cluster.id}>{cluster.name}</option>)}
                 </select>
               </label>
@@ -430,16 +463,16 @@ export function ClusterOverviewPage({
           style={{ left: `${menuLeft}px`, top: `${menuTop}px` }}
           onPointerDown={(event) => event.stopPropagation()}
         >
-          <div className="ov-menu-head">{menuSession?.title ?? "Session"}</div>
+          <div className="ov-menu-head">{menuSession?.title ?? t("Session")}</div>
           <button type="button" className="ov-menu-item" data-testid="ov-menu-jump" onClick={() => { const id = menu.sessionId; setMenu(null); jumpToSession(id); }}>
-            <ArrowUpRight size={13} aria-hidden="true" />Jump to session
+            <ArrowUpRight size={13} aria-hidden="true" />{t("Jump to session|cluster overview")}
           </button>
           <button type="button" className="ov-menu-item" data-testid="ov-menu-send" onClick={() => { const id = menu.sessionId; setMenu(null); setInstruction({ sessionId: id, text: "" }); }}>
-            <Send size={13} aria-hidden="true" />Send instruction
+            <Send size={13} aria-hidden="true" />{t("Send instruction")}
           </button>
           <div className="ov-menu-sep" aria-hidden="true" />
-          <button type="button" className="ov-menu-item ov-menu-more" disabled title="Reserved: more actions can be added here">
-            <Folder size={13} aria-hidden="true" />More actions…
+          <button type="button" className="ov-menu-item ov-menu-more" disabled title={t("Reserved: more actions can be added here")}>
+            <Folder size={13} aria-hidden="true" />{t("More actions…")}
           </button>
         </div>
       )}
