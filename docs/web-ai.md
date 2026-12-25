@@ -13,8 +13,9 @@ Ovis 通过 Herdr 管理终端 AI。本文档记录 Web AI 会话（首个验证
 
 第一版（本 PR 实现的部分）复用现有架构，不引入新的渲染技术栈：
 
-- 一个 Web AI 会话就是浏览器面板（packages/protocol/browser-panel.ts，apps/host/services/browser/browser-panels.ts）的面板，其 url 是 Web AI 地址 `https://chatgpt.com/`。打开它就是 `POST /api/browser-panels`，body 里 `{ pane_id, url: "https://chatgpt.com/" }`。
-- 会话层（packages/protocol/web-ai.ts）：`WebAiSession { id, url, views }`，`id` 是面板 id（会话与面板是一体）；`webAiSessions(panels)` 从面板列表取出会话。`isWebAiUrl` 判断一个 url 是否是 Web AI 地址。
+- 一个 Web AI 会话就是浏览器面板（packages/protocol/browser-panel.ts，apps/host/services/browser/browser-panels.ts）的面板，其 url 在 Web AI 站点 `https://chatgpt.com/` 上（首页或站内任意路径）。打开它就是 `POST /api/browser-panels`，body 里 `{ pane_id, url: "https://chatgpt.com/" }`。
+- 会话层（packages/protocol/web-ai.ts）：`WebAiSession { id, url, views }`，`id` 是面板 id（会话与面板是一体），`url` 记录面板当前所在页面地址；`webAiSessions(panels)` 从面板列表取出会话。`isWebAiUrl` 按站点 origin 判断（`new URL(url).origin === "https://chatgpt.com"`），因此 `https://chatgpt.com/`、`https://chatgpt.com/c/...` 等合法对话路径都算 Web AI 页面，而 `https://chatgpt.com.evil.com/` 不算。
+- 会话身份与当前导航地址解耦：`sameWebAiSession` 只比较面板 id，不比较 url。同一站点上两个面板（如 `https://chatgpt.com/` 与 `https://chatgpt.com/c/abc`）是两个独立会话，不会被去重合并；一个会话内导航到不同对话路径也不改变会话身份。
 - 两个视图：`web` 是面板显示的原始页面；`chat` 是 Ovis 原生简洁聊天视图，同一真实会话（同一面板）。视图切换只改变当前绘制的视图，不向页面发送任何内容，因此不重复提交任务、不打断生成。
 - 终端 Agent 接口复用浏览器控制（packages/protocol/browser-control.ts）：开始 = 打开面板或 start control；选择 = 面板 id；发送任务 = start control 后 `act` 的 `navigate`（到会话地址）、`type`（任务文本）、`press`（Enter）；查询状态与读取结果 = `read` / 控制状态（`GET <panel>/control?after=<seq>`）；中断生成 = 点击页面自己的停止控件（`click`）或 `press` Escape。这些动作都是已有的 `AgentAction`，任务级双向通信由此建立。
 
@@ -25,6 +26,7 @@ Ovis 通过 Herdr 管理终端 AI。本文档记录 Web AI 会话（首个验证
 - apps/desktop 是 Electron，只有 `openExternal`；没有 BrowserView/WebView。apps/mobile 的 Capacitor WebView 只在本机页面。因此本 PR 不引入 WebView/桥接，也不预设具体技术栈。
 - 复用而非复制：浏览器面板负责"哪个 tab 持有哪个页面"（生命周期、跨设备、agent 控制）；浏览器控制负责"agent 如何操作一个页面"（navigate/type/press/click/read/scroll/screenshot，带 key、持有与人接管的规则）。Web AI 会话只是面板的一个 url，所以复用两者，并新增会话层把它命名为 Web AI 会话。
 - 原始界面与正常登录：Web AI 面板是站（非本机 localhost），按现有规则由该 PC 上安装的 agent 浏览器（Chrome/Chromium/Edge/Brave）以其自身配置打开，复用该浏览器的登录；人可以在面板上接管（person hold）。没有绕过认证或访问限制，也没有调用模型 API。
+- 执行 Host 与网络出口：外部网站面板只在该 PC 上打开，由该 PC 的 agent 浏览器发出网络请求；面板记录里的 `machine_id` 说明是哪台 PC（`local` 是本机）。SSH 远程主机上的外部网站面板会被 `browser_wrong_pc` 拒绝，因此目前不宣称支持任意远程主机执行 Web AI 会话（见 P1/P2 后续优化）。
 
 ## DOM 结构化消息提取（调研结论）
 
@@ -42,6 +44,15 @@ Ovis 通过 Herdr 管理终端 AI。本文档记录 Web AI 会话（首个验证
 - 后台执行：控制在面板/控制生命周期内独立，任务可在后台继续。
 - 会话隔离：每个面板（会话）独立；配置隔离（agent profile，每个 PC 一个）。
 - 权限边界：复用既有 BROWSER_REFUSALS（如 `browser_control_unavailable`、`browser_control_held`、`browser_control_person_only` 等）。
+
+## 审计意见对照（PR #61 第一轮）
+
+审计要求“需整改后重新审计，暂不合并”，已对照整改本 PR 能处理的部分：
+
+- 已从 PR 描述移除 `Resolves #38`（避免提前关闭需求），保留 #38 为未完成。
+- URL 匹配改为站点 origin：`isWebAiUrl` 接受 `https://chatgpt.com/` 及站内路径（如 `/c/<id>`），拒绝 `https://chatgpt.com.evil.com/`；会话 `url` 记录实际页面地址；`sameWebAiSession` 只按面板 id 比较，身份与导航地址解耦；测试覆盖“同一站点两个面板是两个会话、不会被去重合并”。
+- 文档补充执行 Host 与网络出口说明：外部网站面板只在该 PC 上打开（`machine_id`），SSH 远程主机的外部网站面板会被 `browser_wrong_pc` 拒绝，不宣称支持任意远程主机执行。
+- 审计中其余 P0 项属于后续实现/验证工作，本 PR 暂不宣称完成：同步 beta 并做 Herdr 回归、可见的 Web AI 新建会话入口与真实打开/登录/发送/查看验证、执行 Host 与浏览器类型/网络出口诊断界面、可安装 APK 与 Host 版本/构建日志/SHA-256/截图录屏、原生聊天视图与结构化消息提取、流式增量同步、任务级接口与端到端闭环。
 
 ## 尚未支持（明确记录）
 

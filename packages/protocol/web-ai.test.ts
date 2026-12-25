@@ -8,10 +8,11 @@ const panel = (url: string, id = "bp_1"): BrowserPanel => ({
 });
 
 describe("isWebAiUrl", () => {
-  it("accepts the Web AI address and nothing else", () => {
+  it("accepts the Web AI site (the homepage and any path) and nothing else", () => {
     expect(isWebAiUrl(WEB_AI_URL)).toBe(true);
-    expect(isWebAiUrl("https://chatgpt.com")).toBe(false);
-    expect(isWebAiUrl("https://chatgpt.com/?")).toBe(false);
+    expect(isWebAiUrl("https://chatgpt.com")).toBe(true);
+    expect(isWebAiUrl("https://chatgpt.com/c/abc")).toBe(true);
+    expect(isWebAiUrl("https://chatgpt.com.evil.com/")).toBe(false);
     expect(isWebAiUrl("https://example.com/")).toBe(false);
     expect(isWebAiUrl(null)).toBe(false);
     expect(isWebAiUrl(123)).toBe(false);
@@ -28,9 +29,10 @@ describe("isWebAiView", () => {
 });
 
 describe("webAiSessionOfPanel", () => {
-  it("gives the session of a panel whose url is the Web AI address", () => {
+  it("gives the session of a panel on the Web AI site, keeping the page address", () => {
     const session = webAiSessionOfPanel(panel(WEB_AI_URL));
     expect(session).toEqual({ id: "bp_1", url: WEB_AI_URL, views: [...WEB_AI_VIEWS] });
+    expect(webAiSessionOfPanel(panel("https://chatgpt.com/c/abc", "bp_2"))).toEqual({ id: "bp_2", url: "https://chatgpt.com/c/abc", views: [...WEB_AI_VIEWS] });
   });
 
   it("gives null for any other panel", () => {
@@ -43,6 +45,7 @@ describe("parseWebAiSession", () => {
   const session = { id: "bp_1", url: WEB_AI_URL, views: ["web", "chat"] };
   it("parses a session", () => {
     expect(parseWebAiSession(session)).toEqual(session);
+    expect(parseWebAiSession({ id: "bp_1", url: "https://chatgpt.com/c/abc", views: ["web", "chat"] })).toEqual({ id: "bp_1", url: "https://chatgpt.com/c/abc", views: ["web", "chat"] });
   });
 
   it("takes the default views when there are none", () => {
@@ -72,12 +75,19 @@ describe("sameWebAiSession", () => {
 });
 
 describe("webAiSessions", () => {
-  it("lists the sessions of the panels whose url is the Web AI address", () => {
-    const panels = [panel(WEB_AI_URL, "bp_1"), panel("https://example.com/", "bp_2"), panel(WEB_AI_URL, "bp_3")];
+  it("lists the sessions of the panels on the Web AI site", () => {
+    const panels = [panel(WEB_AI_URL, "bp_1"), panel("https://example.com/", "bp_2"), panel("https://chatgpt.com/c/abc", "bp_3")];
     expect(webAiSessions(panels)).toEqual([
       { id: "bp_1", url: WEB_AI_URL, views: ["web", "chat"] },
-      { id: "bp_3", url: WEB_AI_URL, views: ["web", "chat"] },
+      { id: "bp_3", url: "https://chatgpt.com/c/abc", views: ["web", "chat"] },
     ]);
+  });
+
+  it("keeps two panels on the Web AI site apart as two sessions", () => {
+    const panels = [panel(WEB_AI_URL, "bp_1"), panel("https://chatgpt.com/c/abc", "bp_2")];
+    const sessions = webAiSessions(panels);
+    expect(sessions).toHaveLength(2);
+    expect(sameWebAiSession(sessions[0]!, sessions[1]!)).toBe(false);
   });
 
   it("lists none when there is no Web AI panel", () => {
