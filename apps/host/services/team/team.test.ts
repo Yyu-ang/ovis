@@ -1526,6 +1526,99 @@ describe("team AI assist, fleet templates and coordinator auto-recover (#30/#31/
     teamStore.close();
   });
 
+  it("generates a team config from a user prompt via the ACP coordinator grounded in discovery and fleet list without saving", async () => {
+    let seenPrompt = "";
+    const acpCoord = {
+      id: "coord-acp", name: "ACP", agent_id: "acp", machine: "PC",
+      capabilities: [], workspaces: [], session_policy: "create" as const, enabled: true,
+      mode: "acp" as const, acp: { command: "mock", lifecycle: "persistent" as const, permission_mode: "read_only" as const },
+    };
+    const mockAcp = {
+      probe: async () => ({ ok: true, mode: "acp" as const, warnings: [] }),
+      runPrompt: async (opts: { prompt: string }) => {
+        seenPrompt = opts.prompt;
+        return {
+          ok: true, session_id: "acp-config", request_id: 1, warnings: [],
+          text: "```json\n" + JSON.stringify({
+            name: "提示词生成的团队", summary: "按提示词配置", rationale: ["使用发现的空闲会话"],
+            executors: [{
+              id: "gen-pi", name: "代码舰队", agent_id: "pi", machine: "PC", workspace: "ovis",
+              capabilities: ["代码开发"], workspaces: ["ovis"], session_policy: "create", enabled: true, thinking_level: "high",
+            }],
+            fleet_templates: [{
+              id: "gen-tpl", machine: "PC", workspace: "ovis", agent_id: "claude",
+              thinking_level: "high", purpose: "审查", capabilities: ["审查"], session_policy: "create", enabled: true,
+            }],
+            preferences: { reuse_idle_session: false, allow_new_session: true, allow_new_workspace: false },
+          }) + "\n```",
+        };
+      },
+      close: () => {},
+    };
+    const dir = mkdtempSync(join(tmpdir(), "ovis-team-config-gen-"));
+    const teamStore = new TeamStore(dir, senderWithDiscovery(), { acpClient: mockAcp });
+    const draft = { ...teamConfigFrom(team)!, coordinator: acpCoord, fleet_templates: fleet };
+    expect(teamStore.saveTeam(draft).ok).toBe(true);
+    const result = await teamStore.generateTeamConfig({ draft, prompt: "用空闲的 pi 在 ovis 工作区做代码开发，claude 审查，思考等级 high" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(seenPrompt).toContain("用户提示词");
+    expect(seenPrompt).toContain("已发现会话");
+    expect(seenPrompt).toContain("pi-model-x");
+    expect(result.value.config?.name).toBe("提示词生成的团队");
+    expect(result.value.config?.executors[0]).toMatchObject({ agent_id: "pi", machine: "PC", workspace: "ovis", thinking_level: "high" });
+    expect(result.value.config?.fleet_templates?.[0]).toMatchObject({ agent_id: "claude", thinking_level: "high" });
+    expect(result.value.config?.coordinator?.name).toBe("ACP");
+    expect(result.value.summary).toBe("按提示词配置");
+    expect(teamStore.state().teams[0]?.executors[0]?.id).toBe("exec1");
+    teamStore.close();
+  });
+
+  it("refuses fabricated machines from coordinator output and reports generation failures clearly", async () => {
+    const acpCoord = {
+      id: "coord-acp", name: "ACP", agent_id: "acp", machine: "PC",
+      capabilities: [], workspaces: [], session_policy: "create" as const, enabled: true,
+      mode: "acp" as const, acp: { command: "mock", lifecycle: "on_demand" as const, permission_mode: "read_only" as const },
+    };
+    const draft = { ...teamConfigFrom(team)!, coordinator: acpCoord };
+    const fabricated = {
+      probe: async () => ({ ok: true, mode: "acp" as const, warnings: [] }),
+      runPrompt: async () => ({
+        ok: true, session_id: "acp-config", request_id: 1, warnings: [],
+        text: JSON.stringify({ name: "bad", executors: [{ agent_id: "pi", machine: "不存在的机器", workspace: "ovis" }] }),
+      }),
+      close: () => {},
+    };
+    const badStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-config-bad-")), senderWithDiscovery(), { acpClient: fabricated });
+    const bad = await badStore.generateTeamConfig({ draft, prompt: "随便配置" });
+    expect(bad.ok).toBe(false);
+    if (bad.ok) return;
+    expect(bad.status).toBe(422);
+    expect(bad.error.message).toContain("不存在的机器");
+    badStore.close();
+
+    const failing = {
+      probe: async () => ({ ok: true, mode: "acp" as const, warnings: [] }),
+      runPrompt: async () => ({ ok: false, code: "acp_timeout", timed_out: true, reason: "ACP idle timeout", warnings: [] }),
+      close: () => {},
+    };
+    const failStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-config-fail-")), senderWithDiscovery(), { acpClient: failing });
+    const failed = await failStore.generateTeamConfig({ draft, prompt: "生成" });
+    expect(failed.ok).toBe(false);
+    if (failed.ok) return;
+    expect(failed.status).toBe(502);
+    expect(failed.error.message).toContain("生成超时");
+    expect(failed.error.message).toContain("ACP idle timeout");
+    const blank = await failStore.generateTeamConfig({ draft, prompt: "   " });
+    expect(blank.ok).toBe(false);
+    if (!blank.ok) expect(blank.error.code).toBe("prompt_required");
+    const sessionDraft = { ...teamConfigFrom(team)!, coordinator: { ...teamConfigFrom(team)!.coordinator!, mode: "session" as const } };
+    const session = await failStore.generateTeamConfig({ draft: sessionDraft, prompt: "生成" });
+    expect(session.ok).toBe(false);
+    if (!session.ok) expect(session.error.code).toBe("coordinator_session_unsupported");
+    failStore.close();
+  });
+
   it("auto-recovers a failed dispatch through the coordinator and can dispatch the revised fleet executor", async () => {
     let piIdle: string | null = null;
     const sent: string[] = [];

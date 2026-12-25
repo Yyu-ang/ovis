@@ -66,8 +66,9 @@ export async function handleTeamRequest(
   }
   if (pathname === "/api/team/assist" && request.method === "POST") {
     const value = await body();
-    if (value === null) return badRequest("invalid_assist", "Expected { draft? }");
-    return jsonResponse(store.suggestTeamConfig({ draft: value.draft }));
+    if (value === null) return badRequest("invalid_assist", "Expected { draft, prompt }");
+    const outcome = await store.generateTeamConfig({ draft: value.draft, prompt: value.prompt });
+    return answer(outcome);
   }
   if (pathname === "/api/team/remote-send" && request.method === "POST") {
     const value = await body();
