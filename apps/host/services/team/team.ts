@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  computePlanDiff, formatShellCommand, hasControlChars, isSafeEnvRef, redactSensitiveText, REWORK_TAGS,
+  authorizeTeamTarget, computePlanDiff, formatShellCommand, hasControlChars, isSafeEnvRef, redactSensitiveText, REWORK_TAGS,
   teamConfigFrom, teamMemberFrom, teamMemberFromFleetTemplate, teamPlanFrom,
   type CoordinatorProbeResult, type DeliveryStatus, type PlanDispatchOverrides, type ReturnFeedbackInput,
   type ReworkFeedback, type TeamAcpPendingPermission, type TeamAssistResult, type TeamAssistSuggestion,
@@ -868,23 +868,8 @@ export class TeamStore {
   }
 
   private validateTargetAuthorization(team: TeamConfig | undefined, target: { executor_id: string; machine: string; machine_id?: string; workspace: string; workspace_id?: string }): TeamOutcome<TeamMember> {
-    const executor = team?.executors.find((member) => member.id === target.executor_id && member.enabled);
-    if (executor === undefined) return fail(400, "executor_unknown", `Executor ${target.executor_id} is not an enabled member of team ${team?.id ?? "?"}`);
-    if (executor.workspaces.length > 0) {
-      const workspaceAllowed = executor.workspaces.includes(target.workspace)
-        || (target.workspace_id !== undefined && (executor.workspaces.includes(target.workspace_id) || executor.workspace_id === target.workspace_id));
-      if (!workspaceAllowed) {
-        return fail(400, "workspace_not_allowed", `Workspace ${target.workspace} is outside ${executor.name}'s allowed workspaces`);
-      }
-    }
-    // ID wins when both sides have one; a mismatched ID is never rescued by a name match.
-    const machineMatches = target.machine_id !== undefined && executor.machine_id !== undefined
-      ? target.machine_id === executor.machine_id
-      : target.machine === executor.machine;
-    if (!machineMatches) {
-      return fail(400, "machine_not_allowed", `Machine ${target.machine} is not authorized for executor ${executor.name} (configured machine: ${executor.machine})`);
-    }
-    return { ok: true, value: executor };
+    const check = authorizeTeamTarget(team, target);
+    return check.ok ? { ok: true, value: check.executor } : fail(400, check.code, check.message);
   }
 
   /** Allow coordinators to pick a fleet template directly; materialize it safely from saved config. */

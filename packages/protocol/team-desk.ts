@@ -678,6 +678,44 @@ export function applyFleetTemplates(team: TeamConfig, templates: readonly TeamFl
   return { team: { ...team, executors: next, fleet_templates: [...templates] }, added, updated, removed };
 }
 
+/** Authorization rule for one dispatch target, shared by host validation and the web dispatch editor
+ * so coordinator recommendations and the team member check cannot disagree (#49). */
+export type TeamTargetAuthorization =
+  | { readonly ok: true; readonly executor: TeamMember }
+  | {
+    readonly ok: false;
+    readonly code: "executor_unknown" | "workspace_not_allowed" | "machine_not_allowed";
+    readonly message: string;
+  };
+
+export function authorizeTeamTarget(
+  team: TeamConfig | undefined,
+  target: Pick<TeamTaskPlan, "executor_id" | "machine" | "machine_id" | "workspace" | "workspace_id">,
+): TeamTargetAuthorization {
+  const executor = team?.executors.find((member) => member.id === target.executor_id && member.enabled);
+  if (executor === undefined) {
+    return {
+      ok: false, code: "executor_unknown",
+      message: `执行者「${target.executor_id}」已不在团队${team === undefined ? "" : `「${team.name}」`}的已启用成员中`,
+    };
+  }
+  if (executor.workspaces.length > 0) {
+    const workspaceAllowed = executor.workspaces.includes(target.workspace)
+      || (target.workspace_id !== undefined && (executor.workspaces.includes(target.workspace_id) || executor.workspace_id === target.workspace_id));
+    if (!workspaceAllowed) {
+      return { ok: false, code: "workspace_not_allowed", message: `工作区「${target.workspace}」不在执行者「${executor.name}」允许的工作区范围内` };
+    }
+  }
+  // ID wins when both sides have one; a mismatched ID is never rescued by a name match.
+  const machineMatches = target.machine_id !== undefined && executor.machine_id !== undefined
+    ? target.machine_id === executor.machine_id
+    : target.machine === executor.machine;
+  if (!machineMatches) {
+    return { ok: false, code: "machine_not_allowed", message: `机器「${target.machine}」未授权给执行者「${executor.name}」（配置机器：${executor.machine}）` };
+  }
+  return { ok: true, executor };
+}
+
 export function teamConfigFrom(value: unknown): TeamConfig | null {
   if (!isObject(value)) return null;
   const id = str(value, "id", 64); const name = str(value, "name", 128);
