@@ -517,6 +517,11 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     }
   };
 
+  const saveConfig = async (task: TeamTask, overrides: PlanDispatchOverrides): Promise<void> => {
+    const saved = await act(`/api/team/tasks/${task.id}/confirm`, { ...overrides, save_only: true });
+    if (saved !== null) setNotice("已保存派发配置。");
+  };
+
   const testCoordinator = async (coordinator: TeamMember): Promise<void> => {
     setProbing(true); setProbeResult(null);
     const payload: TeamMember = coordinator.mode === "acp" ? { ...coordinator, agent_id: "acp" } : coordinator;
@@ -1370,6 +1375,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                     busy={busy}
                     onConfirmAndDispatch={(overrides) => confirmAndDispatch(detail, overrides)}
                     onSaveAndRetry={(overrides) => saveAndRetry(detail, overrides)}
+                    onSave={(overrides) => saveConfig(detail, overrides)}
                   />
                 ) : (
                   <div><div className="team-section-label">{t("Execution prompt")}</div><pre className="team-prompt">{detail.plan.prompt}</pre></div>

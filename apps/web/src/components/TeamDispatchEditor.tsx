@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Maximize2, RefreshCw, Send, X } from "lucide-react";
+import { Maximize2, RefreshCw, Save, Send, X } from "lucide-react";
 import {
   computePlanDiff,
   isSafeEnvRef,
@@ -36,8 +36,10 @@ interface Props {
   readonly busy: boolean;
   readonly onConfirmAndDispatch: (overrides: PlanDispatchOverrides) => Promise<void>;
   readonly onSaveAndRetry: (overrides: PlanDispatchOverrides) => Promise<void>;
+  readonly onSave: (overrides: PlanDispatchOverrides) => Promise<void>;
 }
 
+const BTN = "team-btn";
 const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
 const LABEL = "team-field";
@@ -53,7 +55,7 @@ function formatArgsInput(args: readonly string[] | undefined): string {
  * never fabricates unsupported model lists, supports clearing optional fields explicitly, and uses quote-aware args parsing.
  */
 export function TeamDispatchEditor({
-  task, team, machines, agents, busy, onConfirmAndDispatch, onSaveAndRetry,
+  task, team, machines, agents, busy, onConfirmAndDispatch, onSaveAndRetry, onSave,
 }: Props) {
   const plan = task.plan!;
   const recommended = task.recommended_plan ?? plan;
@@ -78,7 +80,9 @@ export function TeamDispatchEditor({
   const [modelNote, setModelNote] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
 
-  // Sync editor when user opens a different card or a new plan version lands.
+  // Sync editor when the user opens a different card or a new plan version lands.
+  // Do not depend on the team object: the desk reloads state on a timer and every reload
+  // creates a new team/executor identity, which would throw away edits still in progress.
   useEffect(() => {
     const nextPlan = task.plan!;
     const exec = enabledExecutors.find((m) => m.id === nextPlan.executor_id);
@@ -95,7 +99,7 @@ export function TeamDispatchEditor({
     setEnvRef(nextPlan.env_ref ?? "");
     setPrompt(nextPlan.prompt);
     setCustomModel(false);
-  }, [task.id, task.plan?.version, enabledExecutors]);
+  }, [task.id, task.plan?.version]);
 
   const selectedMachine = useMemo(() => {
     if (machineId !== "") {
@@ -428,6 +432,12 @@ export function TeamDispatchEditor({
       {validationError && <p className="team-inline-err">{validationError}</p>}
 
       <div className="team-detail-actions">
+        {(task.state === "awaiting_confirm" || task.state === "awaiting_dispatch" || task.state === "needs_action" || task.state === "dispatch_failed") && (
+          <button type="button" className={BTN} disabled={busy || validationError !== null}
+            data-testid="team-dispatch-save" onClick={() => void onSave(buildOverrides())}>
+            <Save size={14} />保存配置
+          </button>
+        )}
         {(task.state === "awaiting_confirm" || task.state === "refining") && (
           <button type="button" className={BTN_PRIMARY} disabled={busy || validationError !== null || task.state !== "awaiting_confirm"}
             onClick={() => void onConfirmAndDispatch(buildOverrides())}>

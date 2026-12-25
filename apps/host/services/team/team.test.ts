@@ -1637,3 +1637,54 @@ describe("fleet template protocol hardening", () => {
     expect(teamMemberFrom({ ...member, purpose: "code\nignore" })).toBeNull();
   });
 });
+
+describe("TeamStore detail config save", () => {
+  it("saves edited dispatch fields without dispatching and reloads them from disk", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-team-save-"));
+    const sent: string[] = [];
+    const teamStore = new TeamStore(dir, {
+      localMachineNames: () => ["PC"], paneStatus: () => "idle", idlePane: () => "w1:p1",
+      send: async (_pane, prompt) => { sent.push(prompt); return { ok: true }; },
+    });
+    teamStore.saveTeam(team);
+    const created = teamStore.createTask("main", "edit detail", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    await waitFor(() => sent.length >= 1);
+    expect(teamStore.submitPlan(id, { ...plan, requirement_id: id, requirement_version: 1 }).ok).toBe(true);
+    const saved = teamStore.confirm(id, { prompt: "Edited prompt", save_only: true });
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    expect(saved.value.state).toBe("awaiting_confirm");
+    expect(saved.value.plan?.prompt).toBe("Edited prompt");
+    expect(saved.value.plan?.version).toBe(2);
+    expect(saved.value.confirmed_version).toBeNull();
+    const reloaded = new TeamStore(dir, null).getTask(id);
+    expect(reloaded?.plan?.prompt).toBe("Edited prompt");
+    const confirmed = teamStore.confirm(id, {});
+    expect(confirmed.ok && confirmed.value.state).toBe("awaiting_dispatch");
+    const dispatched = await teamStore.dispatch(id);
+    expect(dispatched.ok && dispatched.value.state).toBe("dispatched");
+    expect(sent[sent.length - 1]).toContain("Edited prompt");
+  });
+
+  it("saving an edited field on an awaiting_dispatch card keeps it dispatchable", async () => {
+    const { teamStore, sent } = store();
+    teamStore.saveTeam(team);
+    const created = teamStore.createTask("main", "edit after confirm", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    await waitFor(() => sent.length >= 1);
+    expect(teamStore.submitPlan(id, { ...plan, requirement_id: id, requirement_version: 1 }).ok).toBe(true);
+    expect(teamStore.confirm(id, {}).ok).toBe(true);
+    const saved = teamStore.confirm(id, { prompt: "Updated prompt", save_only: true });
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    expect(saved.value.state).toBe("awaiting_dispatch");
+    expect(saved.value.plan?.version).toBe(2);
+    expect(saved.value.confirmed_version).toBe(2);
+    const dispatched = await teamStore.dispatch(id);
+    expect(dispatched.ok && dispatched.value.state).toBe("dispatched");
+    expect(sent[sent.length - 1]).toContain("Updated prompt");
+  });
+});
