@@ -18,6 +18,7 @@ import {
 } from "../../../../packages/protocol/team-desk.ts";
 import { TeamDispatchEditor, type TeamMachineOption } from "./TeamDispatchEditor.tsx";
 import { getJson, postJson } from "../lib/api.ts";
+import { apiFetch } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { AgentMark } from "./AgentMark.tsx";
@@ -335,8 +336,22 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const testCoordinator = async (coordinator: TeamMember): Promise<void> => {
     setProbing(true); setProbeResult(null);
     try {
-      const res = await postJson<CoordinatorProbeResult>("/api/team/coordinator/test", { coordinator });
-      setProbeResult(res);
+      const res = await apiFetch("/api/team/coordinator/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ coordinator }),
+      });
+      const data: unknown = await res.json().catch(() => null);
+      const record = data !== null && typeof data === "object" ? data as Record<string, unknown> : null;
+      if (record !== null && typeof record["ok"] === "boolean") {
+        setProbeResult(record as unknown as CoordinatorProbeResult);
+        return;
+      }
+      const error = record?.["error"];
+      const detail = error !== null && typeof error === "object" ? error as Record<string, unknown> : null;
+      const message = detail !== null && typeof detail["message"] === "string" ? detail["message"]
+        : typeof error === "string" ? error : `Coordinator probe failed (HTTP ${res.status})`;
+      setProbeResult({ ok: false, mode: coordinator.mode ?? "session", warnings: [], error: message });
     } catch (error) {
       setProbeResult({ ok: false, mode: coordinator.mode ?? "session", warnings: [], error: error instanceof Error ? error.message : String(error) });
     } finally { setProbing(false); }

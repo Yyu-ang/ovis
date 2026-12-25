@@ -20,6 +20,10 @@ account/enroll  POST
   wrong  GET: 404 not_found "Unknown account action" | HEAD PUT PATCH DELETE OPTIONS: 405 method_not_allowed "use POST"
   beside 1 8 8 2 2 2 1 1 1 8 8 2 9 8 8
 
+account/introduce  POST
+  wrong  GET: 404 not_found "Unknown account action" | HEAD PUT PATCH DELETE OPTIONS: 405 method_not_allowed "use POST"
+  beside 1 8 8 2 2 2 1 1 1 8 8 2 9 8 8
+
 account/link  POST
   wrong  GET: 404 not_found "Unknown account action" | HEAD PUT PATCH DELETE OPTIONS: 405 method_not_allowed "use POST"
   beside 1 8 8 2 2 2 1 1 1 8 8 2 9 8 8
@@ -945,26 +949,33 @@ tab/rename  POST
   wrong  400 method_not_allowed "use POST"
   beside 14 15 15 2 2 2 1 1 14 15 15 2 64 64 15
 
+team/coordinator/test  POST
+  lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
+  hub    owner guest: sent 75s
+  hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
+  wrong  404 not_found "No team route <path>"
+  beside 1 79 79 79 2 2 1 1 1 79 79 2 80 80 79
+
 team/remote-send  POST
   lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
   hub    owner guest: sent 75s
   hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
   wrong  404 not_found "No team route <path>"
-  beside 1 79 79 2 2 2 1 1 1 79 79 2 80 80 79
+  beside 1 79 79 79 2 2 1 1 1 79 79 2 80 80 79
 
 team/state  GET
   lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
   hub    owner guest: sent 75s
   hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
   wrong  404 not_found "No team route <path>"
-  beside 1 79 79 2 2 2 1 1 1 79 79 2 11 11 79
+  beside 1 79 79 79 2 2 1 1 1 79 79 2 11 11 79
 
 team/teams  POST
   lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
   hub    owner guest: sent 75s
   hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
   wrong  404 not_found "No team route <path>"
-  beside 1 81 79 2 2 2 1 1 1 79 79 2 80 80 79
+  beside 1 81 79 79 2 2 1 1 1 79 79 2 80 80 79
 
 team/teams/:id  DELETE
   lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
@@ -978,7 +989,7 @@ team/tasks  POST
   hub    owner guest: sent 75s
   hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
   wrong  404 not_found "No team route <path>"
-  beside 1 84 79 2 2 2 1 1 1 79 79 2 80 80 79
+  beside 1 84 79 79 2 2 1 1 1 79 79 2 80 80 79
 
 team/tasks/:id  GET
   lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no

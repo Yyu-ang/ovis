@@ -278,6 +278,15 @@ function reportedModelOf(sessionObj: Record<string, unknown> | null): string | u
   return undefined;
 }
 
+function acpFailureMessage(message: string, config: TeamAcpConfig, stderr = ""): string {
+  const raw = `${message}${stderr}`.trim();
+  const missing = /\bENOENT\b|not recognized|not found|cannot find/i.test(raw);
+  const hint = missing
+    ? `Check that ACP command "${config.command}" is installed and available on PATH.`
+    : `ACP command: "${config.command}"`;
+  return redactSensitiveText(`${raw}${/[.!?]$/.test(raw) ? "" : "."} ${hint}`);
+}
+
 function forceKillTree(child: ChildProcessWithoutNullStreams): void {
   const pid = child.pid;
   if (pid === undefined || child.exitCode !== null) return;
@@ -336,14 +345,17 @@ class AcpSessionConn {
       this.closed = true;
       if (this.killTimer !== null) { clearTimeout(this.killTimer); this.killTimer = null; }
       this.cancelPendingPermissions();
-      const tail = this.stderrTail.trim();
-      const suffix = tail ? ` | stderr: ${this.redact(tail.slice(-300))}` : "";
+      const suffix = this.stderrSummary;
       this.failAll(new Error(`ACP process exited (code=${String(code)}, signal=${String(signal)})${suffix}`));
     });
   }
 
   get isAlive(): boolean { return !this.closed && !this.exited && this.child.exitCode === null && !this.child.killed; }
   get currentTurnSessionId(): string | null { return this.activeTurn?.sessionId ?? null; }
+  get stderrSummary(): string {
+    const tail = this.stderrTail.trim();
+    return tail === "" ? "" : ` | stderr: ${this.redact(tail.slice(-300))}`;
+  }
 
   private redact(text: string): string { return redactWithSecrets(text, this.secretValues); }
 
@@ -682,7 +694,7 @@ export class AcpCoordinatorClient implements AcpCoordinatorRunner {
     } catch (error) {
       return {
         ok: false, mode: "acp", code: "acp_spawn_failed", warnings: [],
-        error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+        error: acpFailureMessage(error instanceof Error ? error.message : String(error), config),
       };
     }
     const warnings: string[] = [];
@@ -713,9 +725,10 @@ export class AcpCoordinatorClient implements AcpCoordinatorRunner {
         warnings,
       };
     } catch (error) {
+      const stderr = error instanceof AcpTimeoutError ? conn.stderrSummary : "";
       return {
         ok: false, mode: "acp", code: error instanceof AcpTimeoutError ? "acp_timeout" : "acp_probe_failed", warnings,
-        error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+        error: acpFailureMessage(error instanceof Error ? error.message : String(error), config, stderr),
       };
     } finally {
       this.disposeConn(conn);
