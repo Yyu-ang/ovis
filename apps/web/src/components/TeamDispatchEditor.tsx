@@ -11,6 +11,7 @@ import {
   type TeamTaskPlan,
 } from "../../../../packages/protocol/team-desk.ts";
 import type { PaneModelState } from "../../../../packages/protocol/pane-model.ts";
+import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
 import { getJson } from "../lib/api.ts";
 
 export interface TeamMachineOption {
@@ -44,6 +45,20 @@ const BTN = "team-btn";
 const BTN_PRIMARY = "team-primary";
 const INPUT = "team-input";
 const LABEL = "team-field";
+
+function canonicalAgentId(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === "") return "";
+  return resolveReportAgent(trimmed)?.ai_id ?? trimmed.toLowerCase();
+}
+
+function isIdlePane(status: string): boolean {
+  return status === "idle" || status === "done";
+}
+
+function differentStatuses(panes: readonly { readonly status: string }[]): string[] {
+  return panes.map((p) => p.status).filter((status, index, all) => all.indexOf(status) === index);
+}
 
 function formatArgsInput(args: readonly string[] | undefined): string {
   if (!args || args.length === 0) return "";
@@ -144,6 +159,27 @@ export function TeamDispatchEditor({
     if (execWs.length > 0) return [...new Set(execWs)];
     return [...new Set([...liveWs, workspace].filter((x) => x !== ""))];
   }, [selectedExecutor, selectedMachine, workspace]);
+  const paneOptions = useMemo(() => {
+    const wantAgent = canonicalAgentId(agentId);
+    return (selectedMachine?.panes ?? []).filter((p) => {
+      const wsMatch = workspace === "" || p.workspace === workspace || p.workspace_id === workspace;
+      const agentMatch = wantAgent === "" || canonicalAgentId(p.agent) === wantAgent;
+      return wsMatch && agentMatch;
+    });
+  }, [selectedMachine, workspace, agentId]);
+  const idlePaneOptions = useMemo(() => paneOptions.filter((p) => isIdlePane(p.status)), [paneOptions]);
+  const busyPaneOptions = useMemo(() => paneOptions.filter((p) => !isIdlePane(p.status)), [paneOptions]);
+  const sessionSelectValue = paneId !== "" ? paneId : sessionPolicy === "create" ? "__create__" : "__auto__";
+  const sessionNote = useMemo((): string | null => {
+    if (selectedMachine === null) return "目标机器未发现或未连接，无法列出空闲会话。";
+    if (!selectedMachine.enabled) return "目标机器已禁用，无法列出空闲会话。";
+    if (idlePaneOptions.length > 0) return null;
+    if (paneOptions.length === 0) {
+      return `机器「${selectedMachine.name}」的工作区「${workspace || "（未选）"}」下未发现${agentId ? ` ${agentId} ` : ""}会话；可选择“新建会话”派发。`;
+    }
+    const states = differentStatuses(paneOptions);
+    return `发现 ${paneOptions.length} 个匹配会话但当前都不是空闲状态（${states.join("、")}）；可等待空闲或选择“新建会话”。`;
+  }, [selectedMachine, workspace, agentId, idlePaneOptions.length, paneOptions]);
   const agentOptions = useMemo(
     () => [...new Set([...agents, selectedExecutor?.agent_id ?? "", agentId].filter((x) => x !== ""))].sort(),
     [agents, selectedExecutor, agentId],
@@ -368,6 +404,28 @@ export function TeamDispatchEditor({
           <select className={INPUT} value={agentId} onChange={(e) => { setAgentId(e.target.value); setPaneId(""); }}>
             {agentOptions.map((kind) => <option key={kind} value={kind}>{kind}</option>)}
           </select>
+        </label>
+
+        <label className={LABEL}>目标会话（可选）
+          <select className={INPUT} data-testid="team-dispatch-session" value={sessionSelectValue} onChange={(e) => {
+            const next = e.target.value;
+            if (next === "__create__") { setPaneId(""); setSessionPolicy("create"); }
+            else if (next === "__auto__") { setPaneId(""); setSessionPolicy("reuse_idle"); }
+            else { setPaneId(next); setSessionPolicy("reuse_idle"); }
+          }}>
+            <option value="__create__">新建会话</option>
+            <option value="__auto__">自动选择空闲会话（无空闲按策略新建）</option>
+            {idlePaneOptions.map((p) => (
+              <option key={p.pane_id} value={p.pane_id}>{p.pane_id} · {p.agent} ({p.status})</option>
+            ))}
+            {busyPaneOptions.map((p) => (
+              <option key={p.pane_id} value={p.pane_id} disabled>{p.pane_id} · {p.agent} ({p.status}，不可用)</option>
+            ))}
+            {paneId !== "" && !paneOptions.some((p) => p.pane_id === paneId) && (
+              <option value={paneId}>{paneId}（当前不可见）</option>
+            )}
+          </select>
+          {sessionNote && <span className="team-hint" data-testid="team-dispatch-session-note">{sessionNote}</span>}
         </label>
 
         <label className={LABEL}>模型{loadingModels ? "（加载中…）" : ""}
