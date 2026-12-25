@@ -1196,7 +1196,9 @@ export class TeamStore {
       recommended_plan: task.recommended_plan ?? prevPlan,
       plan_history: diff.length > 0 ? this.pushPlanHistory(task.plan_history, prevPlan) : (task.plan_history ?? []),
       state: nextState,
-      confirmed_version: override.save_only === true ? task.confirmed_version : plan.version,
+      // Saving edits on an already confirmed card keeps it dispatchable at the saved plan version;
+      // a card still waiting for confirmation stays unconfirmed until the user confirms it.
+      confirmed_version: override.save_only === true ? (task.confirmed_version === null ? null : plan.version) : plan.version,
       note: override.save_only === true ? task.note : null,
       ...(override.save_only === true ? {} : { dispatch_records: [] }),
       updated_at: new Date().toISOString(),
