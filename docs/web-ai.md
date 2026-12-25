@@ -52,7 +52,8 @@ Ovis 通过 Herdr 管理终端 AI。本文档记录 Web AI 会话（首个验证
 - 已从 PR 描述移除 `Resolves #38`（避免提前关闭需求），保留 #38 为未完成。
 - URL 匹配改为站点 origin：`isWebAiUrl` 接受 `https://chatgpt.com/` 及站内路径（如 `/c/<id>`），拒绝 `https://chatgpt.com.evil.com/`；会话 `url` 记录实际页面地址；`sameWebAiSession` 只按面板 id 比较，身份与导航地址解耦；测试覆盖“同一站点两个面板是两个会话、不会被去重合并”。
 - 文档补充执行 Host 与网络出口说明：外部网站面板只在该 PC 上打开（`machine_id`），SSH 远程主机的外部网站面板会被 `browser_wrong_pc` 拒绝，不宣称支持任意远程主机执行。
-- 审计中其余 P0 项属于后续实现/验证工作，本 PR 暂不宣称完成：同步 beta 并做 Herdr 回归、可见的 Web AI 新建会话入口与真实打开/登录/发送/查看验证、执行 Host 与浏览器类型/网络出口诊断界面、可安装 APK 与 Host 版本/构建日志/SHA-256/截图录屏、原生聊天视图与结构化消息提取、流式增量同步、任务级接口与端到端闭环。
+- 本 PR 已基于最新 beta 重排：base 为 origin/beta 最新提交 `994ad53d5433`，无冲突合并；分支不再包含 `.github/workflows/build-apk.yml`（该文件不在 beta 上，与本 PR 的 Web AI 范围无关）。
+- 审计中其余 P0 项属于后续实现/验证工作，本 PR 暂不宣称完成：Herdr 回归测试、可见的 Web AI 新建会话入口与真实打开/登录/发送/查看验证、执行 Host 与浏览器类型/网络出口诊断界面、可安装 APK 与 Host 版本/构建日志/SHA-256/截图录屏、原生聊天视图与结构化消息提取、流式增量同步、任务级接口与端到端闭环。
 
 ## 尚未支持（明确记录）
 
