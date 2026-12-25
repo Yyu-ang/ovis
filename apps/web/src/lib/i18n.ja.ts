@@ -27,6 +27,7 @@ import { BROWSER_JA } from "./i18n/browser.ja.ts";
 import { APP_NAMES_JA } from "./i18n/app-names.ts";
 import { INBOX_JA } from "./i18n/inbox.ja.ts";
 import { TEAM_JA } from "./i18n/team.ja.ts";
+import { SKILLS_JA } from "./i18n/skills.ja.ts";
 
 /**
  * Japanese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -789,6 +790,10 @@ const BASE: Record<string, string> = {
   "All workspaces": "すべてのワークスペース",
   "Sort by": "並び替え",
   "Clear filters": "絞り込みを解除",
+  "Checking for updates…": "更新を確認しています…",
+  "Up to date.": "最新の状態です。",
+  "Restarting the app": "アプリを再起動中",
+  "Ovis v{version} is available.": "Ovis v{version} が利用可能です。"
 };
 
 export const JA_PARTS: Record<string, Record<string, string>> = {
@@ -814,6 +819,7 @@ export const JA_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_JA,
   inbox: INBOX_JA,
   team: TEAM_JA,
+  skills: SKILLS_JA,
 };
 
 export const JA: Record<string, string> = Object.assign({}, ...Object.values(JA_PARTS));

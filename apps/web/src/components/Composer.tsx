@@ -27,6 +27,7 @@ import {
 import { ComposerLeftControls, ComposerQuickRows, ComposerSendStop } from "./ComposerControls.tsx";
 import { ComposerMenus } from "./ComposerMenu.tsx";
 import { ComposerNoteLine } from "./ComposerNoteLine.tsx";
+import { ComposerSkillRefs } from "./ComposerSkillRefs.tsx";
 import { ComposerStatusRow, useComposerUsage } from "./ComposerStatus.tsx";
 import { useComposerFit } from "./useComposerFit.ts";
 import { fieldOffset, useComposerAttachments } from "./useComposerAttachments.ts";
@@ -71,6 +72,7 @@ import { paneStatus } from "../lib/status.ts";
 import { offersPart } from "../lib/paneModel.ts";
 import { usePaneModel } from "../lib/usePaneModel.ts";
 import { activeTrigger, applyCompletion, type ActiveTrigger } from "../lib/mentions.ts";
+import { useComposerSkills } from "../lib/useComposerSkills.ts";
 import { resolveComposerMenuActiveItemId } from "../lib/composerMenuHighlight.ts";
 import { enterSendsOn, quickReplyButtons } from "../lib/settings.ts";
 import { useResolvedLanguage, useSettingsSelector } from "../lib/settingsSelectors.ts";
@@ -356,8 +358,9 @@ export function Composer({
   textRef.current = text;
   caretRef.current = caret;
   const syntax = skillSyntax(kind);
-  /** the pane's `@` skills (OpenCode v2), listed with the files; a pane without them keeps the file menu alone */
-  const atSkills = useMemo(() => atSkillCommands(commands), [commands]);
+  const composerSkills = useComposerSkills(text);
+  /** Ovis library skills plus the pane's own `@` skills (OpenCode v2), listed with the files */
+  const atSkills = useMemo(() => [...composerSkills.commands, ...atSkillCommands(commands)], [commands, composerSkills.commands]);
   const trigger = useMemo(() => activeTrigger(text, caret, { skills: syntax.skillTriggers.includes("$"), namespaced: syntax.namespaced, atSkills: atSkills.length > 0 }), [atSkills, syntax, caret, text]);
   const uploading = attachments.some((attachment) => attachment.state === "uploading");
   const roomless = attachments.find((attachment) => attachment.state === "no-room");
@@ -463,13 +466,15 @@ export function Composer({
     [atSkills, slashUsage, trigger],
   );
   const choices: readonly (SlashCommand | string)[] = trigger?.kind === "slash" ? orderedCommands : [...atChoices, ...files];
-  const menuOpen = !menuDismissed && trigger !== null && choices.length > 0;
+  const ovisSkillNoMatch = trigger?.kind === "file" && trigger.query !== "" && !/[./]/.test(trigger.query)
+    && composerSkills.commands.length > 0 && !atChoices.some((choice) => choice.ovisLibraryId !== undefined);
+  const menuOpen = !menuDismissed && trigger !== null && (choices.length > 0 || ovisSkillNoMatch);
   const filesFailedShown = !menuDismissed && trigger?.kind === "file" && filesFailed && files.length === 0 && !menuOpen;
   const slashUnmatched = !menuDismissed && trigger?.kind === "slash" && trigger.query !== "" && choices.length === 0 && triggerCommands.length > 0
     && !namesHiddenCommand(commands, trigger.query, trigger.prefix ?? "/");
   // clamped as the list is drawn, not by an effect after it: a Tab or Enter typed before that
   // effect's render found no row at the old index and did nothing
-  const choiceIds = choices.map((choice) => typeof choice === "string" ? `file:${choice}` : `${choice.source}:${choice.name}`);
+  const choiceIds = choices.map((choice) => typeof choice === "string" ? `file:${choice}` : `${choice.source}:${choice.ovisLibraryId ?? choice.name}`);
   const activeItemId = resolveComposerMenuActiveItemId({
     items: choiceIds.map((id) => ({ id })),
     highlightedItemId: searchKey === null ? null : highlightedItemId.current,
@@ -707,8 +712,15 @@ export function Composer({
     const picked = carried.length === 0 && text === barePick.current && /^\/\S+ $/u.test(text);
     // the draft as saved, each image's label as its path: what the agent and the transcript read
     const draft = drafted(text);
-    const message = carried.length > 0 ? messageWithComments(carried, draft) : picked ? draft.trimEnd() : draft;
-    if (message.length > MAX_COMPOSER_CHARS) {
+    const rawMessage = carried.length > 0 ? messageWithComments(carried, draft) : picked ? draft.trimEnd() : draft;
+    const expansion = composerSkills.expand(draft);
+    if (!expansion.ok) {
+      setNote(t("Some referenced skills are no longer available: {names}. Remove them or choose another skill.", { names: expansion.missing.join(", ") }));
+      return false;
+    }
+    const expanded = picked ? expansion.message.trimEnd() : expansion.message;
+    const message = carried.length > 0 ? messageWithComments(carried, expanded) : expanded;
+    if (rawMessage.length > MAX_COMPOSER_CHARS) {
       setNote(carried.length > 0 ? t("Too long with the comments: remove a comment or shorten the message.")
         : t("{max}-character limit · {count} over", { max: formatChars(MAX_COMPOSER_CHARS), count: formatChars(message.length - MAX_COMPOSER_CHARS) }));
       return false;
@@ -734,7 +746,7 @@ export function Composer({
       if (!mounted.current) return;
       if (typeof result === "string" && !showsAnswer(result, askedOf)) return;
       if (typeof result === "object" && "withheld" in result) {
-        if (sentComments.length || sentAttachments.length || message !== sent) {
+        if (sentComments.length || sentAttachments.length || rawMessage !== sent) {
           setNote(submitNote("submit_partial", result.note));
           return;
         }
@@ -803,7 +815,7 @@ export function Composer({
     return underSendLock(draftKey, () => {
       try { return claim(); } finally { release(); }
     });
-  }, [agent, askSideQuestion, attachments, boxed, closeSideQuestion, carried, commands, commentsKey, connected, dictation.forget, draftKey, drafted, forgetErased, kind, machineId, modelState, movePlaces, onClaim, onOpenHistory, onSend, openModelSwitch, origin, paneId, releasePreview, replaceText, replacements, roomless, sending, syncPlaces, t, text, thread, uploading, viewOnly]);
+  }, [agent, askSideQuestion, attachments, boxed, closeSideQuestion, carried, commands, commentsKey, composerSkills, connected, dictation.forget, draftKey, drafted, forgetErased, kind, machineId, modelState, movePlaces, onClaim, onOpenHistory, onSend, openModelSwitch, origin, paneId, releasePreview, replaceText, replacements, roomless, sending, syncPlaces, t, text, thread, uploading, viewOnly]);
   /** a side question's answer put in the box, quoted, after what is there: the person sends it, or not */
   const addToMessage = useCallback((quoted: string) => {
     const current = textRef.current.trimEnd();
@@ -883,6 +895,7 @@ export function Composer({
       if (menuOpen && trigger) {
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
           event.preventDefault();
+          if (choices.length === 0) return;
           const direction = event.key === "ArrowDown" ? 1 : -1;
           const nextIndex = (selectedIndex + direction + choices.length) % choices.length;
           redrawMenu((count) => count + 1);
@@ -1018,6 +1031,7 @@ export function Composer({
         onReply={(reply) => { tally(() => usageCounters.paneUse("composer_quick_reply", machineId)); sendQuick(reply); }} />
 
       <ReplyCommentsChip comments={comments} storageKey={commentsKey} waiting={commentsHeld} />
+      <ComposerSkillRefs skills={composerSkills.referenced} missing={composerSkills.missing} />
 
       {/* why the message in the box did not go: on the box's top edge, read with it, its one way on beside it */}
       <ComposerNoteLine note={note} attachments={attachments} connected={connected} sending={sending}
@@ -1047,7 +1061,8 @@ export function Composer({
         onDrop={onDrop}
       >
         <ComposerMenus menuId={menuId} trigger={trigger} menuOpen={menuOpen} filesFailedShown={filesFailedShown} slashUnmatched={slashUnmatched}
-          selectedIndex={selectedIndex} atChoices={atChoices} hasAtSkills={atSkills.length > 0} files={files} filesFailed={filesFailed}
+          selectedIndex={selectedIndex} atChoices={atChoices} hasAtSkills={atSkills.length > 0} skillBodies={composerSkills.bodies} ovisSkillNoMatch={ovisSkillNoMatch}
+          files={files} filesFailed={filesFailed}
           orderedCommands={orderedCommands} groupedBySource={groupedBySource} skillTriggers={syntax.skillTriggers} onPick={selectCompletion}
           onClose={(event) => { setMenuDismissed(true); if (event.detail === 0) textareaRef.current?.focus({ preventScroll: true }); }} />
 

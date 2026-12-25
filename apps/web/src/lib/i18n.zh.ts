@@ -27,6 +27,7 @@ import { BROWSER_ZH } from "./i18n/browser.zh.ts";
 import { APP_NAMES_ZH } from "./i18n/app-names.ts";
 import { INBOX_ZH } from "./i18n/inbox.zh.ts";
 import { TEAM_ZH } from "./i18n/team.zh.ts";
+import { SKILLS_ZH } from "./i18n/skills.zh.ts";
 
 /**
  * Simplified Chinese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than
@@ -794,6 +795,10 @@ const BASE: Record<string, string> = {
   "All workspaces": "全部工作区",
   "Sort by": "排序方式",
   "Clear filters": "清除筛选",
+  "Checking for updates…": "正在检查更新…",
+  "Up to date.": "已是最新版本。",
+  "Restarting the app": "正在重启应用",
+  "Ovis v{version} is available.": "Ovis v{version} 已发布。"
 };
 
 export const ZH_PARTS: Record<string, Record<string, string>> = {
@@ -819,6 +824,7 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_ZH,
   inbox: INBOX_ZH,
   team: TEAM_ZH,
+  skills: SKILLS_ZH,
 };
 
 export const ZH: Record<string, string> = Object.assign({}, ...Object.values(ZH_PARTS));

@@ -40,6 +40,7 @@ import { SeenStore } from "./services/notify/seen.ts";
 import type { InboxReport } from "../../packages/protocol/inbox.ts";
 import { InboxStore } from "./services/inbox/inbox.ts";
 import { TeamStore } from "./services/team/team.ts";
+import { SkillLibraryStore } from "./services/skills/skill-library.ts";
 import { resolveReportAgent } from "../../packages/protocol/report-agent.ts";
 import { canonicalAgentId, paneMatchesAgent, paneReadiness, paneReadyStatus, resolveMachineRoute, resolveWorkspaceTarget } from "./services/team/targets.ts";
 import type { TeamDispatchTarget } from "../../packages/protocol/team-desk.ts";
@@ -1115,8 +1116,10 @@ export function createServer(
   // what a restart of the runtime stops is recorded from the first roster on, so it can be offered after the next one
   const stoppedSessions = new StoppedSessions(serverPorts(stateDir, core));
   stoppedSessions.start();
+  const skills = new SkillLibraryStore(stateDir, { peers: peerList });
   const services: RequestServices = {
     stoppedSessions,
+    skills,
     runtimeMove: options.runtimeService ? moveService({
       stateDir, port: server.port ?? DEFAULT_PORT, serving: runtime, facts: () => options.runtimeService?.facts(),
       lock: { path: moveLockPath(herdrSocketPath()) },

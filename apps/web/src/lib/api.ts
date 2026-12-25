@@ -44,6 +44,8 @@ export const {
   answerMachineSetup, startPcInstall, fetchPcInstall,
 } = host.machines;
 
+export const { fetchOvisSkills, createOvisSkill, updateOvisSkill, deleteOvisSkill } = host.skills;
+
 export const {
   fetchSession, searchPaneConversation, fetchPluginActions, runPluginAction, fetchPluginActionStatus,
   fetchPaneScroll, scrollPane, findPane, fetchPaneSelection, closePane, focusPane, fetchPaneModel,
