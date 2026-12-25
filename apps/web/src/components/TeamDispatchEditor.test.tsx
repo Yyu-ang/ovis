@@ -60,6 +60,42 @@ describe("TeamDispatchEditor detail form", () => {
     expect(onConfirmAndDispatch).not.toHaveBeenCalled();
   });
 
+  it("lists discovered idle sessions with agent aliases and offers an explicit new-session choice", async () => {
+    const discovered: TeamMachineOption[] = [{
+      ...machines[0]!,
+      panes: [
+        { pane_id: "w1:p1", workspace_id: "w1", workspace: "ovis", agent: "claude", status: "idle" },
+        { pane_id: "w1:p2", workspace_id: "w1", workspace: "ovis", agent: "claude", status: "working" },
+      ],
+    }];
+    const props = {
+      task: baseTask({}, { agent_id: "claude-code" }), team, machines: discovered, agents: ["claude-code"], busy: false,
+      onConfirmAndDispatch: async () => {}, onSaveAndRetry: async () => {}, onSave: async () => {},
+    };
+    await page.render(createElement(TeamDispatchEditor, props));
+    const select = page.container.querySelector<HTMLSelectElement>('[data-testid="team-dispatch-session"]')!;
+    const options = [...select.options].map((option) => ({ value: option.value, disabled: option.disabled }));
+    expect(options.some((option) => option.value === "__create__")).toBe(true);
+    expect(options.some((option) => option.value === "w1:p1" && !option.disabled)).toBe(true);
+    expect(options.some((option) => option.value === "w1:p2" && option.disabled)).toBe(true);
+    expect(page.container.querySelector('[data-testid="team-dispatch-session-note"]')).toBeNull();
+  });
+
+  it("explains why no idle session can be picked", async () => {
+    const busyOnly: TeamMachineOption[] = [{
+      ...machines[0]!,
+      panes: [{ pane_id: "w1:p1", workspace_id: "w1", workspace: "ovis", agent: "pi", status: "working" }],
+    }];
+    const props = {
+      task: baseTask(), team, machines: busyOnly, agents: ["pi"], busy: false,
+      onConfirmAndDispatch: async () => {}, onSaveAndRetry: async () => {}, onSave: async () => {},
+    };
+    await page.render(createElement(TeamDispatchEditor, props));
+    const note = page.container.querySelector('[data-testid="team-dispatch-session-note"]')!.textContent ?? "";
+    expect(note).toContain("都不是空闲状态");
+    expect(note).toContain("新建会话");
+  });
+
   it("resyncs from the plan when a new plan version lands", async () => {
     const props = (task: TeamTask) => ({
       task, team, machines, agents: ["pi"], busy: false,
