@@ -38,6 +38,8 @@ export interface SlashCommand {
   shadows?: "builtin";
   /** stable identity: the canonical path for a skill or custom command file, the qualified name otherwise */
   id?: string | undefined;
+  /** the Ovis skill library row this command stands for (issue #45); absent from every agent's own command list */
+  ovisLibraryId?: string | undefined;
 }
 
 /** One way a command can be typed and what it needs from the user. */

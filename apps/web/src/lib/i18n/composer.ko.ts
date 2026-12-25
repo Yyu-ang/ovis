@@ -337,4 +337,8 @@ export const COMPOSER_KO: Record<string, string> = {
   "Paste as text": "텍스트로 붙여넣기",
   "Approve": "승인",
   "Reasoning": "추론 강도",
+  "Ovis skill": "Ovis 스킬",
+  "Ovis skills": "Ovis 스킬",
+  "No Ovis skill matches. Keep typing, or pick a file.": "일치하는 Ovis 스킬이 없습니다. 계속 입력하거나 파일을 선택하세요.",
+  "Some referenced skills are no longer available: {names}. Remove them or choose another skill.": "참조된 스킬 중 일부가 사용 불가능합니다：{names}. 제거하거나 다른 스킬을 선택하세요.",
 };

@@ -337,4 +337,8 @@ export const COMPOSER_JA: Record<string, string> = {
   "Attached 1 line ({chars} chars) as {name}.": "1 行（{chars} 文字）を {name} として添付しました。",
   "Approve": "承認",
   "Reasoning": "推論",
+  "Ovis skill": "Ovis スキル",
+  "Ovis skills": "Ovis スキル",
+  "No Ovis skill matches. Keep typing, or pick a file.": "一致する Ovis スキルはありません。続けて入力するか、ファイルを選んでください。",
+  "Some referenced skills are no longer available: {names}. Remove them or choose another skill.": "参照中のスキルの一部が利用不可です：{names}。削除するか、別のスキルを選んでください。",
 };

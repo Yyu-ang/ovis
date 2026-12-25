@@ -27,6 +27,7 @@ import { BROWSER_KO } from "./i18n/browser.ko.ts";
 import { APP_NAMES_KO } from "./i18n/app-names.ts";
 import { INBOX_KO } from "./i18n/inbox.ko.ts";
 import { TEAM_KO } from "./i18n/team.ko.ts";
+import { SKILLS_KO } from "./i18n/skills.ko.ts";
 
 /**
  * Korean for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -787,6 +788,10 @@ const BASE: Record<string, string> = {
   "All workspaces": "모든 작업 공간",
   "Sort by": "정렬 기준",
   "Clear filters": "필터 지우기",
+  "Checking for updates…": "업데이트 확인 중…",
+  "Up to date.": "최신 상태입니다.",
+  "Restarting the app": "앱 다시 시작하는 중",
+  "Ovis v{version} is available.": "Ovis v{version}이 나왔습니다."
 };
 
 export const KO_PARTS: Record<string, Record<string, string>> = {
@@ -812,6 +817,7 @@ export const KO_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_KO,
   inbox: INBOX_KO,
   team: TEAM_KO,
+  skills: SKILLS_KO,
 };
 
 export const KO: Record<string, string> = Object.assign({}, ...Object.values(KO_PARTS));

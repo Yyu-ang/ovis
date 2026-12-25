@@ -17,6 +17,7 @@ import type { PreferenceStore } from "../services/preferences.ts";
 import type { SeenStore } from "../services/notify/seen.ts";
 import type { InboxStore } from "../services/inbox/inbox.ts";
 import type { TeamStore } from "../services/team/team.ts";
+import type { SkillLibraryStore } from "../services/skills/skill-library.ts";
 import type { TailnetIdentity, TailnetNode } from "../services/access/tailscale.ts";
 import { jsonResponse, requestIdContext, setRequestRoute } from "../platform/http.ts";
 import { errorResponse, wordHerdrFailures } from "../herdr/worded-errors.ts";
@@ -125,6 +126,8 @@ export interface RequestServices {
   readonly inbox: InboxStore;
   /** team desk: requirement cards and confirmed dispatch */
   readonly team: TeamStore;
+  /** reusable Ovis skills sent on demand by `@name` (issue #45) */
+  readonly skills: SkillLibraryStore;
   readonly piReader: PiSessionReader;
   readonly orderSequence: OrderSequence;
   readonly clientConnectionLog: ClientConnectionLog;
