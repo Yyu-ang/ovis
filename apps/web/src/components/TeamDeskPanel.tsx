@@ -52,6 +52,15 @@ export function teamTaskGroup(task: Pick<TeamTask, "state">, hasDeliveryReport =
   if (task.state === "dispatching") return "active";
   return "pending";
 }
+/** Recover and retry entry points only apply while a dispatch target has actually failed. */
+export function hasRecoverableDispatchFailure(task: {
+  readonly state: TeamTask["state"];
+  readonly dispatch_records?: readonly { readonly state: TeamDispatchRecord["state"] }[] | undefined;
+}): boolean {
+  if (task.state !== "dispatch_failed" && task.state !== "needs_action") return false;
+  return (task.dispatch_records ?? []).some((record) =>
+    record.state !== "succeeded" && record.state !== "pending" && record.state !== "dispatching");
+}
 const REPORT_TYPE_LABEL: Record<string, string> = { delivery: "交付汇报", progress: "进展汇报", finding: "发现", decision: "需决策", blocked: "阻塞", error: "错误" };
 const THINKING_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
 const DISPATCH_LABEL: Record<string, string> = {
@@ -1346,7 +1355,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                     <button type="button" className={BTN_PRIMARY} disabled={busy} data-testid={`team-card-retry-${task.id}`}
                       onClick={() => void retryFailedDirect(task)}><Send size={15} aria-hidden="true" />重试派发</button>
                   )}
-                  {(task.state === "dispatch_failed" || (task.state === "needs_action" && (task.dispatch_records?.length ?? 0) > 0)) && (
+                  {hasRecoverableDispatchFailure(task) && (
                     <button type="button" className={BTN} disabled={busy} data-testid={`team-card-auto-recover-${task.id}`}
                       onClick={() => void autoRecover(task)}><Sparkles size={15} aria-hidden="true" />协调者自动处理</button>
                   )}
@@ -1606,7 +1615,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void retryDispatch(detail)}>重试失败目标</button>
                   )}
-                  {(detail.state === "dispatch_failed" || (detail.state === "needs_action" && (detail.dispatch_records?.length ?? 0) > 0)) && (
+                  {hasRecoverableDispatchFailure(detail) && (
                     <button type="button" className={BTN} disabled={busy} data-testid={`team-detail-auto-recover-${detail.id}`}
                       onClick={() => void autoRecover(detail)}><Sparkles size={15} aria-hidden="true" />协调者自动处理</button>
                   )}
