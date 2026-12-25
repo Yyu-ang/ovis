@@ -317,13 +317,14 @@ export function useInbox(options: {
   return { summary, refresh };
 }
 
-function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump }: {
+export function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump, onOpenRequirement }: {
   readonly standalone: boolean;
   readonly machines?: readonly Machine[] | undefined;
   readonly summary: InboxSummary | null | undefined;
   readonly onChanged?: (() => void) | undefined;
   readonly onClose?: (() => void) | undefined;
   readonly onJump?: ((target: InboxJumpTarget) => void) | undefined;
+  readonly onOpenRequirement?: ((id: string) => void) | undefined;
 }) {
   const t = useT();
   const [view, setView] = useState<"all" | "unread" | "pending">("pending");
@@ -705,6 +706,7 @@ function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump 
               <button type="button" className="inbox-req-badge" title={t("Open requirement")}
                 onClick={() => {
                   const id = report.requirement_id!;
+                  if (onOpenRequirement !== undefined) { onOpenRequirement(id); return; }
                   history.pushState(null, "", `?team=1&detail=${encodeURIComponent(id)}`);
                   window.dispatchEvent(new CustomEvent("ovis:open-main"));
                   window.dispatchEvent(new CustomEvent("ovis:open-team", { detail: id }));

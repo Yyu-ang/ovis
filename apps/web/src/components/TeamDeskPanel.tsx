@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, ArrowUpDown, ArrowUpRight, ClipboardList, Clock, Folder, Monitor, Plus, Search, Send, Settings2, SlidersHorizontal, Sparkles, Trash2, User, X } from "lucide-react";
+import { ArrowLeft, ArrowUpDown, ArrowUpRight, Bell, ClipboardList, Clock, Folder, Monitor, Plus, Search, Send, Settings2, SlidersHorizontal, Sparkles, Trash2, User, X } from "lucide-react";
 import "./TeamDeskPanel.css";
+import { InboxBoard, type InboxSummary } from "./InboxPanel.tsx";
 import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
 import {
   applyFleetTemplates,
@@ -41,6 +42,18 @@ const STATE_LABEL: Record<TeamTaskState, string> = {
   refining: "完善中", awaiting_confirm: "待确认", awaiting_dispatch: "待派发",
   dispatching: "派发中", dispatched: "已派发", dispatch_failed: "可重试失败", needs_action: "需人工处理",
 };
+/** Three user-facing lifecycle groups; the seven internal states stay for automation and sorting. */
+export type TeamTaskGroup = "pending" | "active" | "done";
+export const TEAM_TASK_GROUPS: readonly TeamTaskGroup[] = ["pending", "active", "done"];
+export const TASK_GROUP_LABEL: Record<TeamTaskGroup, string> = { pending: "待处理", active: "进行中", done: "已完成" };
+/** A dispatched card with a delivery report is done; dispatched without one is still in progress. */
+export function teamTaskGroup(task: Pick<TeamTask, "state">, hasDeliveryReport = false): TeamTaskGroup {
+  if (task.state === "dispatched") return hasDeliveryReport ? "done" : "active";
+  if (task.state === "dispatching") return "active";
+  return "pending";
+}
+const REPORT_TYPE_LABEL: Record<string, string> = { delivery: "交付汇报", progress: "进展汇报", finding: "发现", decision: "需决策", blocked: "阻塞", error: "错误" };
+const THINKING_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
 const DISPATCH_LABEL: Record<string, string> = {
   pending: "待派发", dispatching: "派发中", succeeded: "成功",
   retryable_failed: "可重试失败", needs_action: "需人工处理",
@@ -51,7 +64,7 @@ const DELIVERY_LABEL: Record<DeliveryStatus, string> = {
   failed: "投递失败", timeout: "等待超时",
 };
 const REWORK_TAG_OPTIONS: readonly { id: string; label: string }[] = [
-  { id: "executor", label: "更换执行者" },
+  { id: "executor", label: "更换舰队成员" },
   { id: "workspace", label: "调整工作区" },
   { id: "constraints", label: "补充约束" },
   { id: "acceptance", label: "修改验收" },
@@ -68,12 +81,54 @@ const PROVISION_ORDER: Record<string, number> = {
 
 const blankMember = (id: string): TeamMember => ({
   id, name: "", agent_id: "", machine: "", capabilities: [], workspaces: [],
-  session_policy: "reuse_idle", enabled: true,
+  session_policy: "create", enabled: true,
 });
 const blankTeam = (): TeamConfig => ({
   id: `team-${Date.now().toString(36)}`, name: "默认工作团队", coordinator: null, executors: [],
-  preferences: { reuse_idle_session: true, allow_new_session: true, allow_new_workspace: false },
+  preferences: { reuse_idle_session: false, allow_new_session: true, allow_new_workspace: false },
+  fleet_templates: [],
 });
+/** Trim a member and fill what the server requires, so a half-filled row never fails with a raw parser error. */
+export function normalizeMemberForSave(member: TeamMember): TeamMember {
+  const { model: rawModel, thinking_level: rawThinking, start_command: rawStart, purpose: rawPurpose, ...rest } = member;
+  const agentId = (member.mode === "acp" ? "acp" : member.agent_id).trim();
+  const workspace = (member.workspace ?? member.workspaces[0] ?? "").trim();
+  const workspaces = member.workspaces.length > 0 ? member.workspaces : (workspace !== "" ? [workspace] : []);
+  const name = member.name.trim() || `${agentId || "成员"}${workspace !== "" ? ` · ${workspace}` : ""}`;
+  const model = rawModel?.trim() ?? "";
+  const thinking = rawThinking?.trim() ?? "";
+  const startCommand = rawStart?.trim() ?? "";
+  const purpose = rawPurpose?.trim() ?? "";
+  return {
+    ...rest, name, agent_id: agentId, workspaces,
+    ...(workspace === "" ? {} : { workspace }),
+    ...(model === "" ? {} : { model }),
+    ...(thinking === "" ? {} : { thinking_level: thinking }),
+    ...(startCommand === "" ? {} : { start_command: startCommand }),
+    ...(purpose === "" ? {} : { purpose }),
+  };
+}
+/** First blocking reason a team draft cannot be saved, or null when it can. */
+export function teamDraftError(draft: TeamConfig): string | null {
+  if (draft.name.trim() === "") return "请填写团队名称。";
+  const members: { role: string; member: TeamMember }[] = [
+    ...(draft.coordinator === null ? [] : [{ role: "协调员", member: draft.coordinator }]),
+    ...draft.executors.map((member, index) => ({ role: `舰队成员 ${index + 1}`, member })),
+  ];
+  for (const { role, member } of members) {
+    const normalized = normalizeMemberForSave(member);
+    if (normalized.agent_id === "") return `${role}（${normalized.name}）还没有选择 Agent 类型。`;
+    if (normalized.machine.trim() === "") return `${role}（${normalized.name}）还没有选择目标机器。`;
+    if (normalized.mode !== "acp" && normalized.workspaces.length === 0) return `${role}（${normalized.name}）还没有填写工作区。`;
+  }
+  for (let index = 0; index < (draft.fleet_templates ?? []).length; index++) {
+    const entry = draft.fleet_templates![index]!;
+    if (entry.machine.trim() === "" || entry.workspace.trim() === "" || entry.agent_id.trim() === "") {
+      return `舰队模板 ${index + 1} 还缺机器、工作区或 Agent 类型。`;
+    }
+  }
+  return null;
+}
 const splitList = (text: string): string[] => text.split(/[,，、\n]/).map((item) => item.trim()).filter((item) => item !== "");
 const capabilitiesForAgent = (agent: string): string[] =>
   agent.includes("pi") || agent.includes("codex") || agent.includes("claude") ? ["代码开发", "软件维护"]
@@ -294,7 +349,9 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const [machine, setMachine] = useState("");
   const [model, setModel] = useState("");
   const [preflight, setPreflight] = useState<{ taskId: string; result: { ok: boolean; targets: { target_id: string; preflight: { ok: boolean; checked_at: string; code?: string; message?: string; checks: { name: string; ok: boolean; message: string }[] } }[] } } | null>(null);
-  const [tab, setTab] = useState<"active" | "all" | TeamTaskState>("active");
+  const [tab, setTab] = useState<"pending" | "active" | "done" | "all">("pending");
+  const [view, setView] = useState<"tasks" | "reports">("tasks");
+  const [inboxSummary, setInboxSummary] = useState<InboxSummary | null>(null);
   const [teamOptions, setTeamOptions] = useState<{ machines: TeamMachineOption[]; agents: string[] }>({ machines: [], agents: [] });
   const [probeResult, setProbeResult] = useState<CoordinatorProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
@@ -311,13 +368,12 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     typeof location !== "undefined" && new URLSearchParams(location.search).get("config") === "1");
   const [draft, setDraft] = useState<TeamConfig | null>(null);
   const [busy, setBusy] = useState(false);
-  const [linked, setLinked] = useState<Record<string, { count: number; latest: string; delivery: boolean; items: { id: string; type: string; body: string; created_at: string }[] }>>({});
+  const [linked, setLinked] = useState<Record<string, { count: number; latest: string; latestType: string; delivery: boolean; items: { id: string; type: string; body: string; created_at: string }[] }>>({});
   const [reworkNote, setReworkNote] = useState("");
   const [returning, setReturning] = useState<TeamTask | null>(null);
   const [reworkTags, setReworkTags] = useState<string[]>([]);
   const [reworkNoNote, setReworkNoNote] = useState(false);
   const [reworkError, setReworkError] = useState<string | null>(null);
-  const [wizard, setWizard] = useState<null | { step: number; coordinatorKey: string; picked: Record<string, boolean> }>(null);
   const [assistResult, setAssistResult] = useState<TeamAssistResult | null>(null);
   const [assistLoading, setAssistLoading] = useState(false);
   usePhoneSheetBack(() => setCreating(false), creating);
@@ -338,7 +394,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   useEffect(() => {
     const openDetail = (event: Event): void => {
       const id = (event as CustomEvent<string>).detail;
-      if (typeof id === "string") { setDetailId(id); void load(); }
+      if (typeof id === "string") { setView("tasks"); setDetailId(id); void load(); }
     };
     window.addEventListener("ovis:open-team", openDetail);
     return () => window.removeEventListener("ovis:open-team", openDetail);
@@ -352,15 +408,16 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           const grouped: typeof linked = {};
           for (const report of answer.reports) {
             if (report.requirement_id === undefined) continue;
-            const entry = grouped[report.requirement_id] ?? { count: 0, latest: "", delivery: false, items: [] };
+            const entry = grouped[report.requirement_id] ?? { count: 0, latest: "", latestType: report.type, delivery: false, items: [] };
             entry.count += 1;
-            if (entry.latest === "") entry.latest = report.body;
+            if (entry.latest === "") { entry.latest = report.body; entry.latestType = report.type; }
             if (report.type === "delivery") entry.delivery = true;
             entry.items.push(report);
             grouped[report.requirement_id] = entry;
           }
           setLinked(grouped);
         }).catch(() => undefined);
+      void getJson<InboxSummary>("/api/inbox/summary").then((next) => { if (live) setInboxSummary(next); }).catch(() => undefined);
     };
     pull();
     const timer = setInterval(pull, 8000);
@@ -408,8 +465,10 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const detail = state.tasks.find((task) => task.id === detailId) ?? null;
   const detailJump = detail === null ? null : taskJumpSource(detail);
   const detailTeam = detail === null ? team : state.teams.find((item) => item.id === detail.team_id);
+  const groupOfTask = (task: TeamTask): TeamTaskGroup => teamTaskGroup(task, linked[task.id]?.delivery === true);
   const activeTasks = state.tasks.filter((task) =>
-    (teamId === "" || task.team_id === teamId) && task.archived_at === null && task.state !== "dispatched");
+    (teamId === "" || task.team_id === teamId) && task.archived_at === null && groupOfTask(task) === "pending");
+  const urgentTasks = activeTasks.filter((task) => task.state === "needs_action");
   const executorOf = (task: TeamTask): TeamMember | undefined =>
     state.teams.find((item) => item.id === task.team_id)?.executors.find((member) => member.id === task.plan?.executor_id);
   const taskMachine = (task: TeamTask): string => task.plan?.machine ?? executorOf(task)?.machine ?? "";
@@ -438,8 +497,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const clearFilters = (): void => { setFilterExecutor(""); setFilterMachine(""); setFilterWorkspace(""); setSearch(""); };
   const filteredCards = teamScoped.filter((task) => {
     if (!showArchived && task.archived_at !== null) return false;
-    if (tab === "active" && (task.state === "dispatched" || task.archived_at !== null)) return false;
-    if (tab !== "all" && tab !== "active" && task.state !== tab) return false;
+    if (tab !== "all" && groupOfTask(task) !== tab) return false;
     if (filterExecutor !== "" && `${task.team_id}:${task.plan?.executor_id ?? ""}` !== filterExecutor) return false;
     if (filterMachine !== "" && taskMachineId(task) !== filterMachine) return false;
     if (filterWorkspace !== "" && taskWorkspaceId(task) !== filterWorkspace) return false;
@@ -594,11 +652,18 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
 
   const saveDraft = async (): Promise<void> => {
     if (draft === null) return;
+    const problem = teamDraftError(draft);
+    if (problem !== null) { setNotice(problem); return; }
     setNotice(null); setBusy(true);
     try {
       const coordinator = draft.coordinator !== null && draft.coordinator.mode === "acp"
-        ? { ...draft.coordinator, agent_id: "acp" } : draft.coordinator;
-      const saved = await postJson<TeamConfig>("/api/team/teams", { ...draft, coordinator });
+        ? { ...normalizeMemberForSave(draft.coordinator), agent_id: "acp" } : (draft.coordinator === null ? null : normalizeMemberForSave(draft.coordinator));
+      const payload: TeamConfig = {
+        ...draft, name: draft.name.trim(), coordinator,
+        executors: draft.executors.map(normalizeMemberForSave),
+        fleet_templates: (draft.fleet_templates ?? []).map((entry) => ({ ...entry, machine: entry.machine.trim(), workspace: entry.workspace.trim(), agent_id: entry.agent_id.trim(), purpose: entry.purpose.trim() })),
+      };
+      const saved = await postJson<TeamConfig>("/api/team/teams", payload);
       setTeamId(saved.id);
       setConfiguring(false); setDraft(null); setAssistResult(null);
       await load();
@@ -631,7 +696,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           : { fleet_templates: suggestion.fleet_templates }),
       };
     });
-    setNotice(`已应用建议「${suggestion.title}」到表单${keepsExistingLists ? "（未发现新会话，已保留原执行者/舰队清单）" : ""}（尚未保存），请核对后点「保存配置」。`);
+    setNotice(`已应用建议「${suggestion.title}」到表单${keepsExistingLists ? "（未发现新会话，已保留原舰队清单）" : ""}（尚未保存），请核对后点「保存配置」。`);
   };
 
   const updateFleetTemplates = (updater: (entries: TeamFleetTemplate[]) => TeamFleetTemplate[]): void => {
@@ -652,7 +717,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
       machine, ...(sample?.machineId ? { machine_id: sample.machineId } : {}),
       workspace, ...(sample?.workspaceId ? { workspace_id: sample.workspaceId } : {}),
       agent_id: agent, thinking_level: "medium", purpose: capabilitiesForAgent(agent).join(" / "),
-      capabilities: capabilitiesForAgent(agent), session_policy: "reuse_idle", enabled: true,
+      capabilities: capabilitiesForAgent(agent), session_policy: "create", enabled: true,
     }]);
   };
 
@@ -660,7 +725,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     if (draft === null) return;
     const result = applyFleetTemplates(draft, draft.fleet_templates ?? []);
     setDraft(result.team);
-    setNotice(`已套用舰队清单：新增 ${result.added}、更新 ${result.updated}、移除 ${result.removed} 个执行者。检查后点「保存配置」。`);
+    setNotice(`已套用舰队清单：新增 ${result.added}、更新 ${result.updated}、移除 ${result.removed} 个舰队成员。检查后点「保存配置」。`);
   };
 
   const autoRecover = async (task: TeamTask): Promise<void> => {
@@ -680,85 +745,133 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     member: TeamMember,
     onChange: (next: TeamMember) => void,
     onRemove: (() => void) | null,
-  ) => (
-    <div className="team-member">
-      <div className="team-member-head">
-        {member.agent_id !== "" && <AgentMark agent={member.agent_id} size={20} />}
-        <input className={INPUT} value={member.name} placeholder={t("Member name")}
-          onChange={(event) => onChange({ ...member, name: event.target.value })} />
-        <label className="team-check whitespace-nowrap">
-          <input type="checkbox" checked={member.enabled}
-            onChange={(event) => onChange({ ...member, enabled: event.target.checked })} />
-          {t("Member enabled")}
-        </label>
-        {onRemove !== null && (
-          <button type="button" className="team-ghost" aria-label={t("Remove member")} onClick={onRemove}><Trash2 size={15} /></button>
+  ) => {
+    const currentWorkspace = member.workspace ?? member.workspaces[0] ?? "";
+    const machineRow = (machines ?? []).find((item) => (member.machine_id !== undefined && item.id === member.machine_id) || item.name === member.machine);
+    const workspaceChoices = [...new Set([
+      ...(machineRow?.snapshot?.workspaces ?? []).map((ws) => ws.label),
+      ...(machines ?? []).flatMap((item) => (item.snapshot?.workspaces ?? []).map((ws) => ws.label)),
+      ...member.workspaces,
+      ...(currentWorkspace === "" ? [] : [currentWorkspace]),
+    ])].sort();
+    const agentChoices = [...new Set([...agentKinds, ...(member.agent_id === "" ? [] : [member.agent_id]), "pi", "claude", "codex", "hermes"])].sort();
+    const sessionsHere = discovered.filter((item) =>
+      (member.machine === "" || item.machine === member.machine)
+      && (currentWorkspace === "" || item.workspace === currentWorkspace));
+    const boundSession = member.pane_id === undefined ? "" : (discovered.find((item) => item.pane === member.pane_id)?.key ?? `pane:${member.pane_id}`);
+    const machineHint = member.machine.trim() === "" ? ""
+      : machineRow === undefined ? "未在已添加的机器中找到这个名字"
+      : !machineRow.enabled ? "该机器已停用"
+      : machineRow.state === "connected" ? "在线"
+      : `当前状态：${machineRow.state}`;
+    return (
+      <div className="team-member">
+        <div className="team-member-head">
+          {member.agent_id !== "" && <AgentMark agent={member.agent_id} size={20} />}
+          <input className={INPUT} value={member.name} placeholder="成员名称（留空自动用 Agent · 工作区）" aria-label={t("Member name")}
+            onChange={(event) => onChange({ ...member, name: event.target.value })} />
+          <label className="team-check whitespace-nowrap">
+            <input type="checkbox" checked={member.enabled}
+              onChange={(event) => onChange({ ...member, enabled: event.target.checked })} />
+            {t("Member enabled")}
+          </label>
+          {onRemove !== null && (
+            <button type="button" className="team-ghost" aria-label={t("Remove member")} onClick={onRemove}><Trash2 size={15} /></button>
+          )}
+        </div>
+        <div className="team-member-grid">
+          <label className={LABEL}>{t("Workspace")}
+            <input className={INPUT} list="team-member-workspaces" value={currentWorkspace} placeholder="先填工作区，如 ovis"
+              onChange={(event) => {
+                const next = event.target.value;
+                const { workspace_id: _wsId, pane_id: _paneId, ...rest } = member;
+                const trimmed = next.trim();
+                const workspaces = trimmed === "" ? member.workspaces.filter((item) => item !== currentWorkspace)
+                  : member.workspaces.includes(trimmed) ? member.workspaces
+                  : [trimmed, ...member.workspaces.filter((item) => item !== currentWorkspace)];
+                onChange({ ...rest, workspace: next, workspaces });
+              }} />
+          </label>
+          <label className={LABEL}>{t("Target machine")}
+            <input className={INPUT} list="team-member-machines" value={member.machine} placeholder="如 我的开发机"
+              onChange={(event) => {
+                const next = event.target.value;
+                const row = (machines ?? []).find((item) => item.name === next);
+                const { machine_id: _machineId, ...rest } = member;
+                onChange({ ...rest, machine: next, ...(row === undefined ? {} : { machine_id: row.id }) });
+              }} />
+            {machineHint !== "" && <span className="team-member-hint">{machineHint}</span>}
+          </label>
+          <label className={LABEL}>{t("AI client")}
+            <select className={INPUT} value={member.agent_id}
+              onChange={(event) => onChange({ ...member, agent_id: event.target.value })}>
+              <option value="">{t("Pick one…")}</option>
+              {agentChoices.map((kind) => <option key={kind} value={kind}>{kind}</option>)}
+            </select>
+          </label>
+          <label className={LABEL}>{t("Pick a discovered session")}
+            <select className={INPUT} value={boundSession} onChange={(event) => {
+              const key = event.target.value;
+              if (key === "") { const { pane_id: _drop, ...rest } = member; onChange(rest); return; }
+              const found = discovered.find((item) => item.key === key);
+              if (found === undefined) return;
+              onChange({
+                ...member, agent_id: found.agent, machine: found.machine, machine_id: found.machineId,
+                pane_id: found.pane, workspace_id: found.workspaceId, workspace: found.workspace,
+                workspaces: member.workspaces.includes(found.workspace) ? member.workspaces : [...member.workspaces, found.workspace],
+                name: member.name === "" ? `${found.agent} · ${found.workspace}` : member.name,
+              });
+            }}>
+              <option value="">
+                {discovered.length === 0 ? t("No discovered sessions on connected PCs")
+                  : sessionsHere.length === 0 ? "这台机器/工作区下没有发现会话：不绑定，按会话策略自动处理"
+                  : t("Choose machine / workspace / session…")}
+              </option>
+              {sessionsHere.map((item) => (
+                <option key={item.key} value={item.key}>{item.machine} / {item.workspace} / {item.agent} ({item.status})</option>
+              ))}
+              {boundSession !== "" && !sessionsHere.some((item) => item.key === boundSession) && (
+                <option value={boundSession}>当前绑定：{boundSession.replace(/^pane:/, "pane ")}</option>
+              )}
+            </select>
+          </label>
+          <label className={LABEL}>模型（可选）
+            <input className={INPUT} value={member.model ?? ""} placeholder="留空用 Agent 默认模型"
+              onChange={(event) => onChange({ ...member, model: event.target.value })} />
+          </label>
+          <label className={LABEL}>思考等级（可选）
+            <input className={INPUT} list="team-thinking-levels" value={member.thinking_level ?? ""} placeholder={THINKING_LEVELS.slice(0, 4).join(" / ")}
+              onChange={(event) => onChange({ ...member, thinking_level: event.target.value })} />
+          </label>
+          <label className={LABEL}>{t("Session policy")}
+            <select className={INPUT} value={member.session_policy}
+              onChange={(event) => onChange({ ...member, session_policy: event.target.value as TeamMember["session_policy"] })}>
+              <option value="create">{t("Create a new session")}（默认）</option>
+              <option value="reuse_idle">{t("Reuse an idle session")}</option>
+            </select>
+          </label>
+          <label className={LABEL}>{t("Start command (optional)")}
+            <input className={INPUT} value={member.start_command ?? ""} placeholder="codex / claude / pi …"
+              onChange={(event) => onChange({ ...member, start_command: event.target.value })} />
+          </label>
+          <label className={LABEL}>{t("Capabilities (comma separated)")}
+            <input className={INPUT} value={member.capabilities.join(", ")}
+              onChange={(event) => onChange({ ...member, capabilities: splitList(event.target.value) })} />
+          </label>
+          <label className={LABEL}>{t("Allowed workspaces (comma separated)")}
+            <input className={INPUT} value={member.workspaces.join(", ")}
+              onChange={(event) => onChange({ ...member, workspaces: splitList(event.target.value) })} />
+          </label>
+        </div>
+        <span className="team-hint">会话策略默认创建新会话；已有会话只是可选绑定，不绑定也不影响保存。启动命令用于「通过指令运行其他 Agent」：创建新会话时先启动该命令再下发任务（如 codex --full-auto）；绑定已有会话时不需要。</span>
+        <datalist id="team-member-workspaces">{workspaceChoices.map((name) => <option key={name} value={name} />)}</datalist>
+        <datalist id="team-member-machines">{(machines ?? []).map((machine) => <option key={machine.id} value={machine.name} />)}</datalist>
+        {(member.pane_id !== undefined || member.workspace !== undefined) && (
+          <span className="team-member-foot"><Monitor aria-hidden="true" size={14} />{member.machine} / {member.workspace ?? "—"} / {member.pane_id ?? "—"}</span>
         )}
       </div>
-      <label className={LABEL}>{t("Pick a discovered session")}
-        <select className={INPUT} value="" onChange={(event) => {
-          const found = discovered.find((item) => item.key === event.target.value);
-          if (found === undefined) return;
-          onChange({
-            ...member, agent_id: found.agent, machine: found.machine, machine_id: found.machineId,
-            pane_id: found.pane, workspace_id: found.workspaceId, workspace: found.workspace,
-            workspaces: member.workspaces.includes(found.workspace) ? member.workspaces : [...member.workspaces, found.workspace],
-            name: member.name === "" ? `${found.agent} · ${found.workspace}` : member.name,
-          });
-        }}>
-          <option value="">{discovered.length === 0 ? t("No discovered sessions on connected PCs") : t("Choose machine / workspace / session…")}</option>
-          {discovered.map((item) => (
-            <option key={item.key} value={item.key}>{item.machine} / {item.workspace} / {item.agent} ({item.status})</option>
-          ))}
-        </select>
-      </label>
-      <details className="team-member-advanced"><summary>高级字段（选会话后已自动填，一般不用改）</summary>
-      <div className="team-member-grid">
-        <label className={LABEL}>{t("AI client")}
-          <select className={INPUT} value={member.agent_id}
-            onChange={(event) => onChange({ ...member, agent_id: event.target.value })}>
-            <option value="">{t("Pick one…")}</option>
-            {agentKinds.map((kind) => <option key={kind} value={kind}>{kind}</option>)}
-          </select>
-        </label>
-        <label className={LABEL}>{t("Target machine")}
-          <select className={INPUT} value={member.machine}
-            onChange={(event) => {
-              const machine = (machines ?? []).find((item) => item.name === event.target.value);
-              onChange({ ...member, machine: event.target.value, ...(machine === undefined ? {} : { machine_id: machine.id }) });
-            }}>
-            <option value="">{t("Pick one…")}</option>
-            {(machines ?? []).map((machine) => <option key={machine.id} value={machine.name}>{machine.name}</option>)}
-            {member.machine !== "" && !(machines ?? []).some((machine) => machine.name === member.machine)
-              && <option value={member.machine}>{member.machine}</option>}
-          </select>
-        </label>
-        <label className={LABEL}>{t("Capabilities (comma separated)")}
-          <input className={INPUT} value={member.capabilities.join(", ")}
-            onChange={(event) => onChange({ ...member, capabilities: splitList(event.target.value) })} />
-        </label>
-        <label className={LABEL}>{t("Allowed workspaces (comma separated)")}
-          <input className={INPUT} value={member.workspaces.join(", ")}
-            onChange={(event) => onChange({ ...member, workspaces: splitList(event.target.value) })} />
-        </label>
-        <label className={LABEL}>{t("Session policy")}
-          <select className={INPUT} value={member.session_policy}
-            onChange={(event) => onChange({ ...member, session_policy: event.target.value as TeamMember["session_policy"] })}>
-            <option value="reuse_idle">{t("Reuse an idle session")}</option>
-            <option value="create">{t("Create a new session")}</option>
-          </select>
-        </label>
-        <label className={LABEL}>{t("Start command (optional)")}
-          <input className={INPUT} value={member.start_command ?? ""} placeholder="codex / claude / pi …"
-            onChange={(event) => onChange({ ...member, start_command: event.target.value })} />
-        </label>
-      </div>
-      </details>
-      {(member.pane_id !== undefined || member.workspace !== undefined) && (
-        <span className="team-member-foot"><Monitor aria-hidden="true" size={14} />{member.machine} / {member.workspace ?? "—"} / {member.pane_id ?? "—"}</span>
-      )}
-    </div>
-  );
+    );
+  };
 
   if (configuring && draft !== null) {
     return (
@@ -784,13 +897,20 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
         </div>
         {notice !== null && <p className="team-notice">{notice}</p>}
         <div className="team-config-scroll">
+          <section className="team-config-section">
+            <label className={LABEL}>{t("Team name")}
+              <input className={INPUT} value={draft.name}
+                onChange={(event) => setDraft({ ...draft, name: event.target.value })} />
+            </label>
+            <datalist id="team-thinking-levels">{THINKING_LEVELS.map((level) => <option key={level} value={level} />)}</datalist>
+          </section>
           <section className="team-config-section team-assist" data-testid="team-assist">
             <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">AI 协助配置</span><span className="flex-1" />
               <button type="button" className={BTN_PRIMARY} disabled={assistLoading || busy} onClick={() => void runAssist()}>
                 {assistLoading ? "分析中…" : "AI 协助配置"}
               </button>
             </div>
-            <span className="team-config-section-sub">根据发现的会话/Agent 给出协调员、执行者（含 ACP 模式、工作区）建议；一键应用只填表单，不会自动保存，需人工确认后点「保存配置」。</span>
+            <span className="team-config-section-sub">根据发现的会话/Agent 给出协调员、舰队成员（含 ACP 模式、工作区）建议；一键应用只填表单，不会自动保存，需人工确认后点「保存配置」。</span>
             {assistResult !== null && (
               <div className="team-assist-list">
                 <span className="team-hint">发现 {assistResult.discovered_sessions} 个会话{assistResult.note ? ` · ${assistResult.note}` : ""}</span>
@@ -804,7 +924,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                     </div>
                     <div className="team-assist-summary">{suggestion.summary}</div>
                     <div className="team-hint">协调员：{suggestion.coordinator.name} · {suggestion.coordinator.agent_id} · {suggestion.coordinator.machine} / {suggestion.coordinator.workspace ?? "默认工作区"}{suggestion.mode === "acp" ? ` · ACP ${suggestion.coordinator.acp?.command ?? "hermes"} ${(suggestion.coordinator.acp?.args ?? ["acp"]).join(" ")}` : ""}</div>
-                    <div className="team-hint">执行者：{suggestion.executors.length === 0 ? "暂无" : suggestion.executors.map((member) => `${member.agent_id}@${member.machine}/${member.workspace ?? "—"}`).join(" · ")}</div>
+                    <div className="team-hint">舰队：{suggestion.executors.length === 0 ? "暂无" : suggestion.executors.map((member) => `${member.agent_id}@${member.machine}/${member.workspace ?? "—"}`).join(" · ")}</div>
                     {suggestion.rationale.length > 0 && <ul className="team-assist-reasons">{suggestion.rationale.map((line, index) => <li key={index}>{line}</li>)}</ul>}
                     {suggestion.warnings.length > 0 && <div className="team-inline-err">{suggestion.warnings.join("；")}</div>}
                   </div>
@@ -812,74 +932,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
               </div>
             )}
           </section>
-          <section className="team-config-section team-wizard">
-            <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">快速组队</span>
-              <span className="flex-1" />
-              {wizard === null
-                ? <button type="button" className={BTN_PRIMARY} disabled={discovered.length === 0}
-                    onClick={() => setWizard({ step: 1, coordinatorKey: discovered[0]?.key ?? "", picked: Object.fromEntries(discovered.map((d) => [d.key, d.status !== "working"])) })}>
-                    一键开始（发现 {discovered.length} 个会话）</button>
-                : <button type="button" className={BTN} onClick={() => setWizard(null)}>取消</button>}
-            </div>
-            <span className="team-config-section-sub">三步完成：① 选协调员会话 ② 勾执行者（默认勾空闲会话）③ 保存。字段自动填，能力按 AI 类型预填。</span>
-            {wizard !== null && wizard.step === 1 && (
-              <div className="team-wizard-body">
-                <div className="team-wizard-label">① 谁当协调员？</div>
-                {discovered.map((d) => (
-                  <label key={d.key} className="team-wizard-row">
-                    <input type="radio" name="wizard-coord" checked={wizard.coordinatorKey === d.key}
-                      onChange={() => setWizard({ ...wizard, coordinatorKey: d.key })} />
-                    <AgentMark agent={d.agent} size={18} />
-                    <span><b>{d.agent}</b> · {d.machine} / {d.workspace}</span>
-                    <span className={"team-live-dot" + (d.status === "working" ? " is-busy" : "")} />
-                    <span className="team-wizard-status">{d.status}</span>
-                  </label>
-                ))}
-                <button type="button" className={BTN_PRIMARY} disabled={wizard.coordinatorKey === ""}
-                  onClick={() => setWizard({ ...wizard, step: 2 })}>下一步：选执行者</button>
-              </div>
-            )}
-            {wizard !== null && wizard.step === 2 && (
-              <div className="team-wizard-body">
-                <div className="team-wizard-label">② 哪些会话当执行者？（按机器/工作区分组）</div>
-                {discovered.filter((d) => d.key !== wizard.coordinatorKey).map((d) => (
-                  <label key={d.key} className="team-wizard-row">
-                    <input type="checkbox" checked={wizard.picked[d.key] === true}
-                      onChange={(event) => setWizard({ ...wizard, picked: { ...wizard.picked, [d.key]: event.target.checked } })} />
-                    <AgentMark agent={d.agent} size={18} />
-                    <span><b>{d.agent}</b> · {d.machine} / {d.workspace}</span>
-                    <span className={"team-live-dot" + (d.status === "working" ? " is-busy" : "")} />
-                    <span className="team-wizard-status">{d.status}</span>
-                  </label>
-                ))}
-                <span className="team-wizard-actions">
-                  <button type="button" className={BTN} onClick={() => setWizard({ ...wizard, step: 1 })}>上一步</button>
-                  <button type="button" className={BTN_PRIMARY} onClick={() => {
-                    const caps = capabilitiesForAgent;
-                    const memberOf = (d: Discovered, id: string): TeamMember => ({
-                      id, name: `${d.agent} · ${d.workspace}`, agent_id: d.agent, machine: d.machine,
-                      machine_id: d.machineId, pane_id: d.pane, workspace_id: d.workspaceId, workspace: d.workspace,
-                      capabilities: caps(d.agent), workspaces: [d.workspace],
-                      session_policy: "reuse_idle", enabled: true,
-                    });
-                    const coord = discovered.find((d) => d.key === wizard.coordinatorKey);
-                    if (coord === undefined) return;
-                    const executors = discovered
-                      .filter((d) => d.key !== wizard.coordinatorKey && wizard.picked[d.key] === true)
-                      .map((d, index) => memberOf(d, `executor-${index + 1}-${Date.now().toString(36)}`));
-                    setDraft({ ...draft, coordinator: memberOf(coord, "coordinator"), executors });
-                    setWizard(null);
-                    setNotice(`已生成团队：协调员 ${coord.agent}，执行者 ${executors.length} 个。检查后点「保存配置」。`);
-                  }}>③ 生成团队（再点保存配置）</button>
-                </span>
-              </div>
-            )}
-          </section>
 
-          <label className={LABEL}>{t("Team name")}
-            <input className={INPUT} value={draft.name}
-              onChange={(event) => setDraft({ ...draft, name: event.target.value })} />
-          </label>
           <section className="team-config-section">
             <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Coordinator")}</span></div>
             <span className="team-config-section-sub">{t("Completes requirements and recommends an executor; never dispatches before you confirm.")}</span>
@@ -1006,13 +1059,15 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   );
                 })()}
           </section>
-          <section className="team-config-section">
+          <section className="team-config-section" data-testid="team-fleet-members">
             <div className="team-config-section-head"><User size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Executors")}</span><span className="flex-1" />
               <button type="button" className={BTN}
                 onClick={() => setDraft({ ...draft, executors: [...draft.executors, blankMember(`executor-${draft.executors.length + 1}-${Date.now().toString(36)}`)] })}>
                 <Plus size={14} />{t("Add member")}
               </button>
             </div>
+            <span className="team-config-section-sub">舰队成员实际执行需求（协调员只做规划与派发建议）。每人可直接填工作区、目标机器、Agent 类型、模型和思考等级；已有会话只作为可选绑定。</span>
+            {draft.executors.length === 0 && <span className="team-hint">还没有舰队成员：点「添加成员」手工填写，或先用上方「AI 协助配置」生成建议。</span>}
             {draft.executors.map((member, index) => (
               <div key={member.id}>
                 {memberEditor(member,
@@ -1026,7 +1081,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
               <button type="button" className={BTN} disabled={busy} onClick={addFleetTemplate}><Plus size={14} />新增模板</button>
               <button type="button" className={BTN} disabled={busy || (draft.fleet_templates ?? []).length === 0} onClick={applyFleetToDraft}>套用到团队</button>
             </div>
-            <span className="team-config-section-sub">维护每台机器的模型 / Agent / 思考等级 / 用途；可编辑保存，点「套用到团队」按清单生成执行者，协调员完善方案时会从清单挑选执行者。</span>
+            <span className="team-config-section-sub">维护每台机器的模型 / Agent / 思考等级 / 用途；可编辑保存，点「套用到团队」按清单生成舰队成员，协调员完善方案时会从清单挑选舰队成员。</span>
             {(draft.fleet_templates ?? []).length === 0 && <span className="team-hint">还没有舰队模板：点「新增模板」，或先使用上方 AI 协助配置生成建议。</span>}
             {(draft.fleet_templates ?? []).map((entry, index) => (
               <div key={entry.id} className="team-fleet-row" data-testid={`team-fleet-row-${index}`}>
@@ -1038,11 +1093,11 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   <button type="button" className="team-ghost" aria-label="删除模板" onClick={() => updateFleetTemplates((entries) => entries.filter((_, at) => at !== index))}><Trash2 size={15} /></button>
                 </div>
                 <div className="team-fleet-grid">
-                  <label className={LABEL}>机器<input className={INPUT} list="team-fleet-machines" value={entry.machine} placeholder="如 XYP / 5090D" onChange={(event) => updateFleetEntry(index, { machine: event.target.value })} /></label>
+                  <label className={LABEL}>机器<input className={INPUT} list="team-fleet-machines" value={entry.machine} placeholder="如 开发机 / 渲染机" onChange={(event) => updateFleetEntry(index, { machine: event.target.value })} /></label>
                   <label className={LABEL}>工作区<input className={INPUT} list="team-fleet-workspaces" value={entry.workspace} placeholder="如 ovis" onChange={(event) => updateFleetEntry(index, { workspace: event.target.value })} /></label>
                   <label className={LABEL}>Agent<input className={INPUT} list="team-fleet-agents" value={entry.agent_id} placeholder="如 pi / claude / codex / hermes" onChange={(event) => updateFleetEntry(index, { agent_id: event.target.value })} /></label>
                   <label className={LABEL}>模型<input className={INPUT} value={entry.model ?? ""} placeholder="留空使用 Agent 默认模型" onChange={(event) => updateFleetEntry(index, { model: event.target.value })} /></label>
-                  <label className={LABEL}>思考等级<input className={INPUT} value={entry.thinking_level} placeholder="如 medium / high" onChange={(event) => updateFleetEntry(index, { thinking_level: event.target.value })} /></label>
+                  <label className={LABEL}>思考等级<input className={INPUT} list="team-thinking-levels" value={entry.thinking_level} placeholder="如 medium / high" onChange={(event) => updateFleetEntry(index, { thinking_level: event.target.value })} /></label>
                   <label className={LABEL}>用途<input className={INPUT} value={entry.purpose} placeholder="如 代码开发 / 科研计算" onChange={(event) => updateFleetEntry(index, { purpose: event.target.value })} /></label>
                 </div>
               </div>
@@ -1053,9 +1108,10 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           </section>
           <section className="team-config-section">
             <div className="team-config-section-head"><Settings2 size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Dispatch preferences")}</span></div>
+            <span className="team-config-section-sub">默认创建新会话；只有勾选「优先复用空闲会话」时才复用已打开的空闲会话。</span>
             {([
-              ["reuse_idle_session", t("Prefer reusing an idle session")],
               ["allow_new_session", t("Allow creating a new session")],
+              ["reuse_idle_session", t("Prefer reusing an idle session")],
               ["allow_new_workspace", t("Allow creating a new workspace")],
             ] as const).map(([key, label]) => (
               <label key={key} className="team-pref-row">
@@ -1082,10 +1138,13 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             {` · ${t("Pending")} ${activeTasks.length}`}
           </span>
         </span>
-        {state.teams.length > 1 && (
-          <select className={INPUT + " w-auto"} value={teamId} onChange={(event) => setTeamId(event.target.value)} aria-label={t("Team")}>
-            {state.teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
+        {state.teams.length > 0 && (
+          <label className="team-switcher" data-testid="team-switcher-label">
+            <span className="team-switcher-caption">{t("Current team")}</span>
+            <select className="team-switcher-select" data-testid="team-switcher" value={teamId} onChange={(event) => setTeamId(event.target.value)} aria-label={t("Team")}>
+              {state.teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
         )}
         <span className="team-head-actions">
           <button type="button" className={BTN} onClick={() => { setDraft(team ?? blankTeam()); setConfiguring(true); setAssistResult(null); }}>
@@ -1101,18 +1160,49 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           </button>
         </span>
       </div>
+      <div className="team-segmented team-view-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={view === "tasks"} aria-pressed={view === "tasks"}
+          className={"team-seg" + (view === "tasks" ? " is-active" : "")} onClick={() => setView("tasks")}>
+          <ClipboardList size={14} aria-hidden="true" />{t("Requirement center")}
+          <span className="team-seg-count">{state.tasks.filter((task) => teamId === "" || task.team_id === teamId).length}</span>
+        </button>
+        <button type="button" role="tab" aria-selected={view === "reports"} aria-pressed={view === "reports"}
+          className={"team-seg" + (view === "reports" ? " is-active" : "")} onClick={() => {
+            setView("reports");
+            void getJson<InboxSummary>("/api/inbox/summary").then(setInboxSummary).catch(() => undefined);
+          }}>
+          <Bell size={14} aria-hidden="true" />{t("Report center")}
+          {inboxSummary !== null && inboxSummary.unread + inboxSummary.needs_action > 0 && (
+            <span className="team-seg-count is-urgent">{inboxSummary.unread + inboxSummary.needs_action}</span>
+          )}
+        </button>
+      </div>
+      {view === "reports" ? (
+        <div className="team-reports-pane" data-testid="team-reports">
+          <InboxBoard standalone={false} machines={machines} summary={inboxSummary}
+            onOpenRequirement={(id) => { setView("tasks"); setDetailId(id); void load(); }}
+            onChanged={() => { void load(); void getJson<InboxSummary>("/api/inbox/summary").then(setInboxSummary).catch(() => undefined); }} />
+        </div>
+      ) : (
+      <>
+      {urgentTasks.length > 0 && (
+        <div className="team-needs-action" data-testid="team-needs-action">
+          <Bell size={15} aria-hidden="true" />
+          <span><b>{t("Needs you ({count})", { count: urgentTasks.length })}</b>{t("Dispatch results are uncertain or could not be handled automatically; confirm before continuing.")}</span>
+          <button type="button" className={BTN} onClick={() => { setDetailId(urgentTasks[0]!.id); }}>{t("Open first item")}</button>
+        </div>
+      )}
       <div className="team-toolbar">
         <div className="team-segmented">
-          {(["active", "refining", "awaiting_confirm", "awaiting_dispatch", "dispatching", "dispatched", "dispatch_failed", "needs_action", "all"] as const).map((option) => {
+          {([...TEAM_TASK_GROUPS, "all"] as const).map((option) => {
             const count = state.tasks.filter((task) => (teamId === "" || task.team_id === teamId)
-              && (option === "active" ? task.archived_at === null && task.state !== "dispatched" : (showArchived || task.archived_at === null))
-              && (option === "all" || option === "active" || task.state === option)).length;
-            const urgent = option === "active" && state.tasks.some((task) => (teamId === "" || task.team_id === teamId)
-              && task.archived_at === null && task.state === "needs_action");
+              && (showArchived || task.archived_at === null)
+              && (option === "all" || groupOfTask(task) === option)).length;
+            const urgent = option === "pending" && urgentTasks.length > 0;
             return (
               <button key={option} type="button" aria-pressed={tab === option}
                 className={"team-seg" + (tab === option ? " is-active" : "")} onClick={() => setTab(option)}>
-                {option === "all" ? t("All") : option === "active" ? t("Pending") : STATE_LABEL[option]}
+                {option === "all" ? t("All") : TASK_GROUP_LABEL[option]}
                 <span className={"team-seg-count" + (urgent ? " is-urgent" : "")}>{count}</span>
               </button>
             );
@@ -1180,8 +1270,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           {cards.length === 0 && (
             <div className="team-empty">
               <span className="team-empty-icon"><ClipboardList aria-hidden="true" /></span>
-              <span className="team-empty-title">{narrowing ? t("No requirement cards match these filters.") : tab === "active" ? t("No pending requirement cards.") : t("No requirement cards here yet.")}</span>
-              <span className="team-empty-sub">{narrowing ? t("Try another search or clear the filters.") : tab === "active" ? t("Open All to view dispatched or archived cards.") : teamId === "" ? "还没有团队：点「团队配置」用快速组队三步建好。" : t("What should the team do?")}</span>
+              <span className="team-empty-title">{narrowing ? t("No requirement cards match these filters.") : tab === "pending" ? t("No pending requirement cards.") : t("No requirement cards here yet.")}</span>
+              <span className="team-empty-sub">{narrowing ? t("Try another search or clear the filters.") : tab === "pending" ? t("Open All to view dispatched or archived cards.") : teamId === "" ? "还没有团队：点「团队配置」添加协调员与舰队成员。" : t("What should the team do?")}</span>
               {narrowing
                 ? <button type="button" className={BTN} onClick={clearFilters}>{t("Clear filters")}</button>
                 : <button type="button" className={BTN_PRIMARY} disabled={teamId === ""} onClick={() => setCreating(true)}>
@@ -1195,6 +1285,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             return (
               <article key={task.id} className={"team-card" + (task.state === "needs_action" ? " is-urgent" : "")} onClick={() => openDetail(task)}>
                 <div className="team-card-top">
+                  <span className="team-card-group">{TASK_GROUP_LABEL[groupOfTask(task)]}</span>
                   <span className={"team-badge team-badge-" + task.state}>{STATE_LABEL[task.state]}{task.archived_at !== null ? ` · ${t("Archived card")}` : ""}</span>
                   <button type="button" className="team-ghost" onClick={(event) => { event.stopPropagation(); openDetail(task); }}>
                     {t("Details")}<ArrowUpRight size={14} aria-hidden="true" />
@@ -1209,7 +1300,11 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   </p>
                 )}
                 {linked[task.id] !== undefined && (
-                  <p className="team-linked">关联汇报 {linked[task.id]!.count} 条{linked[task.id]!.delivery ? " · 有交付汇报" : ""}：{linked[task.id]!.latest}</p>
+                  <p className="team-linked">
+                    <span className="team-linked-type">{REPORT_TYPE_LABEL[linked[task.id]!.latestType] ?? linked[task.id]!.latestType}</span>
+                    关联汇报 {linked[task.id]!.count} 条{linked[task.id]!.delivery ? " · 已交付" : ""}：{linked[task.id]!.latest}
+                    <button type="button" className="team-ghost" onClick={(event) => { event.stopPropagation(); setView("reports"); }}>查看汇报</button>
+                  </p>
                 )}
                 {task.state === "refining" && task.queue_position == null && (
                   <p className="team-coord-status">
@@ -1355,9 +1450,9 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             </div>
             {detail.queue_position != null && <p className="team-card-note">协调员队列第 {detail.queue_position} 位（第 {detail.version ?? 1} 版）</p>}
             {linked[detail.id] !== undefined && (
-              <div><div className="team-section-label">关联汇报（{linked[detail.id]!.count}）</div>
+              <div><div className="team-section-label">关联汇报（{linked[detail.id]!.count}）<button type="button" className="team-ghost" onClick={() => setView("reports")}>打开汇报中心</button></div>
                 {linked[detail.id]!.items.map((item) => (
-                  <p key={item.id} className="team-section-body">[{item.type}] {item.body}</p>
+                  <p key={item.id} className="team-section-body">[{REPORT_TYPE_LABEL[item.type] ?? item.type}] {item.body}</p>
                 ))}
               </div>
             )}
@@ -1538,6 +1633,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           </aside>
         )}
       </div>
+      </>
+      )}
       {creating && (
         <div className="fixed inset-0 z-[90] flex items-center justify-center" data-testid="team-new">
           <div className="team-modal-scrim" aria-hidden="true" onClick={() => setCreating(false)} />
@@ -1583,7 +1680,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
             </div>
             <label className={LABEL}>具体修改意见
               <textarea className={INPUT} rows={4} autoFocus value={reworkNote}
-                placeholder="请说明要调整什么（例如：更换到 XYP 机器上的 codex，补充回滚约束，修改验收标准）…"
+                placeholder="请说明要调整什么（例如：更换到另一台机器上的 codex，补充回滚约束，修改验收标准）…"
                 onChange={(e) => { setReworkNote(e.target.value); if (reworkError) setReworkError(null); }} />
             </label>
             <label className="team-check">

@@ -261,16 +261,16 @@ export function TeamDispatchEditor({
     if (selectedMachine !== null && selectedMachine.state !== "connected") {
       return `目标机器「${selectedMachine.name}」当前离线/未连接（${selectedMachine.state}${selectedMachine.error ? `: ${selectedMachine.error}` : ""}）。`;
     }
-    if (selectedExecutor === null) return "所选机器上没有可用的启用执行者，请先在团队配置中添加或切换机器。";
+    if (selectedExecutor === null) return "所选机器上没有可用的启用舰队，请先在团队配置中添加或切换机器。";
     if (machineId !== "" && selectedExecutor.machine_id !== undefined && selectedExecutor.machine_id !== machineId) {
-      return `执行者「${selectedExecutor.name}」的机器 ID（${selectedExecutor.machine_id}）与所选机器 ID（${machineId}）不匹配。`;
+      return `舰队成员「${selectedExecutor.name}」的机器 ID（${selectedExecutor.machine_id}）与所选机器 ID（${machineId}）不匹配。`;
     }
     if (selectedExecutor.machine !== machineName) {
-      return `执行者「${selectedExecutor.name}」位于机器 ${selectedExecutor.machine}，与所选机器 ${machineName} 不匹配。`;
+      return `舰队成员「${selectedExecutor.name}」位于机器 ${selectedExecutor.machine}，与所选机器 ${machineName} 不匹配。`;
     }
     if (workspace.trim() === "") return "请选择有效的目标工作区。";
     if (selectedExecutor.workspaces.length > 0 && !selectedExecutor.workspaces.includes(workspace)) {
-      return `工作区「${workspace}」不在执行者「${selectedExecutor.name}」允许范围内（${selectedExecutor.workspaces.join(", ")}）。`;
+      return `工作区「${workspace}」不在舰队成员「${selectedExecutor.name}」允许范围内（${selectedExecutor.workspaces.join(", ")}）。`;
     }
     if (model.trim() !== "" && /\s/.test(model.trim())) return "模型名称不能包含空白字符。";
     if (envRef.trim() !== "" && !isSafeEnvRef(envRef.trim())) {
@@ -348,9 +348,9 @@ export function TeamDispatchEditor({
           </select>
         </label>
 
-        <label className={LABEL}>执行者
+        <label className={LABEL}>舰队
           <select className={INPUT} value={executorId} onChange={(e) => handleExecutorChange(e.target.value)}>
-            {executorsOnMachine.length === 0 && <option value="">（当前机器无启用执行者）</option>}
+            {executorsOnMachine.length === 0 && <option value="">（当前机器无启用舰队）</option>}
             {executorsOnMachine.map((m) => (
               <option key={m.id} value={m.id}>{m.name} ({m.agent_id})</option>
             ))}
@@ -426,7 +426,7 @@ export function TeamDispatchEditor({
             <span className="team-hint">仅作为引用名传递；宿主不会向已运行会话注入明文凭据。</span>
           </label>
           <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动命令（仅「创建新会话」时生效）
-            <input className={INPUT} value={startCommand} placeholder="留空沿用执行者默认命令" onChange={(e) => setStartCommand(e.target.value)} />
+            <input className={INPUT} value={startCommand} placeholder="留空沿用舰队默认命令" onChange={(e) => setStartCommand(e.target.value)} />
           </label>
           <label className={LABEL} style={{ gridColumn: "1 / -1" }}>启动参数（支持引号包裹含空格参数）
             <input className={INPUT} value={launchArgsText} placeholder='例如: --verbose --label "my task"' onChange={(e) => setLaunchArgsText(e.target.value)} />

@@ -200,7 +200,8 @@ describe("TeamStore session provisioning", () => {
       createSession: async () => { createCalls += 1; return { pane_id: "w9:p1", session_id: "w9:p1" }; },
       send: async (_pane, prompt) => { sends.push(prompt); return { ok: true }; },
     }, { readyTimeoutMs: 30, dispatchTimeoutMs: 2000 });
-    store.saveTeam(team);
+    // No coordinator: needs_action stays on the card so the receipt-retention retry path can be checked here.
+    store.saveTeam({ ...team, coordinator: null });
     const task = store.createTask("main", "x", []);
     if (!task.ok) throw new Error("create failed");
     store.submitPlan(task.value.id, { ...plan, requirement_id: task.value.id, requirement_version: 1 });

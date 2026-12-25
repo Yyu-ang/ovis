@@ -61,7 +61,7 @@ describe("TeamStore", () => {
     expect(sent[sent.length-1]).toContain(`--requirement ${created.value.id}`);
     expect(sent.filter((item) => item.includes("Do the jump fix")).length).toBe(1);
   });
-  it("busy session becomes needs_action and receives nothing", async () => {
+  it("busy session fails and goes back to the busy coordinator without forcing anything", async () => {
     const { teamStore, sent } = store("working");
     teamStore.saveTeam(team);
     const created = teamStore.createTask("main", "x", []);
@@ -70,8 +70,10 @@ describe("TeamStore", () => {
     teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
     teamStore.confirm(created.value.id, {});
     const result = await teamStore.dispatch(created.value.id);
-    expect(result.ok && result.value.state).toBe("needs_action");
-    expect(sent).toEqual([]); // coordinator was busy too: nothing was forced anywhere
+    // needs_action is returned to the coordinator automatically (issue #46) even while it is busy: the feedback waits in queue.
+    expect(result.ok && result.value.state).toBe("refining");
+    expect(result.ok && result.value.version).toBe(2);
+    expect(sent.filter((item) => item.includes("Do the jump fix"))).toEqual([]);
   });
   it("plan outside executor workspaces is refused", () => {
     const { teamStore } = store();
@@ -151,12 +153,12 @@ describe("TeamStore coordinator queue, rework, anti-cross-talk", () => {
     const b = teamStore.createTask("main", "second", []);
     if (!a.ok || !b.ok) throw new Error("create failed");
     await waitFor(() => !teamStore.queueList().some((item) => item.task_id === a.value.id));
-    const rework = teamStore.returnToCoordinator(b.value.id, "换个执行者");
+    const rework = teamStore.returnToCoordinator(b.value.id, "换个舰队");
     expect(rework.ok && rework.value.version).toBe(2);
     expect(teamStore.queueList().filter((item) => item.task_id === b.value.id).length).toBe(1);
     teamStore.submitPlan(a.value.id, { ...plan, requirement_id: a.value.id, requirement_version: 1 });
     await waitFor(() => !teamStore.queueList().some((item) => item.task_id === b.value.id));
-    expect(sent[sent.length-1]).toContain("换个执行者");
+    expect(sent[sent.length-1]).toContain("换个舰队");
     expect(sent[sent.length-1]).toContain("requirement_version: 2");
     // stale v1 plan for b refused
     expect(teamStore.submitPlan(b.value.id, { ...plan, requirement_id: b.value.id, requirement_version: 1 }).ok).toBe(false);
@@ -1431,7 +1433,7 @@ describe("team AI assist, fleet templates and coordinator auto-recover (#30/#31/
     first.close();
     const second = make();
     expect(second.state().teams[0]?.fleet_templates).toEqual(fleet);
-    const created = second.createTask("main", "需要按舰队清单选择执行者", []);
+    const created = second.createTask("main", "需要按舰队清单选择舰队", []);
     if (!created.ok) throw new Error("create failed");
     await waitFor(() => sent.length >= 1);
     expect(sent[0]).toContain("舰队模板清单");
@@ -1477,7 +1479,7 @@ describe("team AI assist, fleet templates and coordinator auto-recover (#30/#31/
     const executorPrompt = sent[sent.length - 1] ?? "";
     expect(executorPrompt).toContain("pi-model-x");
     expect(executorPrompt).toContain("思考等级：high");
-    expect(executorPrompt).toContain("执行者用途：代码开发");
+    expect(executorPrompt).toContain("舰队成员用途：代码开发");
     teamStore.close();
   });
 
@@ -1551,14 +1553,9 @@ describe("team AI assist, fleet templates and coordinator auto-recover (#30/#31/
     const failed = await teamStore.dispatch(id);
     expect(failed.ok).toBe(true);
     if (!failed.ok) return;
-    expect(failed.value.state).toBe("needs_action");
-    expect(failed.value.dispatch_records?.[0]?.failure?.code).toBe("session_missing");
-    expect(failed.value.dispatch_records?.[0]?.failure?.message).toContain("No idle pi session");
-    const recovered = teamStore.recoverWithCoordinator(id);
-    expect(recovered.ok).toBe(true);
-    if (!recovered.ok) return;
-    expect(recovered.value.state).toBe("refining");
-    expect(recovered.value.version).toBe(2);
+    // needs_action now goes straight back to the coordinator instead of waiting for a manual click.
+    expect(failed.value.state).toBe("refining");
+    expect(failed.value.version).toBe(2);
     await waitFor(() => sent.length >= 2);
     expect(sent[1]).toContain("派发失败，请协调员自动处理");
     expect(sent[1]).toContain("session_missing");
@@ -1569,7 +1566,7 @@ describe("team AI assist, fleet templates and coordinator auto-recover (#30/#31/
     const revised = teamStore.submitPlan(id, {
       ...plan, executor_id: "fleet-tpl-1", pane_id: undefined, title: "Recovered fleet plan",
       requirement_id: id, requirement_version: 2,
-      coordinator_response: "已改用舰队清单中的 pi 执行者",
+      coordinator_response: "已改用舰队清单中的 pi 舰队",
     });
     expect(revised.ok).toBe(true);
     expect(teamStore.confirm(id, {}).ok).toBe(true);
@@ -1687,4 +1684,23 @@ describe("TeamStore detail config save", () => {
     expect(dispatched.ok && dispatched.value.state).toBe("dispatched");
     expect(sent[sent.length - 1]).toContain("Updated prompt");
   });
+});
+
+describe("issue #46 needs_action notification", () => {
+  it("notifies once when a card enters needs_action", async () => {
+    const notices: { id: string; code: string }[] = [];
+    const teamStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-46-")), {
+      localMachineNames: () => ["PC"],
+      paneStatus: () => "working",
+      idlePane: () => "w1:p1",
+      send: async () => ({ ok: true }),
+    }, { notify: (notice) => { notices.push({ id: notice.task.id, code: notice.failureCode }); } });
+    teamStore.saveTeam({ ...team, coordinator: null });
+    const created = teamStore.createTask("main", "x", []);
+    if (!created.ok) throw new Error("create failed");
+    teamStore.submitPlan(created.value.id, { ...plan, requirement_id: created.value.id, requirement_version: 1 });
+    teamStore.confirm(created.value.id, {});
+    const result = await teamStore.dispatch(created.value.id);
+    expect(result.ok && result.value.state).toBe("needs_action");
+    expect(notices).toEqual([{ id: created.value.id, code: "session_missing" }]);  });
 });

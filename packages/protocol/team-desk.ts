@@ -296,6 +296,7 @@ export interface PlanDispatchOverrides {
   readonly pane_id?: string | undefined;
   readonly agent_id?: string | undefined;
   readonly model?: string | undefined;
+  readonly thinking_level?: string | undefined;
   readonly session_policy?: "reuse_idle" | "create" | undefined;
   readonly start_command?: string | undefined;
   readonly launch_args?: readonly string[] | undefined;
@@ -392,6 +393,13 @@ const str = (row: Record<string, unknown>, key: string, max = 4000): string | nu
   typeof row[key] === "string" && (row[key] as string).trim() !== "" && (row[key] as string).length <= max ? (row[key] as string) : null;
 const optStr = (row: Record<string, unknown>, key: string, max = 256): string | undefined | null =>
   row[key] === undefined ? undefined : str(row, key, max);
+/** Optional free text: a blank string from a form means "not set" instead of failing the whole save. */
+const optText = (row: Record<string, unknown>, key: string, max = 256): string | undefined | null => {
+  const value = row[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length > max || hasControlChars(value)) return null;
+  return value.trim() === "" ? undefined : value;
+};
 const strList = (row: Record<string, unknown>, key: string, maxItems = 50, maxLen = 1000): readonly string[] | null => {
   const value = row[key];
   if (value === undefined) return [];
@@ -525,8 +533,8 @@ export function teamAcpConfigFrom(value: unknown): TeamAcpConfig | null {
   if (command === null || hasControlChars(command)) return null;
   const args = strList(value, "args", 32, 512);
   if (args === null || args.some((arg) => hasControlChars(arg))) return null;
-  const cwd = optStr(value, "cwd", 512);
-  const model = optStr(value, "model", 256);
+  const cwd = optText(value, "cwd", 512);
+  const model = optText(value, "model", 256);
   const envRefs = strList(value, "env_refs", 16, 64);
   if (cwd === null || model === null || envRefs === null) return null;
   if (cwd !== undefined && hasControlChars(cwd)) return null;
@@ -550,17 +558,23 @@ export function teamAcpConfigFrom(value: unknown): TeamAcpConfig | null {
 
 export function teamMemberFrom(value: unknown): TeamMember | null {
   if (!isObject(value)) return null;
-  const id = str(value, "id", 64); const name = str(value, "name", 128);
+  const id = str(value, "id", 64);
   const agentId = str(value, "agent_id", 64); const machine = str(value, "machine", 256);
-  const machineId = optStr(value, "machine_id", 128);
-  const capabilities = strList(value, "capabilities"); const workspaces = strList(value, "workspaces");
-  const paneId = optStr(value, "pane_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
-  const workspace = optStr(value, "workspace", 256); const startCommand = optStr(value, "start_command", 2000);
-  const model = optStr(value, "model", 256);
-  const thinkingLevel = optStr(value, "thinking_level", 64); const purpose = optStr(value, "purpose", 256);
+  const machineId = optText(value, "machine_id", 128);
+  const capabilities = strList(value, "capabilities");
+  const paneId = optText(value, "pane_id", 128); const workspaceId = optText(value, "workspace_id", 128);
+  const workspace = optText(value, "workspace", 256); const startCommand = optText(value, "start_command", 2000);
+  const model = optText(value, "model", 256);
+  const thinkingLevel = optText(value, "thinking_level", 64); const purpose = optText(value, "purpose", 256);
   if (paneId === null || workspaceId === null || workspace === null || startCommand === null || model === null
     || thinkingLevel === null || purpose === null) return null;
-  if (id === null || name === null || agentId === null || machine === null || machineId === null || capabilities === null || workspaces === null) return null;
+  const workspacesRaw = strList(value, "workspaces");
+  if (id === null || agentId === null || machine === null || machineId === null || capabilities === null || workspacesRaw === null) return null;
+  // A blank display name falls back to the agent id; a configured workspace implies the allowed list.
+  const rawName = typeof value["name"] === "string" ? value["name"].trim() : "";
+  if (rawName.length > 128) return null;
+  const name = rawName !== "" ? rawName : agentId;
+  const workspaces = workspacesRaw.length > 0 || workspace === undefined ? workspacesRaw : [workspace];
   if (startCommand !== undefined && hasControlChars(startCommand)) return null;
   if ((thinkingLevel !== undefined && hasControlChars(thinkingLevel)) || (purpose !== undefined && hasControlChars(purpose))) return null;
   if (value.session_policy !== undefined && value.session_policy !== "reuse_idle" && value.session_policy !== "create") return null;
@@ -578,7 +592,7 @@ export function teamMemberFrom(value: unknown): TeamMember | null {
     id, name, agent_id: agentId, machine,
     ...(machineId === undefined ? {} : { machine_id: machineId }),
     capabilities, workspaces,
-    session_policy: value.session_policy === "create" ? "create" : "reuse_idle",
+    session_policy: value.session_policy === "reuse_idle" ? "reuse_idle" : "create",
     enabled: value.enabled !== false,
     ...(mode === undefined ? {} : { mode }),
     ...(acp === undefined ? {} : { acp }),
@@ -604,8 +618,8 @@ export function teamFleetTemplateFrom(value: unknown): TeamFleetTemplate | null 
   // Leave room for the `fleet-` executor-id prefix under teamMemberFrom's 64-char id limit.
   const id = str(value, "id", 57); const machine = str(value, "machine", 256);
   const workspace = str(value, "workspace", 256); const agentId = str(value, "agent_id", 64);
-  const machineId = optStr(value, "machine_id", 128); const workspaceId = optStr(value, "workspace_id", 128);
-  const model = optStr(value, "model", 256);
+  const machineId = optText(value, "machine_id", 128); const workspaceId = optText(value, "workspace_id", 128);
+  const model = optText(value, "model", 256);
   const thinkingLevel = softText(value.thinking_level, 64); const purpose = softText(value.purpose, 256);
   const capabilities = strList(value, "capabilities", 20, 200);
   if (id === null || machine === null || workspace === null || agentId === null
@@ -620,7 +634,7 @@ export function teamFleetTemplateFrom(value: unknown): TeamFleetTemplate | null 
     ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
     ...(model === undefined ? {} : { model }),
     thinking_level: thinkingLevel, purpose, capabilities,
-    session_policy: value.session_policy === "create" ? "create" : "reuse_idle",
+    session_policy: value.session_policy === "reuse_idle" ? "reuse_idle" : "create",
     enabled: value.enabled !== false,
   };
 }
@@ -736,7 +750,8 @@ export function teamConfigFrom(value: unknown): TeamConfig | null {
     id, name, coordinator, executors,
     ...(fleet === undefined ? {} : { fleet_templates: fleet }),
     preferences: {
-      reuse_idle_session: prefs.reuse_idle_session !== false,
+      // New teams create a fresh session per dispatch; reusing an idle one is opt-in now.
+      reuse_idle_session: prefs.reuse_idle_session === true,
       allow_new_session: prefs.allow_new_session !== false,
       allow_new_workspace: prefs.allow_new_workspace === true,
     },
@@ -833,7 +848,7 @@ export function computePlanDiff(prev: TeamTaskPlan | null, next: TeamTaskPlan | 
     if (safeBefore !== safeAfter) entries.push({ field, label, before: safeBefore || "—", after: safeAfter || "—" });
   };
   compare("title", "标题", prev.title, next.title);
-  compare("executor_id", "执行者", prev.executor_id, next.executor_id);
+  compare("executor_id", "舰队", prev.executor_id, next.executor_id);
   compare("machine", "目标机器", prev.machine, next.machine);
   compare("machine_id", "机器 ID", prev.machine_id ?? "", next.machine_id ?? "");
   compare("workspace", "目标工作区", prev.workspace, next.workspace);

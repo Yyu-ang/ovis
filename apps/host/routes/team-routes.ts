@@ -135,6 +135,7 @@ export async function handleTeamRequest(
         pane_id: textOrEmpty(value, "pane_id"),
         agent_id: text(value, "agent_id"),
         model: textOrEmpty(value, "model"),
+        thinking_level: textOrEmpty(value, "thinking_level"),
         session_policy: policy,
         start_command: textOrEmpty(value, "start_command"),
         launch_args: strArr(value, "launch_args"),
