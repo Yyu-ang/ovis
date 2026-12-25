@@ -285,6 +285,38 @@ describe("inbox HTTP routes and notification preferences", () => {
     expect((await call(store, "/api/inbox/reports", "POST", report({ id: "link-0003", requirement_id: "nope" }))).status).toBe(400);
   });
 
+  it("keeps one active notification per requirement and updates it in place", async () => {
+    const store = new InboxStore(dir());
+    const first = store.post(report({ id: "req-first", body: "正在修复问题", type: "progress", requirement_id: "REQ-abcd1234", next_step: "等待复现" }));
+    expect(first.ok && first.outcome).toBe("delivered");
+    if (!first.ok) return;
+    store.mark(first.report.id, { read: true, handled: true });
+
+    const second = store.post(report({ id: "req-second", body: "问题已解决，PR #52 待审核。", type: "decision", action: true, requirement_id: "REQ-abcd1234", next_step: "审核 PR #52", links: [{ label: "查看 PR", url: "https://github.com/Yyu-ang/ovis/pull/52" }] }));
+    expect(second.ok && second.outcome).toBe("updated");
+    if (!second.ok) return;
+    expect(second.report.id).toBe("req-first");
+    expect(second.report.seq).toBe(1);
+    expect(second.report.created_at).toBe(first.report.created_at);
+    expect(second.report.body).toBe("问题已解决，PR #52 待审核。");
+    expect(second.report.next_step).toBe("审核 PR #52");
+    expect(second.report.read_at).toBeNull();
+    expect(second.report.handled_at).toBeNull();
+
+    const linked = store.list({ requirement_id: "REQ-abcd1234" }).reports;
+    expect(linked).toHaveLength(1);
+    expect(linked[0]?.id).toBe("req-first");
+    expect(store.list().reports).toHaveLength(1);
+    expect(store.notificationsSince(0).reports.map((item) => item.id)).toEqual(["req-first"]);
+
+    const cleared = store.post(report({ id: "req-third", body: "已部署到 beta。", type: "delivery", requirement_id: "REQ-abcd1234" }));
+    expect(cleared.ok && cleared.outcome).toBe("updated");
+    if (!cleared.ok) return;
+    expect(cleared.report.next_step).toBeUndefined();
+    expect(cleared.report.links).toBeUndefined();
+    expect(store.list().reports).toHaveLength(1);
+  });
+
   it("rejects malformed filters and reports", async () => {
     const store = new InboxStore(dir());
     expect((await call(store, "/api/inbox/reports?view=weird")).status).toBe(400);

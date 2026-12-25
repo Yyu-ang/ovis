@@ -260,6 +260,10 @@ describe("TeamStore report timeline and task queries", () => {
     const reportActivity = (after?.activity ?? []).filter((item) => item.kind === "report") ?? [];
     expect(reportActivity).toHaveLength(1);
     expect(reportActivity[0]).toMatchObject({ kind: "report", text: "[progress] halfway there", report_id: "report-0001", report_type: "progress" });
+    teamStore.recordReport({ id: "report-0001", type: "delivery", body: "已修复并合并 PR #52", requirement_id: id });
+    const updatedActivity = (teamStore.getTask(id)?.activity ?? []).filter((item) => item.kind === "report");
+    expect(updatedActivity).toHaveLength(1);
+    expect(updatedActivity[0]).toMatchObject({ text: "[delivery] 已修复并合并 PR #52", report_id: "report-0001", report_type: "delivery" });
   });
   it("filters tasks by team/state/executor/machine/workspace/q and paginates with total", async () => {
     const { teamStore, sent } = store();

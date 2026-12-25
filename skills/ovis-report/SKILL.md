@@ -1,6 +1,6 @@
 ---
 name: ovis-report
-version: 3
+version: 4
 description: Send a short, result-first proactive report (with optional long detail) to the Ovis notification center (Agent Inbox) when a task is delivered, blocked, needs a decision or PR review, hits an error, or finds something the user must know. Use from any agent session running under Ovis/herdr on any connected PC.
 ---
 
@@ -21,12 +21,19 @@ ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx
 
 ## Report the result, not the process
 
-- One sentence says the result or current problem. Add a real PR/Issue number, artifact or decision
-  only when it helps the user act.
+- One sentence says the result or current problem. Put the outcome first and numbers (PR, issue,
+  requirement) in a secondary position, only where they help the user act.
+- Say what progress the assigned project made and whether it is solved. If solved, give the PR
+  number and the real next step (for example, review the PR). If something was deployed, name
+  where it is deployed and what was done.
 - Remove filler ("I completed the following work", "related operations were performed", "please review the above"), internal steps, command
   logs, repeated metadata and routine status updates. Do not turn every internal step into a notice.
+- Keep the summary inside 100 characters so it states what was done, what is blocked and what the
+  user needs to do.
 - Never report unverified, unfinished or failed work as success. A failure or blocker must say what
   is blocked; a simple finished task may be one sentence with no extra suggestion.
+- Omit `--next` when there is no real suggestion, and never add links or requirement associations
+  that are unrelated to this result.
 
 ## Examples (use real numbers and links, not the sample ids)
 
@@ -38,7 +45,8 @@ ovis report "需求已完成，可以验收。" --requirement REQ-xxxxxxxx
 | Dispatch blocked | `ovis report "Dispatch blocked: target workspace unavailable." --type blocked --next "Pick an available workspace and retry"` |
 | Build failed | `ovis report "Build failed: 3 type errors." --type error --next "Fix type errors before rebuilding"` |
 | Decision needed | `ovis report "Confirmation needed: keep or remove the legacy API?" --type decision --next "Choose keep or remove for the legacy API"` |
-| Team Desk requirement | `ovis report "Requirement complete and ready for acceptance." --requirement REQ-xxxxxxxx --type delivery` |
+| Team Desk requirement solved | `ovis report "问题已解决，PR #42 待审核。" --requirement REQ-xxxxxxxx --type decision --action --next "审核 PR #42"` |
+| Team Desk requirement deployed | `ovis report "已部署到 beta，三台机器 revision 一致。" --requirement REQ-xxxxxxxx --type delivery` |
 
 ## When not to report
 
@@ -92,6 +100,9 @@ identical reports are deduplicated; use `--dedupe-key` for a stable identity acr
   `--requirement <REQ-id>` so the report links to that card. An action report on a dispatched
   requirement returns the card to needs_action for the user; it never auto-approves or dispatches.
   Queued reports and reports synced from another PC still link once delivered.
+- A Team Desk requirement keeps one active notification: later `--requirement` reports update that
+  linked notification in place and reset it to unread/pending instead of adding duplicates. Archive
+  the old report first if a separate new notice is really needed.
 - The notification center keeps unhandled items in its default Pending view. Marking a report read
   does not resolve an action item; it leaves Pending only after the user marks it handled or archived.
 

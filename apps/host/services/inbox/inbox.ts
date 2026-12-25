@@ -8,7 +8,7 @@ import {
 import { resolveReportAgent } from "../../../../packages/protocol/report-agent.ts";
 
 export type PostOutcome =
-  | { readonly ok: true; readonly outcome: "delivered" | "duplicate"; readonly report: InboxReport }
+  | { readonly ok: true; readonly outcome: "delivered" | "duplicate" | "updated"; readonly report: InboxReport }
   | { readonly ok: false; readonly status: 422; readonly error: { readonly code: "report_too_long"; readonly message: string; readonly length: number; readonly max: number } }
   | { readonly ok: false; readonly status: 400; readonly error: { readonly code: "invalid_report"; readonly message: string } };
 
@@ -154,6 +154,43 @@ export class InboxStore {
       const since = now.getTime() - DEDUPE_WINDOW_MS;
       const existing = this.doc.reports.find((item) => item.dedupe_key === input.dedupe_key && item.archived_at === null && Date.parse(item.created_at) >= since);
       if (existing) return { ok: true, outcome: "duplicate", report: existing };
+    }
+    // One Team Desk requirement keeps one active notification: later reports update it in place
+    // instead of stacking duplicates. Archiving the report releases the card for a fresh notice.
+    if (input.requirement_id !== undefined) {
+      const existing = this.doc.reports.find((item) => item.requirement_id === input.requirement_id && item.archived_at === null);
+      if (existing !== undefined) {
+        const updated: InboxReport = {
+          ...(input.dedupe_key === undefined ? {} : { dedupe_key: input.dedupe_key }),
+          id: existing.id,
+          machine: input.machine,
+          ...(input.machine_id === undefined ? {} : { machine_id: input.machine_id }),
+          workspace: input.workspace,
+          ...(input.workspace_id === undefined ? {} : { workspace_id: input.workspace_id }),
+          ai: input.ai,
+          ...(input.ai_id === undefined ? {} : { ai_id: input.ai_id }),
+          ...(input.session_id === undefined ? {} : { session_id: input.session_id }),
+          ...(input.pane_id === undefined ? {} : { pane_id: input.pane_id }),
+          type: input.type,
+          body: input.body,
+          ...(input.detail === undefined ? {} : { detail: input.detail }),
+          action: input.action,
+          ...(input.next_step === undefined ? {} : { next_step: input.next_step }),
+          ...(input.links === undefined ? {} : { links: input.links }),
+          ...(input.requirement_id === undefined ? {} : { requirement_id: input.requirement_id }),
+          jump_label: jumpLabel,
+          origin_host: existing.origin_host,
+          seq: existing.seq,
+          created_at: existing.created_at,
+          read_at: null,
+          handled_at: null,
+          archived_at: null,
+        };
+        this.replace(updated);
+        this.onReport?.(updated);
+        this.notifyDelivered(updated);
+        return { ok: true, outcome: "updated", report: updated };
+      }
     }
     const report: InboxReport = {
       ...input,

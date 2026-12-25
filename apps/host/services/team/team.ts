@@ -504,11 +504,19 @@ export class TeamStore {
     return [...(existing ?? []), plan].slice(-MAX_PLAN_HISTORY);
   }
 
-  /** Append a linked inbox report to a card's timeline without changing its state, plan or version. */
+  /** Append or update a linked inbox report on a card's timeline without changing its state, plan or version. */
   recordReport(report: { readonly id: string; readonly type: string; readonly body: string; readonly requirement_id?: string }): void {
     if (report.requirement_id === undefined) return;
     const task = this.task(report.requirement_id);
     if (task === undefined) return;
+    const activity = task.activity ?? [];
+    const at = activity.findIndex((item) => item.kind === "report" && item.report_id === report.id);
+    if (at >= 0) {
+      const next = [...activity];
+      next[at] = { ...next[at]!, at: new Date().toISOString(), text: redactSensitiveText(`[${report.type}] ${report.body}`), report_type: report.type };
+      this.replace({ ...task, activity: next });
+      return;
+    }
     this.logActivity(task.id, "report", `[${report.type}] ${report.body}`, { report_id: report.id, report_type: report.type });
   }
 
@@ -3593,7 +3601,7 @@ export class TeamStore {
       ...(plan.purpose ? [`舰队成员用途：${plan.purpose}`] : []),
       ...(plan.env_ref ? [`环境配置引用：${plan.env_ref}`] : []),
       `验收要求：${plan.acceptance.join("；") || "见执行提示词"}`,
-      `回报方式：完成/进展/阻塞时用 ovis report "简短内容" --requirement ${task.id} 回报（交付用 --type delivery，需要用户决策用 --type decision --action，并用 --next 给具体下一步、--link "查看 PR=https://..." 附真实链接）；不要只在会话里说。`,
+      `回报方式：用 ovis report "简短内容" --requirement ${task.id} 只汇报项目进展或是否解决；已解决写 PR 编号和真实下一步（如审核 PR），涉及部署写清部署到哪台机器/环境和完成的工作；需要用户决策用 --type decision --action。没有建议就不要加 --next，--link 只附真实链接，不要强行关联无关内容。同一需求单只保留一条通知，后续直接更新，不重复发送多条；不要只在会话里说。`,
       `--- 执行提示词 ---`,
       plan.prompt,
     ].join("\n");
