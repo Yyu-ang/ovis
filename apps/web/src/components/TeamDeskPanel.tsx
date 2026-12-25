@@ -126,6 +126,16 @@ const formatTeamTime = (iso: string): string => {
 };
 const probeModeOf = (value: TeamMember["mode"]): "session" | "acp" => value === "acp" ? "acp" : "session";
 
+/** Read both flat `{message}` and nested `{error:{message}}` failure bodies. */
+export function coordinatorFailureMessage(body: unknown): string {
+  const record = body !== null && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
+  const rawError = record?.["error"];
+  const detail = rawError !== null && typeof rawError === "object" && !Array.isArray(rawError) ? rawError as Record<string, unknown> : null;
+  return typeof record?.["message"] === "string" ? record["message"]
+    : detail !== null && typeof detail["message"] === "string" ? detail["message"]
+      : typeof rawError === "string" ? rawError : "";
+}
+
 /** Parse coordinator probe HTTP/network failures into a displayable result; old builds answer 404 No team route. */
 export function coordinatorProbeFailure(status: number, mode: TeamMember["mode"], body: unknown, revision?: string | null): CoordinatorProbeResult {
   const record = body !== null && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
@@ -133,9 +143,7 @@ export function coordinatorProbeFailure(status: number, mode: TeamMember["mode"]
   const detail = rawError !== null && typeof rawError === "object" && !Array.isArray(rawError) ? rawError as Record<string, unknown> : null;
   const rawCode = typeof record?.["code"] === "string" ? record["code"]
     : typeof detail?.["code"] === "string" ? detail["code"] : undefined;
-  const message = typeof record?.["message"] === "string" ? record["message"]
-    : detail !== null && typeof detail["message"] === "string" ? detail["message"]
-      : typeof rawError === "string" ? rawError : `Coordinator probe failed (HTTP ${status})`;
+  const message = coordinatorFailureMessage(body) || `Coordinator probe failed (HTTP ${status})`;
   const resolvedMode = probeModeOf(mode);
   if (message.includes("No team route /api/team/coordinator/test") && (rawCode === undefined || rawCode === "not_found" || status === 404)) {
     const rev = typeof revision === "string" && revision.trim() !== "" ? revision : "未知";
@@ -525,8 +533,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
         setProbeResult(record as unknown as CoordinatorProbeResult);
         return;
       }
-      const probeText = typeof record?.["message"] === "string" ? record["message"] : "";
-      const revision = probeText.includes("No team route /api/team/coordinator/test") ? await currentWebUiRevision() : null;
+      const revision = coordinatorFailureMessage(data).includes("No team route /api/team/coordinator/test") ? await currentWebUiRevision() : null;
       setProbeResult(coordinatorProbeFailure(res.status, mode, data, revision));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
