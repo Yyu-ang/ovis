@@ -215,6 +215,7 @@ export const ROUTES = {
   "tab/move": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "tab/move-to-workspace": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "tab/rename": { pc: "api", wait: "short", local: true, watcher: "passes" },
+  "team/coordinator/test": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "team/remote-send": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "team/state": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "team/teams": { pc: "api", wait: "short", local: true, watcher: "passes" },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleTeamRequest } from "./team-routes.ts";
@@ -42,6 +42,63 @@ async function call(
   const res = await handleTeamRequest(req, url, url.pathname, store, opts.readOnly ?? false, { canExecute: opts.canExecute ?? true });
   return { status: res.status, body: await res.json() as Record<string, unknown> };
 }
+
+describe("handleTeamRequest coordinator probe", () => {
+  it("returns 200 with detected ACP capabilities for a working coordinator", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ovis-team-routes-acp-"));
+    const script = join(dir, "mock-hermes-acp.ts");
+    writeFileSync(script, `
+process.stdin.setEncoding("utf8");
+let buffer = "";
+const send = (obj: unknown): void => { process.stdout.write(JSON.stringify(obj) + "\\n"); };
+process.stdin.on("data", (chunk: string) => {
+  buffer += chunk;
+  let newline: number;
+  while ((newline = buffer.indexOf("\\n")) >= 0) {
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (line === "") continue;
+    const msg = JSON.parse(line) as { id?: number | string; method?: string };
+    if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "hermes-agent", version: "0.23.5" }, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } } });
+    else if (msg.id !== undefined) send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unsupported" } });
+  }
+});
+`);
+    const store = makeStore();
+    const res = await call(store, "POST", "/api/team/coordinator/test", {
+      coordinator: {
+        ...team.coordinator, id: "hermes-acp", name: "Hermes ACP", agent_id: "acp",
+        mode: "acp", acp: { command: process.execPath, args: ["run", script], lifecycle: "on_demand", permission_mode: "read_only" },
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.mode).toBe("acp");
+    expect(res.body.protocol_version).toBe(1);
+    expect(res.body.status).toBe("connected");
+    expect((res.body.agent_info as { name?: string }).name).toBe("hermes-agent");
+    expect(res.body.supports_load_session).toBe(true);
+    expect(res.body.supports_model).toBe(false);
+    expect(res.body.warnings).toEqual([]);
+    store.close();
+  });
+
+  it("returns 400 with a clear reason when the ACP command is missing", async () => {
+    const store = makeStore();
+    const res = await call(store, "POST", "/api/team/coordinator/test", {
+      coordinator: {
+        ...team.coordinator, id: "missing-acp", name: "Missing ACP", agent_id: "acp",
+        mode: "acp", acp: { command: "ovis-no-such-acp-command-xyz", args: [], lifecycle: "on_demand", permission_mode: "read_only" },
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.ok).toBe(false);
+    expect(res.body.code).toBe("acp_probe_failed");
+    expect(String(res.body.error)).toContain("ovis-no-such-acp-command-xyz");
+    expect(String(res.body.error)).toContain("installed and available on PATH");
+    store.close();
+  });
+});
 
 describe("handleTeamRequest auth and validation", () => {
   it("refuses mutations and ACP probe for non-owner callers while keeping reads open", async () => {

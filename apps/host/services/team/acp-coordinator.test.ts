@@ -19,6 +19,7 @@ const askAgent = join(dir, "mock-acp-ask.ts");
 const leakAgent = join(dir, "mock-acp-leak.ts");
 const autoReadAgent = join(dir, "mock-acp-autoread.ts");
 const errTimeoutTextAgent = join(dir, "mock-acp-err-timeout-text.ts");
+const timeoutStderrAgent = join(dir, "mock-acp-timeout-stderr.ts");
 
 writeFileSync(fullAgent, `
 import readline from "node:readline";
@@ -226,6 +227,11 @@ rl.on("line", (line) => {
 });
 `);
 
+writeFileSync(timeoutStderrAgent, `
+process.stderr.write("hermes acp: waiting for profile\\n");
+setInterval(() => {}, 1000);
+`);
+
 const client = new AcpCoordinatorClient();
 afterAll(() => client.close());
 
@@ -402,6 +408,16 @@ describe("AcpCoordinatorClient", () => {
     const missing = await client.probe({ command: "definitely-nonexistent-acp-bin-xyz" });
     expect(missing.ok).toBe(false);
     expect(missing.code).toBe("acp_probe_failed");
+    expect(missing.error).toContain("definitely-nonexistent-acp-bin-xyz");
+    expect(missing.error).toContain("installed and available on PATH");
+  });
+
+  it("includes ACP command guidance and stderr tail when probe times out", async () => {
+    const timed = await client.probe({ command: process.execPath, args: ["run", timeoutStderrAgent], timeout_ms: 800 });
+    expect(timed.ok).toBe(false);
+    expect(timed.code).toBe("acp_timeout");
+    expect(timed.error).toContain("hermes acp: waiting for profile");
+    expect(timed.error).toContain("ACP command");
   });
 
   it("splitCommandArgs and formatShellCommand handle quotes, empty base, and Windows escaping safely", () => {
