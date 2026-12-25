@@ -5,7 +5,7 @@ import { handleSeenRequest } from "../services/notify/seen.ts";
 import { handleInboxRequest } from "./inbox-routes.ts";
 import { handleTeamRequest } from "./team-routes.ts";
 import { handleClusterRequest, type ClusterRouteSource } from "./cluster-routes.ts";
-import { LOCAL_MACHINE } from "../../../packages/protocol/machines.ts";
+import { clusterOverviewSource } from "../services/clusters/overview-source.ts";
 import { handleSystemRequest } from "../services/system-stats.ts";
 import { USER_FONTS_PATH } from "../../../packages/protocol/user-fonts.ts";
 import { handleUserFontsRequest } from "../services/user-fonts.ts";
@@ -16,17 +16,7 @@ import { NO_ROUTE, stillDrives, type RouteAnswer, type RouteRequest } from "./ro
 /** Machines and reports the #64 clustering overview aggregates over: every PC's roster, with this PC read when no machine list exists. */
 function clusterSource(ctx: RouteRequest["ctx"]): ClusterRouteSource {
   const { core, browserSnapshot, inbox, hostname } = ctx.services;
-  return {
-    machines: async () => {
-      const list = (core.machines?.list() ?? []).map((machine) => ({ id: machine.id, name: machine.name, snapshot: machine.snapshot }));
-      if (!list.some((machine) => machine.id === LOCAL_MACHINE)) {
-        const snapshot = core.machines === null ? browserSnapshot(await core.clientSnapshot()) : null;
-        list.unshift({ id: LOCAL_MACHINE, name: hostname, snapshot });
-      }
-      return list;
-    },
-    reports: () => inbox.list().reports,
-  };
+  return clusterOverviewSource({ core, browserSnapshot, hostname, reports: () => inbox.list().reports });
 }
 
 /** What this PC keeps for its browsers: connection reports, telemetry, preferences, finishes seen, its load and fonts. */
