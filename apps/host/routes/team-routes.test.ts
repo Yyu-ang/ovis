@@ -116,6 +116,8 @@ describe("handleTeamRequest auth and validation", () => {
       ["POST", "/api/team/tasks/REQ-1/permission", { permission_id: "perm-1", action: "allow" }],
       ["POST", "/api/team/tasks/REQ-1/ack", { delivery_id: "fb-1" }],
       ["POST", "/api/team/tasks/REQ-1/retry-feedback", {}],
+      ["POST", "/api/team/tasks/REQ-1/recover", {}],
+      ["POST", "/api/team/assist", {}],
     ] as const) {
       const res = await call(store, method, path, payload, { canExecute: false });
       expect(res.status).toBe(403);
@@ -141,6 +143,27 @@ describe("handleTeamRequest auth and validation", () => {
     expect((await call(store, "POST", `/api/team/tasks/${taskId}/ack`, { delivery_id: "fb-missing" })).status).toBe(404);
     expect((await call(store, "POST", `/api/team/tasks/${taskId}/ack`, { version: 99 })).status).toBe(409);
     expect((await call(store, "POST", `/api/team/tasks/${taskId}/permission`, { permission_id: "perm-missing", action: "deny" })).status).toBe(409);
+    store.close();
+  });
+
+  it("exposes AI assist suggestions without saving and routes auto-recover errors", async () => {
+    const store = makeStore();
+    expect((await call(store, "POST", "/api/team/teams", team)).status).toBe(200);
+    const assist = await call(store, "POST", "/api/team/assist", { draft: team });
+    expect(assist.status).toBe(200);
+    const suggestions = assist.body.suggestions as { id: string; mode: string }[];
+    expect(Array.isArray(suggestions)).toBe(true);
+    expect(suggestions.some((item) => item.mode === "acp")).toBe(true);
+    expect(assist.body.discovered_sessions).toBe(0);
+    const state = await call(store, "GET", "/api/team/state", undefined);
+    expect((state.body.teams as unknown[]).length).toBe(1);
+    const created = await call(store, "POST", "/api/team/tasks", { team_id: "main", requirement: "route recover" });
+    expect(created.status).toBe(200);
+    const taskId = String(created.body.id);
+    expect((await call(store, "POST", `/api/team/tasks/${taskId}/plan`, { ...plan, requirement_id: taskId, requirement_version: 1 })).status).toBe(200);
+    const early = await call(store, "POST", `/api/team/tasks/${taskId}/recover`, {});
+    expect(early.status).toBe(409);
+    expect((early.body.error as { code?: string })?.code).toBe("invalid_state");
     store.close();
   });
 });

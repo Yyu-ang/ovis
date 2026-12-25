@@ -3,9 +3,10 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   computePlanDiff, formatShellCommand, hasControlChars, isSafeEnvRef, redactSensitiveText, REWORK_TAGS,
-  teamConfigFrom, teamMemberFrom, teamPlanFrom,
+  teamConfigFrom, teamMemberFrom, teamMemberFromFleetTemplate, teamPlanFrom,
   type CoordinatorProbeResult, type DeliveryStatus, type PlanDispatchOverrides, type ReturnFeedbackInput,
-  type ReworkFeedback, type TeamAcpPendingPermission, type TeamConfig, type TeamDispatchFailure,
+  type ReworkFeedback, type TeamAcpPendingPermission, type TeamAssistResult, type TeamAssistSuggestion,
+  type TeamConfig, type TeamDispatchFailure, type TeamFleetTemplate,
   type TeamDispatchRecord, type TeamDispatchSession, type TeamDispatchSummary, type TeamDispatchTarget,
   type TeamMember, type TeamPlanTarget, type TeamPreflightCheck, type TeamPreflightContext,
   type TeamPreflightResult, type TeamPreflightTarget, type TeamProvisionStep, type TeamTask,
@@ -639,6 +640,124 @@ export class TeamStore {
     };
   }
 
+  /** Build coordinator/executor/ACP suggestions from discovered sessions without saving anything. */
+  suggestTeamConfig(input: { readonly draft?: unknown } = {}): TeamAssistResult {
+    const draft = input.draft === undefined ? null : teamConfigFrom(input.draft);
+    const machines = this.sender?.machines?.() ?? [];
+    type DiscoveredPane = {
+      readonly key: string; readonly machine: string; readonly machineId: string;
+      readonly workspace: string; readonly workspaceId: string; readonly agent: string; readonly pane: string; readonly status: string;
+    };
+    const discovered: DiscoveredPane[] = machines.flatMap((machine) => machine.enabled ? machine.panes.filter((pane) => pane.agent !== "").map((pane) => ({
+      key: `${machine.id}:${pane.pane_id}`, machine: machine.name, machineId: machine.id,
+      workspace: pane.workspace, workspaceId: pane.workspace_id, agent: pane.agent, pane: pane.pane_id, status: pane.status,
+    })) : []);
+    const available = (status: string): boolean => status !== "working" && status !== "blocked";
+    const sorted = [...discovered].sort((a, b) => Number(!available(a.status)) - Number(!available(b.status)) || a.key.localeCompare(b.key));
+    const inferCaps = (agent: string): string[] =>
+      agent.includes("pi") || agent.includes("codex") || agent.includes("claude") ? ["代码开发", "软件维护"]
+        : agent.includes("hermes") ? ["科研计算", "数值模拟"] : ["通用任务"];
+    const memberOf = (d: DiscoveredPane, id: string): TeamMember => ({
+      id, name: `${d.agent} · ${d.workspace}`, agent_id: d.agent, machine: d.machine, machine_id: d.machineId,
+      pane_id: d.pane, workspace_id: d.workspaceId, workspace: d.workspace,
+      capabilities: inferCaps(d.agent), workspaces: [d.workspace], session_policy: "reuse_idle", enabled: true,
+    });
+    const coordinatorPane = sorted[0];
+    const executorPanes = sorted.filter((item) => item.key !== coordinatorPane?.key).slice(0, 8);
+    const busyExecutors = executorPanes.filter((item) => !available(item.status)).length;
+    const templates: TeamFleetTemplate[] = executorPanes.map((item, index) => ({
+      id: `tpl-${index + 1}`, machine: item.machine, machine_id: item.machineId, workspace: item.workspace, workspace_id: item.workspaceId,
+      agent_id: item.agent, thinking_level: "medium", purpose: inferCaps(item.agent).join(" / "),
+      capabilities: inferCaps(item.agent), session_policy: "reuse_idle", enabled: true,
+    }));
+    const suggestedExecutors = templates.map((entry) => teamMemberFromFleetTemplate(entry));
+    const warnings: string[] = [];
+    if (discovered.length === 0) warnings.push("暂未发现会话；将给出 ACP 协调员建议，执行者可在保存前手动补充或先打开会话。");
+    if (busyExecutors > 0) warnings.push(`${busyExecutors} 个建议执行者会话当前忙碌，派发时可能需等待空闲或改选其他会话。`);
+    const suggestions: TeamAssistSuggestion[] = [];
+    const draftCoordinator = draft?.coordinator ?? null;
+    const sessionCoordinator = coordinatorPane !== undefined ? memberOf(coordinatorPane, "coordinator")
+      : (draftCoordinator !== null && draftCoordinator.enabled && (draftCoordinator.mode ?? "session") === "session" ? draftCoordinator : null);
+    if (sessionCoordinator !== null) {
+      const rationale = [
+        coordinatorPane !== undefined
+          ? `协调员建议：${coordinatorPane.agent} @ ${coordinatorPane.machine} / ${coordinatorPane.workspace}（状态 ${coordinatorPane.status}，优先选择空闲会话）`
+          : `沿用当前表单中的会话协调员：${sessionCoordinator.name}`,
+        `执行者建议：基于发现的 ${discovered.length} 个会话生成 ${suggestedExecutors.length} 个候选（含机器/工作区/Agent）`,
+        "已同步生成舰队模板清单，协调员完善方案时会从清单挑选执行者。",
+      ];
+      suggestions.push({
+        id: "session", mode: "session", title: "会话协调员方案",
+        summary: `协调员 ${sessionCoordinator.agent_id} @ ${sessionCoordinator.machine}/${sessionCoordinator.workspace ?? "默认工作区"}，执行者 ${suggestedExecutors.length} 个`,
+        rationale, warnings: [...warnings], coordinator: sessionCoordinator, executors: suggestedExecutors, fleet_templates: templates,
+      });
+    }
+    const localNames = this.sender?.localMachineNames() ?? [];
+    const localName = localNames[0] ?? (machines[0]?.name ?? "local");
+    const draftAcp = draftCoordinator !== null && (draftCoordinator.mode ?? "session") === "acp" && draftCoordinator.acp !== undefined ? draftCoordinator : null;
+    const acpCoordinator: TeamMember = draftAcp ?? {
+      id: "coordinator-acp", name: "Hermes ACP", agent_id: "acp", machine: localName, capabilities: [], workspaces: [],
+      session_policy: "reuse_idle", enabled: true, mode: "acp",
+      acp: { command: "hermes", args: ["acp"], lifecycle: "on_demand", permission_mode: "read_only" },
+    };
+    const acpRationale = [
+      `协调员使用 ACP 模式（agent_id=${acpCoordinator.agent_id}，命令 ${acpCoordinator.acp?.command ?? "hermes"} ${(acpCoordinator.acp?.args ?? ["acp"]).join(" ")}，生命周期 ${acpCoordinator.acp?.lifecycle ?? "on_demand"}，权限 ${acpCoordinator.acp?.permission_mode ?? "read_only"}）`,
+      discovered.length > 0 ? `执行者复用发现的 ${suggestedExecutors.length} 个会话（含机器/工作区/Agent）` : "尚未发现终端会话，可先用 ACP 协调员，再补充执行者/舰队清单",
+      "应用后仅填充表单，不会自动保存；可先点「测试协调员连接」验证 ACP 命令。",
+    ];
+    suggestions.push({
+      id: "acp", mode: "acp", title: "ACP 协调员方案",
+      summary: `ACP 协调员 ${acpCoordinator.name} @ ${acpCoordinator.machine}，执行者 ${suggestedExecutors.length} 个`,
+      rationale: acpRationale, warnings: [...warnings, "ACP 协调员目前仅支持本机；请确认命令/参数可用或在应用后调整。"],
+      coordinator: acpCoordinator, executors: suggestedExecutors, fleet_templates: templates,
+    });
+    return {
+      generated_at: new Date().toISOString(), discovered_sessions: discovered.length, suggestions,
+      ...(discovered.length === 0 ? { note: "未发现会话，可先应用 ACP 协调员建议并手动补充执行者/舰队清单。" } : {}),
+    };
+  }
+
+  /** Error-card action: hand a failed dispatch back to the enabled coordinator with failure evidence. */
+  recoverWithCoordinator(id: string): TeamOutcome<TeamTask> {
+    const task = this.task(id);
+    if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
+    if (task.state !== "dispatch_failed" && task.state !== "needs_action") {
+      return fail(409, "invalid_state", `任务当前状态为 ${task.state}，只有派发失败/需人工处理卡片可以请求协调员自动处理。`);
+    }
+    if (task.plan === null) return fail(409, "no_plan", "当前卡片没有可返工的方案，无法自动处理。");
+    const records = task.dispatch_records ?? [];
+    const failed = records.filter((record) => record.state !== "succeeded" && record.state !== "pending" && record.state !== "dispatching");
+    if (failed.length === 0) {
+      return fail(409, "no_failed_dispatch", records.length > 0 ? "当前没有失败的派发目标；已完成的派发不会被自动返工。" : "当前卡片没有派发失败记录；如需修改方案请使用「返回协调员」。");
+    }
+    if (records.some((record) => record.state === "succeeded")) {
+      return fail(409, "use_retry", "已有成功派发的目标，请使用「重试失败目标」保留成功结果，避免重复执行。");
+    }
+    const team = this.doc.teams.find((item) => item.id === task.team_id);
+    const coordinator = team?.coordinator ?? null;
+    if (team === undefined || coordinator === null || !coordinator.enabled) {
+      return fail(409, "coordinator_unavailable", "团队未配置启用的协调员，无法自动处理。请在团队配置中启用协调员，或手动更换执行者/工作区后重试派发。");
+    }
+    const lines = failed.map((record) => {
+      const code = record.failure?.code ?? record.preflight?.code ?? "dispatch_failed";
+      const message = record.failure?.message ?? record.preflight?.message ?? "派发失败";
+      const target = record.target;
+      return `- 目标 ${record.target_id}（执行者 ${target.executor_id} / ${target.machine} / ${target.workspace}${target.model === undefined ? "" : ` / 模型 ${target.model}`}${target.agent_id === undefined ? "" : ` / Agent ${target.agent_id}`}）：${code} ${message}`;
+    });
+    const fleetLine = (team.fleet_templates ?? []).length > 0
+      ? `可用舰队模板清单：${JSON.stringify(team.fleet_templates!.filter((entry) => entry.enabled).map((entry) => ({ id: entry.id, machine: entry.machine, workspace: entry.workspace, agent_id: entry.agent_id, model: entry.model ?? "", thinking_level: entry.thinking_level, purpose: entry.purpose })))}`
+      : "团队暂无舰队模板清单，请从已启用执行者中选择其他可行目标，或在方案中明确无法自动恢复的原因。";
+    const note = [
+      "派发失败，请协调员自动处理并重新提交可执行方案：优先从舰队模板清单/已启用执行者中选择其他可用机器、工作区或会话策略；如无法恢复，请在 summary 中明确失败原因与需要人工补充的条件。",
+      fleetLine,
+      `失败原因：\n${lines.join("\n")}`,
+    ].join("\n");
+    const returned = this.returnToCoordinator(id, { note, tags: ["executor", "workspace"] });
+    if (!returned.ok) return returned;
+    this.logActivity(id, "auto_recover", `已请求协调员自动处理派发失败（${failed.length} 个失败目标）`, { version: returned.value.version ?? 1 });
+    return returned;
+  }
+
   queueList(): QueueItem[] { return this.doc.queue ?? []; }
 
   cancelQueue(id: string): TeamOutcome<TeamTask> {
@@ -670,10 +789,15 @@ export class TeamStore {
 
   saveTeam(value: unknown): TeamOutcome<TeamConfig> {
     const team = teamConfigFrom(value);
-    if (team === null) return fail(400, "invalid_team", "Expected { id, name, coordinator?, executors[] } with valid agent_id and acp config when mode=acp");
+    if (team === null) return fail(400, "invalid_team", "Expected { id, name, coordinator?, executors[], fleet_templates? } with valid agent_id and acp config when mode=acp");
     for (const member of [...(team.coordinator ? [team.coordinator] : []), ...team.executors]) {
       if (!isAllowedAgent(member)) {
         return fail(400, "unknown_agent", `Unknown agent "${member.agent_id}" for member ${member.name}: pick an agent Ovis discovers (Settings → Agents) or use mode="acp" with agent_id="acp".`);
+      }
+    }
+    for (const entry of team.fleet_templates ?? []) {
+      if (resolveReportAgent(entry.agent_id) === null) {
+        return fail(400, "unknown_agent", `Unknown agent "${entry.agent_id}" in fleet template ${entry.id}: pick an agent Ovis discovers (Settings → Agents).`);
       }
     }
     const at = this.doc.teams.findIndex((item) => item.id === team.id);
@@ -747,6 +871,19 @@ export class TeamStore {
     return { ok: true, value: executor };
   }
 
+  /** Allow coordinators to pick a fleet template directly; materialize it safely from saved config. */
+  private materializeFleetExecutor(team: TeamConfig, executorId: string): { readonly team: TeamConfig; readonly executor: TeamMember; readonly canonicalId: string } | null {
+    const entry = (team.fleet_templates ?? []).find((item) => item.enabled
+      && (item.id === executorId || `fleet-${item.id}` === executorId || item.id === `fleet-${executorId}`));
+    if (entry === undefined) return null;
+    const canonicalId = entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`;
+    const existing = team.executors.find((member) => member.id === canonicalId);
+    if (existing !== undefined) return existing.enabled ? { team, executor: existing, canonicalId } : null;
+    const member = teamMemberFromFleetTemplate(entry, canonicalId);
+    if (!isAllowedAgent(member)) return null;
+    return { team: { ...team, executors: [...team.executors, member] }, executor: member, canonicalId };
+  }
+
   /** Coordinator submits the completed plan. Validated against the team's enabled executors/workspaces/machines. */
   submitPlan(id: string, value: unknown): TeamOutcome<TeamTask> {
     const task = this.task(id);
@@ -765,9 +902,25 @@ export class TeamStore {
       return fail(409, "version_mismatch", `Plan is for ${id} v${echo.requirement_version} but the card is at v${expectedVersion}; stale round refused`);
     }
     const version = (task.plan?.version ?? 0) + 1;
-    const plan = teamPlanFrom(value, version);
-    if (plan === null) return fail(400, "invalid_plan", "Plan must include title, summary, refined_requirement, prompt, executor_id, machine, workspace");
-    const team = this.doc.teams.find((item) => item.id === task.team_id);
+    const parsedPlan = teamPlanFrom(value, version);
+    if (parsedPlan === null) return fail(400, "invalid_plan", "Plan must include title, summary, refined_requirement, prompt, executor_id, machine, workspace");
+    const baseTeam = this.doc.teams.find((item) => item.id === task.team_id);
+    let team = baseTeam;
+    const resolveExecutorId = (executorId: string): string => {
+      if (team === undefined || team.executors.some((member) => member.id === executorId)) return executorId;
+      const generated = this.materializeFleetExecutor(team, executorId);
+      if (generated === null) return executorId;
+      team = generated.team;
+      return generated.canonicalId;
+    };
+    const primaryExecutorId = resolveExecutorId(parsedPlan.executor_id);
+    const normalizedTargets = parsedPlan.targets?.map((target) => {
+      const executorId = resolveExecutorId(target.executor_id);
+      return executorId === target.executor_id ? target : { ...target, executor_id: executorId };
+    });
+    const plan: TeamTaskPlan = primaryExecutorId === parsedPlan.executor_id && normalizedTargets === parsedPlan.targets
+      ? parsedPlan
+      : { ...parsedPlan, executor_id: primaryExecutorId, ...(normalizedTargets === undefined ? {} : { targets: normalizedTargets }) };
     const primary = this.validateTargetAuthorization(team, plan);
     if (!primary.ok) return primary;
     // Coordinator-supplied IDs must exactly match executor config; an invented
@@ -817,6 +970,9 @@ export class TeamStore {
         ...(target.workspace_id === undefined ? {} : { workspace_id: target.workspace_id }),
       })) }),
       agent_id: executor.agent_id,
+      ...(executor.model === undefined ? {} : { model: executor.model }),
+      ...(executor.thinking_level === undefined ? {} : { thinking_level: executor.thinking_level }),
+      ...(executor.purpose === undefined ? {} : { purpose: executor.purpose }),
       session_policy: executor.session_policy,
       source: "coordinator",
       ...(plan.coordinator_response === undefined ? {} : { coordinator_response: redactSensitiveText(plan.coordinator_response).slice(0, 4000) }),
@@ -836,6 +992,10 @@ export class TeamStore {
         };
         break;
       }
+    }
+    if (team !== undefined && baseTeam !== undefined && team !== baseTeam) {
+      const at = this.doc.teams.findIndex((item) => item.id === team!.id);
+      if (at >= 0) this.doc.teams[at] = team;
     }
     const next: TeamTask = {
       ...task, plan: linked, recommended_plan: linked,
@@ -1282,7 +1442,8 @@ export class TeamStore {
       ...(task.references.length > 0 ? [`参考资料：${task.references.join(" | ")}`] : []),
       ...(reworkLine ? [reworkLine] : []),
       ...(task.plan !== null ? [`上一版方案（供返工对照，不要照抄）：${JSON.stringify({ title: task.plan.title, summary: task.plan.summary, executor_id: task.plan.executor_id, machine: task.plan.machine, workspace: task.plan.workspace })}`] : []),
-      `团队可用执行者（只能推荐启用的，工作区须在其允许范围）：${JSON.stringify(team.executors.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name, agent_id: m.agent_id, machine: m.machine, capabilities: m.capabilities, workspaces: m.workspaces })))}`,
+      `团队可用执行者（只能推荐启用的，工作区须在其允许范围）：${JSON.stringify(team.executors.filter((m) => m.enabled).map((m) => ({ id: m.id, name: m.name, agent_id: m.agent_id, machine: m.machine, model: m.model ?? "", thinking_level: m.thinking_level ?? "", purpose: m.purpose ?? "", capabilities: m.capabilities, workspaces: m.workspaces })))}`,
+      ...((team.fleet_templates ?? []).length > 0 ? [`舰队模板清单（协调员必须从清单中选择执行者配置，不要凭空发明机器/模型/Agent/思考等级/用途；executor_id 可填清单条目的 id 或 fleet-<id>，系统会按清单生成执行者配置，仍需用户确认后派发）：${JSON.stringify(team.fleet_templates!.filter((entry) => entry.enabled).map((entry) => ({ id: entry.id, executor_id: entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`, machine: entry.machine, workspace: entry.workspace, agent_id: entry.agent_id, model: entry.model ?? "", thinking_level: entry.thinking_level, purpose: entry.purpose })))}`] : []),
       ...(team.coordinator?.mode === "acp"
         ? [`请直接回复一个结构化 JSON 方案（可用 \`\`\`json 代码块），或调用 ovis task submit-plan ${task.id} --file <plan.json>。`]
         : [`收到后可先回执：ovis task ack ${task.id}${head.feedback_id ? ` --delivery ${head.feedback_id}` : ""} --version ${version}；只读调查后回交：ovis task submit-plan ${task.id} --file <plan.json>`]),
@@ -3383,6 +3544,8 @@ export class TeamStore {
       `[Ovis 执行者注入包] 你是团队需求 ${task.id}（第 ${task.version ?? 1} 版）的执行者。这是独立需求，与其他需求无关。`,
       `原始需求：${task.requirement}`,
       ...(plan.model ? [`目标模型（按执行环境支持情况应用）：${plan.model}`] : []),
+      ...(plan.thinking_level ? [`思考等级：${plan.thinking_level}`] : []),
+      ...(plan.purpose ? [`执行者用途：${plan.purpose}`] : []),
       ...(plan.env_ref ? [`环境配置引用：${plan.env_ref}`] : []),
       `验收要求：${plan.acceptance.join("；") || "见执行提示词"}`,
       `回报方式：完成/进展/阻塞时用 ovis report "简短内容" --requirement ${task.id} 回报（交付用 --type delivery，需要用户决策用 --type decision --action，并用 --next 给具体下一步、--link "查看 PR=https://..." 附真实链接）；不要只在会话里说。`,

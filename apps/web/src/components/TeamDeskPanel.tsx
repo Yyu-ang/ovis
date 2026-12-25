@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowUpDown, ArrowUpRight, ClipboardList, Clock, Folder, Mon
 import "./TeamDeskPanel.css";
 import { pcServerId, type Machine } from "../../../../packages/protocol/machines.ts";
 import {
+  applyFleetTemplates,
   computePlanDiff,
   isSafeEnvRef,
   splitCommandArgs,
@@ -10,7 +11,10 @@ import {
   type DeliveryStatus,
   type PlanDispatchOverrides,
   type TeamAcpConfig,
+  type TeamAssistResult,
+  type TeamAssistSuggestion,
   type TeamConfig,
+  type TeamFleetTemplate,
   type TeamMember,
   type TeamTask,
   type TeamTaskState,
@@ -69,6 +73,32 @@ const blankTeam = (): TeamConfig => ({
   preferences: { reuse_idle_session: true, allow_new_session: true, allow_new_workspace: false },
 });
 const splitList = (text: string): string[] => text.split(/[,，、\n]/).map((item) => item.trim()).filter((item) => item !== "");
+const capabilitiesForAgent = (agent: string): string[] =>
+  agent.includes("pi") || agent.includes("codex") || agent.includes("claude") ? ["代码开发", "软件维护"]
+    : agent.includes("hermes") ? ["科研计算", "数值模拟"] : ["通用任务"];
+/** Keep machine/workspace ids in sync with their labels when a fleet row is edited. */
+export const updateFleetTemplateEntry = (entry: TeamFleetTemplate, patch: Partial<TeamFleetTemplate>, machines?: readonly Machine[]): TeamFleetTemplate => {
+  const { machine_id: _dropMachineId, workspace_id: _dropWorkspaceId, model: _dropModel, ...rest } = entry;
+  const { model: patchModel, ...otherPatch } = patch;
+  const machine = otherPatch.machine ?? entry.machine;
+  const workspace = otherPatch.workspace ?? entry.workspace;
+  const machineRow = (machines ?? []).find((item) => item.name === machine);
+  const machineChanged = otherPatch.machine !== undefined || otherPatch.machine_id !== undefined;
+  const machineLabelChanged = otherPatch.machine !== undefined;
+  const workspaceChanged = otherPatch.workspace !== undefined || otherPatch.workspace_id !== undefined;
+  const machineId = machineChanged ? (otherPatch.machine_id ?? machineRow?.id) : entry.machine_id;
+  const workspaceId = workspaceChanged || machineLabelChanged
+    ? (otherPatch.workspace_id ?? machineRow?.snapshot?.workspaces.find((ws) => ws.label === workspace)?.workspace_id)
+    : entry.workspace_id;
+  const nextModel = patchModel !== undefined ? patchModel.trim() : (entry.model ?? "");
+  const merged = { ...rest, ...otherPatch, machine, workspace };
+  return {
+    ...merged,
+    ...(machineId === undefined ? {} : { machine_id: machineId }),
+    ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+    ...(nextModel === "" ? {} : { model: nextModel }),
+  } as TeamFleetTemplate;
+};
 export type TeamSort = "priority" | "updated" | "newest" | "oldest" | "machine";
 const TEAM_SORT_OPTIONS: readonly TeamSort[] = ["priority", "updated", "newest", "oldest", "machine"];
 /** Default keeps pending cards in state-priority order instead of re-sorting by recency. */
@@ -234,6 +264,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const [reworkNoNote, setReworkNoNote] = useState(false);
   const [reworkError, setReworkError] = useState<string | null>(null);
   const [wizard, setWizard] = useState<null | { step: number; coordinatorKey: string; picked: Record<string, boolean> }>(null);
+  const [assistResult, setAssistResult] = useState<TeamAssistResult | null>(null);
+  const [assistLoading, setAssistLoading] = useState(false);
   usePhoneSheetBack(() => setCreating(false), creating);
 
   const load = useCallback(async (): Promise<void> => {
@@ -407,7 +439,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
   const confirmAndDispatch = async (task: TeamTask, overrides: PlanDispatchOverrides = {}): Promise<void> => {
     const confirmed = await act(`/api/team/tasks/${task.id}/confirm`, overrides);
     if (confirmed !== null && confirmed.state === "awaiting_dispatch") {
-      await act(`/api/team/tasks/${task.id}/dispatch`);
+      const dispatched = await act(`/api/team/tasks/${task.id}/dispatch`);
+      if (dispatched !== null && dispatched.state === "dispatched") setNotice("已确认并派发成功。");
     }
   };
 
@@ -494,11 +527,80 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
     try {
       const saved = await postJson<TeamConfig>("/api/team/teams", draft);
       setTeamId(saved.id);
-      setConfiguring(false); setDraft(null);
+      setConfiguring(false); setDraft(null); setAssistResult(null);
       await load();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : t("Could not save the team."));
     } finally { setBusy(false); }
+  };
+
+  const runAssist = async (): Promise<void> => {
+    if (draft === null) return;
+    setAssistLoading(true); setNotice(null);
+    try {
+      const result = await postJson<TeamAssistResult>("/api/team/assist", { draft });
+      setAssistResult(result);
+      if (result.suggestions.length === 0) setNotice(result.note ?? "暂无可应用的配置建议。");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : t("Could not update the card."));
+    } finally { setAssistLoading(false); }
+  };
+
+  const applyAssistSuggestion = (suggestion: TeamAssistSuggestion): void => {
+    const keepsExistingLists = suggestion.executors.length === 0 && suggestion.fleet_templates.length === 0;
+    setDraft((prev) => {
+      if (prev === null) return prev;
+      return {
+        ...prev, coordinator: suggestion.coordinator,
+        executors: keepsExistingLists ? prev.executors : suggestion.executors,
+        ...(keepsExistingLists
+          ? (prev.fleet_templates === undefined ? {} : { fleet_templates: prev.fleet_templates })
+          : { fleet_templates: suggestion.fleet_templates }),
+      };
+    });
+    setNotice(`已应用建议「${suggestion.title}」到表单${keepsExistingLists ? "（未发现新会话，已保留原执行者/舰队清单）" : ""}（尚未保存），请核对后点「保存配置」。`);
+  };
+
+  const updateFleetTemplates = (updater: (entries: TeamFleetTemplate[]) => TeamFleetTemplate[]): void => {
+    setDraft((prev) => prev === null ? prev : { ...prev, fleet_templates: updater([...(prev.fleet_templates ?? [])]) });
+  };
+
+  const updateFleetEntry = (index: number, patch: Partial<TeamFleetTemplate>): void => {
+    updateFleetTemplates((entries) => entries.map((entry, at) => at === index ? updateFleetTemplateEntry(entry, patch, machines) : entry));
+  };
+
+  const addFleetTemplate = (): void => {
+    const sample = discovered[0];
+    const machine = sample?.machine ?? machines?.[0]?.name ?? "";
+    const workspace = sample?.workspace ?? "";
+    const agent = sample?.agent ?? agentKinds[0] ?? "pi";
+    updateFleetTemplates((entries) => [...entries, {
+      id: `tpl-${Date.now().toString(36)}-${entries.length + 1}`,
+      machine, ...(sample?.machineId ? { machine_id: sample.machineId } : {}),
+      workspace, ...(sample?.workspaceId ? { workspace_id: sample.workspaceId } : {}),
+      agent_id: agent, thinking_level: "medium", purpose: capabilitiesForAgent(agent).join(" / "),
+      capabilities: capabilitiesForAgent(agent), session_policy: "reuse_idle", enabled: true,
+    }]);
+  };
+
+  const applyFleetToDraft = (): void => {
+    if (draft === null) return;
+    const result = applyFleetTemplates(draft, draft.fleet_templates ?? []);
+    setDraft(result.team);
+    setNotice(`已套用舰队清单：新增 ${result.added}、更新 ${result.updated}、移除 ${result.removed} 个执行者。检查后点「保存配置」。`);
+  };
+
+  const autoRecover = async (task: TeamTask): Promise<void> => {
+    const updated = await act(`/api/team/tasks/${task.id}/recover`);
+    if (updated !== null) setNotice("已交给协调者自动处理：协调员会结合舰队模板清单重新给出方案，确认后再派发。");
+  };
+
+  const retryFailedDirect = async (task: TeamTask): Promise<void> => {
+    const latest = state.tasks.find((item) => item.id === task.id) ?? task;
+    const failed = (latest.dispatch_records ?? []).filter((record) => record.state !== "succeeded");
+    const body: Record<string, unknown> = failed.length === 1 ? { target_id: failed[0]!.target_id } : {};
+    const updated = await act(`/api/team/tasks/${task.id}/retry`, body);
+    if (updated !== null && updated.state === "dispatched") setNotice("派发成功。");
   };
 
   const memberEditor = (
@@ -609,6 +711,34 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
         </div>
         {notice !== null && <p className="team-notice">{notice}</p>}
         <div className="team-config-scroll">
+          <section className="team-config-section team-assist" data-testid="team-assist">
+            <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">AI 协助配置</span><span className="flex-1" />
+              <button type="button" className={BTN_PRIMARY} disabled={assistLoading || busy} onClick={() => void runAssist()}>
+                {assistLoading ? "分析中…" : "AI 协助配置"}
+              </button>
+            </div>
+            <span className="team-config-section-sub">根据发现的会话/Agent 给出协调员、执行者（含 ACP 模式、工作区）建议；一键应用只填表单，不会自动保存，需人工确认后点「保存配置」。</span>
+            {assistResult !== null && (
+              <div className="team-assist-list">
+                <span className="team-hint">发现 {assistResult.discovered_sessions} 个会话{assistResult.note ? ` · ${assistResult.note}` : ""}</span>
+                {assistResult.suggestions.map((suggestion) => (
+                  <div key={suggestion.id} className="team-assist-card" data-testid={`team-assist-${suggestion.id}`}>
+                    <div className="team-assist-head">
+                      <b>{suggestion.title}</b>
+                      <span className="team-badge team-badge-awaiting_dispatch">{suggestion.mode === "acp" ? "ACP 模式" : "会话模式"}</span>
+                      <span className="flex-1" />
+                      <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => applyAssistSuggestion(suggestion)}>一键应用到表单</button>
+                    </div>
+                    <div className="team-assist-summary">{suggestion.summary}</div>
+                    <div className="team-hint">协调员：{suggestion.coordinator.name} · {suggestion.coordinator.agent_id} · {suggestion.coordinator.machine} / {suggestion.coordinator.workspace ?? "默认工作区"}{suggestion.mode === "acp" ? ` · ACP ${suggestion.coordinator.acp?.command ?? "hermes"} ${(suggestion.coordinator.acp?.args ?? ["acp"]).join(" ")}` : ""}</div>
+                    <div className="team-hint">执行者：{suggestion.executors.length === 0 ? "暂无" : suggestion.executors.map((member) => `${member.agent_id}@${member.machine}/${member.workspace ?? "—"}`).join(" · ")}</div>
+                    {suggestion.rationale.length > 0 && <ul className="team-assist-reasons">{suggestion.rationale.map((line, index) => <li key={index}>{line}</li>)}</ul>}
+                    {suggestion.warnings.length > 0 && <div className="team-inline-err">{suggestion.warnings.join("；")}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
           <section className="team-config-section team-wizard">
             <div className="team-config-section-head"><Sparkles size={17} aria-hidden="true" /><span className="team-config-section-title">快速组队</span>
               <span className="flex-1" />
@@ -652,9 +782,7 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 <span className="team-wizard-actions">
                   <button type="button" className={BTN} onClick={() => setWizard({ ...wizard, step: 1 })}>上一步</button>
                   <button type="button" className={BTN_PRIMARY} onClick={() => {
-                    const caps = (agent: string): string[] =>
-                      agent.includes("pi") || agent.includes("codex") || agent.includes("claude") ? ["代码开发", "软件维护"]
-                      : agent.includes("hermes") ? ["科研计算", "数值模拟"] : ["通用任务"];
+                    const caps = capabilitiesForAgent;
                     const memberOf = (d: Discovered, id: string): TeamMember => ({
                       id, name: `${d.agent} · ${d.workspace}`, agent_id: d.agent, machine: d.machine,
                       machine_id: d.machineId, pane_id: d.pane, workspace_id: d.workspaceId, workspace: d.workspace,
@@ -816,6 +944,36 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
               </div>
             ))}
           </section>
+          <section className="team-config-section team-fleet" data-testid="team-fleet">
+            <div className="team-config-section-head"><SlidersHorizontal size={17} aria-hidden="true" /><span className="team-config-section-title">舰队模板配置清单</span><span className="flex-1" />
+              <button type="button" className={BTN} disabled={busy} onClick={addFleetTemplate}><Plus size={14} />新增模板</button>
+              <button type="button" className={BTN} disabled={busy || (draft.fleet_templates ?? []).length === 0} onClick={applyFleetToDraft}>套用到团队</button>
+            </div>
+            <span className="team-config-section-sub">维护每台机器的模型 / Agent / 思考等级 / 用途；可编辑保存，点「套用到团队」按清单生成执行者，协调员完善方案时会从清单挑选执行者。</span>
+            {(draft.fleet_templates ?? []).length === 0 && <span className="team-hint">还没有舰队模板：点「新增模板」，或先使用上方 AI 协助配置生成建议。</span>}
+            {(draft.fleet_templates ?? []).map((entry, index) => (
+              <div key={entry.id} className="team-fleet-row" data-testid={`team-fleet-row-${index}`}>
+                <div className="team-fleet-head">
+                  <b>模板 {index + 1}</b>
+                  <span className="team-hint">{entry.id}</span>
+                  <span className="flex-1" />
+                  <label className="team-check"><input type="checkbox" checked={entry.enabled} onChange={(event) => updateFleetEntry(index, { enabled: event.target.checked })} />启用</label>
+                  <button type="button" className="team-ghost" aria-label="删除模板" onClick={() => updateFleetTemplates((entries) => entries.filter((_, at) => at !== index))}><Trash2 size={15} /></button>
+                </div>
+                <div className="team-fleet-grid">
+                  <label className={LABEL}>机器<input className={INPUT} list="team-fleet-machines" value={entry.machine} placeholder="如 XYP / 5090D" onChange={(event) => updateFleetEntry(index, { machine: event.target.value })} /></label>
+                  <label className={LABEL}>工作区<input className={INPUT} list="team-fleet-workspaces" value={entry.workspace} placeholder="如 ovis" onChange={(event) => updateFleetEntry(index, { workspace: event.target.value })} /></label>
+                  <label className={LABEL}>Agent<input className={INPUT} list="team-fleet-agents" value={entry.agent_id} placeholder="如 pi / claude / codex / hermes" onChange={(event) => updateFleetEntry(index, { agent_id: event.target.value })} /></label>
+                  <label className={LABEL}>模型<input className={INPUT} value={entry.model ?? ""} placeholder="留空使用 Agent 默认模型" onChange={(event) => updateFleetEntry(index, { model: event.target.value })} /></label>
+                  <label className={LABEL}>思考等级<input className={INPUT} value={entry.thinking_level} placeholder="如 medium / high" onChange={(event) => updateFleetEntry(index, { thinking_level: event.target.value })} /></label>
+                  <label className={LABEL}>用途<input className={INPUT} value={entry.purpose} placeholder="如 代码开发 / 科研计算" onChange={(event) => updateFleetEntry(index, { purpose: event.target.value })} /></label>
+                </div>
+              </div>
+            ))}
+            <datalist id="team-fleet-machines">{(machines ?? []).map((row) => <option key={row.id} value={row.name} />)}</datalist>
+            <datalist id="team-fleet-workspaces">{((machines ?? []).flatMap((row) => row.snapshot?.workspaces ?? []).map((ws) => ws.label).filter((label, index, list) => list.indexOf(label) === index)).map((label) => <option key={label} value={label} />)}</datalist>
+            <datalist id="team-fleet-agents">{[...new Set([...agentKinds, "pi", "claude", "codex", "hermes"])].map((kind) => <option key={kind} value={kind} />)}</datalist>
+          </section>
           <section className="team-config-section">
             <div className="team-config-section-head"><Settings2 size={17} aria-hidden="true" /><span className="team-config-section-title">{t("Dispatch preferences")}</span></div>
             {([
@@ -853,11 +1011,11 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
           </select>
         )}
         <span className="team-head-actions">
-          <button type="button" className={BTN} onClick={() => { setDraft(team ?? blankTeam()); setConfiguring(true); }}>
+          <button type="button" className={BTN} onClick={() => { setDraft(team ?? blankTeam()); setConfiguring(true); setAssistResult(null); }}>
             <Settings2 size={15} />{t("Team configuration")}
           </button>
           {state.teams.length > 0 && (
-            <button type="button" className={BTN} onClick={() => { setDraft(blankTeam()); setConfiguring(true); }}>
+            <button type="button" className={BTN} onClick={() => { setDraft(blankTeam()); setConfiguring(true); setAssistResult(null); }}>
               <Plus size={15} />{t("New team")}
             </button>
           )}
@@ -983,6 +1141,10 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   </p>
                 )}
                 {task.note !== null && <p className="team-card-note">{task.note.replace(/Coordinator .* not reached: session \S+ is working\..*/, "协调员正忙，空闲后会自动继续完善，不用手动重试。").replace(/Coordinator .* not reached:.*/, "暂时联系不上协调员，恢复后会自动继续完善。")}</p>}
+                {(task.state === "dispatch_failed" || task.state === "needs_action") && (() => {
+                  const failure = (task.dispatch_records ?? []).map((record) => record.failure).find((item) => item !== undefined);
+                  return failure === undefined ? null : <p className="team-card-note team-inline-err">派发失败：{failure.message}（{failure.code}）</p>;
+                })()}
                 <div className="team-meta">
                   <span className="team-meta-row">
                     {executor !== undefined ? <AgentMark agent={executor.agent_id} size={15} /> : <User aria-hidden="true" />}
@@ -998,8 +1160,8 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                 </div>
                 <div className="team-card-actions" onClick={(event) => event.stopPropagation()}>
                   {task.state === "awaiting_confirm" && (
-                    <button type="button" className={BTN_PRIMARY} disabled={busy}
-                      onClick={() => openDetail(task)}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
+                    <button type="button" className={BTN_PRIMARY} disabled={busy} data-testid={`team-card-confirm-${task.id}`}
+                      onClick={() => void confirmAndDispatch(task)}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
                   )}
                   {task.state === "awaiting_dispatch" && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
@@ -1009,12 +1171,16 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                     <span className="team-dispatch-live">正在派发，请稍候…</span>
                   )}
                   {(task.state === "dispatch_failed" || (task.state === "needs_action" && (task.dispatch_records?.length ?? 0) > 0)) && (
-                    <button type="button" className={BTN_PRIMARY} disabled={busy}
-                      onClick={() => { openDetail(task); void retryDispatch(task); }}><Send size={15} aria-hidden="true" />重试派发</button>
+                    <button type="button" className={BTN_PRIMARY} disabled={busy} data-testid={`team-card-retry-${task.id}`}
+                      onClick={() => void retryFailedDirect(task)}><Send size={15} aria-hidden="true" />重试派发</button>
+                  )}
+                  {(task.state === "dispatch_failed" || (task.state === "needs_action" && (task.dispatch_records?.length ?? 0) > 0)) && (
+                    <button type="button" className={BTN} disabled={busy} data-testid={`team-card-auto-recover-${task.id}`}
+                      onClick={() => void autoRecover(task)}><Sparkles size={15} aria-hidden="true" />协调者自动处理</button>
                   )}
                   {task.state === "needs_action" && (task.dispatch_records?.length ?? 0) === 0 && (
-                    <button type="button" className={BTN_PRIMARY} disabled={busy}
-                      onClick={() => { openDetail(task); void confirmAndDispatch(task); }}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
+                    <button type="button" className={BTN_PRIMARY} disabled={busy} data-testid={`team-card-confirm-${task.id}`}
+                      onClick={() => void confirmAndDispatch(task)}><Send size={15} aria-hidden="true" />{t("Confirm and dispatch")}</button>
                   )}
                   {task.state === "refining" && (
                     <button type="button" className={BTN} disabled={busy}
@@ -1266,6 +1432,10 @@ function TeamBoard({ machines, onJump }: { readonly machines?: readonly Machine[
                   {(detail.state === "dispatch_failed" || (detail.state === "needs_action" && (detail.dispatch_records?.length ?? 0) > 0)) && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}
                       onClick={() => void retryDispatch(detail)}>重试失败目标</button>
+                  )}
+                  {(detail.state === "dispatch_failed" || (detail.state === "needs_action" && (detail.dispatch_records?.length ?? 0) > 0)) && (
+                    <button type="button" className={BTN} disabled={busy} data-testid={`team-detail-auto-recover-${detail.id}`}
+                      onClick={() => void autoRecover(detail)}><Sparkles size={15} aria-hidden="true" />协调者自动处理</button>
                   )}
                   {detail.state === "needs_action" && (detail.dispatch_records?.length ?? 0) === 0 && (
                     <button type="button" className={BTN_PRIMARY} disabled={busy}

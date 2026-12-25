@@ -265,3 +265,14 @@ textarea.team-input { line-height:1.6; resize:vertical; }
 .team-tag-check{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border:1px solid var(--border);border-radius:999px;font-size:12px;cursor:pointer}
 .team-tag-check input{accent-color:var(--accent)}
 .team-perm-alert{margin:0;padding:8px 10px;border-radius:9px;font-size:12px;background:color-mix(in srgb,#f59e0b 16%,transparent);color:#b45309;border:1px solid color-mix(in srgb,#f59e0b 35%,transparent)}
+
+/* Team AI assist and fleet templates */
+.team-assist-list{display:flex;flex-direction:column;gap:10px}
+.team-assist-card{padding:12px;border:1px solid var(--border);border-radius:14px;background:var(--bg-elevated);display:flex;flex-direction:column;gap:6px}
+.team-assist-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.team-assist-summary{font-size:13px;font-weight:600;color:var(--text)}
+.team-assist-reasons{margin:0;padding-left:18px;font-size:12px;color:var(--text-dim);line-height:1.5;display:flex;flex-direction:column;gap:2px}
+.team-fleet-row{padding:12px;border:1px solid var(--border);border-radius:14px;background:var(--bg-elevated);display:flex;flex-direction:column;gap:10px}
+.team-fleet-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.team-fleet-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+@media (max-width:720px){.team-fleet-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
