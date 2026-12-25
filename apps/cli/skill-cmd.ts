@@ -1,5 +1,5 @@
 /**
- * `ovis skill install|update|status|uninstall <ovis-report|ovis-coordinator>`
+ * `ovis skill install|update|status|uninstall <ovis-report|ovis-coordinator|ovis-terminal>`
  * Installs the repo's skills into each detected agent client's skills folder on
  * this PC (or a `--ssh user@host` PC), idempotently: re-running updates the
  * copy in place and never duplicates the trigger line or touches other config.
@@ -11,21 +11,22 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
-export const SKILL_USAGE = `Usage: ovis skill install <ovis-report|ovis-coordinator> [--ssh user@host] [--client claude|codex|agents|pi|hermes]
-       ovis skill update <ovis-report|ovis-coordinator> [--ssh user@host]
+export const SKILL_USAGE = `Usage: ovis skill install <ovis-report|ovis-coordinator|ovis-terminal> [--ssh user@host] [--client claude|codex|agents|pi|hermes]
+       ovis skill update <ovis-report|ovis-coordinator|ovis-terminal> [--ssh user@host]
        ovis skill status [--ssh user@host]
-       ovis skill uninstall <ovis-report|ovis-coordinator> [--ssh user@host]
+       ovis skill uninstall <ovis-report|ovis-coordinator|ovis-terminal> [--ssh user@host]
 Detects installed agent clients and installs into each one's skills folder.
 Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
 export const SKILL_HELP = `${SKILL_USAGE}\nSkills live in the Ovis repo (skills/) as the single source; install copies them per client.\n`;
 
-const SKILLS = ["ovis-report", "ovis-coordinator"] as const;
+const SKILLS = ["ovis-report", "ovis-coordinator", "ovis-terminal"] as const;
 type SkillName = (typeof SKILLS)[number];
 
 const TRIGGER: Record<SkillName, string> = {
   "ovis-report": "When you finish important work, reach a real milestone, find something important, hit a blocker you cannot solve, or need the user's decision, proactively report with the ovis-report skill (`ovis report`). Do not report ordinary status or repeats.",
   "ovis-coordinator": "When asked to refine a Team Desk requirement, use the ovis-coordinator skill: investigate read-only, submit the structured plan with `ovis task submit-plan`, and wait for the person's confirmation before anything is dispatched.",
+  "ovis-terminal": "When you must operate the Team Desk requirement center or the notification center from a terminal (e.g., as a remote AI connected via herdr-mcp), use the ovis-terminal skill: read requirements with `ovis task read`, create tasks with `ovis task create`, refine and submit plans with `ovis task prepare`/`submit-plan`, confirm and dispatch with `ovis task confirm`/`dispatch`, and report or read the notification center with `ovis report`/`ovis inbox`. Never dispatch before confirmation.",
 };
 
 /** Client skills folders relative to home, plus the global instruction file that carries the trigger. */
