@@ -14,6 +14,7 @@ import { useT, type Translate } from "../lib/i18n.ts";
 import { cn } from "./ui/cn.ts";
 
 export interface BrowserControlViewProps {
+  touchInput?: boolean;
   state: ControlState;
   onInput: (input: PersonInput) => void;
   onHandBack: () => void;
@@ -36,9 +37,10 @@ function said(t: Translate, action: ControlAction): string {
 
 const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
 
-export function BrowserControlView({ state, onInput, onHandBack }: BrowserControlViewProps) {
+export function BrowserControlView({ state, onInput, onHandBack, touchInput }: BrowserControlViewProps) {
   const t = useT();
   const typing = useRef<HTMLTextAreaElement>(null);
+  const touch = useRef<{ pointer: number; x: number; y: number; moved: boolean } | null>(null);
   const { control, frame } = state;
   if (control === null) return null;
   const person = control.holder === "person";
@@ -61,12 +63,35 @@ export function BrowserControlView({ state, onInput, onHandBack }: BrowserContro
   };
   const onPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return;
+    if (touchInput && event.pointerType === "touch") {
+      if (!event.isPrimary) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      touch.current = { pointer: event.pointerId, ...at(event), moved: false };
+      return;
+    }
     // a pointer with a keyboard types into the page next; a tap on a phone only clicks, and opens no keyboard
     if (event.pointerType !== "touch") {
       event.preventDefault();
       typing.current?.focus({ preventScroll: true });
     }
     onInput({ kind: "click", ...at(event) });
+  };
+  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const start = touch.current;
+    if (!start || start.pointer !== event.pointerId) return;
+    const { x, y } = at(event);
+    const dx = start.x - x, dy = start.y - y;
+    if (!start.moved && Math.hypot(dx, dy) < 12) return;
+    touch.current = { pointer: start.pointer, x, y, moved: true };
+    onInput({ kind: "scroll", dx, dy });
+  };
+  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (touch.current?.pointer !== event.pointerId) return;
+    if (!touch.current.moved) {
+      typing.current?.focus({ preventScroll: true });
+      onInput({ kind: "click", ...at(event) });
+    }
+    touch.current = null;
   };
   const onWheel = (event: WheelEvent<HTMLDivElement>): void => onInput({ kind: "scroll", dx: event.deltaX, dy: event.deltaY });
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -98,8 +123,8 @@ export function BrowserControlView({ state, onInput, onHandBack }: BrowserContro
         {person && <button type="button" className="btn browser-control-back ms-auto min-w-0 max-w-full" onClick={onHandBack}><span className="min-w-0 truncate">{t("Let the agent continue")}</span></button>}
       </div>
       <div className="browser-control-page relative w-full flex-none cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
-        style={{ aspectRatio: `${CONTROL_VIEWPORT.width} / ${CONTROL_VIEWPORT.height}` }}
-        onPointerDown={onPointerDown} onWheel={onWheel}>
+        style={{ touchAction: touchInput ? "none" : undefined, aspectRatio: `${CONTROL_VIEWPORT.width} / ${CONTROL_VIEWPORT.height}` }}
+        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
         <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={t("The agent's page. Click, scroll or type here to take it over.")}
           autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
           onKeyDown={onKeyDown} onInput={(event) => { if (!(event.nativeEvent as InputEvent).isComposing) sendTyped(); }} onCompositionEnd={() => setTimeout(sendTyped)} />

@@ -6,6 +6,7 @@ import {
   ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER,
   type ActionResult, type AgentAction, type BrowserControl, type ControlStarted, type ControlState, type PersonInput,
 } from "../protocol/browser-control.ts";
+import type { WebAiCommand, WebAiSelected, WebAiState } from "../protocol/web-ai.ts";
 
 type Ask = <T>(url: string, init: RequestInit) => Promise<T>;
 
@@ -58,6 +59,12 @@ export function browserRequests(ask: Ask, base: string = BROWSER_PANELS_PATH) {
     },
     startControl(id: string, paneId: string, signal?: AbortSignal, fresh = false): Promise<ControlStarted> {
       return ask<ControlStarted>(one(id, `/${CONTROL_SEGMENT}`), post({ pane_id: paneId, ...(fresh ? { fresh } : {}) }, {}, signal));
+    },
+    webAiSelect(id: string, paneId: string, signal?: AbortSignal): Promise<WebAiSelected> {
+      return ask<WebAiSelected>(one(id, `/${CONTROL_SEGMENT}/web-ai`), post({ op: "select", pane_id: paneId }, {}, signal));
+    },
+    webAi(id: string, command: Exclude<WebAiCommand, { op: "select" }>, key?: string, signal?: AbortSignal): Promise<WebAiState> {
+      return ask<WebAiState>(one(id, `/${CONTROL_SEGMENT}/web-ai`), post(command, key === undefined ? {} : { [KEY_HEADER]: key }, signal));
     },
     async act(id: string, key: string, action: AgentAction, signal?: AbortSignal): Promise<ActionResult> {
       return (await ask<{ result: ActionResult }>(one(id, `/${CONTROL_SEGMENT}/${ACT_SEGMENT}`), post({ action }, { [KEY_HEADER]: key }, signal))).result;

@@ -20,6 +20,8 @@ import {
   type ActionResult, type AgentAction, type BrowserControl, type ControlAction, type ControlAgent, type ControlFrame,
   type ControlStarted, type ControlState, type PageRead, type PersonInput,
 } from "../../../../packages/protocol/browser-control.ts";
+import { isWebAiUrl, webAiProvider, type WebAiCommand, type WebAiSelected, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
+import { WebAiFailure, WebAiPage, webAiAddress, webAiDiagnostics } from "./web-ai.ts";
 import { LOCAL_MACHINE, type Machine } from "../../../../packages/protocol/machines.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { AgentCdp, type CdpSocket } from "./agent-cdp.ts";
@@ -50,7 +52,8 @@ interface Control {
   readonly agent: ControlAgent;
   /** an empty profile of its own instead of the agent profile */
   readonly fresh: boolean;
-  readonly keyHash: Buffer;
+  keyHash: Buffer;
+  webAi?: WebAiPage;
   readonly startedAt: number;
   page: ControlledPage | null;
   holder: BrowserControl["holder"];
@@ -143,7 +146,7 @@ export class BrowserControls {
    * empty profile of its own instead of the agent profile. Another agent's live control is not taken over; the same
    * agent starting again gets a new key and the old one ends.
    */
-  async start(panelId: string, paneId: string, fresh = false): Promise<ControlStarted> {
+  async start(panelId: string, paneId: string, fresh = false, select?: "person" | "agent"): Promise<ControlStarted> {
     if (this.options.panels.get(panelId).machine_id !== LOCAL_MACHINE) throw new BrowserPanelRefused("browser_control_unavailable");
     const agent = await this.pane(paneId);
     if (this.stopped) throw new BrowserPanelRefused("browser_control_unavailable");
@@ -151,11 +154,21 @@ export class BrowserControls {
     const panel = this.options.panels.get(panelId);
     const held = this.controls.get(panelId);
     if (held !== undefined) {
+      if (select === "person") return { control: this.shown(held), key: "" };
       if (!sameAgent(held.agent, agent) && !this.agentLeft(held)) throw new BrowserPanelRefused("browser_control_held");
+      if (select === "agent" && sameAgent(held.agent, agent)) {
+        // Selecting a conversation must not navigate it, release a person's hold or expose a previous key.
+        const key = this.newKey();
+        held.keyHash = hash(key);
+        for (const socket of [...held.cdp]) socket.close("browser_control_ended");
+        return { control: this.shown(held), key };
+      }
+      if (isWebAiUrl(panel.url) && this.shown(held).holder === "person") throw new BrowserPanelRefused("browser_control_paused");
       this.end(held);
     }
     const key = this.newKey();
     const control: Control = {
+      ...(isWebAiUrl(panel.url) ? { webAi: new WebAiPage(panel.url) } : {}),
       panelId, agent, fresh, keyHash: hash(key), startedAt: this.now(), page: null, holder: "agent", personUntil: 0, lastAction: null,
       lane: Promise.resolve(), turn: 0, inflight: null, ended: false, release: undefined, cdp: new Set(),
     };
@@ -203,7 +216,7 @@ export class BrowserControls {
       panel_id: control.panelId, machine_id: LOCAL_MACHINE, runs_in: "pc", profile: control.fresh ? "fresh" : "agent", agent: control.agent,
       target_id: control.page?.targetId ?? "", holder: control.holder,
       ...(control.holder === "person" ? { person_until: control.personUntil } : {}),
-      url: control.page?.url() ?? "", title: control.page?.title() ?? "", last_action: control.lastAction, started_at: control.startedAt,
+      url: control.webAi ? webAiAddress(control.page?.url() ?? "") : control.page?.url() ?? "", title: control.page?.title() ?? "", last_action: control.lastAction, started_at: control.startedAt,
     };
   }
 
@@ -345,6 +358,91 @@ export class BrowserControls {
     return found.name;
   }
 
+  private hold(control: Control, explicit = false): void {
+    const took = control.holder !== "person" || this.now() >= control.personUntil;
+    control.holder = "person";
+    control.personUntil = explicit || control.personUntil === Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : this.now() + PERSON_HOLD_MS;
+    control.turn += 1;
+    control.inflight?.abort();
+    if (took) control.lastAction = { by: "person", kind: "take-over", at: this.now() };
+    clearTimeout(control.release);
+    // the panel hears when the page goes back to the agent, though nothing else changes then
+    control.release = undefined;
+    if (control.personUntil !== Number.MAX_SAFE_INTEGER) {
+      control.release = setTimeout(() => { control.release = undefined; this.lapse(control); }, PERSON_HOLD_MS + 50);
+      control.release.unref?.();
+    }
+    this.changed(control.panelId);
+  }
+
+  async selectWebAi(panelId: string, paneId: string, person: boolean): Promise<WebAiSelected> {
+    const panel = this.options.panels.get(panelId);
+    if (!isWebAiUrl(panel.url)) throw new BrowserPanelRefused("browser_not_web");
+    if (!panel.owners.some(owner => owner.pane_id === paneId)) throw new BrowserPanelRefused("browser_control_not_yours");
+    const { control, key } = await this.start(panelId, paneId, false, person ? "person" : "agent");
+    return person ? { control } : { control, key };
+  }
+
+  async webAi(panelId: string, key: string | null, command: WebAiCommand, signal?: AbortSignal): Promise<WebAiState> {
+    const panel = this.options.panels.get(panelId);
+    if (!isWebAiUrl(panel.url)) throw new BrowserPanelRefused("browser_not_web");
+    const control = key === null ? this.controls.get(panelId) : this.keyed(panelId, key);
+    const diagnostics = webAiDiagnostics();
+    if (command.op === "diagnostics") {
+      return {
+        diagnostics, control: control ? this.shown(control) : null, messages: [], task_id: null, url: panel.url,
+        status: diagnostics.browser ? "loading" : "error", detail: diagnostics.browser ? "" : "No Chrome, Chromium, Edge or Brave found.",
+      };
+    }
+    if (!control?.page || !control.webAi) throw new BrowserPanelRefused("browser_control_ended");
+    const page = control.page;
+    const changes = command.op === "send" || command.op === "interrupt" || command.op === "reload";
+    if (command.op === "takeOver") this.hold(control, true);
+    else if (changes && key === null) this.hold(control);
+    const turn = control.turn;
+    const check = (): void => {
+      if (control.ended || signal?.aborted) throw new BrowserPanelRefused("browser_control_ended");
+      if (key !== null) this.keyed(panelId, key);
+      if (!changes) return;
+      if (command.op !== "reload" && webAiProvider(page.url()) !== webAiProvider(panel.url)) {
+        throw new ActionFailed("Return to the original Web AI site before acting.");
+      }
+      if (key !== null) this.agentTurn(control, turn);
+      else if (turn !== control.turn) throw new BrowserPanelRefused("browser_control_paused");
+    };
+    const session = control.webAi;
+    const deadline = Date.now() + (command.op === "wait" ? command.timeout_ms ?? 25_000 : 0);
+    check();
+    for (;;) {
+      // Wait outside the page lane so that a person or interrupt can always get in.
+      const result = await this.turn(control, async () => {
+        check();
+        try { return await session.run(page, command, check); }
+        catch (error) {
+          if (error instanceof BrowserPanelRefused) throw error;
+          throw new ActionFailed(error instanceof WebAiFailure ? error.message : "Unable to read the Web AI page. Check Web view and reload if necessary.");
+        }
+      });
+      if (control.ended) throw new BrowserPanelRefused("browser_control_ended");
+      this.options.panels.rememberConversation(panelId, result.url);
+      if (changes) {
+        control.lastAction = { by: key === null ? "person" : "agent", at: this.now(),
+          ...(command.op === "send" ? { kind: "type", chars: command.text.length } : { kind: command.op === "reload" ? "navigate" : "click" }) };
+        this.changed(panelId);
+      }
+      if (command.op === "wait") {
+        if (result.task_id !== command.task_id) throw new ActionFailed("This task no longer belongs to the current conversation.");
+        if (result.status === "generating" || result.status === "loading") {
+          const left = deadline - Date.now();
+          if (left <= 0) throw new BrowserPanelRefused("web_ai_timeout");
+          await Bun.sleep(Math.min(500, left));
+          continue;
+        }
+      }
+      return { ...result, url: webAiAddress(result.url), diagnostics, control: this.shown(control) };
+    }
+  }
+
   /**
    * The person's input in the panel. The page is theirs from this call on, before anything is sent: an agent action
    * still running sends nothing after this, and the input goes to the page once that action has stopped.
@@ -357,17 +455,7 @@ export class BrowserControls {
     };
     check();
     const page = control.page;
-    const took = control.holder !== "person" || this.now() >= control.personUntil;
-    control.holder = "person";
-    control.personUntil = this.now() + PERSON_HOLD_MS;
-    control.turn += 1;
-    control.inflight?.abort();
-    if (took) control.lastAction = { by: "person", kind: "take-over", at: this.now() };
-    clearTimeout(control.release);
-    // the panel hears when the page goes back to the agent, though nothing else changes then
-    control.release = setTimeout(() => { control.release = undefined; this.lapse(control); }, PERSON_HOLD_MS + 50);
-    control.release.unref?.();
-    this.changed(panelId);
+    this.hold(control);
     try {
       await this.turn(control, async () => {
         check();

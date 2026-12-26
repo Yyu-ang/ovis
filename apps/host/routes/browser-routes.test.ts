@@ -328,6 +328,27 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const at = `${BROWSER_PANELS_PATH}/${panel.id}/control`;
     const start = { method: "POST", body: { pane_id: "t1" } };
 
+    const web = await sdk.browser.open("t1", "https://chatgpt.com/");
+    const ai = `${BROWSER_PANELS_PATH}/${web.panel.id}/control/web-ai`;
+    const select = { method: "POST", body: { op: "select", pane_id: "t1" } };
+    expect(code(await call(ai, { address: "100.64.0.7" }, select))).toBe("403 browser_control_elsewhere");
+    for (const body of [select.body, { op: "state" }, { op: "read" }, { op: "diagnostics" }, { op: "send", text: "test" },
+      { op: "wait", task_id: "a" }, { op: "interrupt" }, { op: "reload" }, { op: "takeOver" }]) {
+      expect(code(await call(ai, { auth: `Device ${watcher.token}`, window: true }, { method: "POST", body }))).toBe("403 read_only");
+    }
+    expect(code(await call(ai, {}, { method: "POST", body: { op: "send", text: "x", key: "unsafe" } }))).toBe("400 invalid_body");
+    expect(code(await call(ai, {}, { method: "POST", body: { op: "wait", task_id: "a", timeout_ms: 30_001 } }))).toBe("400 invalid_body");
+    expect((await call(ai, { window: true }, select)).body["key"]).toBeUndefined();
+    const selected = await call(ai, {}, select);
+    expect(selected.status).toBe(200);
+    expect(selected.body["key"]).toBeString();
+    const read = { method: "POST", body: { op: "read" } };
+    expect(code(await call(ai, {}, read))).toBe("403 browser_control_not_yours");
+    expect(code(await call(ai, relay, { ...read, key: selected.body["key"] as string }))).toBe("403 browser_control_elsewhere");
+    expect((await call(ai, { window: true }, read)).body).toMatchObject({ status: "blocked", messages: [] });
+    expect(navigated.splice(0)).toEqual(["https://chatgpt.com/"]);
+    await sdk.browser.close(web.panel.id);
+
     // H2: the agent's side answers only a caller on this PC
     expect(await Promise.all([call(at, relay, start), call(at, { address: "100.64.0.7" }, start), call(at, { forwardedFor: "100.64.0.7" }, start)]).then((all) => all.map(code)))
       .toEqual(["403 browser_control_elsewhere", "403 browser_control_elsewhere", "403 browser_control_elsewhere"]);
