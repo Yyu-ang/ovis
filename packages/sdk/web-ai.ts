@@ -1,3 +1,4 @@
+import { BROWSER_REFUSALS } from "../protocol/browser-panel.ts";
 import { MAX_TYPED_TEXT } from "../protocol/browser-control.ts";
 import { WEB_AI_URLS, webAiSessions, type WebAiProvider, type WebAiState } from "../protocol/web-ai.ts";
 import { browserRequests } from "./browser-requests.ts";
@@ -47,18 +48,29 @@ export function createWebAiApi(transport: OvisTransport, browser: BrowserApi, ma
           throw new OvisError({ kind: "usage", code: "invalid_arguments", message: "timeoutMs must be 1 to 3600000." });
         }
         // The host bounds one wait at 30 seconds. Only renew a timed-out wait, never repeat a send.
+        // Bound transport time too: a stalled connection may never return the host's timeout.
         const deadline = Date.now() + timeout;
+        const timer = AbortSignal.timeout(timeout);
+        const signal = options?.signal ? AbortSignal.any([options.signal, timer]) : timer;
+        const check = (): void => {
+          if (options?.signal?.aborted) throw new OvisError({ kind: "timeout", code: "aborted", message: "The request was aborted." });
+          if (timer.aborted || Date.now() >= deadline) {
+            throw new OvisError({ kind: "timeout", code: "web_ai_timeout", message: BROWSER_REFUSALS.web_ai_timeout.message });
+          }
+        };
         for (;;) {
-          options?.signal?.throwIfAborted();
+          check();
           const remaining = Math.max(1, deadline - Date.now());
           try {
-            const result = await requests.webAi(panelId, { op: "wait", task_id: taskId, timeout_ms: Math.min(30_000, remaining) }, controlKey, options?.signal);
+            const result = await requests.webAi(panelId, { op: "wait", task_id: taskId, timeout_ms: Math.min(30_000, remaining) }, controlKey, signal);
+            check();
             if (result.task_id !== taskId) {
               throw new OvisError({ kind: "conflict", code: "web_ai_task_changed", message: "This is a different Web AI task." });
             }
             return result;
           } catch (error) {
-            if (!(error instanceof OvisError) || error.code !== "web_ai_timeout" || remaining <= 30_000 || Date.now() >= deadline) throw error;
+            check();
+            if (!(error instanceof OvisError) || error.code !== "web_ai_timeout" || remaining <= 30_000) throw error;
           }
         }
       },
