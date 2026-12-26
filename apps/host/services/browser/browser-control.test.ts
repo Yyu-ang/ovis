@@ -817,8 +817,8 @@ describe("Web AI tasks", () => {
     const win = new Window({ url });
     try {
       win.document.body.innerHTML = `<div class="thread-scroll-container">
-        <h5 class="sr-only">你说：</h5><div class="bg-user-message"><div class="whitespace-pre-wrap">question</div></div>
-        <button>Copy</button><h6 class="sr-only">ChatGPT 说：</h6><div><p>answer</p></div><button>Copy</button>
+        <h4 class="sr-only">你说：</h4><div></div><div class="bg-user-message"><div class="whitespace-pre-wrap">question</div></div>
+        <button>Copy</button><h4 class="sr-only">ChatGPT 说：</h4><div></div><div><p>answer</p></div><button>Copy</button>
         <div>Feedback</div><h5 class="sr-only">You said:</h5><div class="bg-user-message">next</div>
         <h6 class="sr-only">ChatGPT said:</h6><button>Copy</button>
       </div><textarea id="prompt-textarea"></textarea>`;

@@ -38,7 +38,9 @@ function pageScripts(provider: WebAiProvider) {
     const box = editor?.closest('${muse ? '[role="button"]' : "form"}');
     const button = (test, label) => [...box?.querySelectorAll("button") ?? []].find(b =>
       visible(b) && (b.dataset.testid === test || label.test(b.getAttribute("aria-label") || "")));
-    const stop = button("stop-button", /^(停止|停止生成|停止回复|停止流式传输|停止回答|Stop|Stop generating|Stop streaming|Stop response)$/i);
+    const stopLabel = /^(停止|停止生成|停止回复|停止流式传输|停止回答|Stop|Stop generating|Stop streaming|Stop response)$/i;
+    const stop = button("stop-button", stopLabel) ?? find('button[data-testid="stop-button"]') ??
+      [...document.querySelectorAll("button[aria-label]")].find(b => visible(b) && stopLabel.test(b.ariaLabel) && !/^(Stop|停止)$/i.test(b.ariaLabel));
     const busy = !!(stop || find('${muse ? '[data-hatch-markdown-streaming="true"]' : '[data-is-streaming="true"],.result-streaming'}'));
     const draft = () => (editor?.value ?? editor?.innerText ?? "").trim();
   `;
@@ -76,12 +78,22 @@ function pageScripts(provider: WebAiProvider) {
         const role = /^(?:你说|您说|You said)$/i.test(label) ? "user" :
           /^(?:ChatGPT *说|ChatGPT said)$/i.test(label) ? "assistant" : null;
         if (!role || heading.closest("button,pre,code,.bg-user-message")) continue;
-        let node = heading;
-        while (!node.nextElementSibling && node.parentElement && !node.parentElement.matches(".thread-scroll-container")) node = node.parentElement;
-        const sibling = node.nextElementSibling;
-        if (!visible(sibling) || sibling.matches("button,[role=button],.sr-only")) continue;
-        const body = role === "user" ? sibling.querySelector(".whitespace-pre-wrap") ?? sibling :
-          sibling.querySelector(".markdown") ?? sibling;
+        // A zero-height anchor can separate the heading from the body. Stay inside
+        // this speaker's range, stopping before the next heading or action toolbar.
+        const thread = heading.closest(".thread-scroll-container");
+        let cursor = heading;
+        let body;
+        while (cursor && cursor !== thread) {
+          if (!cursor.nextElementSibling) { cursor = cursor.parentElement; continue; }
+          cursor = cursor.nextElementSibling;
+          if (cursor.matches("button,[role=button],[role=toolbar],.sr-only") || cursor.querySelector("h4.sr-only,h5.sr-only,h6.sr-only")) break;
+          const candidate = cursor.querySelector(role === "user" ? ".whitespace-pre-wrap" : ".markdown") ?? cursor;
+          if (!candidate.innerText?.trim() || !visible(candidate) && getComputedStyle(candidate).display !== "contents") continue;
+          if (candidate.querySelector("button") && !candidate.querySelector("pre,code,p")) break;
+          body = candidate;
+          break;
+        }
+        if (!body) continue;
         compact.push({ node: heading, role, body });
       }
       if (compact.some(row => row.role === "user")) rows.splice(0, rows.length, ...compact);
