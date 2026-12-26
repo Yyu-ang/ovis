@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { act } from "react";
 import { ApiError } from "@ovis/sdk/host";
-import type { BrowserControl } from "../../../../packages/protocol/browser-control.ts";
+import type { BrowserControl, PersonInput } from "../../../../packages/protocol/browser-control.ts";
 import type { WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { host } from "../lib/host.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
@@ -38,6 +38,60 @@ afterEach(async () => {
 const show = (active = true) => page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active={active} driven={driven} /></SettingsProvider>);
 const click = (name: string) => act(async () => {
   [...document.querySelectorAll("button")].find(b => b.textContent === name)!.click();
+});
+
+it("maps touches within the fitted frame and keeps a drag stable as takeover resizes it", async () => {
+  const inputs: PersonInput[] = [];
+  const touch = { ...driven, input: (input: PersonInput) => { inputs.push(input); } };
+  await page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active driven={touch} /></SettingsProvider>);
+  const frame = page.one<HTMLDivElement>(".browser-control-page");
+  const gutter = page.one<HTMLDivElement>(".web-ai-viewport");
+  let box = new DOMRect(260, 120, 320, 200);
+  frame.getBoundingClientRect = () => box;
+  frame.setPointerCapture = () => {};
+  const send = (kind: string, x: number, y: number, target = frame) => {
+    target.dispatchEvent(new page.window.PointerEvent(kind, {
+      bubbles: true, pointerType: "touch", pointerId: 1, isPrimary: true, button: 0, clientX: x, clientY: y,
+    }) as unknown as Event);
+  };
+  send("pointerdown", 240, 150, gutter);
+  send("pointerup", 240, 150, gutter);
+  send("pointerdown", 420, 220);
+  send("pointerup", 420, 220);
+  send("pointerdown", 420, 220);
+  send("pointermove", 420, 200);
+  box = new DOMRect(280, 140, 288, 180);
+  send("pointermove", 420, 180);
+  send("pointerup", 420, 180);
+  send("pointerdown", 420, 180);
+  send("pointercancel", 420, 180);
+  send("pointerup", 420, 180);
+  expect(inputs).toEqual([
+    { kind: "click", x: 640, y: 400 },
+    { kind: "scroll", dx: 0, dy: 80 },
+    { kind: "scroll", dx: 0, dy: 80 },
+  ]);
+});
+
+it("reports a refused hand-back in both views and retries only that request", async () => {
+  let attempts = 0;
+  const held = {
+    ...driven,
+    state: { ...driven.state, control: { ...control, holder: "person" as const } },
+    handBack: (onError?: (error: unknown) => void) => {
+      if (++attempts === 1) onError?.(new ApiError("/hand-back", 409, "Control lost", "browser_control_ended"));
+    },
+  };
+  await page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active driven={held} /></SettingsProvider>);
+  await click("Let the agent continue");
+  expect(page.one("[role=alert]").textContent).toContain("Control lost");
+  await click("Chat");
+  expect(page.one("[role=alert]").textContent).toContain("Control lost");
+  await click("Retry");
+  expect(attempts).toBe(2);
+  expect(document.querySelector("[role=alert]")).toBeNull();
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read"]);
 });
 
 it("names Muse in both views and only submits to the selected panel", async () => {
@@ -99,6 +153,21 @@ it("does not start a hidden panel and preserves a failed draft across reconnect"
   await click("Retry");
   expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("draft");
   expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(1);
+});
+
+it("keeps verification paused across tab changes and takeover until Retry", async () => {
+  request.mockResolvedValueOnce({ ...initial, status: "blocked", detail: "Verification" });
+  await show();
+  await show(false);
+  await show();
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read"]);
+  await click("Take over page");
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "takeOver"]);
+  expect(document.body.textContent).toContain("Keep this page open");
+  await click("Retry");
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "takeOver", "read"]);
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(document.body.textContent).toContain("Ready");
 });
 
 it("pauses on verification and checks the existing page without reselecting or reloading", async () => {

@@ -40,12 +40,11 @@ const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
 export function BrowserControlView({ state, onInput, onHandBack, touchInput }: BrowserControlViewProps) {
   const t = useT();
   const typing = useRef<HTMLTextAreaElement>(null);
-  const touch = useRef<{ pointer: number; x: number; y: number; moved: boolean } | null>(null);
+  const touch = useRef<{ pointer: number; x: number; y: number; moved: boolean; box: DOMRect } | null>(null);
   const { control, frame } = state;
   if (control === null) return null;
   const person = control.holder === "person";
-  const at = (event: { clientX: number; clientY: number; currentTarget: Element }): { x: number; y: number } => {
-    const box = event.currentTarget.getBoundingClientRect();
+  const at = (event: { clientX: number; clientY: number; currentTarget: Element }, box = event.currentTarget.getBoundingClientRect()): { x: number; y: number } => {
     const clamp = (value: number, size: number): number => Math.min(Math.max(Math.round(value), 0), size - 1);
     return {
       x: clamp((event.clientX - box.left) / box.width * CONTROL_VIEWPORT.width, CONTROL_VIEWPORT.width),
@@ -66,7 +65,9 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
     if (touchInput && event.pointerType === "touch") {
       if (!event.isPrimary) return;
       event.currentTarget.setPointerCapture(event.pointerId);
-      touch.current = { pointer: event.pointerId, ...at(event), moved: false };
+      // Taking over may resize the frame mid-drag. Keep the gesture in its original coordinates.
+      const box = event.currentTarget.getBoundingClientRect();
+      touch.current = { pointer: event.pointerId, ...at(event, box), moved: false, box };
       return;
     }
     // a pointer with a keyboard types into the page next; a tap on a phone only clicks, and opens no keyboard
@@ -79,19 +80,21 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const start = touch.current;
     if (!start || start.pointer !== event.pointerId) return;
-    const { x, y } = at(event);
+    const { x, y } = at(event, start.box);
     const dx = start.x - x, dy = start.y - y;
     if (!start.moved && Math.hypot(dx, dy) < 12) return;
-    touch.current = { pointer: start.pointer, x, y, moved: true };
+    touch.current = { ...start, x, y, moved: true };
     onInput({ kind: "scroll", dx, dy });
   };
   const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
     if (touch.current?.pointer !== event.pointerId) return;
-    if (!touch.current.moved) {
-      typing.current?.focus({ preventScroll: true });
-      onInput({ kind: "click", ...at(event) });
-    }
+    const { moved, x, y } = touch.current;
     touch.current = null;
+    const end = at(event);
+    if (!moved && Math.hypot(end.x - x, end.y - y) < 12) {
+      typing.current?.focus({ preventScroll: true });
+      onInput({ kind: "click", x, y });
+    }
   };
   const onWheel = (event: WheelEvent<HTMLDivElement>): void => onInput({ kind: "scroll", dx: event.deltaX, dy: event.deltaY });
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -100,6 +103,20 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
     sendTyped();
     onInput({ kind: "press", key: event.key });
   };
+  const screen = (
+    <div className="browser-control-page relative w-full flex-none cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
+      style={{ touchAction: touchInput ? "none" : undefined,
+        maxWidth: touchInput ? `calc(100cqh * ${CONTROL_VIEWPORT.width / CONTROL_VIEWPORT.height})` : undefined,
+        aspectRatio: `${CONTROL_VIEWPORT.width} / ${CONTROL_VIEWPORT.height}` }}
+      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
+      <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={t("The agent's page. Click, scroll or type here to take it over.")}
+        autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+        onKeyDown={onKeyDown} onInput={(event) => { if (!(event.nativeEvent as InputEvent).isComposing) sendTyped(); }} onCompositionEnd={() => setTimeout(sendTyped)} />
+      {frame === null
+        ? <p className="m-0 p-[var(--space-4)] text-sm text-text-dim">{t("Starting the agent's browser…")}</p>
+        : <img className="block h-full w-full select-none" src={frame.data} alt="" draggable={false} />}
+    </div>
+  );
   const done = control.last_action === null ? null : said(t, control.last_action);
   return (
     <div className="browser-control flex w-full min-h-0 flex-col self-stretch" data-holder={control.holder}>
@@ -120,18 +137,9 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
           {person ? t("You have this page. The agent waits.") : t("An agent is using this page")}
         </span>
         {done !== null && <span className="browser-control-action min-w-0 flex-[1_1_8rem] truncate text-text-dim" title={done}>{done}</span>}
-        {person && <button type="button" className="btn browser-control-back ms-auto min-w-0 max-w-full" onClick={onHandBack}><span className="min-w-0 truncate">{t("Let the agent continue")}</span></button>}
+        {person && <button type="button" className="btn browser-control-back ms-auto min-w-0 max-w-full" onClick={() => onHandBack()}><span className="min-w-0 truncate">{t("Let the agent continue")}</span></button>}
       </div>
-      <div className="browser-control-page relative w-full flex-none cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
-        style={{ touchAction: touchInput ? "none" : undefined, aspectRatio: `${CONTROL_VIEWPORT.width} / ${CONTROL_VIEWPORT.height}` }}
-        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
-        <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={t("The agent's page. Click, scroll or type here to take it over.")}
-          autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
-          onKeyDown={onKeyDown} onInput={(event) => { if (!(event.nativeEvent as InputEvent).isComposing) sendTyped(); }} onCompositionEnd={() => setTimeout(sendTyped)} />
-        {frame === null
-          ? <p className="m-0 p-[var(--space-4)] text-sm text-text-dim">{t("Starting the agent's browser…")}</p>
-          : <img className="block h-full w-full select-none" src={frame.data} alt="" draggable={false} />}
-      </div>
+      {touchInput ? <div className="web-ai-viewport">{screen}</div> : screen}
     </div>
   );
 }
