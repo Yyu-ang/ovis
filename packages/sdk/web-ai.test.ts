@@ -9,6 +9,26 @@ const credentials = { panelId, controlKey: "secret" };
 const timeout = () => Response.json({ error: { code: "web_ai_timeout" } }, { status: 408 });
 
 describe("Web AI tasks", () => {
+  it("bounds an unresponsive wait without retrying send or accepting a late result", async () => {
+    const ops: string[] = [];
+    await using client = makeFakeClient(async (_url, init) => {
+      ops.push((JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { op: string }).op);
+      const slow = Promise.withResolvers<void>();
+      const timer = setTimeout(() => slow.resolve(), 250);
+      init?.signal?.addEventListener("abort", () => { clearTimeout(timer); slow.resolve(); }, { once: true });
+      await slow.promise;
+      return Response.json({ task_id: "task", status: "complete" });
+    });
+    const driver = client.webAi.driver(panelId, credentials.controlKey);
+    await expect(driver.wait("task", { timeoutMs: 30 })).rejects.toMatchObject({ kind: "timeout", code: "web_ai_timeout" });
+    await expect(driver.wait("task", { signal: AbortSignal.abort() })).rejects.toMatchObject({ code: "aborted" });
+    const stop = new AbortController();
+    const waiting = driver.wait("task", { signal: stop.signal });
+    stop.abort();
+    await expect(waiting).rejects.toMatchObject({ code: "aborted" });
+    expect(ops).toEqual(["wait", "wait"]);
+  });
+
   it.each([
     [undefined, "https://muse.ai/"],
     ["chatgpt", "https://chatgpt.com/"],

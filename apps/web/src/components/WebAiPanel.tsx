@@ -7,6 +7,7 @@ import { useT, type Translate } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import type { BrowserControlView as Driven } from "../lib/useBrowserControl.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
+import "./WebAiPanel.css";
 
 function statusText(status: WebAiState["status"], site: string, t: Translate): string {
   switch (status) {
@@ -36,7 +37,7 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
   const [view, setView] = useState<WebAiView>("web");
   const [snapshot, setSnapshot] = useState<WebAiState | null>(null);
   const [failure, setFailure] = useState("");
-  const [actionError, setActionError] = useState("");
+  const [actionError, setActionError] = useState<{ message: string; handBack?: boolean } | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -45,10 +46,19 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
   const following = useRef(true);
   const sending = useRef(false);
   const selected = useRef(false);
+  const verification = useRef(false);
+  const accept = (next: WebAiState) => {
+    // A takeover can return a new snapshot. Only Retry may resume a paused check.
+    if (verification.current) return;
+    verification.current = next.status === "blocked";
+    if (verification.current) setView("web");
+    setSnapshot(next);
+    setFailure("");
+  };
 
   // Only the panel owns the page. Neither a view switch nor a new frame starts a control or sends a task.
   useEffect(() => {
-    if (!visible || !active || busy) return;
+    if (!visible || !active || busy || verification.current) return;
     const stop = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const read = async (): Promise<void> => {
@@ -60,12 +70,8 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
         }
         const next = await host.browser.webAi(id, { op: "read" }, undefined, stop.signal);
         if (stop.signal.aborted || sending.current) return;
-        setSnapshot(next);
-        setFailure("");
-        if (next.status === "blocked") {
-          setView("web");
-          return; // Keep the live target. Only a person resumes inspection after verification.
-        }
+        accept(next);
+        if (verification.current) return;
         timer = setTimeout(() => void read(), next.status === "generating" ? 500 : 1500);
       } catch (error) {
         if (stop.signal.aborted) return;
@@ -97,56 +103,63 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
     if (!active || sending.current) return;
     sending.current = true;
     setBusy(true);
-    setActionError("");
+    setActionError(null);
     try {
       const next = await host.browser.webAi(id, command);
-      setSnapshot(next);
-      setFailure("");
+      accept(next);
       if (command.op === "send") {
         following.current = true;
         setDraft("");
       }
       if (command.op === "takeOver") setView("web");
     } catch (error) {
-      setActionError(reason(error));
+      setActionError({ message: reason(error) });
     } finally {
       sending.current = false;
       setBusy(false);
     }
+  };
+  const handBack = () => {
+    setActionError(null);
+    driven.handBack(error => setActionError({ message: reason(error), handBack: true }));
   };
   const diagnostics = snapshot?.diagnostics;
   const status = snapshot?.status ?? "loading";
   const person = driven.state?.control?.holder === "person";
   const ready = active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
   return (
-    <section className="flex min-h-0 w-full flex-auto flex-col text-sm" aria-label={site} data-session={id}>
-      <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
-        <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => setView("web")}>{t("Web page")}</button>
-        <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => setView("chat")}>{t("Chat")}</button>
-        <span className="min-w-0 flex-auto text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
-        {person
-          ? view === "chat" && <button type="button" className="btn" onClick={driven.handBack}>{t("Let the agent continue")}</button>
-          : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>}
-        {status === "generating" && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
+    <section className="web-ai-panel min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
+      <div className="web-ai-tools">
+        <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
+          <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => setView("web")}>{t("Web page")}</button>
+          <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => setView("chat")}>{t("Chat")}</button>
+          <span className="min-w-0 flex-auto text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
+          {person
+            ? view === "chat" && <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
+            : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>}
+          {status === "generating" && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
+        </div>
+        <details className="flex-none border-b border-border px-[var(--space-3)] py-[var(--space-1)] text-xs text-text-dim wrap-anywhere">
+          <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
+          <p>{t("Agent browser")} · {diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
+          <p>{snapshot?.url} · {id}</p>
+          <button type="button" className="btn" disabled={!active || busy || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
+        </details>
+        {(failure || actionError || snapshot?.detail || status === "blocked") && <div className="flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-2)] wrap-anywhere" role="alert">
+          <span className="min-w-0 flex-1">{actionError?.message || failure || snapshot?.detail}</span>
+          {status === "error" && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
+          <button type="button" className="btn" disabled={busy} onClick={() => {
+            if (actionError?.handBack && person) { handBack(); return; }
+            verification.current = false;
+            if (status !== "blocked" || failure) selected.current = false;
+            setActionError(null);
+            setRetry(n => n + 1);
+          }}>{t("Retry")}</button>
+        </div>}
       </div>
-      <details className="flex-none border-b border-border px-[var(--space-3)] py-[var(--space-1)] text-xs text-text-dim wrap-anywhere">
-        <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
-        <p>{t("Agent browser")} · {diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
-        <p>{snapshot?.url} · {id}</p>
-        <button type="button" className="btn" disabled={!active || busy || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
-      </details>
-      {(failure || actionError || snapshot?.detail) && <div className="flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-2)] wrap-anywhere" role="alert">
-        <span className="min-w-0 flex-1">{actionError || failure || snapshot?.detail}</span>
-        {status === "error" && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
-        <button type="button" className="btn" disabled={busy} onClick={() => {
-          if (status !== "blocked" || failure) selected.current = false;
-          setActionError("");
-          setRetry(n => n + 1);
-        }}>{t("Retry")}</button>
-      </div>}
       {view === "web" ? (
-        <div className="min-h-0 flex-auto overflow-auto">
-          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} onHandBack={driven.handBack} touchInput />}
+        <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
+          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} onHandBack={handBack} touchInput />}
         </div>
       ) : <>
         <div ref={log} className="min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {

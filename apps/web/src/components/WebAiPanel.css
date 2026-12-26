@@ -1,0 +1,36 @@
+.web-ai-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.web-ai-tools {
+  flex: none;
+}
+
+.web-ai-frame .browser-control {
+  height: 100%;
+}
+
+.web-ai-viewport {
+  container-type: size;
+  flex: auto;
+  min-height: var(--touch-target);
+  display: flex;
+  justify-content: center;
+  align-items: start;
+}
+
+/* Leave the page and composer usable when a phone rotates or its keyboard opens. */
+@media (min-width: 480px) and (max-height: 500px) {
+  .web-panel-popup .web-ai-panel {
+    display: grid;
+    grid-template-columns: 36% minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .web-panel-popup .web-ai-tools,
+  .web-panel-popup .web-ai-frame {
+    grid-row: 1 / -1;
+    overflow: auto;
+  }
+}

@@ -160,6 +160,8 @@ export class BrowserControls {
         // Selecting a conversation must not navigate it, release a person's hold or expose a previous key.
         const key = this.newKey();
         held.keyHash = hash(key);
+        // Cancel the old agent's remaining input chunks without interrupting the person's input.
+        if (held.holder === "agent") held.turn++;
         for (const socket of [...held.cdp]) socket.close("browser_control_ended");
         return { control: this.shown(held), key };
       }
@@ -264,6 +266,7 @@ export class BrowserControls {
     // the person's page is not changed, but the agent may still look at what they do
     if (!looks) this.agentTurn(control, turn);
     const result = await this.turn(control, async () => {
+      if (control.webAi) this.keyed(panelId, key);
       const stop = new AbortController();
       control.inflight = stop;
       try { return await this.perform(control, action, turn, stop.signal); } catch (error) {
@@ -274,6 +277,7 @@ export class BrowserControls {
         if (control.inflight === stop) control.inflight = null;
       }
     });
+    if (control.webAi && looks) this.keyed(panelId, key);
     this.changed(panelId);
     return result;
   }
@@ -394,7 +398,7 @@ export class BrowserControls {
         status: diagnostics.browser ? "loading" : "error", detail: diagnostics.browser ? "" : "No Chrome, Chromium, Edge or Brave found.",
       };
     }
-    if (!control?.page || !control.webAi) throw new BrowserPanelRefused("browser_control_ended");
+    if (!control?.page || !control.webAi || signal?.aborted) throw new BrowserPanelRefused("browser_control_ended");
     const page = control.page;
     const changes = command.op === "send" || command.op === "interrupt" || command.op === "reload";
     if (command.op === "takeOver") this.hold(control, true);
@@ -417,13 +421,15 @@ export class BrowserControls {
       // Wait outside the page lane so that a person or interrupt can always get in.
       const result = await this.turn(control, async () => {
         check();
-        try { return await session.run(page, command, check); }
+        try { return await session.run(page, command, check, key === null); }
         catch (error) {
           if (error instanceof BrowserPanelRefused) throw error;
           throw new ActionFailed(error instanceof WebAiFailure ? error.message : "Unable to read the Web AI page. Check Web view and reload if necessary.");
         }
       });
       if (control.ended) throw new BrowserPanelRefused("browser_control_ended");
+      // A selection can replace the key while the browser is returning its transcript.
+      if (key !== null && !changes) this.keyed(panelId, key);
       this.options.panels.rememberConversation(panelId, result.url);
       if (changes) {
         control.lastAction = { by: key === null ? "person" : "agent", at: this.now(),
@@ -492,7 +498,9 @@ export class BrowserControls {
   }
 
   endByAgent(panelId: string, key: string): void {
-    this.end(this.keyed(panelId, key));
+    const control = this.keyed(panelId, key);
+    if (control.webAi && this.shown(control).holder === "person") throw new BrowserPanelRefused("browser_control_paused");
+    this.end(control);
   }
 
   /**
@@ -504,9 +512,10 @@ export class BrowserControls {
     const control = this.keyed(panelId, key);
     const page = control.page;
     if (control.ended || page === null) throw new BrowserPanelRefused("browser_control_ended");
+    const keyHash = control.keyHash;
     const session = new AgentCdp(page.wire, {
       refusal: () => {
-        if (control.ended) return "browser_control_ended";
+        if (control.ended || control.keyHash !== keyHash) return "browser_control_ended";
         this.lapse(control);
         return control.holder === "person" ? "browser_control_paused" : null;
       },
