@@ -101,10 +101,10 @@ function pageScripts(provider: WebAiProvider) {
     const messages = rows.map(({role, body}) => ({role, text: body.innerText.trim()}));
     const user = rows.findLast(row => row.role === "user")?.node;
   `;
-  const snapshot = `(() => {
+  const capture = `
     ${site}
     ${messages}
-    return {
+    const current = {
       url: location.href, messages, userId: user?.dataset.messageId ?? user?.dataset.turnId ?? "",
       ready: !!editor && !editor.disabled, busy,
       blocked: location.search.includes('__cf_chl_') || !!find('#challenge-running, #challenge-stage, [role="dialog"]') ||
@@ -113,8 +113,8 @@ function pageScripts(provider: WebAiProvider) {
           [...document.querySelectorAll('button,a')].some(e=>visible(e)&&/^(登录|Log in|Sign in)$/i.test(e.innerText)))),
       failed: !!find('[data-testid="conversation-turn-error"],[data-testid="error-message"],#main-frame-error')
     };
-  })()`;
-  return { site, snapshot };
+  `;
+  return { site, capture, snapshot: `(() => { ${capture} return current; })()` };
 }
 
 interface WebTask {
@@ -149,8 +149,8 @@ export class WebAiPage {
 
   private task: WebTask | null = null;
 
-  private async read(page: ControlledPage): Promise<Result> {
-    const data = await page.evaluate(this.scripts.snapshot) as Snapshot | null;
+  private async read(page: ControlledPage, inspected?: Snapshot): Promise<Result> {
+    const data = inspected ?? await page.evaluate(this.scripts.snapshot) as Snapshot | null;
     const task = this.task;
     const result = (status: Result["status"], detail = ""): Result =>
       ({ status, detail, url: data?.url ?? page.url(), messages: data?.messages ?? [], task_id: task?.id ?? null });
@@ -182,7 +182,8 @@ export class WebAiPage {
         this.task = null;
         return { ...result("error", "The conversation changed."), task_id: null };
       }
-      if (data.userId && !data.busy) task.submittedUser = data.userId;
+      // A person can switch to another turn with the same prompt while the answer streams.
+      if (data.userId) task.submittedUser = data.userId;
       if (task.interrupted && !data.busy) return result("interrupted");
       if (!data.busy && (last?.role !== "assistant" || !last.text) && Date.now() - (task.changed ?? task.started) > 30_000) {
         return result("error", "No reply appeared. Check the last turn in Web view.");
@@ -203,7 +204,7 @@ export class WebAiPage {
     return result(last?.role === "assistant" && last.text ? "complete" : "ready");
   }
 
-  async run(page: ControlledPage, command: WebAiCommand, guard: () => void): Promise<Result> {
+  async run(page: ControlledPage, command: WebAiCommand, guard: () => void, person = false): Promise<Result> {
     const { site } = this.scripts;
     if (command.op === "send") {
       const state = await this.read(page);
@@ -211,7 +212,7 @@ export class WebAiPage {
         throw new WebAiFailure(state.detail || "The previous turn is still running.");
       }
       const before = await page.evaluate(this.scripts.snapshot) as Snapshot | null;
-      if (!before?.ready || before.busy || before.blocked || before.url !== state.url) throw new WebAiFailure("The site is not ready.");
+      if (!before?.ready || before.busy || before.blocked || before.failed || before.url !== state.url) throw new WebAiFailure("The site is not ready.");
       const text = JSON.stringify(command.text.replace(/\r\n?/g, "\n"));
       guard();
       const typed = await page.evaluate(`(() => {
@@ -244,18 +245,42 @@ export class WebAiPage {
       throw new WebAiFailure("Submit unavailable. Review the draft in Web view.");
     }
     if (command.op === "interrupt") {
-      guard();
-      if (!await page.evaluate(`(() => { ${site} if (!stop || stop.disabled) return false; stop.click(); return true; })()`)) {
-        throw new WebAiFailure("No visible stop button. Check Web view.");
+      const before = await page.evaluate(this.scripts.snapshot) as Snapshot | null;
+      if (!before || before.blocked || before.failed || !before.busy || webAiProvider(before.url) !== this.provider) {
+        throw new WebAiFailure("No active generation. Check Web view.");
       }
-      if (this.task) this.task.interrupted = true;
+      const state = await this.read(page, before);
+      const users = before.messages.filter(message => message.role === "user");
+      // "generating" also covers a submission not yet confirmed and history loading above it.
+      const task = this.task;
+      const bound = task && state.status === "generating" && (before.userId
+        ? task.submittedUser === before.userId
+        : users.length === task.users + 1 && users.at(-1)?.text.trim().replace(/\s+/g, " ") === task.text);
+      if (!person && !bound) throw new WebAiFailure("No matching Web AI task. Check Web view.");
+      // The tab can change between two CDP calls. Compare the turn and click in one evaluation.
+      guard();
+      if (!await page.evaluate(`(() => {
+        ${this.scripts.capture}
+        if (!stop || stop.disabled || stop.getAttribute("aria-disabled") === "true" || current.blocked || current.failed ||
+            current.url !== ${JSON.stringify(before.url)} || current.userId !== ${JSON.stringify(before.userId)}) return false;
+        if (!current.userId) {
+          const users = messages.filter(message => message.role === "user");
+          if (users.length !== ${users.length} || users.at(-1)?.text !== ${JSON.stringify(users.at(-1)?.text)}) return false;
+        }
+        stop.click();
+        return true;
+      })()`)) {
+        throw new WebAiFailure("The turn changed or the stop button is unavailable. Check Web view.");
+      }
+      if (bound) task.interrupted = true;
+      else this.task = null;
     }
     if (command.op === "reload") {
-      const state = await this.read(page).catch(() => null);
-      if (state?.status === "blocked") throw new WebAiFailure(state.detail);
-      if (state?.status === "generating") throw new WebAiFailure("Interrupt the turn before reloading.");
+      const state = await this.read(page);
+      if (state.status === "blocked") throw new WebAiFailure(state.detail);
+      if (state.status === "generating") throw new WebAiFailure("Interrupt the turn before reloading.");
       guard();
-      await page.navigate(state && webAiProvider(state.url) === this.provider ? webAiAddress(state.url) : WEB_AI_URLS[this.provider]);
+      await page.navigate(webAiProvider(state.url) === this.provider ? webAiAddress(state.url) : WEB_AI_URLS[this.provider]);
       this.task = null;
     }
     return this.read(page);

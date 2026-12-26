@@ -11,6 +11,7 @@ import {
   ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, MAX_TYPED_TEXT, agentAction, personInput,
   type ActionResult, type BrowserControl, type ControlStarted, type ControlState,
 } from "../../../packages/protocol/browser-control.ts";
+import { isWebAiUrl } from "../../../packages/protocol/web-ai.ts";
 import { fromSdkCaller } from "../../../packages/protocol/delegation.ts";
 import { LOCAL_MACHINE } from "../../../packages/protocol/machines.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
@@ -45,14 +46,19 @@ export function personCaller({ request, ctx, pairedDevice }: Pick<RouteRequest, 
  * `<id>/control[/act|/input|/hand-back]`: an agent's control of the panel's page. Starting and acting need no one's
  * approval: the agent names its pane on this PC, and each action carries the key the start returned.
  */
-async function control(route: RouteRequest, controls: BrowserControls, id: string, rest: readonly string[]): Promise<Response> {
+async function control(route: RouteRequest, panels: BrowserPanels, controls: BrowserControls, id: string, rest: readonly string[]): Promise<Response> {
   const { request, url, ctx, loopback, forwarded, permissions } = route;
   const { method } = request;
   const key = request.headers.get(KEY_HEADER) ?? "";
   const relay = ctx.peer.kind === "relay";
   // the agent's side: agents run on this PC, so only a caller here (B1's test for a page of this PC's loopback)
   const agentHere = (): void => { if (!loopback || forwarded || relay) throw new BrowserPanelRefused("browser_control_elsewhere"); };
-  const person = (): void => { if (!personCaller(route)) throw new BrowserPanelRefused("browser_control_person_only"); };
+  const person = (): void => {
+    // SDK transports also set Origin. A Web AI hold can only be released by the person.
+    if (!personCaller(route) || (fromSdkCaller(request.headers) && isWebAiUrl(panels.get(id).url))) {
+      throw new BrowserPanelRefused("browser_control_person_only");
+    }
+  };
   const body = async (): Promise<Record<string, unknown> | null> => {
     const value: unknown = await request.json().catch(() => null);
     return isJsonObject(value) ? value : null;
@@ -150,7 +156,7 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
   }
   const id = rest[0]!;
   if (!BROWSER_PANEL_ID.test(id)) return fail("not_found", "not found", 404);
-  if (rest[1] === CONTROL_SEGMENT && controls !== null) return control(route, controls, id, rest.slice(2));
+  if (rest[1] === CONTROL_SEGMENT && controls !== null) return control(route, panels, controls, id, rest.slice(2));
   if (rest.length > 2 || (rest.length === 2 && rest[1] !== "display")) return fail("not_found", "not found", 404);
   if (rest.length === 2) {
     setRequestRoute(`${BROWSER_PANELS_PATH}/:id/display`);

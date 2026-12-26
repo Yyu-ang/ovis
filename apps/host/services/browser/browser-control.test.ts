@@ -858,6 +858,93 @@ describe("Web AI tasks", () => {
     expect(page.closed).toBe(false);
   }));
 
+  it("keeps a live task when the page cannot be inspected before a reload", () => withTempDir("ovis-web-ai-", async (dir) => {
+    const fake = pages();
+    const { controls, panels } = await setup(dir, fake.open);
+    const url = "https://muse.ai/";
+    const { id } = await panels.open({ machineId: "local", paneId: "w1:p1", url });
+    const { key } = await controls.selectWebAi(id, "w1:p1", false);
+    const page = fake.opened[0]!;
+    let unreadable = false;
+    page.evaluate = async script => {
+      if (unreadable) throw new Error("Execution context unavailable");
+      if (script.includes("execCommand") || script.includes("submit.click")) return true;
+      return { url, messages: [], userId: "", ready: true, busy: false };
+    };
+    const task = await controls.webAi(id, key!, { op: "send", text: "test" });
+    const calls = fake.sent.length;
+    unreadable = true;
+    await expect(controls.webAi(id, key!, { op: "reload" })).rejects.toThrow();
+    expect(fake.sent).toHaveLength(calls);
+    unreadable = false;
+    expect((await controls.webAi(id, key!, { op: "state" })).task_id).toBe(task.task_id);
+    controls.stop();
+  }));
+
+  it("binds a streaming turn before hand-back even if the next user asks the same question", () => withTempDir("ovis-web-ai-", async (dir) => {
+    const fake = pages();
+    const { controls, panels } = await setup(dir, fake.open);
+    const url = "https://muse.ai/";
+    const { id } = await panels.open({ machineId: "local", paneId: "w1:p1", url });
+    const { key } = await controls.selectWebAi(id, "w1:p1", false);
+    let userId = "";
+    let stops = 0;
+    fake.opened[0]!.evaluate = async script => {
+      if (script.includes("execCommand") || script.includes("submit.click")) return true;
+      if (script.includes("stop.click")) { stops++; return true; }
+      return { url, ready: true, userId, busy: !!userId, messages: userId ? [{ role: "user", text: userId === "history" ? "old" : "repeat" }] : [] };
+    };
+    const task = await controls.webAi(id, key!, { op: "send", text: "repeat" });
+    // A busy historical message can hydrate before our submitted turn.
+    userId = "history";
+    await expect(controls.webAi(id, key!, { op: "interrupt" })).rejects.toThrow("No matching");
+    expect(stops).toBe(0);
+    userId = "first";
+    expect((await controls.webAi(id, key!, { op: "state" })).task_id).toBe(task.task_id);
+    await controls.webAi(id, null, { op: "takeOver" });
+    userId = "second";
+    controls.handBack(id);
+    await expect(controls.webAi(id, key!, { op: "wait", task_id: task.task_id!, timeout_ms: 20 })).rejects.toThrow("no longer belongs");
+    await expect(controls.webAi(id, key!, { op: "interrupt" })).rejects.toThrow();
+    expect(stops).toBe(0);
+    controls.stop();
+  }));
+
+  it("rechecks the active turn in the same page evaluation as the stop click", () => withTempDir("ovis-web-ai-", async dir => {
+    const { Window } = await import("happy-dom");
+    const url = "https://chatgpt.com/c/first";
+    const win = new Window({ url });
+    const fake = pages();
+    const { controls, panels } = await setup(dir, fake.open);
+    try {
+      const { id } = await panels.open({ machineId: "local", paneId: "w1:p1", url });
+      const { key } = await controls.selectWebAi(id, "w1:p1", false);
+      win.document.body.innerHTML = '<form><textarea id="prompt-textarea"></textarea><button type="button" data-testid="send-button">Send</button></form><div data-message-author-role="user" data-message-id="one">test</div>';
+      const button = win.document.querySelector("button")!;
+      const message = win.document.querySelector("div")!;
+      let stops = 0;
+      button.addEventListener("click", () => { stops++; });
+      for (const node of win.document.querySelectorAll("*")) Object.defineProperty(node, "getClientRects", { value: () => [{}] });
+      let sent = false;
+      let changeOnClick = false;
+      fake.opened[0]!.evaluate = async script => {
+        if (script.includes("execCommand")) return true;
+        if (script.includes("submit.click")) { sent = true; button.dataset.testid = "stop-button"; return true; }
+        if (!sent) return { url, ready: true, messages: [], userId: "", busy: false };
+        if (script.includes("stop.click") && changeOnClick) message.dataset.messageId = "two";
+        return runInNewContext(script, { document: win.document, location: win.location, getComputedStyle: win.getComputedStyle.bind(win) }) as unknown;
+      };
+      await controls.webAi(id, key!, { op: "send", text: "test" });
+      expect((await controls.webAi(id, key!, { op: "read" })).status).toBe("generating");
+      changeOnClick = true;
+      await expect(controls.webAi(id, key!, { op: "interrupt" })).rejects.toThrow();
+      expect(stops).toBe(0);
+      changeOnClick = false;
+      await controls.webAi(id, null, { op: "interrupt" });
+      expect(stops).toBe(1);
+    } finally { controls.stop(); await win.happyDOM.close(); }
+  }));
+
   it("tracks a Muse reply across history hydration and rejects a later turn with the same prompt", () => withTempDir("ovis-muse-", async (dir) => {
     const fake = pages();
     const { controls, panels } = await setup(dir, fake.open);
@@ -917,6 +1004,8 @@ describe("Web AI tasks", () => {
     const second = await controls.webAi(id, key!, { op: "send", text: "two" });
     busy = true;
     await expect(controls.webAi(id, key!, wait)).rejects.toThrow("no longer belongs");
+    await expect(controls.webAi(id, key!, { op: "interrupt" })).rejects.toThrow("No matching");
+    messages.push({ role: "user", text: "two" });
     const waiting = controls.webAi(id, key!, { op: "wait", task_id: second.task_id!, timeout_ms: 2500 });
     await controls.webAi(id, key!, { op: "interrupt" });
     expect((await waiting).status).toBe("interrupted");
