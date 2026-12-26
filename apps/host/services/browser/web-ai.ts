@@ -38,7 +38,7 @@ function pageScripts(provider: WebAiProvider) {
     const box = editor?.closest('${muse ? '[role="button"]' : "form"}');
     const button = (test, label) => [...box?.querySelectorAll("button") ?? []].find(b =>
       visible(b) && (b.dataset.testid === test || label.test(b.getAttribute("aria-label") || "")));
-    const stop = button("stop-button", /^(停止|停止生成|停止回复|Stop|Stop generating|Stop streaming|Stop response)$/i);
+    const stop = button("stop-button", /^(停止|停止生成|停止回复|停止流式传输|停止回答|Stop|Stop generating|Stop streaming|Stop response)$/i);
     const busy = !!(stop || find('${muse ? '[data-hatch-markdown-streaming="true"]' : '[data-is-streaming="true"],.result-streaming'}'));
     const draft = () => (editor?.value ?? editor?.innerText ?? "").trim();
   `;
@@ -67,6 +67,25 @@ function pageScripts(provider: WebAiProvider) {
           if (!visible(body) || !["user", "assistant"].includes(role)) return [];
           return [{ node, role, body }];
         }).filter((row, index, list) => list.findIndex(item => item.body === row.body) === index);
+    // The compact ChatGPT transcript groups both speakers under one turn. Its accessible
+    // speaker headings precede the message bodies, with copy and rating controls outside.
+    if (!nodes.length) {
+      const compact = [];
+      for (const heading of document.querySelectorAll(".thread-scroll-container .sr-only")) {
+        const label = heading.textContent.trim().replace(/[：:]$/, "").trim();
+        const role = /^(?:你说|您说|You said)$/i.test(label) ? "user" :
+          /^(?:ChatGPT *说|ChatGPT said)$/i.test(label) ? "assistant" : null;
+        if (!role || heading.closest("button,pre,code,.bg-user-message")) continue;
+        let node = heading;
+        while (!node.nextElementSibling && node.parentElement && !node.parentElement.matches(".thread-scroll-container")) node = node.parentElement;
+        const sibling = node.nextElementSibling;
+        if (!visible(sibling) || sibling.matches("button,[role=button],.sr-only")) continue;
+        const body = role === "user" ? sibling.querySelector(".whitespace-pre-wrap") ?? sibling :
+          sibling.querySelector(".markdown") ?? sibling;
+        compact.push({ node: heading, role, body });
+      }
+      if (compact.some(row => row.role === "user")) rows.splice(0, rows.length, ...compact);
+    }
     const messages = rows.map(({role, body}) => ({role, text: body.innerText.trim()}));
     const user = rows.findLast(row => row.role === "user")?.node;
   `;

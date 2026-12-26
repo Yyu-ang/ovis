@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { connect } from "node:net";
+import { runInNewContext } from "node:vm";
 import { KEY_HEADER, PERSON_HOLD_MS, type ControlFrame } from "../../../../packages/protocol/browser-control.ts";
 import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
@@ -808,6 +809,32 @@ describe("Web AI tasks", () => {
       expect(fake.sent).toEqual([]);
     }
     controls.stop();
+  }));
+
+  it("reads the compact ChatGPT speaker headings without copying controls or status text", () => withTempDir("ovis-compact-", async (dir) => {
+    const { Window } = await import("happy-dom");
+    const url = "https://chatgpt.com/c/test";
+    const win = new Window({ url });
+    try {
+      win.document.body.innerHTML = `<div class="thread-scroll-container">
+        <h5 class="sr-only">你说：</h5><div class="bg-user-message"><div class="whitespace-pre-wrap">question</div></div>
+        <button>Copy</button><h6 class="sr-only">ChatGPT 说：</h6><div><p>answer</p></div><button>Copy</button>
+        <div>Feedback</div><h5 class="sr-only">You said:</h5><div class="bg-user-message">next</div>
+        <h6 class="sr-only">ChatGPT said:</h6><button>Copy</button>
+      </div><textarea id="prompt-textarea"></textarea>`;
+      // The DOM test window has no layout. Give visible nodes a box for the adapter.
+      for (const node of win.document.querySelectorAll("*")) Object.defineProperty(node, "getClientRects", { value: () => [{}] });
+      const fake = pages();
+      const { controls, panels } = await setup(dir, fake.open);
+      const { id } = await panels.open({ machineId: "local", paneId: "w1:p1", url });
+      const { key } = await controls.selectWebAi(id, "w1:p1", false);
+      fake.opened[0]!.evaluate = async script => runInNewContext(script, {
+        document: win.document, location: win.location, getComputedStyle: win.getComputedStyle.bind(win),
+      }) as unknown;
+      expect((await controls.webAi(id, key!, { op: "read" })).messages).toEqual([
+        { role: "user", text: "question" }, { role: "assistant", text: "answer" }, { role: "user", text: "next" },
+      ]);
+    } finally { await win.happyDOM.close(); }
   }));
 
   it("keeps verification on the same target until a person resumes", () => withTempDir("ovis-verify-", async (dir) => {
