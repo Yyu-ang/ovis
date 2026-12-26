@@ -21,7 +21,7 @@ const newWheel = (): Wheel => ({ dx: 0, dy: 0, sending: false, live: true });
 export interface BrowserControlView {
   state: ControlState | null;
   input: (input: PersonInput) => void;
-  handBack: () => void;
+  handBack: (onError?: (error: unknown) => void) => void;
 }
 
 /**
@@ -84,12 +84,12 @@ export function useBrowserControl(panelId: string | null, requests: Requests = h
     send();
   }, [target, requests]);
 
-  const handBack = useCallback((): void => {
+  const handBack = useCallback((onError?: (error: unknown) => void): void => {
     if (target === null) return;
     // wheel steps still waiting would take the page straight back
     wheel.current.live = false;
     wheel.current = newWheel();
-    void requests.handBack(target).catch(() => undefined);
+    void requests.handBack(target).catch((error: unknown) => onError?.(error));
   }, [target, requests]);
 
   return { state: shown?.state ?? null, input, handBack };

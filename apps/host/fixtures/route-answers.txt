@@ -168,6 +168,10 @@ browser-panels/:panel_id/control/input  POST
   wrong  405 method_not_allowed "Use POST"
   beside 1 1 1 25 2 2 1 1 1 1 1 2 28 28 1
 
+browser-panels/:panel_id/control/web-ai  POST
+  wrong  405 method_not_allowed "Use POST"
+  beside 1 1 1 25 2 2 1 1 1 1 1 2 26 27 1
+
 browser-panels/:panel_id/display  POST
   wrong  405 method_not_allowed "Use POST"
   beside 1 1 1 22 2 2 1 1 1 1 1 2 26 27 1

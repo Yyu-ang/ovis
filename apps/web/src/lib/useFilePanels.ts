@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { browserPanelUrl, type BrowserPanel } from "../../../../packages/protocol/browser-panel.ts";
+import { WEB_AI_URLS, type WebAiProvider } from "../../../../packages/protocol/web-ai.ts";
 import { LOCAL_MACHINE } from "../../../../packages/protocol/machines.ts";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { docPanels, sameDocument, type PanelDocument } from "./docPanels.ts";
@@ -13,7 +14,7 @@ import { useFileViewer } from "./useFileViewer.ts";
 import { useRepoDiffViewer } from "./useRepoDiffViewer.ts";
 import { useWebPanel } from "./useWebPanel.ts";
 import { browserPanels } from "./browserPanels.ts";
-import { keptPage, pageAddress, pcPageOf, wantsPanel, webPage as pageFor } from "./webPanel.ts";
+import { sitePage, keptPage, pageAddress, pcPageOf, wantsPanel, webPage as pageFor } from "./webPanel.ts";
 import type { Settings } from "./settings-model.ts";
 
 export interface FilePanelsParams {
@@ -154,6 +155,22 @@ export function useFilePanels({ settings, filePanelAvailable, selectedPaneId, se
     const stands = docPanels.of(panel.machine_id, pane)?.tabs.some((tab) => sameDocument(tab.doc, doc)) === true;
     return (stands || splitOn || owner?.placement === "pane") && docPanels.add(panel.machine_id, pane, doc);
   }, [filePanelAvailable, findPane, splitOn]);
+  const openWebAi = useCallback(async (provider: WebAiProvider) => {
+    const { selectedPaneId: id, selectedMachineId: machine } = selected.current;
+    const pane = id === null ? undefined : findPane?.(machine, id);
+    const url = WEB_AI_URLS[provider];
+    const page = sitePage(url);
+    if (machine !== LOCAL_MACHINE || pane === undefined || page === null) return;
+    const beside = filePanelAvailable && !paneZoomed?.(machine, pane.pane_id);
+    const shown = await browserPanels.keep(page, machine, pane.pane_id, url, (tab) => tab === pane.tab_id, true, beside ? "pane" : undefined);
+    if (!shown || selected.current.selectedPaneId !== pane.pane_id || selected.current.selectedMachineId !== machine) return;
+    if (beside && docPanels.add(machine, pane, { kind: "web", url, panelId: shown.panelId })) {
+      const tab = docPanels.of(machine, pane)?.tabs.find(({ doc }) => doc.kind === "web" && doc.panelId === shown.panelId);
+      if (tab) docPanels.activate(machine, pane, tab.id);
+      return;
+    }
+    if (showWebPage(url, false, machine, true)) browserPanels.show(shown);
+  }, [filePanelAvailable, findPane, paneZoomed, showWebPage]);
   const openFile = useCallback((preview: Parameters<typeof openPreview>[0], replace = false) => {
     const docks = filePanelAvailable && (preview.presentation ?? openPresentation(preview.path, settings.fileOpen)) === "panel";
     openPreview(preview, (docks && webPage !== null && yieldEntry()) || replace);
@@ -325,5 +342,5 @@ export function useFilePanels({ settings, filePanelAvailable, selectedPaneId, se
     stack.pop();
     setCanReopenPanel(stack.length > 0);
   }, [openFile, openDiff, openWebPage, filesDocked]);
-  return { filesOpen, setFilesOpen, filesDocked, filesCovered, revealFiles, filesTab, filesAsked, listsOn: splitOn, viewing, openFile, openPaneFile, closeFile, setPresentation, releaseFile, hideFile, leaveFile, restoreFile, fileFromPop, forgetLeftFiles, diffViewing, openDiff, closeDiff, releaseDiff, presentation, fileDocked, webPage, closeWebPage, openWebPage, showWebPage, placeBrowserPanel, collapsing, presentFile, openDiffFile, reportFileKind, toggleFilePresentation, viewFile, canReopenPanel, reopenClosedPanel };
+  return { filesOpen, setFilesOpen, filesDocked, filesCovered, revealFiles, filesTab, filesAsked, listsOn: splitOn, viewing, openFile, openPaneFile, closeFile, setPresentation, releaseFile, hideFile, leaveFile, restoreFile, fileFromPop, forgetLeftFiles, diffViewing, openDiff, closeDiff, releaseDiff, presentation, fileDocked, webPage, closeWebPage, openWebAi, openWebPage, showWebPage, placeBrowserPanel, collapsing, presentFile, openDiffFile, reportFileKind, toggleFilePresentation, viewFile, canReopenPanel, reopenClosedPanel };
 }

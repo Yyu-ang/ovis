@@ -227,6 +227,20 @@ describe("the command palette on a PC the Herdr app lays out", () => {
     expect(await rows(OVIS_CORE, "p3", ">move tab")).toEqual(["Move tab to w1"]);
   });
 
+  it("opens a Web AI session only when online and the selected pane supports it", async () => {
+    const opened: string[] = [];
+    const requests = actionsOf(TUI, { openWebAi: provider => { opened.push(provider); } });
+    const name = "New Web AI session (ChatGPT) · Experimental";
+    expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, false)).not.toContain(name);
+    expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, true, true)).not.toContain(name);
+    expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, true)).toContain(name);
+    await act(async () => oneInDoc("#palette-item-0").click());
+    expect(opened).toEqual(["chatgpt"]);
+    expect(await rows(TUI, "p1", ">muse", requests, snapshot, true)).toContain("New Web AI session (Muse)");
+    await act(async () => oneInDoc("#palette-item-0").click());
+    expect(opened).toEqual(["chatgpt", "muse"]);
+  });
+
   it("opens a page this PC serves from a typed address, only where pages open in the app", async () => {
     const opened: string[] = [];
     const pages = actionsOf(TUI, { openLocalPage: (url: string) => { opened.push(url); } });
