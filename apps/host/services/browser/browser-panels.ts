@@ -17,6 +17,7 @@ import {
   AGENT_PROFILE, BROWSER_PANEL_ID, BROWSER_REFUSALS, MAX_PANELS_PER_PC, VIEWER_PROFILE, browserPanelPort, browserPanelUrl, forwardedPanelUrl,
   isLocalhostPage, ownersLeft, type BrowserPanel, type BrowserPanelDisplay, type BrowserPanelOwner, type BrowserPanelPlacement, type BrowserRefusal,
 } from "../../../../packages/protocol/browser-panel.ts";
+import { isWebAiUrl } from "../../../../packages/protocol/web-ai.ts";
 import { LOCAL_MACHINE, type Machine } from "../../../../packages/protocol/machines.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { isJsonObject } from "../../platform/http.ts";
@@ -268,7 +269,8 @@ export class BrowserPanels {
     const found = await this.owner(machine, paneId);
     const { ahead } = found;
     const owner: KeptOwner = { ...found.owner, ...(placement === undefined ? {} : { placement }) };
-    let panel = [...this.panels.values()].find((kept) => kept.machine_id === machineId && kept.url === url);
+    // Each ChatGPT tab owns a separate conversation, even when both start at the home page.
+    let panel = isWebAiUrl(url) ? undefined : [...this.panels.values()].find((kept) => kept.machine_id === machineId && kept.url === url);
     if (panel === undefined) {
       if (this.list(machineId).length >= MAX_PANELS_PER_PC) throw new BrowserPanelRefused("browser_panels_full");
       panel = { id: this.newId(), machine_id: machineId, url, ...drawn, owners: [], opened_at: this.now() };
@@ -285,6 +287,16 @@ export class BrowserPanels {
       this.checkIn(ROSTER_LAG_MS);
     } else this.ahead.delete(`${panel.id}\n${owner.tab_id}`);
     return shown(panel);
+  }
+
+  /** Remember a conversation for a later control or host restart, never a login redirect or query string. */
+  rememberConversation(id: string, url: string): void {
+    const panel = this.held(id);
+    if (!isWebAiUrl(panel.url) || !isWebAiUrl(url)) return;
+    const { origin, pathname } = new URL(url);
+    if (!/^\/c\/[a-zA-Z0-9_-]+$/.test(pathname) || panel.url === origin + pathname) return;
+    this.panels.set(id, { ...panel, url: origin + pathname });
+    this.changed();
   }
 
   /** Where `viewer` frames the panel's page; for a page of an SSH PC, the port this server forwards to it, opened here. */

@@ -39,7 +39,7 @@ export interface InvokeSurfaceOptions {
 
 /** Structural client interface accepted by `invokeSurface` (satisfied by `OvisClient`). */
 export interface OvisSurfaceClient extends Pick<NativeClient,
-  "sessions" | "exec" | "tasks" | "jobs" | "terminals" | "workspaces" | "files" | "usage" | "browser"> {
+  "sessions" | "exec" | "tasks" | "jobs" | "terminals" | "workspaces" | "files" | "usage" | "browser" | "webAi"> {
   readonly transport?: OvisTransport;
   readonly machines: MachinesApi;
   machine(id: string): MachineClient;
@@ -573,6 +573,34 @@ export async function invokeSurface(
         signal,
       });
 
+    // web_ai.*
+    case "web_ai.list":
+      return target.webAi.list({ signal });
+    case "web_ai.open":
+    case "web_ai.select": {
+      const { panelId, controlKey } = toolName === "web_ai.open"
+        ? await target.webAi.open(args.paneId, { signal })
+        : await target.webAi.select(args.panelId, args.paneId, { signal });
+      return { panelId, controlKey };
+    }
+    case "web_ai.send":
+    case "web_ai.wait":
+    case "web_ai.state":
+    case "web_ai.read":
+    case "web_ai.interrupt":
+    case "web_ai.take_over":
+    case "web_ai.reload": {
+      const driver = target.webAi.driver(args.panelId, args.controlKey);
+      switch (toolName) {
+        case "web_ai.send": return driver.send(args.text, { signal });
+        case "web_ai.wait": return driver.wait(args.taskId, { signal, timeoutMs: args.timeoutMs });
+        case "web_ai.state": return driver.state({ signal });
+        case "web_ai.read": return driver.read({ signal });
+        case "web_ai.interrupt": return driver.interrupt({ signal });
+        case "web_ai.take_over": return driver.takeOver({ signal });
+        case "web_ai.reload": return driver.reload({ signal });
+      }
+    }
     // browser.*
     case "browser.list":
       return target.browser.list({ signal });

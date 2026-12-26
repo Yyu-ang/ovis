@@ -8,7 +8,7 @@ import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/p
 import { CLOSE_ENDED, fromElsewhere } from "./agent-cdp-server.ts";
 import { BrowserControls } from "./browser-control.ts";
 import { BrowserPanels, type PanelRefusal } from "./browser-panels.ts";
-import type { ControlledPage, OpenPage } from "./headless-page.ts";
+import { browserProxy, type ControlledPage, type OpenPage } from "./headless-page.ts";
 import { fakeWire } from "./page-wire.test-helpers.ts";
 import { pane, roster } from "./ssh-pc.test-helpers.ts";
 
@@ -750,5 +750,89 @@ describe("review round 3", () => {
     } finally {
       controls.stop();
     }
+  }));
+});
+
+describe("Web AI tasks", () => {
+  it("never puts proxy credentials or arbitrary paths in browser arguments", () => {
+    expect(browserProxy("socks5://127.0.0.1:18096")).toBe("socks5://127.0.0.1:18096");
+    expect(() => browserProxy("https://user:secret@example.org")).toThrow("Invalid OVIS_BROWSER_PROXY");
+    expect(() => browserProxy("http://example.org/secret")).toThrow("Invalid OVIS_BROWSER_PROXY");
+  });
+
+  it("opens independent pages at the same URL, selects without navigating and keeps an explicit hold until hand-back", () => withTempDir("ovis-web-ai-", async (dir) => {
+    const fake = pages();
+    const { controls, panels, tick } = await setup(dir, fake.open);
+    const open = () => panels.open({ machineId: "local", paneId: "w1:p1", url: "https://chatgpt.com/" });
+    const first = await open();
+    const second = await open();
+    expect(first.id).not.toBe(second.id);
+    const initial = await controls.selectWebAi(first.id, "w1:p1", false);
+    const window = await controls.selectWebAi(first.id, "w1:p1", true);
+    expect(window.key).toBeUndefined();
+    expect(window.control.target_id).toBe(initial.control.target_id);
+    expect(fake.opened).toHaveLength(1);
+    const page = fake.opened[0]!;
+    page.evaluate = async () => ({ url: "https://chatgpt.com/c/one?hide=1", messages: [], userId: "", ready: true });
+    const held = await controls.webAi(first.id, initial.key!, { op: "takeOver" });
+    expect(held.url).toBe("https://chatgpt.com/c/one");
+    await controls.input(first.id, { kind: "text", text: "abc" });
+    tick(PERSON_HOLD_MS * 2);
+    await refused(controls.selectWebAi(first.id, "w1:p2", false), "browser_control_not_yours");
+    const { key } = await controls.selectWebAi(first.id, "w1:p1", false);
+    await refused(controls.webAi(first.id, initial.key!, { op: "read" }), "browser_control_not_yours");
+    await refused(controls.webAi(first.id, key!, { op: "send", text: "hello" }), "browser_control_paused");
+    expect((await controls.webAi(first.id, key!, { op: "state" })).control?.holder).toBe("person");
+    expect(controls.handBack(first.id).holder).toBe("agent");
+    expect(panels.get(first.id).url).toBe("https://chatgpt.com/c/one");
+    expect(panels.get(second.id).url).toBe("https://chatgpt.com/");
+    controls.stop();
+  }));
+
+  it("waits for this turn's complete answer, not an old one, and allows interruption during a wait", () => withTempDir("ovis-web-ai-", async (dir) => {
+    const fake = pages();
+    const { controls, panels } = await setup(dir, fake.open);
+    const url = "https://chatgpt.com/";
+    const { id } = await panels.open({ machineId: "local", paneId: "w1:p1", url });
+    const { key } = await controls.selectWebAi(id, "w1:p1", false);
+    const page = fake.opened[0]!;
+    let sent = 0;
+    let busy = false;
+    const messages = [{ role: "user", text: "old" }, { role: "assistant", text: "old answer" }];
+    page.evaluate = async (script) => {
+      if (script.includes("execCommand")) return true;
+      if (script.includes("submit.click")) { sent++; return true; }
+      if (script.includes("stop.click")) { busy = false; return true; }
+      return { messages, ready: true, url, userId: "", busy };
+    };
+    const first = await controls.webAi(id, key!, { op: "send", text: "one" });
+    const wait = { op: "wait" as const, task_id: first.task_id!, timeout_ms: 5 };
+    await refused(controls.webAi(id, key!, wait), "web_ai_timeout");
+    await expect(controls.webAi(id, key!, { op: "send", text: "two" })).rejects.toThrow("still running");
+    expect(sent).toBe(1);
+    busy = true;
+    messages.push({ role: "user", text: "one" }, { role: "assistant", text: "partial" });
+    await refused(controls.webAi(id, key!, wait), "web_ai_timeout");
+    busy = false;
+    const answer = "A".repeat(25_000);
+    messages.at(-1)!.text = answer;
+    const complete = await controls.webAi(id, key!, { ...wait, timeout_ms: 2500 });
+    expect(complete.status).toBe("complete");
+    expect(complete.messages.at(-1)?.text).toBe(answer);
+    const second = await controls.webAi(id, key!, { op: "send", text: "two" });
+    busy = true;
+    await expect(controls.webAi(id, key!, wait)).rejects.toThrow("no longer belongs");
+    const waiting = controls.webAi(id, key!, { op: "wait", task_id: second.task_id!, timeout_ms: 2500 });
+    await controls.webAi(id, key!, { op: "interrupt" });
+    expect((await waiting).status).toBe("interrupted");
+    expect(sent).toBe(2);
+    page.evaluate = async () => ({ messages, ready: true, url: "https://chatgpt.com/c/a", userId: "" });
+    const another = await controls.webAi(id, key!, { op: "read" });
+    expect(another.status).toBe("interrupted");
+    page.evaluate = async () => ({ messages, ready: true, url: "https://chatgpt.com/c/b", userId: "" });
+    const changed = await controls.webAi(id, key!, { op: "read" });
+    expect(changed.task_id).toBeNull();
+    expect(changed.status).toBe("error");
+    controls.stop();
   }));
 });

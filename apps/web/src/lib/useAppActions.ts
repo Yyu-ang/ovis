@@ -100,6 +100,8 @@ export interface AppActionInputs {
   revealFiles: ReturnType<typeof useFilePanels>["revealFiles"];
   canReopenPanel: ReturnType<typeof useFilePanels>["canReopenPanel"];
   reopenClosedPanel: ReturnType<typeof useFilePanels>["reopenClosedPanel"];
+  openWebAi: ReturnType<typeof useFilePanels>["openWebAi"];
+  setLayoutNotice: (notice: string) => void;
   openWebPage: ReturnType<typeof useFilePanels>["openWebPage"];
   selectedSearchable: boolean;
   requestSearch: ReturnType<typeof useSearchRequest>["requestSearch"];
@@ -115,7 +117,7 @@ export function useAppActions({
   terminalPeek, endPeek, setDrawerOpen, setSidebarCollapsed, openSidebarFilter, paneControls, paneActionsRef, setNewSessionMachineId, setNewTab, setNewSessionOpen,
   setSessionHistory, setWorktreeFor, tabStripMounted, appLayout, requestRename, requestCloseTab, selectionRef, movingPanes, selectTarget, selectTargetRef, picks,
   machinesRef, shownMachinesRef, followPaneMove, moveRefused, layoutRefused, openPalette, lenses, setFindRequest, setSettingsSection, setSettingsOpen, setUpdateRemote, addPcFocusReturn,
-  setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, selectedSearchable,
+  setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, openWebAi, setLayoutNotice, selectedSearchable,
   requestSearch, split, soloSlot, guideShown, paneLocked
 }: AppActionInputs): AppActions {
   const latestSettings = useSettingsRef();
@@ -350,6 +352,10 @@ export function useAppActions({
       reopenPanel: canReopenPanel ? () => { setDrawerOpen(false); reopenClosedPanel(); } : null,
       // the page is this PC's whichever PC is selected: the browser reaches it under the app's own host,
       // which in the hosted shell is not the PC (and its frame-src frames no other port)
+      openWebAi: selectedMachineId === LOCAL_MACHINE && selectedPaneId !== null && auth?.role !== "watch" && shellMode() !== "relay" ? () => {
+        setDrawerOpen(false);
+        void openWebAi().catch((err: unknown) => setLayoutNotice(err instanceof ApiError ? err.detail : String(err)));
+      } : null,
       openLocalPage: settings.webLinks === "panel" && shellMode() !== "relay" ? (url) => { setDrawerOpen(false); openWebPage(url, false, LOCAL_MACHINE); } : null,
       searchConversation: selectedSearchable && selectedPaneId !== null ? () => requestSearch(split ? split.active : soloSlot, selectedMachineId, selectedPaneId) : null,
       ...layoutActions({ selectedPaneId, offer: appLayout, paneSplits: !selectedPane?.own_tab, selection: selectionRef, roster: snapshotRef, load, selectPane, layoutRefused }),
@@ -364,7 +370,7 @@ export function useAppActions({
       renameTabOf: auth?.role === "watch" || guideShown ? null : askTabOf(requestRename),
       closeTabOf: auth?.role === "watch" || guideShown ? null : askTabOf(requestCloseTab),
     }),
-    [closeOffered, tabCloseOffered, requestCloseTab, requestRename, auth?.role, guideShown, revealFiles, canReopenPanel, reopenClosedPanel, selectPane, selectTarget, selectedPaneId, selectedPane?.own_tab, selectedMachineId, appLayout, reorderCoordinator, tabStripMounted, setView, view, terminalPeek, endPeek, updateSettings, resolvedTheme, canSignOut, lock, bell.run, enableNotifications, load, afterTabCreate, layoutRefused, moveRefused, lenses, openSidebarFilter, selectedSearchable, requestSearch, split, soloSlot, settings.webLinks, settings.sidebarBackgroundWorkspaces, openWebPage],
+    [closeOffered, tabCloseOffered, requestCloseTab, requestRename, auth?.role, guideShown, revealFiles, canReopenPanel, reopenClosedPanel, selectPane, selectTarget, selectedPaneId, selectedPane?.own_tab, selectedMachineId, appLayout, reorderCoordinator, tabStripMounted, setView, view, terminalPeek, endPeek, updateSettings, resolvedTheme, canSignOut, lock, bell.run, enableNotifications, load, afterTabCreate, layoutRefused, moveRefused, lenses, openSidebarFilter, selectedSearchable, requestSearch, split, soloSlot, settings.webLinks, settings.sidebarBackgroundWorkspaces, openWebPage, openWebAi, setLayoutNotice],
   );
   return actions;
 }

@@ -1,5 +1,5 @@
 /**
- * The page an agent's control drives (browser-control.ts): a tab of the agent's browser, a headless Chrome this server
+ * The page an agent's control drives (browser-control.ts): a tab of the agent's browser, a Chrome (headless by default) this server
  * runs on this PC (AgentBrowser). The server speaks the Chrome DevTools Protocol to it over the pipe Chrome opens on its
  * file descriptors 3 and 4 (`--remote-debugging-pipe`), so no port is opened that another program on this PC could
  * reach. The page may be any web page, and goes wherever its links, redirects and windows take it.
@@ -304,14 +304,27 @@ function clearLock(profile: string, pid: number): void {
   try { rmdirSync(folder); } catch { /* it stays */ }
 }
 
+/** A process-local override. Never pass credentials, paths or arbitrary flags through to Chrome. */
+export function browserProxy(value = process.env["OVIS_BROWSER_PROXY"]): string | null {
+  if (!value) return null;
+  const url = URL.parse(value);
+  if (!url || !["http:", "https:", "socks5:"].includes(url.protocol) || !url.hostname || url.username || url.password
+    || url.search || url.hash || (url.pathname && url.pathname !== "/")) throw new Error("Invalid OVIS_BROWSER_PROXY.");
+  return `${url.protocol}//${url.host}`;
+}
+
 async function startBrowser(profile: string): Promise<Running> {
   const chrome = findChrome();
   if (chrome === null) throw new Error("no Chrome, Chromium, Edge or Brave found (set OVIS_CHROME_PATH)");
   // the profile holds the agent's sign-ins: this user's alone, a folder made by an earlier release or by hand included
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") chmodSync(profile, 0o700);
+  const proxy = browserProxy();
   const args = [
-    "--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
+    ...(proxy ? [`--proxy-server=${proxy}`] : []),
+    // An interactive host may opt in to the visible browser for normal sign-in and verification.
+    ...(process.env["OVIS_BROWSER_HEADED"] === "1" ? [] : ["--headless=new"]),
+    "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
     "--disable-extensions", "--disable-background-networking", "--disable-sync", "--disable-component-update", "--mute-audio",
     // every agent's page stays a page in front, whatever windows it opens: none of its input or drawing is held back
     "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",

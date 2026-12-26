@@ -229,12 +229,12 @@ it("answers every route, every method it does not take and every path beside it 
 it("refuses a panel ID that is none, whatever is asked of it, before it looks for a panel", () => withServer(async (context) => {
   const answers = async (id: string): Promise<string[]> => {
     const all: string[] = [];
-    for (const under of ["", "/control", "/control/input", "/control/hand-back", "/control/act", "/display"]) {
+    for (const under of ["", "/control", "/control/input", "/control/hand-back", "/control/act", "/control/web-ai", "/display"]) {
       for (const method of METHODS) all.push(await server(context, `browser-panels/${id}${under}`, method));
     }
     return all;
   };
-  const refused = new Array(6 * METHODS.length).fill(`404 not_found "not found"`);
+  const refused = new Array(7 * METHODS.length).fill(`404 not_found "not found"`);
   for (const id of ["p".repeat(7), "p".repeat(65), "bp.0123456789", "bp%2e0123456789", "bp%2F0123456789", "bp%5c0123456789", "bp%200123456789", "bp:0123456789"]) {
     expect([id, await answers(id)]).toEqual([id, refused]);
   }
