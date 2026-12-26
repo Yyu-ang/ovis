@@ -1,5 +1,5 @@
 /**
- * The page an agent's control drives (browser-control.ts): a tab of the agent's browser, a headless Chrome this server
+ * The page an agent's control drives (browser-control.ts): a tab of the agent's browser, a Chrome (headless by default) this server
  * runs on this PC (AgentBrowser). The server speaks the Chrome DevTools Protocol to it over the pipe Chrome opens on its
  * file descriptors 3 and 4 (`--remote-debugging-pipe`), so no port is opened that another program on this PC could
  * reach. The page may be any web page, and goes wherever its links, redirects and windows take it.
@@ -304,14 +304,27 @@ function clearLock(profile: string, pid: number): void {
   try { rmdirSync(folder); } catch { /* it stays */ }
 }
 
+/** A process-local override. Never pass credentials, paths or arbitrary flags through to Chrome. */
+export function browserProxy(value = process.env["OVIS_BROWSER_PROXY"]): string | null {
+  if (!value) return null;
+  const url = URL.parse(value);
+  if (!url || !["http:", "https:", "socks5:"].includes(url.protocol) || !url.hostname || url.username || url.password
+    || url.search || url.hash || (url.pathname && url.pathname !== "/")) throw new Error("Invalid OVIS_BROWSER_PROXY.");
+  return `${url.protocol}//${url.host}`;
+}
+
 async function startBrowser(profile: string): Promise<Running> {
   const chrome = findChrome();
   if (chrome === null) throw new Error("no Chrome, Chromium, Edge or Brave found (set OVIS_CHROME_PATH)");
   // the profile holds the agent's sign-ins: this user's alone, a folder made by an earlier release or by hand included
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") chmodSync(profile, 0o700);
+  const proxy = browserProxy();
   const args = [
-    "--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
+    ...(proxy ? [`--proxy-server=${proxy}`] : []),
+    // An interactive host may opt in to the visible browser for normal sign-in and verification.
+    ...(process.env["OVIS_BROWSER_HEADED"] === "1" ? [] : ["--headless=new"]),
+    "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
     "--disable-extensions", "--disable-background-networking", "--disable-sync", "--disable-component-update", "--mute-audio",
     // every agent's page stays a page in front, whatever windows it opens: none of its input or drawing is held back
     "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",
@@ -528,7 +541,7 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
 
 /**
  * The agent's browser on this PC, on the agent profile in `profile`: started for the first page asked of it and closed
- * once no page is left in it. A browser being closed is waited for before the next one starts, as both would take
+ * after an optional grace period with no pages. A browser being closed is waited for before the next one starts, as both would take
  * the same profile.
  */
 export class AgentBrowser {
@@ -537,7 +550,9 @@ export class AgentBrowser {
   /** the pages open or being opened, in whichever browser */
   private pages = 0;
 
-  constructor(private readonly profile: string) {}
+  private idle: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private readonly profile: string, private readonly idleMs = 0) {}
 
   private running(): Promise<Running> {
     if (this.current === null) {
@@ -552,12 +567,23 @@ export class AgentBrowser {
   private release(): void {
     this.pages -= 1;
     if (this.pages > 0 || this.current === null) return;
+    if (this.idleMs > 0) {
+      this.idle = setTimeout(() => this.stop(), this.idleMs);
+      this.idle.unref();
+    } else this.stop();
+  }
+
+  /** Host shutdown must flush the profile even when the last tab just closed. */
+  stop(): void {
+    clearTimeout(this.idle);
+    if (!this.current) return;
     const closing = this.current;
     this.current = null;
     this.previous = closing.then((running) => { running.close(); return running.gone; }, () => undefined);
   }
 
   readonly openPage: OpenPage = async (events, options) => {
+    clearTimeout(this.idle);
     this.pages += 1;
     try {
       return await openTab(await this.running(), events, options?.fresh === true, () => this.release());

@@ -148,7 +148,7 @@ const PART_FILES: Record<string, string[]> = {
   guide: ["components/SetupGuide.tsx", "components/SetupGuidePhone.tsx", "components/SetupGuideResume.tsx", "components/RelayOnlyWarning.tsx"],
   "runtime-move": ["components/RuntimeMove.tsx", "components/RuntimeMoveViews.tsx", "components/RuntimeMovePrevious.tsx", "lib/runtimeMove.ts"],
   "move-suggestion": ["components/MoveSuggestion.tsx", "components/MoveSuggestionConfirm.tsx"],
-  browser: ["components/BrowserPanelFacts.tsx", "components/BrowserControlView.tsx"],
+  browser: ["components/BrowserPanelFacts.tsx", "components/BrowserControlView.tsx", "components/WebAiPanel.tsx"],
   "stopped-sessions": ["components/StoppedSessionsNotice.tsx"],
   inbox: ["components/InboxPanel.tsx"],
   team: ["components/TeamDeskPanel.tsx"],

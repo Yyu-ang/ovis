@@ -8,9 +8,10 @@ import {
   type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened,
 } from "../../../packages/protocol/browser-panel.ts";
 import {
-  ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, agentAction, personInput,
+  ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, MAX_TYPED_TEXT, agentAction, personInput,
   type ActionResult, type BrowserControl, type ControlStarted, type ControlState,
 } from "../../../packages/protocol/browser-control.ts";
+import { isWebAiUrl } from "../../../packages/protocol/web-ai.ts";
 import { fromSdkCaller } from "../../../packages/protocol/delegation.ts";
 import { LOCAL_MACHINE } from "../../../packages/protocol/machines.ts";
 import { errorResponse } from "../herdr/worded-errors.ts";
@@ -45,14 +46,19 @@ export function personCaller({ request, ctx, pairedDevice }: Pick<RouteRequest, 
  * `<id>/control[/act|/input|/hand-back]`: an agent's control of the panel's page. Starting and acting need no one's
  * approval: the agent names its pane on this PC, and each action carries the key the start returned.
  */
-async function control(route: RouteRequest, controls: BrowserControls, id: string, rest: readonly string[]): Promise<Response> {
+async function control(route: RouteRequest, panels: BrowserPanels, controls: BrowserControls, id: string, rest: readonly string[]): Promise<Response> {
   const { request, url, ctx, loopback, forwarded, permissions } = route;
   const { method } = request;
   const key = request.headers.get(KEY_HEADER) ?? "";
   const relay = ctx.peer.kind === "relay";
   // the agent's side: agents run on this PC, so only a caller here (B1's test for a page of this PC's loopback)
   const agentHere = (): void => { if (!loopback || forwarded || relay) throw new BrowserPanelRefused("browser_control_elsewhere"); };
-  const person = (): void => { if (!personCaller(route)) throw new BrowserPanelRefused("browser_control_person_only"); };
+  const person = (): void => {
+    // SDK transports also set Origin. A Web AI hold can only be released by the person.
+    if (!personCaller(route) || (fromSdkCaller(request.headers) && isWebAiUrl(panels.get(id).url))) {
+      throw new BrowserPanelRefused("browser_control_person_only");
+    }
+  };
   const body = async (): Promise<Record<string, unknown> | null> => {
     const value: unknown = await request.json().catch(() => null);
     return isJsonObject(value) ? value : null;
@@ -81,6 +87,34 @@ async function control(route: RouteRequest, controls: BrowserControls, id: strin
     agentHere();
     controls.endByAgent(id, key);
     return jsonResponse({ ended: true }, 200, NO_STORE);
+  }
+  if (rest.length === 1 && rest[0] === "web-ai") {
+    setRequestRoute(`${BROWSER_PANELS_PATH}/:id/${CONTROL_SEGMENT}/web-ai`);
+    if (method !== "POST") return fail("method_not_allowed", "Use POST", 405);
+    const window = !fromSdkCaller(request.headers) && personCaller(route);
+    if (!window) agentHere();
+    const given = await body();
+    const op = given?.["op"];
+    const pane = given?.["pane_id"];
+    const task = given?.["task_id"];
+    const timeout = given?.["timeout_ms"];
+    const text = given?.["text"];
+    const only = (...allowed: string[]): boolean => Object.keys(given ?? {}).every(field => field === "op" || allowed.includes(field));
+    if (op === "select" && only("pane_id") && typeof pane === "string" && pane.trim()) {
+      return jsonResponse(await controls.selectWebAi(id, pane, window), 200, NO_STORE);
+    }
+    const caller = window ? null : key;
+    if (op === "send" && only("text") && typeof text === "string" && text.trim() && text.length <= MAX_TYPED_TEXT) {
+      return jsonResponse(await controls.webAi(id, caller, { op, text }, request.signal), 200, NO_STORE);
+    }
+    if (op === "wait" && only("task_id", "timeout_ms") && typeof task === "string" && task.length > 0 && task.length <= 128
+      && (timeout === undefined || (typeof timeout === "number" && Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 30_000))) {
+      return jsonResponse(await controls.webAi(id, caller, { op, task_id: task, timeout_ms: timeout ?? 25_000 }, request.signal), 200, NO_STORE);
+    }
+    if (only() && (op === "state" || op === "read" || op === "takeOver" || op === "interrupt" || op === "diagnostics" || op === "reload")) {
+      return jsonResponse(await controls.webAi(id, caller, { op }, request.signal), 200, NO_STORE);
+    }
+    return fail("invalid_body", "Invalid Web AI command.", 400);
   }
   if (rest.length > 1 || ![ACT_SEGMENT, INPUT_SEGMENT, HAND_BACK_SEGMENT].includes(rest[0]!)) return fail("not_found", "not found", 404);
   setRequestRoute(`${BROWSER_PANELS_PATH}/:id/${CONTROL_SEGMENT}/${rest[0]}`);
@@ -122,7 +156,7 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
   }
   const id = rest[0]!;
   if (!BROWSER_PANEL_ID.test(id)) return fail("not_found", "not found", 404);
-  if (rest[1] === CONTROL_SEGMENT && controls !== null) return control(route, controls, id, rest.slice(2));
+  if (rest[1] === CONTROL_SEGMENT && controls !== null) return control(route, panels, controls, id, rest.slice(2));
   if (rest.length > 2 || (rest.length === 2 && rest[1] !== "display")) return fail("not_found", "not found", 404);
   if (rest.length === 2) {
     setRequestRoute(`${BROWSER_PANELS_PATH}/:id/display`);

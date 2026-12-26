@@ -1,0 +1,191 @@
+import { useEffect, useRef, useState } from "react";
+import { ApiError } from "@ovis/sdk/host";
+import type { WebAiCommand, WebAiProvider, WebAiState, WebAiView } from "../../../../packages/protocol/web-ai.ts";
+import { MAX_TYPED_TEXT } from "../../../../packages/protocol/browser-control.ts";
+import { host } from "../lib/host.ts";
+import { useT, type Translate } from "../lib/i18n.ts";
+import { usePageVisible } from "../lib/visibility.ts";
+import type { BrowserControlView as Driven } from "../lib/useBrowserControl.ts";
+import { BrowserControlView } from "./BrowserControlView.tsx";
+import "./WebAiPanel.css";
+
+function statusText(status: WebAiState["status"], site: string, t: Translate): string {
+  switch (status) {
+    case "loading": return t("Opening {site}…", { site });
+    case "ready": return t("Ready");
+    case "generating": return t("Generating reply…");
+    case "complete": return t("Reply complete");
+    case "blocked": return t("Keep this page open. Complete the check here, then choose Retry.");
+    case "interrupted": return t("Generation stopped");
+    case "error": return t("Check the browser connection");
+  }
+}
+
+const reason = (error: unknown): string => error instanceof ApiError ? error.detail : String(error);
+
+interface Props {
+  provider: WebAiProvider;
+  id: string;
+  pane: string;
+  active: boolean;
+  driven: Driven;
+}
+
+export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
+  const site = provider === "muse" ? "Muse" : "ChatGPT";
+  const t = useT();
+  const [view, setView] = useState<WebAiView>("web");
+  const [snapshot, setSnapshot] = useState<WebAiState | null>(null);
+  const [failure, setFailure] = useState("");
+  const [actionError, setActionError] = useState<{ message: string; handBack?: boolean } | null>(null);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const visible = usePageVisible();
+  const log = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const sending = useRef(false);
+  const selected = useRef(false);
+  const verification = useRef(false);
+  const accept = (next: WebAiState) => {
+    // A takeover can return a new snapshot. Only Retry may resume a paused check.
+    if (verification.current) return;
+    verification.current = next.status === "blocked";
+    if (verification.current) setView("web");
+    setSnapshot(next);
+    setFailure("");
+  };
+
+  // Only the panel owns the page. Neither a view switch nor a new frame starts a control or sends a task.
+  useEffect(() => {
+    if (!visible || !active || busy || verification.current) return;
+    const stop = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async (): Promise<void> => {
+      try {
+        if (!selected.current) {
+          await host.browser.webAiSelect(id, pane, stop.signal);
+          if (stop.signal.aborted) return;
+          selected.current = true;
+        }
+        const next = await host.browser.webAi(id, { op: "read" }, undefined, stop.signal);
+        if (stop.signal.aborted || sending.current) return;
+        accept(next);
+        if (verification.current) return;
+        timer = setTimeout(() => void read(), next.status === "generating" ? 500 : 1500);
+      } catch (error) {
+        if (stop.signal.aborted) return;
+        setFailure(reason(error));
+        if (!selected.current) {
+          try {
+            const info = await host.browser.webAi(id, { op: "diagnostics" }, undefined, stop.signal);
+            if (!stop.signal.aborted) setSnapshot(info);
+          } catch { /* Keep the first failure. */ }
+        } else {
+          // A restarted host may still have the panel but no running Chromium target.
+          if (error instanceof ApiError && error.code === "browser_control_ended") {
+            selected.current = false;
+            return;
+          }
+          timer = setTimeout(() => void read(), 3000);
+        }
+      }
+    };
+    void read();
+    return () => { stop.abort(); clearTimeout(timer); };
+  }, [id, pane, visible, active, busy, retry]);
+
+  useEffect(() => {
+    if (following.current && log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [view, snapshot?.messages]);
+
+  const run = async (command: Exclude<WebAiCommand, { op: "select" }>): Promise<void> => {
+    if (!active || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const next = await host.browser.webAi(id, command);
+      accept(next);
+      if (command.op === "send") {
+        following.current = true;
+        setDraft("");
+      }
+      if (command.op === "takeOver") setView("web");
+    } catch (error) {
+      setActionError({ message: reason(error) });
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  };
+  const handBack = () => {
+    setActionError(null);
+    driven.handBack(error => setActionError({ message: reason(error), handBack: true }));
+  };
+  const diagnostics = snapshot?.diagnostics;
+  const status = snapshot?.status ?? "loading";
+  const person = driven.state?.control?.holder === "person";
+  const ready = active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
+  return (
+    <section className="web-ai-panel min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
+      <div className="web-ai-tools">
+        <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
+          <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => setView("web")}>{t("Web page")}</button>
+          <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => setView("chat")}>{t("Chat")}</button>
+          <span className="min-w-0 flex-auto text-text-dim" role="status">{statusText(status, site, t)}</span>
+          {person
+            ? view === "chat" && <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
+            : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>}
+          {status === "generating" && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
+        </div>
+        <details className="flex-none border-b border-border px-[var(--space-3)] py-[var(--space-1)] text-xs text-text-dim wrap-anywhere">
+          <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
+          <p>{t("Agent browser")} · {diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
+          <p>{snapshot?.url} · {id}</p>
+          <button type="button" className="btn" disabled={!active || busy || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
+        </details>
+        {(failure || actionError || snapshot?.detail || status === "blocked") && <div className="flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-2)] wrap-anywhere" role="alert">
+          <span className="min-w-0 flex-1">{actionError?.message || failure || snapshot?.detail}</span>
+          {status === "error" && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
+          <button type="button" className="btn" disabled={busy} onClick={() => {
+            if (actionError?.handBack && person) { handBack(); return; }
+            verification.current = false;
+            if (status !== "blocked" || failure) selected.current = false;
+            setActionError(null);
+            setRetry(n => n + 1);
+          }}>{t("Retry")}</button>
+        </div>}
+      </div>
+      {view === "web" ? (
+        <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
+          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} onHandBack={handBack} touchInput />}
+        </div>
+      ) : <>
+        <div ref={log} className="min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {
+          following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+        }}>
+          {snapshot?.messages.map(({ role, text }, index) => (
+            <article key={index} className="mb-[var(--space-4)] whitespace-pre-wrap wrap-anywhere">
+              <strong className="mb-[var(--space-1)] block text-xs text-text-dim">{role === "assistant" ? site : t("Your message")}</strong>
+              {text}
+            </article>
+          ))}
+        </div>
+        <form className="flex flex-none items-end gap-[var(--space-2)] border-t border-border p-[var(--space-2)]" onSubmit={event => {
+          event.preventDefault();
+          if (ready && draft.trim()) void run({ op: "send", text: draft });
+        }}>
+          <textarea className="min-w-0 flex-1 resize-none rounded-md border border-border bg-input p-[var(--space-2)]" data-remote-keys="" rows={2} maxLength={MAX_TYPED_TEXT}
+            aria-label={t("Message {site}", { site })} placeholder={t("Message {site}", { site })} value={draft} disabled={busy} onChange={event => setDraft(event.target.value)}
+            onKeyDown={event => {
+              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
+              event.currentTarget.form?.requestSubmit();
+            }} />
+          <button className="btn btn-primary" type="submit" disabled={!ready || !draft.trim()}>{t("Send")}</button>
+        </form>
+      </>}
+    </section>
+  );
+}

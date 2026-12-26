@@ -324,12 +324,12 @@ export class BrowserPanelStore {
    * `wanted` is asked once the server answered, with the tab it keeps the page for: a page closed or replaced
    * meanwhile is let go of again. One request for a page and a pane at a time; the server's refusal rejects.
    */
-  keep(page: string, machineId: string, paneId: string, address: string, wanted: (tabId: string) => boolean, placed = false): Promise<ShownPanel | null> {
+  keep(page: string, machineId: string, paneId: string, address: string, wanted: (tabId: string) => boolean, placed = false, placement?: "pane"): Promise<ShownPanel | null> {
     const key = `${machineId}\n${paneId}\n${page}`;
     let asked = this.keeping.get(key);
     if (asked === undefined) {
       const own = this.own;
-      asked = own.requests.open({ machine_id: machineId, pane_id: paneId, url: address }).then((panel) => {
+      asked = own.requests.open({ machine_id: machineId, pane_id: paneId, url: address, ...(placement && { placement }) }).then((panel) => {
         own.edits += 1;
         own.offer = true;
         const tabId = panel.owners.find((owner) => owner.pane_id === paneId)?.tab_id ?? panel.owners.at(-1)?.tab_id;

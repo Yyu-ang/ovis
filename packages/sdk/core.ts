@@ -1,5 +1,6 @@
 import { EXEC_PATH, validMachineExec, type MachineExecRequest, type MachineExecResult } from "../protocol/machine-exec.ts";
 import { machinePath } from "../protocol/machines.ts";
+import { createWebAiApi } from "./web-ai.ts";
 import { createBrowserApi } from "./browser.ts";
 import { assertKnownKeys, OvisError } from "./errors.ts";
 import { openOvisEvents, type OvisEventsOptions, type TrackEventStream } from "./events.ts";
@@ -25,6 +26,7 @@ export function createNativeClient(options: NativeClientOptions, machineId = "lo
   if ("transport" in options) assertKnownKeys({ ...options }, ["transport"], "createNativeClient");
   const transport = "transport" in options ? options.transport : createHttpTransport(options);
   const terminals = createTerminalsApi(transport, id);
+  const browser = createBrowserApi(transport, id);
   const jobs = createJobsApi(transport, id);
   return {
     id,
@@ -41,7 +43,8 @@ export function createNativeClient(options: NativeClientOptions, machineId = "lo
     tasks: createTasksApi(transport, id),
     sessions: createSessionsApi(transport, terminals, id, track),
     workspaces: createWorkspacesApi(transport, id),
-    browser: createBrowserApi(transport, id),
+    browser,
+    webAi: createWebAiApi(transport, browser, id),
     files: createFilesApi(transport, id),
     usage: createUsageApi(transport, id),
     events(options?: OvisEventsOptions) {

@@ -1151,8 +1151,10 @@ export function createServer(
   // an agent's control of a panel's page goes with its pane and the panel (BrowserControls.observe); its page is a tab
   // of the agent's browser, on the agent profile kept in this server's state folder, which the agent may also reach by
   // the DevTools Protocol on a loopback port of its own (agent-cdp-server.ts)
+  // Keep the visible browser warm across panel changes. Closed targets and fresh contexts are still disposed.
+  const agentBrowser = new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR), process.env["OVIS_BROWSER_HEADED"] === "1" ? 300_000 : 0);
   const browserControls = browserPanels && machines
-    ? new BrowserControls({ panels: browserPanels, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR)).openPage, cdp: true }) : null;
+    ? new BrowserControls({ panels: browserPanels, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: agentBrowser.openPage, cdp: true }) : null;
   if (browserPanels) machines?.subscribe((event) => {
     if (event.type !== "machines") return;
     browserPanels.observe(event.machines);
@@ -1303,6 +1305,7 @@ export function createServer(
       // here, not in stopHost: a failed listen stops the host before the panels exist
       browserPanels?.stop();
       browserControls?.stop();
+      agentBrowser.stop();
       const stopped = stopHost(() => {
         void options.portal?.shutdown();
         registration?.close();

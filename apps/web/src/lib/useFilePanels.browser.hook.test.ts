@@ -39,6 +39,28 @@ afterEach(async () => {
   await page.close();
 });
 
+it.each(["chatgpt", "muse"] as const)("opens %s on a phone with the id the host assigned to this pane", async provider => {
+  const url = provider === "muse" ? "https://muse.ai/" : "https://chatgpt.com/";
+  const open = spyOn(host.browser, "open").mockResolvedValue({
+    id: "ai", machine_id: "local", url, runs_in: "pc", profile: "agent",
+    owners: [{ pane_id: "p1", tab_id: "t1" }], opened_at: 1,
+  });
+  function Phone() {
+    panels = useFilePanels({
+      settings: DEFAULT_SETTINGS, filePanelAvailable: false, selectedPaneId: "p1", selectedMachineId: "local",
+      findPane: () => ({ pane_id: "p1", tab_id: "t1", terminal_id: "term" }),
+    });
+    return null;
+  }
+  try {
+    await page.render(createElement(Phone));
+    await act(async () => { await panels.openWebAi(provider); });
+    expect(open).toHaveBeenCalledWith({ machine_id: "local", pane_id: "p1", url });
+    expect(browserPanels.shown()?.panelId).toBe("ai");
+    expect(panels.webPage).toBe("site:" + url);
+  } finally { open.mockRestore(); }
+});
+
 async function mount(selectedMachineId: string, selectedPaneId: string | null = "p1"): Promise<void> {
   function Probe() {
     panels = useFilePanels({ settings: { ...DEFAULT_SETTINGS, webLinks: "panel" }, filePanelAvailable: true, selectedPaneId, selectedMachineId });
