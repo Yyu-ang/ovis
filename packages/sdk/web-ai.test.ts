@@ -10,7 +10,8 @@ const timeout = () => Response.json({ error: { code: "web_ai_timeout" } }, { sta
 
 describe("Web AI tasks", () => {
   it.each([
-    [undefined, "https://chatgpt.com/"],
+    [undefined, "https://muse.ai/"],
+    ["chatgpt", "https://chatgpt.com/"],
     ["muse", "https://muse.ai/"],
   ] as const)("opens provider %s via the SDK and CLI and renews only wait", async (provider, expectedUrl) => {
     const panel = { id: panelId, url: expectedUrl, owners: [{ pane_id: paneId, tab_id: "w1:t1" }] };

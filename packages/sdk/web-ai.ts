@@ -79,7 +79,7 @@ export function createWebAiApi(transport: OvisTransport, browser: BrowserApi, ma
     },
     async open(paneId: string, options?: BrowserPanelOptions & { provider?: WebAiProvider | undefined }) {
       localOnly();
-      const provider = options?.provider === undefined ? "chatgpt" : options.provider;
+      const provider = options?.provider === undefined ? "muse" : options.provider;
       if (typeof provider !== "string" || !Object.hasOwn(WEB_AI_URLS, provider)) {
         throw new OvisError({ kind: "usage", code: "invalid_arguments", message: "Web AI provider must be chatgpt or muse." });
       }

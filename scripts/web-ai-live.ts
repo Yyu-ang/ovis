@@ -7,7 +7,7 @@ import { DEFAULT_PORT } from "../packages/protocol/protocol.ts";
 
 const paneId = process.argv[2];
 if (!paneId) throw new Error("Provide an existing local pane ID.");
-const provider = process.argv[3] ?? "chatgpt";
+const provider = process.argv[3] ?? "muse";
 if (provider !== "chatgpt" && provider !== "muse") throw new Error("Use chatgpt or muse.");
 const useExisting = provider === "muse" && process.argv[4] === "--use-existing";
 if (process.argv.length > (useExisting ? 5 : 4)) throw new Error("Only Muse accepts --use-existing.");

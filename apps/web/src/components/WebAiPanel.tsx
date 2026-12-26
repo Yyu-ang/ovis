@@ -123,7 +123,7 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
       <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
         <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => setView("web")}>{t("Web page")}</button>
         <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => setView("chat")}>{t("Chat")}</button>
-        <span className="min-w-0 flex-auto text-text-dim" role="status">{statusText(status, site, t)}</span>
+        <span className="min-w-0 flex-auto text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
         {person
           ? view === "chat" && <button type="button" className="btn" onClick={driven.handBack}>{t("Let the agent continue")}</button>
           : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>}

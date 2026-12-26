@@ -1,5 +1,7 @@
 # Web AI 会话（#38）
 
+本 Beta 以 Muse 为默认站点。ChatGPT 属于实验功能，结构化读取和生成控制尚未通过真实验收，使用前请在网页核对，避免重复发送。
+
 ## 打开和使用
 
 在已连接的本机终端窗格打开命令面板，搜索 ChatGPT 或 Muse。每次新建都会打开一个独立面板。要继续已有对话，选择原面板。在网页视图登录或处理验证。切换到聊天视图后，按 Enter 发送，Shift+Enter 换行。点击停止可请求网站中断当前回复。
@@ -25,7 +27,7 @@ ChatGPT 与 Muse 使用不同的 HTTPS 来源。面板固定绑定最初选择�
 
 ## 终端 Agent
 
-见 [SDK 与命令行示例](../skills/ovis-workspace/references/browser.md)。web_ai.open 的 provider 可选 chatgpt（默认）或 muse。通过 web_ai.open 或 web_ai.select 取得面板和控制密钥，使用 web_ai.send 返回的 task_id 调用 web_ai.wait，随后调用 web_ai.read 获取消息。另有 list、state、interrupt、take_over 和 reload。密钥只留在内存中。重新选择会更换 Agent 密钥。每个面板一次处理一个任务。
+见 [SDK 与命令行示例](../skills/ovis-workspace/references/browser.md)。web_ai.open 的 provider 可选 muse（默认）或 chatgpt（实验性）。通过 web_ai.open 或 web_ai.select 取得面板和控制密钥，使用 web_ai.send 返回的 task_id 调用 web_ai.wait，随后调用 web_ai.read 获取消息。另有 list、state、interrupt、take_over 和 reload。密钥只留在内存中。重新选择会更换 Agent 密钥。每个面板一次处理一个任务。
 
 在已有的本机窗格上，用与客户端匹配的 Host 和 SDK 运行 `bun scripts/web-ai-live.ts <pane_id> [chatgpt|muse]`。通过环境变量设置 OVIS_URL 和所需的 OVIS_TOKEN 或 OVIS_DEVICE_TOKEN。Muse 已有历史时，确认允许在当前对话追加测试后才使用 muse --use-existing。脚本打开一个新面板，等待用户完成登录和交还控制，发送一条随机回显请求并核对完整文本，再提交一条用于中断的请求，检查人工接管期间 Agent 无法输入。会消耗网站额度并留下真实会话。脚本不创建 Herdr 工作区。
 

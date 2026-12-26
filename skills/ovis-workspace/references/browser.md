@@ -1,7 +1,7 @@
 ## Web AI tasks
 
 For a ChatGPT or Muse task the person requested, run the SDK locally on the Ovis host. Use your own pane.
-Pass `provider: "muse"` to `web_ai.open` for https://muse.ai/. The default is `"chatgpt"`.
+Pass `provider: "muse"` to `web_ai.open` for https://muse.ai/. Muse is the default. ChatGPT is experimental and requires an explicit `provider: "chatgpt"`.
 Choose only the requested site. If its composer is unavailable, check the Web view before sending.
 The first call opens a new panel. Select an existing one with `web_ai.list` and `web_ai.select` (panelId and paneId).
 The CLI, MCP and TypeScript client use the same controls. Discover the CLI schema with

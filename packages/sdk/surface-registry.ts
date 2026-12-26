@@ -787,7 +787,7 @@ const SURFACE_SPECS = [
   },
   {
     name: "web_ai.open", category: "browser", access: "write",
-    description: "Open ChatGPT (default) or Muse beside this local pane. Returns panelId and a secret controlKey for this task.",
+    description: "Open Muse (default) or experimental ChatGPT beside this local pane. Returns panelId and a secret controlKey for this task.",
     schema: z.strictObject({ paneId: NON_EMPTY, provider: z.enum(["chatgpt", "muse"]).optional() }),
   },
   {

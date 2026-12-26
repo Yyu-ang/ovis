@@ -410,8 +410,8 @@ export function CommandPalette({ open, initialQuery = "", onClose, machines: lis
     ...(actions.reopenPanel ? [{ id: "reopen-panel", label: t("Reopen closed panel"), icon: RotateCcw, shortcut: "reopen-panel" as const, run: actions.reopenPanel }] : []),
     ...(online ? [{ id: "browse-folders", label: t("Browse folders"), icon: FolderSearch, keepOpen: true, run: () => browseTo(browseStart ?? home ?? "~") }] : []),
     ...(actions.openWebAi && online && !watching && !overDialog ? [
-      { id: "web-ai", label: t("New Web AI session ({site})", { site: "ChatGPT" }), icon: Globe, run: () => actions.openWebAi?.("chatgpt") },
       { id: "web-ai-muse", label: t("New Web AI session ({site})", { site: "Muse" }), icon: Globe, run: () => actions.openWebAi?.("muse") },
+      { id: "web-ai", label: t("New Web AI session ({site})", { site: "ChatGPT" }) + " · " + t("Experimental"), icon: Globe, run: () => actions.openWebAi?.("chatgpt") },
     ] : []),
     ...(actions.openLocalPage ? [{ id: "local-page", label: t("Open a page on this PC…"), icon: Globe, keepOpen: true, run: () => { setQuery("localhost:"); setFilter("all"); setSelection(NO_SELECTION); inputRef.current?.focus(); } }] : []),
     { id: "refresh", label: t("Refresh"), icon: RefreshCw, run: actions.refresh },

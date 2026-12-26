@@ -230,7 +230,7 @@ describe("the command palette on a PC the Herdr app lays out", () => {
   it("opens a Web AI session only when online and the selected pane supports it", async () => {
     const opened: string[] = [];
     const requests = actionsOf(TUI, { openWebAi: provider => { opened.push(provider); } });
-    const name = "New Web AI session (ChatGPT)";
+    const name = "New Web AI session (ChatGPT) · Experimental";
     expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, false)).not.toContain(name);
     expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, true, true)).not.toContain(name);
     expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, true)).toContain(name);
