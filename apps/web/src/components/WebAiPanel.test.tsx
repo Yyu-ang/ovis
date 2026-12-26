@@ -100,3 +100,16 @@ it("does not start a hidden panel and preserves a failed draft across reconnect"
   expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("draft");
   expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(1);
 });
+
+it("pauses on verification and checks the existing page without reselecting or reloading", async () => {
+  request.mockResolvedValueOnce({ ...initial, status: "blocked", detail: "Verification" });
+  await show();
+  expect(document.body.textContent).toContain("Keep this page open");
+  expect(document.querySelector(".browser-control-page")).not.toBeNull();
+  await Bun.sleep(1650);
+  expect(request).toHaveBeenCalledTimes(1);
+  await click("Retry");
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "read"]);
+  expect(document.body.textContent).toContain("Ready");
+});

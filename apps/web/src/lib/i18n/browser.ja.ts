@@ -50,7 +50,7 @@ export const BROWSER_JA: Record<string, string> = {
   "Opening {site}…": "{site} を開いています…",
   "Generating reply…": "回答を生成中…",
   "Reply complete": "回答完了",
-  "Continue in the web view": "ウェブ画面で続行してください",
+  "Keep this page open. Complete the check here, then choose Retry.": "このページを開いたまま確認を済ませてから、再試行してください。",
   "Generation stopped": "生成を停止しました",
   "Check the browser connection": "ブラウザーの接続を確認してください",
   "Web page": "ウェブページ",

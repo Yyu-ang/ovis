@@ -14,7 +14,7 @@ function statusText(status: WebAiState["status"], site: string, t: Translate): s
     case "ready": return t("Ready");
     case "generating": return t("Generating reply…");
     case "complete": return t("Reply complete");
-    case "blocked": return t("Continue in the web view");
+    case "blocked": return t("Keep this page open. Complete the check here, then choose Retry.");
     case "interrupted": return t("Generation stopped");
     case "error": return t("Check the browser connection");
   }
@@ -62,6 +62,10 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
         if (stop.signal.aborted || sending.current) return;
         setSnapshot(next);
         setFailure("");
+        if (next.status === "blocked") {
+          setView("web");
+          return; // Keep the live target. Only a person resumes inspection after verification.
+        }
         timer = setTimeout(() => void read(), next.status === "generating" ? 500 : 1500);
       } catch (error) {
         if (stop.signal.aborted) return;
@@ -73,7 +77,10 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
           } catch { /* Keep the first failure. */ }
         } else {
           // A restarted host may still have the panel but no running Chromium target.
-          if (error instanceof ApiError && error.code === "browser_control_ended") selected.current = false;
+          if (error instanceof ApiError && error.code === "browser_control_ended") {
+            selected.current = false;
+            return;
+          }
           timer = setTimeout(() => void read(), 3000);
         }
       }
@@ -126,13 +133,13 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
         <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
         <p>{t("Agent browser")} · {diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
         <p>{snapshot?.url} · {id}</p>
-        <button type="button" className="btn" disabled={!active || busy || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
+        <button type="button" className="btn" disabled={!active || busy || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
       </details>
       {(failure || actionError || snapshot?.detail) && <div className="flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-2)] wrap-anywhere" role="alert">
         <span className="min-w-0 flex-1">{actionError || failure || snapshot?.detail}</span>
         {status === "error" && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
         <button type="button" className="btn" disabled={busy} onClick={() => {
-          selected.current = false;
+          if (status !== "blocked" || failure) selected.current = false;
           setActionError("");
           setRetry(n => n + 1);
         }}>{t("Retry")}</button>

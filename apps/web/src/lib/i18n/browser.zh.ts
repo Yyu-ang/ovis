@@ -50,7 +50,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "Opening {site}…": "正在打开 {site}…",
   "Generating reply…": "正在生成回复…",
   "Reply complete": "回复完成",
-  "Continue in the web view": "请切换到网页继续操作",
+  "Keep this page open. Complete the check here, then choose Retry.": "保留当前网页，在这里完成验证或处理提示后，点击“重试”检查状态。",
   "Generation stopped": "已停止生成",
   "Check the browser connection": "请检查浏览器连接",
   "Web page": "网页",

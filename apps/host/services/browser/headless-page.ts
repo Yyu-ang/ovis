@@ -541,7 +541,7 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
 
 /**
  * The agent's browser on this PC, on the agent profile in `profile`: started for the first page asked of it and closed
- * once no page is left in it. A browser being closed is waited for before the next one starts, as both would take
+ * after an optional grace period with no pages. A browser being closed is waited for before the next one starts, as both would take
  * the same profile.
  */
 export class AgentBrowser {
@@ -550,7 +550,9 @@ export class AgentBrowser {
   /** the pages open or being opened, in whichever browser */
   private pages = 0;
 
-  constructor(private readonly profile: string) {}
+  private idle: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private readonly profile: string, private readonly idleMs = 0) {}
 
   private running(): Promise<Running> {
     if (this.current === null) {
@@ -565,12 +567,23 @@ export class AgentBrowser {
   private release(): void {
     this.pages -= 1;
     if (this.pages > 0 || this.current === null) return;
+    if (this.idleMs > 0) {
+      this.idle = setTimeout(() => this.stop(), this.idleMs);
+      this.idle.unref();
+    } else this.stop();
+  }
+
+  /** Host shutdown must flush the profile even when the last tab just closed. */
+  stop(): void {
+    clearTimeout(this.idle);
+    if (!this.current) return;
     const closing = this.current;
     this.current = null;
     this.previous = closing.then((running) => { running.close(); return running.gone; }, () => undefined);
   }
 
   readonly openPage: OpenPage = async (events, options) => {
+    clearTimeout(this.idle);
     this.pages += 1;
     try {
       return await openTab(await this.running(), events, options?.fresh === true, () => this.release());

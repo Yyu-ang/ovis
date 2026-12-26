@@ -50,7 +50,7 @@ export const BROWSER_KO: Record<string, string> = {
   "Opening {site}…": "{site} 여는 중…",
   "Generating reply…": "답변 생성 중…",
   "Reply complete": "답변 완료",
-  "Continue in the web view": "웹 화면에서 계속하세요",
+  "Keep this page open. Complete the check here, then choose Retry.": "이 페이지를 닫지 말고 확인을 마친 후 다시 시도하세요.",
   "Generation stopped": "생성 중지됨",
   "Check the browser connection": "브라우저 연결을 확인하세요",
   "Web page": "웹 페이지",

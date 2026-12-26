@@ -128,7 +128,7 @@ export class WebAiPage {
         ? result("error", "Cannot connect to the site. Check the browser proxy and reload.")
         : result("blocked", "Complete sign-in or check the connection in Web view.");
     }
-    if (data.blocked) return result("blocked", "Complete verification or dismiss the dialog in Web view.");
+    if (data.blocked) return result("blocked", "Keep this tab open. Complete verification or dismiss the dialog in Web view.");
     if (data.failed) return result("error", "The site reported an error. Check Web view before retrying.");
     const last = data.messages.at(-1);
     if (task) {
@@ -221,6 +221,7 @@ export class WebAiPage {
     }
     if (command.op === "reload") {
       const state = await this.read(page).catch(() => null);
+      if (state?.status === "blocked") throw new WebAiFailure(state.detail);
       if (state?.status === "generating") throw new WebAiFailure("Interrupt the turn before reloading.");
       guard();
       await page.navigate(state && webAiProvider(state.url) === this.provider ? webAiAddress(state.url) : WEB_AI_URLS[this.provider]);

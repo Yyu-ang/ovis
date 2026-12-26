@@ -810,6 +810,27 @@ describe("Web AI tasks", () => {
     controls.stop();
   }));
 
+  it("keeps verification on the same target until a person resumes", () => withTempDir("ovis-verify-", async (dir) => {
+    const fake = pages();
+    const { controls, panels } = await setup(dir, fake.open);
+    const url = "https://chatgpt.com/";
+    const { id } = await panels.open({ machineId: "local", paneId: "w1:p1", url });
+    const { key, control } = await controls.selectWebAi(id, "w1:p1", false);
+    let blocked = true;
+    const page = fake.opened[0]!;
+    page.evaluate = async () => ({ url, messages: [], userId: "", ready: !blocked, blocked });
+    const calls = fake.sent.length;
+    expect((await controls.webAi(id, key!, { op: "read" })).status).toBe("blocked");
+    await expect(controls.webAi(id, key!, { op: "reload" })).rejects.toThrow("Keep this tab open");
+    await expect(controls.webAi(id, key!, { op: "send", text: "test" })).rejects.toThrow("Keep this tab open");
+    blocked = false;
+    const ready = await controls.webAi(id, key!, { op: "read" });
+    expect(ready.status).toBe("ready");
+    expect(ready.control?.target_id).toBe(control.target_id);
+    expect(fake.sent).toHaveLength(calls);
+    expect(page.closed).toBe(false);
+  }));
+
   it("tracks a Muse reply across history hydration and rejects a later turn with the same prompt", () => withTempDir("ovis-muse-", async (dir) => {
     const fake = pages();
     const { controls, panels } = await setup(dir, fake.open);
