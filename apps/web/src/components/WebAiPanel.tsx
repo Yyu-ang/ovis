@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "@ovis/sdk/host";
-import type { WebAiCommand, WebAiState, WebAiView } from "../../../../packages/protocol/web-ai.ts";
+import type { WebAiCommand, WebAiProvider, WebAiState, WebAiView } from "../../../../packages/protocol/web-ai.ts";
 import { MAX_TYPED_TEXT } from "../../../../packages/protocol/browser-control.ts";
 import { host } from "../lib/host.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
@@ -8,9 +8,9 @@ import { usePageVisible } from "../lib/visibility.ts";
 import type { BrowserControlView as Driven } from "../lib/useBrowserControl.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 
-function statusText(status: WebAiState["status"], t: Translate): string {
+function statusText(status: WebAiState["status"], site: string, t: Translate): string {
   switch (status) {
-    case "loading": return t("Opening ChatGPT…");
+    case "loading": return t("Opening {site}…", { site });
     case "ready": return t("Ready");
     case "generating": return t("Generating reply…");
     case "complete": return t("Reply complete");
@@ -23,13 +23,15 @@ function statusText(status: WebAiState["status"], t: Translate): string {
 const reason = (error: unknown): string => error instanceof ApiError ? error.detail : String(error);
 
 interface Props {
+  provider: WebAiProvider;
   id: string;
   pane: string;
   active: boolean;
   driven: Driven;
 }
 
-export function WebAiPanel({ id, pane, active, driven }: Props) {
+export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
+  const site = provider === "muse" ? "Muse" : "ChatGPT";
   const t = useT();
   const [view, setView] = useState<WebAiView>("web");
   const [snapshot, setSnapshot] = useState<WebAiState | null>(null);
@@ -110,11 +112,11 @@ export function WebAiPanel({ id, pane, active, driven }: Props) {
   const person = driven.state?.control?.holder === "person";
   const ready = active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
   return (
-    <section className="flex min-h-0 w-full flex-auto flex-col text-sm" aria-label="ChatGPT" data-session={id}>
+    <section className="flex min-h-0 w-full flex-auto flex-col text-sm" aria-label={site} data-session={id}>
       <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
         <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => setView("web")}>{t("Web page")}</button>
         <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => setView("chat")}>{t("Chat")}</button>
-        <span className="min-w-0 flex-auto text-text-dim" role="status">{statusText(status, t)}</span>
+        <span className="min-w-0 flex-auto text-text-dim" role="status">{statusText(status, site, t)}</span>
         {person
           ? view === "chat" && <button type="button" className="btn" onClick={driven.handBack}>{t("Let the agent continue")}</button>
           : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>}
@@ -124,11 +126,11 @@ export function WebAiPanel({ id, pane, active, driven }: Props) {
         <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
         <p>{t("Agent browser")} · {diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
         <p>{snapshot?.url} · {id}</p>
-        <button type="button" className="btn" disabled={!active || busy || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload ChatGPT")}</button>
+        <button type="button" className="btn" disabled={!active || busy || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
       </details>
       {(failure || actionError || snapshot?.detail) && <div className="flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-2)] wrap-anywhere" role="alert">
         <span className="min-w-0 flex-1">{actionError || failure || snapshot?.detail}</span>
-        {status === "error" && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload ChatGPT")}</button>}
+        {status === "error" && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
         <button type="button" className="btn" disabled={busy} onClick={() => {
           selected.current = false;
           setActionError("");
@@ -145,7 +147,7 @@ export function WebAiPanel({ id, pane, active, driven }: Props) {
         }}>
           {snapshot?.messages.map(({ role, text }, index) => (
             <article key={index} className="mb-[var(--space-4)] whitespace-pre-wrap wrap-anywhere">
-              <strong className="mb-[var(--space-1)] block text-xs text-text-dim">{role === "assistant" ? "ChatGPT" : t("Your message")}</strong>
+              <strong className="mb-[var(--space-1)] block text-xs text-text-dim">{role === "assistant" ? site : t("Your message")}</strong>
               {text}
             </article>
           ))}
@@ -155,7 +157,7 @@ export function WebAiPanel({ id, pane, active, driven }: Props) {
           if (ready && draft.trim()) void run({ op: "send", text: draft });
         }}>
           <textarea className="min-w-0 flex-1 resize-none rounded-md border border-border bg-input p-[var(--space-2)]" data-remote-keys="" rows={2} maxLength={MAX_TYPED_TEXT}
-            aria-label={t("Message ChatGPT")} placeholder={t("Message ChatGPT")} value={draft} disabled={busy} onChange={event => setDraft(event.target.value)}
+            aria-label={t("Message {site}", { site })} placeholder={t("Message {site}", { site })} value={draft} disabled={busy} onChange={event => setDraft(event.target.value)}
             onKeyDown={event => {
               if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
               event.preventDefault();

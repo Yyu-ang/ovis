@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { WEB_AI_ORIGIN, WEB_AI_URL, isWebAiUrl, type WebAiCommand, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
+import { WEB_AI_URLS, isWebAiUrl, webAiProvider, type WebAiProvider, type WebAiCommand, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { browserProxy, findChrome, type ControlledPage } from "./headless-page.ts";
 
 export function webAiDiagnostics(): WebAiState["diagnostics"] {
@@ -27,35 +27,69 @@ interface Snapshot {
   failed: boolean;
 }
 
-// Only the official top-level document may expose messages or receive text. Recheck at each action,
-// including submit after the editor processes its input. A login or challenge stays in the Web view.
-const site = `
-  if (location.origin !== ${JSON.stringify(WEB_AI_ORIGIN)}) return null;
-  const visible = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== "hidden";
-  const find = selector => [...document.querySelectorAll(selector)].find(visible);
-  const editor = find('#prompt-textarea[contenteditable="true"], textarea#prompt-textarea');
-  const stop = find('button[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop streaming"]');
-  const busy = !!(stop || find('[data-is-streaming="true"],.result-streaming'));
-  const draft = () => (editor?.value ?? editor?.innerText ?? "").trim();
-`;
-
-const snapshot = `(() => {
-  ${site}
-  const nodes = [...document.querySelectorAll('[data-message-author-role="user"],[data-message-author-role="assistant"]')].filter(visible);
-  const messages = nodes.map(node => ({role: node.dataset.messageAuthorRole, text: node.innerText.trim()}));
-  const user = nodes.findLast(node => node.dataset.messageAuthorRole === 'user');
-  return {
-    url: location.href, messages, userId: user?.dataset.messageId ?? "",
-    ready: !!editor && !editor.disabled, busy,
-    blocked: location.search.includes('__cf_chl_') || !!find('iframe[src*="challenges.cloudflare.com"], #challenge-running, #challenge-stage, [role="dialog"]') ||
-      /just a moment|checking your browser|verify you are human|请稍候/i.test(document.title),
-    failed: !!find('[data-testid="conversation-turn-error"],[data-testid="error-message"],#main-frame-error')
-  };
-})()`;
+// Site differences stay in the DOM adapter. The task lifecycle and control holder are shared.
+function pageScripts(provider: WebAiProvider) {
+  const muse = provider === "muse";
+  const site = `
+    if (location.origin !== ${JSON.stringify(new URL(WEB_AI_URLS[provider]).origin)}) return null;
+    const visible = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+    const find = selector => [...document.querySelectorAll(selector)].find(visible);
+    const editor = find('${muse ? 'textarea[aria-label="消息"],textarea[aria-label="Message"],textarea[aria-label="Message Muse"]' : 'form .ProseMirror[role="textbox"][contenteditable="true"],#prompt-textarea[contenteditable="true"],textarea#prompt-textarea'}');
+    const box = editor?.closest('${muse ? '[role="button"]' : "form"}');
+    const button = (test, label) => [...box?.querySelectorAll("button") ?? []].find(b =>
+      visible(b) && (b.dataset.testid === test || label.test(b.getAttribute("aria-label") || "")));
+    const stop = button("stop-button", /^(停止|停止生成|停止回复|Stop|Stop generating|Stop streaming|Stop response)$/i);
+    const busy = !!(stop || find('${muse ? '[data-hatch-markdown-streaming="true"]' : '[data-is-streaming="true"],.result-streaming'}'));
+    const draft = () => (editor?.value ?? editor?.innerText ?? "").trim();
+  `;
+  const messages = muse ? `
+    const nodes = [...document.querySelectorAll('[data-message-item][data-message-role]')].filter(visible);
+    const messages = nodes.filter(n => ["user", "assistant"].includes(n.dataset.messageRole)).map(n => {
+      const role = n.dataset.messageRole;
+      const bubbles = [...n.querySelectorAll(".hatch-chat-groupable-bubble")].filter(visible);
+      const content = bubbles.flatMap(b => {
+        const body = [...b.querySelectorAll(role === "user" ? "p.whitespace-pre-wrap" : "[data-hatch-markdown-streaming]")].filter(visible);
+        return body.length ? body : [b];
+      });
+      return { role, text: content.map(el => el.innerText.trim()).join("\\n") };
+    });
+    const user = nodes.findLast(n => n.dataset.messageRole === "user");
+  ` : `
+    const nodes = [...document.querySelectorAll('[data-message-author-role="user"],[data-message-author-role="assistant"]')].filter(visible);
+    // Some versions of the web client only mark the turn container and its visible message body.
+    const rows = nodes.length ? nodes.map(node => ({node, role: node.dataset.messageAuthorRole, body: node})) :
+      [...document.querySelectorAll('main article, main section[data-turn], main [data-turn-id]')]
+        .filter(visible).flatMap(node => {
+          const question = node.querySelector(".user-message-bubble-color");
+          const answer = node.querySelector(".markdown");
+          const role = node.dataset.turn || (question ? "user" : answer ? "assistant" : "");
+          const body = role === "user" ? question ?? node.querySelector(".whitespace-pre-wrap") : answer;
+          if (!visible(body) || !["user", "assistant"].includes(role)) return [];
+          return [{ node, role, body }];
+        }).filter((row, index, list) => list.findIndex(item => item.body === row.body) === index);
+    const messages = rows.map(({role, body}) => ({role, text: body.innerText.trim()}));
+    const user = rows.findLast(row => row.role === "user")?.node;
+  `;
+  const snapshot = `(() => {
+    ${site}
+    ${messages}
+    return {
+      url: location.href, messages, userId: user?.dataset.messageId ?? user?.dataset.turnId ?? "",
+      ready: !!editor && !editor.disabled, busy,
+      blocked: location.search.includes('__cf_chl_') || !!find('#challenge-running, #challenge-stage, [role="dialog"]') ||
+        (!editor && (!!document.querySelector('iframe[src*="challenges.cloudflare.com"],#challenge-form,#cf-wrapper') || !!find('input[autocomplete="username"]') ||
+          /just a moment|checking your browser|verify you are human|请稍候/i.test(document.title) ||
+          [...document.querySelectorAll('button,a')].some(e=>visible(e)&&/^(登录|Log in|Sign in)$/i.test(e.innerText)))),
+      failed: !!find('[data-testid="conversation-turn-error"],[data-testid="error-message"],#main-frame-error')
+    };
+  })()`;
+  return { site, snapshot };
+}
 
 interface WebTask {
   id: string;
   previousUser: string;
+  submittedUser?: string;
   conversation: string | null;
   users: number;
   text: string;
@@ -72,20 +106,30 @@ export class WebAiFailure extends Error {}
 
 /** One in-flight turn per real page. A previous answer must never satisfy a new wait. */
 export class WebAiPage {
+  private readonly provider: WebAiProvider;
+  private readonly scripts: ReturnType<typeof pageScripts>;
+
+  constructor(url: string) {
+    const provider = webAiProvider(url);
+    if (!provider) throw new WebAiFailure("Unsupported Web AI site.");
+    this.provider = provider;
+    this.scripts = pageScripts(provider);
+  }
+
   private task: WebTask | null = null;
 
   private async read(page: ControlledPage): Promise<Result> {
-    const data = await page.evaluate(snapshot) as Snapshot | null;
+    const data = await page.evaluate(this.scripts.snapshot) as Snapshot | null;
     const task = this.task;
     const result = (status: Result["status"], detail = ""): Result =>
       ({ status, detail, url: data?.url ?? page.url(), messages: data?.messages ?? [], task_id: task?.id ?? null });
-    if (!data || !isWebAiUrl(data.url)) {
+    if (!data || webAiProvider(data.url) !== this.provider) {
       return page.url().startsWith("chrome-error:") || page.url().startsWith("edge-error:")
-        ? result("error", "Cannot connect to ChatGPT. Check the browser proxy and reload.")
+        ? result("error", "Cannot connect to the site. Check the browser proxy and reload.")
         : result("blocked", "Complete sign-in or check the connection in Web view.");
     }
     if (data.blocked) return result("blocked", "Complete verification or dismiss the dialog in Web view.");
-    if (data.failed) return result("error", "ChatGPT reported an error. Check Web view before retrying.");
+    if (data.failed) return result("error", "The site reported an error. Check Web view before retrying.");
     const last = data.messages.at(-1);
     if (task) {
       const current = conversation(data.url);
@@ -95,16 +139,20 @@ export class WebAiPage {
       }
       task.conversation ??= current;
       const users = data.messages.filter(message => message.role === "user");
-      const advanced = users.length > task.users || (data.userId !== "" && data.userId !== task.previousUser);
-      if (task.interrupted && !data.busy && users.length <= task.users + 1) return result("interrupted");
-      if (!advanced) {
+      // Muse hydrates older messages after the composer and virtualizes rows. Count alone cannot identify the turn.
+      const advanced = data.userId ? data.userId !== task.previousUser : users.length > task.users;
+      const matches = users.at(-1)?.text.trim().replace(/\s+/g, " ") === task.text;
+      if (task.interrupted && !data.busy && !advanced && !task.submittedUser) return result("interrupted");
+      if (!advanced || (!matches && !task.submittedUser && this.provider === "muse")) {
         if (Date.now() - task.started > 30_000 && !data.busy) return result("error", "Submission unconfirmed. Check Web view before retrying.");
         return result("generating");
       }
-      if (users.length > task.users + 1 || users.at(-1)?.text.trim().replace(/\s+/g, " ") !== task.text) {
+      if (!matches || (!data.userId && users.length > task.users + 1) || (task.submittedUser && task.submittedUser !== data.userId)) {
         this.task = null;
         return { ...result("error", "The conversation changed."), task_id: null };
       }
+      if (data.userId && !data.busy) task.submittedUser = data.userId;
+      if (task.interrupted && !data.busy) return result("interrupted");
       if (!data.busy && (last?.role !== "assistant" || !last.text) && Date.now() - (task.changed ?? task.started) > 30_000) {
         return result("error", "No reply appeared. Check the last turn in Web view.");
       }
@@ -120,18 +168,19 @@ export class WebAiPage {
       return result("complete");
     }
     if (data.busy) return result("generating");
-    if (!data.ready) return result("loading", "Waiting for the ChatGPT composer. Check sign-in in Web view.");
+    if (!data.ready) return result("loading", "Waiting for the message composer. Check sign-in in Web view.");
     return result(last?.role === "assistant" && last.text ? "complete" : "ready");
   }
 
   async run(page: ControlledPage, command: WebAiCommand, guard: () => void): Promise<Result> {
+    const { site } = this.scripts;
     if (command.op === "send") {
       const state = await this.read(page);
       if (state.status !== "ready" && state.status !== "complete" && state.status !== "interrupted") {
         throw new WebAiFailure(state.detail || "The previous turn is still running.");
       }
-      const before = await page.evaluate(snapshot) as Snapshot | null;
-      if (!before?.ready || before.busy || before.blocked || before.url !== state.url) throw new WebAiFailure("ChatGPT is not ready.");
+      const before = await page.evaluate(this.scripts.snapshot) as Snapshot | null;
+      if (!before?.ready || before.busy || before.blocked || before.url !== state.url) throw new WebAiFailure("The site is not ready.");
       const text = JSON.stringify(command.text.replace(/\r\n?/g, "\n"));
       guard();
       const typed = await page.evaluate(`(() => {
@@ -146,7 +195,7 @@ export class WebAiPage {
         const sent = await page.evaluate(`(() => {
           ${site}
           if (!editor || busy || find('[role="dialog"]') || draft() !== ${text}.trim() || location.href !== ${JSON.stringify(before.url)}) return null;
-          const submit = find('button[data-testid="send-button"],button[aria-label="Send prompt"]');
+          const submit = button("send-button", /^(发送|发送消息|发送提示|Send|Send message|Send prompt)$/i);
           if (!submit || submit.disabled || submit.getAttribute("aria-disabled") === "true") return false;
           submit.click();
           return true;
@@ -174,7 +223,7 @@ export class WebAiPage {
       const state = await this.read(page).catch(() => null);
       if (state?.status === "generating") throw new WebAiFailure("Interrupt the turn before reloading.");
       guard();
-      await page.navigate(state && isWebAiUrl(state.url) ? webAiAddress(state.url) : WEB_AI_URL);
+      await page.navigate(state && webAiProvider(state.url) === this.provider ? webAiAddress(state.url) : WEB_AI_URLS[this.provider]);
       this.task = null;
     }
     return this.read(page);

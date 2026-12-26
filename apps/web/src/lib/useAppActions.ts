@@ -352,9 +352,9 @@ export function useAppActions({
       reopenPanel: canReopenPanel ? () => { setDrawerOpen(false); reopenClosedPanel(); } : null,
       // the page is this PC's whichever PC is selected: the browser reaches it under the app's own host,
       // which in the hosted shell is not the PC (and its frame-src frames no other port)
-      openWebAi: selectedMachineId === LOCAL_MACHINE && selectedPaneId !== null && auth?.role !== "watch" && shellMode() !== "relay" ? () => {
+      openWebAi: selectedMachineId === LOCAL_MACHINE && selectedPaneId !== null && auth?.role !== "watch" && shellMode() !== "relay" ? (provider) => {
         setDrawerOpen(false);
-        void openWebAi().catch((err: unknown) => setLayoutNotice(err instanceof ApiError ? err.detail : String(err)));
+        void openWebAi(provider).catch((err: unknown) => setLayoutNotice(err instanceof ApiError ? err.detail : String(err)));
       } : null,
       openLocalPage: settings.webLinks === "panel" && shellMode() !== "relay" ? (url) => { setDrawerOpen(false); openWebPage(url, false, LOCAL_MACHINE); } : null,
       searchConversation: selectedSearchable && selectedPaneId !== null ? () => requestSearch(split ? split.active : soloSlot, selectedMachineId, selectedPaneId) : null,

@@ -158,7 +158,7 @@ export {
 } from "./surface.ts";
 
 export type { WebAiDriver, WebAiApi } from "./web-ai.ts";
-export type { WebAiSession, WebAiState } from "../protocol/web-ai.ts";
+export type { WebAiProvider, WebAiSession, WebAiState } from "../protocol/web-ai.ts";
 export type { BrowserPanel, BrowserPanelDisplay, BrowserPanelOwner, BrowserRefusal } from "../protocol/browser-panel.ts";
 export type { ActionResult, AgentAction, BrowserControl, ControlAction, ControlCdp, ControlFrame, ControlStarted, ControlState, PageElement, PageRead, PersonInput } from "../protocol/browser-control.ts";
 export type { ConversationSearchResponse } from "../protocol/conversation-search.ts";

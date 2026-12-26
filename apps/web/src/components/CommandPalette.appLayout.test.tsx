@@ -228,14 +228,17 @@ describe("the command palette on a PC the Herdr app lays out", () => {
   });
 
   it("opens a Web AI session only when online and the selected pane supports it", async () => {
-    let opened = 0;
-    const requests = actionsOf(TUI, { openWebAi: () => { opened += 1; } });
+    const opened: string[] = [];
+    const requests = actionsOf(TUI, { openWebAi: provider => { opened.push(provider); } });
     const name = "New Web AI session (ChatGPT)";
     expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, false)).not.toContain(name);
     expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, true, true)).not.toContain(name);
     expect(await rows(TUI, "p1", ">chatgpt", requests, snapshot, true)).toContain(name);
     await act(async () => oneInDoc("#palette-item-0").click());
-    expect(opened).toBe(1);
+    expect(opened).toEqual(["chatgpt"]);
+    expect(await rows(TUI, "p1", ">muse", requests, snapshot, true)).toContain("New Web AI session (Muse)");
+    await act(async () => oneInDoc("#palette-item-0").click());
+    expect(opened).toEqual(["chatgpt", "muse"]);
   });
 
   it("opens a page this PC serves from a typed address, only where pages open in the app", async () => {

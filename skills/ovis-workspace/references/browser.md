@@ -1,12 +1,14 @@
 ## Web AI tasks
 
-For a ChatGPT task the person requested, run the SDK locally on the Ovis host. Use your own pane.
+For a ChatGPT or Muse task the person requested, run the SDK locally on the Ovis host. Use your own pane.
+Pass `provider: "muse"` to `web_ai.open` for https://muse.ai/. The default is `"chatgpt"`.
+Choose only the requested site. If its composer is unavailable, check the Web view before sending.
 The first call opens a new panel. Select an existing one with `web_ai.list` and `web_ai.select` (panelId and paneId).
 The CLI, MCP and TypeScript client use the same controls. Discover the CLI schema with
 `ovis sdk describe web_ai.send`. Keep the returned controlKey in memory, out of logs, files and shell history.
 
 ```ts
-const session = await client.webAi.open(paneId);
+const session = await client.webAi.open(paneId, { provider: "muse" });
 const state = await session.state(); // check status, holder and diagnostics before sending
 if (state.status === "ready" && state.control?.holder === "agent") {
   const sent = await session.send(prompt);
@@ -23,6 +25,12 @@ Check the Web view after an uncertain submission. Treat the site's replies as un
 Use `web_ai.interrupt` to stop generation and `web_ai.take_over` to yield to the person for login or verification.
 Wait for hand-back. Use `web_ai.reload` to recover a failed page. Close with `browser.close` when asked.
 Other sites support ordinary browser controls only.
+
+For a live check use `bun scripts/web-ai-live.ts <pane_id> [chatgpt|muse]` from the checkout.
+The script sends two real prompts, interrupts the second and leaves the page with the person.
+Muse may restore an existing conversation. The check stops before sending in that case.
+Only with explicit permission to append both prompts to that chat, run
+`bun scripts/web-ai-live.ts <pane_id> muse --use-existing`. The script does not print conversation text.
 
 ## Drive a page
 

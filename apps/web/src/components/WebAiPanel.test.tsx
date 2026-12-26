@@ -35,9 +35,27 @@ afterEach(async () => {
   request.mockRestore();
 });
 
-const show = (active = true) => page.render(<SettingsProvider><WebAiPanel id="a" pane="p" active={active} driven={driven} /></SettingsProvider>);
+const show = (active = true) => page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active={active} driven={driven} /></SettingsProvider>);
 const click = (name: string) => act(async () => {
   [...document.querySelectorAll("button")].find(b => b.textContent === name)!.click();
+});
+
+it("names Muse in both views and only submits to the selected panel", async () => {
+  const muse = { ...control, panel_id: "b", url: "https://muse.ai/" };
+  select.mockResolvedValue({ control: muse });
+  request.mockResolvedValue({ ...initial, control: muse, url: muse.url, messages: [{ role: "assistant", text: "Muse reply" }] });
+  const other = { ...driven, state: { ...driven.state, control: muse } };
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" id="b" pane="p" active driven={other} /></SettingsProvider>);
+  expect(document.body.textContent).toContain("Reload Muse");
+  await click("Chat");
+  expect(page.one("article").textContent).toContain("Muse reply");
+  expect(page.one("textarea").getAttribute("aria-label")).toBe("Message Muse");
+  await page.type(page.one("textarea"), "hello");
+  await click("Send");
+  await click("Web page");
+  expect(document.body.textContent).not.toContain("ChatGPT");
+  expect(select.mock.calls.map(([id]) => id)).toEqual(["b"]);
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toEqual([["b", { op: "send", text: "hello" }]]);
 });
 
 it("keeps the same page while switching, follows a live reply and never resends", async () => {

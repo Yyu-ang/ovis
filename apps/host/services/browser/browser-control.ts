@@ -20,7 +20,7 @@ import {
   type ActionResult, type AgentAction, type BrowserControl, type ControlAction, type ControlAgent, type ControlFrame,
   type ControlStarted, type ControlState, type PageRead, type PersonInput,
 } from "../../../../packages/protocol/browser-control.ts";
-import { isWebAiUrl, type WebAiCommand, type WebAiSelected, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
+import { isWebAiUrl, webAiProvider, type WebAiCommand, type WebAiSelected, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { WebAiFailure, WebAiPage, webAiAddress, webAiDiagnostics } from "./web-ai.ts";
 import { LOCAL_MACHINE, type Machine } from "../../../../packages/protocol/machines.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
@@ -168,7 +168,7 @@ export class BrowserControls {
     }
     const key = this.newKey();
     const control: Control = {
-      ...(isWebAiUrl(panel.url) ? { webAi: new WebAiPage() } : {}),
+      ...(isWebAiUrl(panel.url) ? { webAi: new WebAiPage(panel.url) } : {}),
       panelId, agent, fresh, keyHash: hash(key), startedAt: this.now(), page: null, holder: "agent", personUntil: 0, lastAction: null,
       lane: Promise.resolve(), turn: 0, inflight: null, ended: false, release: undefined, cdp: new Set(),
     };
@@ -404,6 +404,9 @@ export class BrowserControls {
       if (control.ended || signal?.aborted) throw new BrowserPanelRefused("browser_control_ended");
       if (key !== null) this.keyed(panelId, key);
       if (!changes) return;
+      if (command.op !== "reload" && webAiProvider(page.url()) !== webAiProvider(panel.url)) {
+        throw new ActionFailed("Return to the original Web AI site before acting.");
+      }
       if (key !== null) this.agentTurn(control, turn);
       else if (turn !== control.turn) throw new BrowserPanelRefused("browser_control_paused");
     };
@@ -417,7 +420,7 @@ export class BrowserControls {
         try { return await session.run(page, command, check); }
         catch (error) {
           if (error instanceof BrowserPanelRefused) throw error;
-          throw new ActionFailed(error instanceof WebAiFailure ? error.message : "Unable to read ChatGPT. Check Web view and reload if necessary.");
+          throw new ActionFailed(error instanceof WebAiFailure ? error.message : "Unable to read the Web AI page. Check Web view and reload if necessary.");
         }
       });
       if (control.ended) throw new BrowserPanelRefused("browser_control_ended");

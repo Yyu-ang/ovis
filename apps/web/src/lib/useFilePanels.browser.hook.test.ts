@@ -39,8 +39,8 @@ afterEach(async () => {
   await page.close();
 });
 
-it("opens ChatGPT on a phone with the id the host assigned to this pane", async () => {
-  const url = "https://chatgpt.com/";
+it.each(["chatgpt", "muse"] as const)("opens %s on a phone with the id the host assigned to this pane", async provider => {
+  const url = provider === "muse" ? "https://muse.ai/" : "https://chatgpt.com/";
   const open = spyOn(host.browser, "open").mockResolvedValue({
     id: "ai", machine_id: "local", url, runs_in: "pc", profile: "agent",
     owners: [{ pane_id: "p1", tab_id: "t1" }], opened_at: 1,
@@ -54,7 +54,7 @@ it("opens ChatGPT on a phone with the id the host assigned to this pane", async 
   }
   try {
     await page.render(createElement(Phone));
-    await act(async () => { await panels.openWebAi(); });
+    await act(async () => { await panels.openWebAi(provider); });
     expect(open).toHaveBeenCalledWith({ machine_id: "local", pane_id: "p1", url });
     expect(browserPanels.shown()?.panelId).toBe("ai");
     expect(panels.webPage).toBe("site:" + url);

@@ -1,3 +1,4 @@
+import type { WebAiProvider } from "../../../../packages/protocol/web-ai.ts";
 import type { SplitPaneDirection } from "../../../../packages/protocol/protocol.ts";
 import type { ZoomMode } from "./layoutMap.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
@@ -55,7 +56,7 @@ export interface AppActions {
   refresh: () => void;
   openFiles: (() => void) | null;
   reopenPanel?: (() => void) | null;
-  openWebAi?: (() => void) | null;
+  openWebAi?: ((provider: WebAiProvider) => void) | null;
   openLocalPage: ((url: string) => void) | null;
   searchConversation: (() => void) | null;
   /**

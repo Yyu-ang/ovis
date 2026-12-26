@@ -579,7 +579,7 @@ export async function invokeSurface(
     case "web_ai.open":
     case "web_ai.select": {
       const { panelId, controlKey } = toolName === "web_ai.open"
-        ? await target.webAi.open(args.paneId, { signal })
+        ? await target.webAi.open(args.paneId, { provider: args.provider, signal })
         : await target.webAi.select(args.panelId, args.paneId, { signal });
       return { panelId, controlKey };
     }

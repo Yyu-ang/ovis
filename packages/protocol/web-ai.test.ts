@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { WEB_AI_URL, WEB_AI_VIEWS, isWebAiUrl, isWebAiView, parseWebAiSession, sameWebAiSession, webAiSessionOfPanel, webAiSessionViews, webAiSessions, type WebAiSession } from "./web-ai.ts";
+import { WEB_AI_URL, WEB_AI_URLS, WEB_AI_VIEWS, webAiProvider, isWebAiUrl, isWebAiView, parseWebAiSession, sameWebAiSession, webAiSessionOfPanel, webAiSessionViews, webAiSessions, type WebAiSession } from "./web-ai.ts";
 import type { BrowserPanel } from "./browser-panel.ts";
 
 const panel = (url: string, id = "bp_1"): BrowserPanel => ({
@@ -16,6 +16,25 @@ describe("isWebAiUrl", () => {
     expect(isWebAiUrl("https://example.com/")).toBe(false);
     expect(isWebAiUrl(null)).toBe(false);
     expect(isWebAiUrl(123)).toBe(false);
+  });
+});
+
+describe("webAiProvider", () => {
+  it("selects an exact origin and keeps the original ChatGPT default", () => {
+    expect(WEB_AI_URL).toBe(WEB_AI_URLS.chatgpt);
+    expect(webAiProvider("https://chatgpt.com/c/abc")).toBe("chatgpt");
+    expect(webAiProvider(WEB_AI_URLS.muse)).toBe("muse");
+    expect(webAiProvider("https://MUSE.AI:443/?view=active")).toBe("muse");
+    for (const bad of ["https://muse.ai.example/", "https://www.muse.ai/", "http://muse.ai/", "https://muse.ai:444/",
+      "https://muse.ai@chatgpt.com/", "blob:https://muse.ai/abc", "blob:https://chatgpt.com/abc", "invalid", null]) {
+      expect(webAiProvider(bad)).toBeNull();
+    }
+  });
+
+  it("preserves both providers in session lists and wire records", () => {
+    const sessions = webAiSessions([panel(WEB_AI_URL, "a"), panel(WEB_AI_URLS.muse, "b")]);
+    expect(sessions.map(session => webAiProvider(session.url))).toEqual(["chatgpt", "muse"]);
+    expect(parseWebAiSession(sessions[1])).toEqual(sessions[1]!);
   });
 });
 

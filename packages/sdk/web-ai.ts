@@ -1,5 +1,5 @@
 import { MAX_TYPED_TEXT } from "../protocol/browser-control.ts";
-import { WEB_AI_URL, webAiSessions, type WebAiState } from "../protocol/web-ai.ts";
+import { WEB_AI_URLS, webAiSessions, type WebAiProvider, type WebAiState } from "../protocol/web-ai.ts";
 import { browserRequests } from "./browser-requests.ts";
 import type { BrowserApi, BrowserPanelOptions } from "./browser.ts";
 import { OvisError } from "./errors.ts";
@@ -77,9 +77,13 @@ export function createWebAiApi(transport: OvisTransport, browser: BrowserApi, ma
       localOnly();
       return webAiSessions(await browser.list(options));
     },
-    async open(paneId: string, options?: BrowserPanelOptions) {
+    async open(paneId: string, options?: BrowserPanelOptions & { provider?: WebAiProvider | undefined }) {
       localOnly();
-      const { panel } = await browser.open(paneId, WEB_AI_URL, { profile: "agent", signal: options?.signal });
+      const provider = options?.provider === undefined ? "chatgpt" : options.provider;
+      if (typeof provider !== "string" || !Object.hasOwn(WEB_AI_URLS, provider)) {
+        throw new OvisError({ kind: "usage", code: "invalid_arguments", message: "Web AI provider must be chatgpt or muse." });
+      }
+      const { panel } = await browser.open(paneId, WEB_AI_URLS[provider], { profile: "agent", signal: options?.signal });
       return select(panel.id, paneId, options);
     },
     select,

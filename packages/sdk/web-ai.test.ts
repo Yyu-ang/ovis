@@ -1,28 +1,30 @@
 import { describe, expect, it } from "bun:test";
 import { KEY_HEADER } from "../protocol/browser-control.ts";
-import { WEB_AI_URL } from "../protocol/web-ai.ts";
 import { makeFakeClient } from "./client.fixture.ts";
 import { invokeSurface } from "./surface.ts";
 
 const paneId = "w1:p1";
 const panelId = "bp_0123456789abcdef";
-const panel = { id: panelId, url: WEB_AI_URL, owners: [{ pane_id: paneId, tab_id: "w1:t1" }] };
 const credentials = { panelId, controlKey: "secret" };
 const timeout = () => Response.json({ error: { code: "web_ai_timeout" } }, { status: 408 });
 
 describe("Web AI tasks", () => {
-  it("uses the actual panel and header key for the SDK and CLI, renewing only wait", async () => {
+  it.each([
+    [undefined, "https://chatgpt.com/"],
+    ["muse", "https://muse.ai/"],
+  ] as const)("opens provider %s via the SDK and CLI and renews only wait", async (provider, expectedUrl) => {
+    const panel = { id: panelId, url: expectedUrl, owners: [{ pane_id: paneId, tab_id: "w1:t1" }] };
     const operations: string[] = [];
     let waits = 0;
     await using client = makeFakeClient((url, init) => {
       const path = new URL(url).pathname;
       const headers = new Headers(init?.headers);
-      const body = JSON.parse(String(init?.body ?? "{}"));
+      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}");
       expect(headers.get("x-ovis-client")).toBe("sdk");
       expect(JSON.stringify(body)).not.toContain(credentials.controlKey);
       if (path === "/api/browser-panels") {
         if (init?.method === "GET") return Response.json({ panels: [panel, { ...panel, url: "https://example.org/" }] });
-        expect(body).toMatchObject({ pane_id: paneId, url: WEB_AI_URL, profile: "agent", machine_id: "local" });
+        expect(body).toMatchObject({ pane_id: paneId, url: expectedUrl, profile: "agent", machine_id: "local" });
         return Response.json({ panel });
       }
       expect(path).toBe(`/api/browser-panels/${panelId}/control/web-ai`);
@@ -41,7 +43,7 @@ describe("Web AI tasks", () => {
       return Response.json({ task_id: "task", status: "complete", messages: [{ role: "assistant", text: "reply" }] });
     });
     expect(await invokeSurface(client, "web_ai.list", {}, { readOnly: true })).toMatchObject([{ id: panelId }]);
-    expect(await invokeSurface(client, "web_ai.open", { paneId })).toEqual(credentials);
+    expect(await invokeSurface(client, "web_ai.open", provider ? { paneId, provider } : { paneId })).toEqual(credentials);
     expect(await invokeSurface(client, "web_ai.select", { paneId, panelId })).toEqual(credentials);
     await invokeSurface(client, "web_ai.send", { ...credentials, text: "test" });
     expect(await invokeSurface(client, "web_ai.wait", { ...credentials, taskId: "task" })).toMatchObject({ status: "complete" });
@@ -55,6 +57,7 @@ describe("Web AI tasks", () => {
     let requests = 0;
     await using client = makeFakeClient(() => ++requests === 1 ? timeout() : Response.json({ task_id: "other" }));
     const driver = client.webAi.driver(panelId, credentials.controlKey);
+    await expect(invokeSurface(client, "web_ai.open", { paneId, provider: "other" })).rejects.toMatchObject({ code: "invalid_arguments" });
     await expect(client.machine("desk").webAi.open(paneId)).rejects.toMatchObject({ code: "browser_wrong_pc" });
     await expect(invokeSurface(client, "web_ai.read", credentials, { readOnly: true })).rejects.toMatchObject({ code: "read_only" });
     await expect(driver.send(" ")).rejects.toMatchObject({ code: "invalid_arguments" });

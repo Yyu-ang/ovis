@@ -1,12 +1,12 @@
 /**
- * A Web AI session: the official ChatGPT web page (https://chatgpt.com/) opened as a browser panel
+ * A Web AI session: an official ChatGPT or Muse page opened as a browser panel
  * (packages/protocol/browser-panel.ts), so the original page, its own sign-in and its own UI are kept
  * intact instead of being re-implemented through a model API.
  *
  * What a Web AI session is, stated on every record:
  * - `id`: the panel id that holds the page (packages/protocol/browser-panel.ts `BrowserPanel.id`). The session and
  *   the panel are one thing, so the session's lifetime, its owners and its agent control are the panel's.
- * - `url`: the page address the panel holds; it is on the Web AI site, https://chatgpt.com/ and its paths.
+ * - `url`: the page address the panel holds; it belongs to one of the supported sites.
  * - `views`: the views the session can be shown in. `web` is the original page the panel frames; `chat` is an
  *   Ovis-native concise rendering of the same real session (same panel, same cookies, same generation). Switching
  *   between them changes only which view is drawn; it never opens, sends or closes anything, so a task sent in one
@@ -23,7 +23,9 @@
 import type { BrowserControl } from "./browser-control.ts";
 import type { BrowserPanel } from "./browser-panel.ts";
 
-export const WEB_AI_URL = "https://chatgpt.com/";
+export const WEB_AI_URLS = { chatgpt: "https://chatgpt.com/", muse: "https://muse.ai/" } as const;
+export type WebAiProvider = keyof typeof WEB_AI_URLS;
+export const WEB_AI_URL = WEB_AI_URLS.chatgpt;
 export const WEB_AI_ORIGIN = "https://chatgpt.com";
 export const WEB_AI_VIEWS = ["web", "chat"] as const;
 export type WebAiView = (typeof WEB_AI_VIEWS)[number];
@@ -40,15 +42,19 @@ export interface WebAiSession {
 /** Whether `value` is a Web AI view. */
 export const isWebAiView = (value: unknown): value is WebAiView => typeof value === "string" && (WEB_AI_VIEWS as readonly string[]).includes(value);
 
-/** Whether `value` is a URL on the Web AI site (https://chatgpt.com/ and its paths). */
-export const isWebAiUrl = (value: unknown): value is string => {
-  if (typeof value !== "string") return false;
+/** An exact HTTPS origin, excluding credentials and schemes such as blob: that inherit an origin. */
+export function webAiProvider(value: unknown): WebAiProvider | null {
+  if (typeof value !== "string") return null;
   try {
-    return new URL(value).origin === WEB_AI_ORIGIN;
-  } catch {
-    return false;
-  }
-};
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+    if (url.origin === WEB_AI_ORIGIN) return "chatgpt";
+    if (url.origin + "/" === WEB_AI_URLS.muse) return "muse";
+  } catch { return null; }
+  return null;
+}
+
+export const isWebAiUrl = (value: unknown): value is string => webAiProvider(value) !== null;
 
 /** The Web AI session held by `panel`, or null when the panel is not one. */
 export function webAiSessionOfPanel(panel: BrowserPanel): WebAiSession | null {

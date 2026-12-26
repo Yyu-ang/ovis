@@ -47,7 +47,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "The agent's browser on {pc}, with a profile of its own: not this browser's cookies or sign-ins": "{pc} 上的智能体浏览器，使用自己的配置文件，不使用此浏览器的 Cookie 和登录信息",
   "The agent's browser on {pc} shows this site while an agent drives it.": "智能体操作此网站时，由 {pc} 上的智能体浏览器显示。",
   "Starting the agent's browser…": "正在启动智能体的浏览器…",
-  "Opening ChatGPT…": "正在打开 ChatGPT…",
+  "Opening {site}…": "正在打开 {site}…",
   "Generating reply…": "正在生成回复…",
   "Reply complete": "回复完成",
   "Continue in the web view": "请切换到网页继续操作",
@@ -58,7 +58,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "Stop reply": "停止生成",
   "Agent browser": "智能体浏览器",
   "Browser missing": "未找到浏览器",
-  "Reload ChatGPT": "重新加载 ChatGPT",
+  "Reload {site}": "重新加载 {site}",
   "Your message": "你的消息",
-  "Message ChatGPT": "给 ChatGPT 发消息",
+  "Message {site}": "给 {site} 发消息",
 };

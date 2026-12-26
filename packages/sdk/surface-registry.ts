@@ -782,17 +782,17 @@ const SURFACE_SPECS = [
   // web_ai.*
   {
     name: "web_ai.list", category: "browser", access: "read",
-    description: "List local ChatGPT sessions by panel id, even when two have the same URL.",
+    description: "List local ChatGPT and Muse sessions by panel id, even when two have the same URL.",
     schema: z.strictObject({}),
   },
   {
     name: "web_ai.open", category: "browser", access: "write",
-    description: "Open ChatGPT beside this local pane. Returns panelId and a secret controlKey for this task.",
-    schema: z.strictObject({ paneId: NON_EMPTY }),
+    description: "Open ChatGPT (default) or Muse beside this local pane. Returns panelId and a secret controlKey for this task.",
+    schema: z.strictObject({ paneId: NON_EMPTY, provider: z.enum(["chatgpt", "muse"]).optional() }),
   },
   {
     name: "web_ai.select", category: "browser", access: "write",
-    description: "Select an existing local ChatGPT panel in your pane and obtain a new controlKey.",
+    description: "Select an existing local Web AI panel in your pane and obtain a new controlKey.",
     schema: z.strictObject({ paneId: NON_EMPTY, panelId: PANEL_ID }),
   },
   {
@@ -817,7 +817,7 @@ const SURFACE_SPECS = [
   },
   {
     name: "web_ai.interrupt", category: "browser", access: "write",
-    description: "Stop the current generation in ChatGPT.",
+    description: "Stop the current generation on the selected site.",
     schema: BROWSER_DRIVER_SCHEMA,
   },
   {
