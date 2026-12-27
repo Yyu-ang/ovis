@@ -1,6 +1,6 @@
 /**
  * The browser panels this server keeps (packages/protocol/browser-panel.ts): which tabs hold which page of which PC.
- * A panel is opened from a pane and belongs to that pane's tab. It lasts until its last owner lets go, or goes with
+ * A standalone panel owns its tab until closed. A linked panel is opened from a pane and belongs to that pane's tab. It lasts until its last owner lets go, or goes with
  * its tab, and is written to `browser-panels.json`, so a reconnect, a reload and a restart of this server find it.
  *
  * Nothing runs for a panel on this PC but one thing: a page of an SSH PC is reached through a port this server
@@ -26,10 +26,11 @@ import { MachineForwardError } from "../machines/port-forward.ts";
 
 export const BROWSER_PANELS_FILE = "browser-panels.json";
 /**
- * The file's version: 2 once it holds a site (`runs_in: pc`) or an owner's `placement`, which a reader of version 1
+ * Version 3 protects independent tabs from older roster cleanup. Otherwise use 2 for a site (`runs_in: pc`) or an owner's `placement`, which a reader of version 1
  * would drop; 1 otherwise, which every release reads. A file of a newer version is kept as it is and never written.
  */
-const FILE_VERSION = 2;
+const FILE_VERSION = 3;
+const LINKED_VERSION = 2;
 const PLAIN_VERSION = 1;
 const FORWARD_BIND = "127.0.0.1";
 /**
@@ -98,7 +99,7 @@ function ownerOf(value: unknown): KeptOwner | null {
   return {
     tab_id: value["tab_id"], pane_id: value["pane_id"],
     ...(text(value["terminal_id"]) ? { terminal_id: value["terminal_id"] } : {}), ...(text(value["herdr_lifetime"]) ? { herdr_lifetime: value["herdr_lifetime"] } : {}),
-    ...(value["placement"] === "pane" ? { placement: "pane" } : {}),
+    ...(value["placement"] === "pane" || value["placement"] === "standalone" ? { placement: value["placement"] } : {}),
   };
 }
 
@@ -115,6 +116,10 @@ function keptPanel(value: unknown): KeptPanel | null {
   if (value["runs_in"] !== drawn.runs_in || value["profile"] !== drawn.profile) return null;
   const owners = Array.isArray(value["owners"]) ? value["owners"].map(ownerOf) : [];
   if (owners.length === 0 || owners.includes(null)) return null;
+  if (owners.some(owner => owner?.placement === "standalone" && (
+    owners.length !== 1 || owner.tab_id !== value["id"] || owner.pane_id !== value["id"] || owner.terminal_id !== undefined
+    || owner.herdr_lifetime !== undefined || value["machine_id"] !== LOCAL_MACHINE
+  ))) return null;
   return { id: value["id"], machine_id: value["machine_id"], url, ...drawn, owners: owners as KeptOwner[], opened_at: value["opened_at"] };
 }
 
@@ -165,7 +170,7 @@ export class BrowserPanels {
       console.error(`${this.path} was written by a newer Ovis; browser panels start empty here and that file is left as it is`);
       return;
     }
-    const rows = (version === FILE_VERSION || version === PLAIN_VERSION) && Array.isArray(document?.["panels"]) ? document["panels"] as unknown[] : null;
+    const rows = (version === FILE_VERSION || version === LINKED_VERSION || version === PLAIN_VERSION) && Array.isArray(document?.["panels"]) ? document["panels"] as unknown[] : null;
     this.damaged = rows === null;
     for (const row of rows ?? []) {
       const panel = keptPanel(row);
@@ -186,7 +191,9 @@ export class BrowserPanels {
     try {
       const panels = [...this.panels.values()];
       const newer = panels.some((panel) => panel.runs_in === "pc" || panel.owners.some((owner) => owner.placement !== undefined));
-      writeStateDocument(this.path, JSON.stringify({ v: newer ? FILE_VERSION : PLAIN_VERSION, panels }), this.damaged);
+      const standalone = panels.some(panel => panel.owners[0]?.placement === "standalone");
+      const v = standalone ? FILE_VERSION : newer ? LINKED_VERSION : PLAIN_VERSION;
+      writeStateDocument(this.path, JSON.stringify({ v, panels }), this.damaged);
       this.damaged = false;
       this.unsaved = false;
     } catch (error) {
@@ -266,11 +273,22 @@ export class BrowserPanels {
     if (machine.kind !== "local" && machine.kind !== "ssh") throw new BrowserPanelRefused("browser_pc_unsupported");
     if (drawn.runs_in === "pc" && machine.kind !== "local") throw new BrowserPanelRefused("browser_wrong_pc");
     if (machine.kind === "ssh" && machine.state !== "connected") throw new BrowserPanelRefused("machine_offline");
+    if (placement === "standalone") {
+      if (machineId !== LOCAL_MACHINE) throw new BrowserPanelRefused("browser_wrong_pc");
+      if (this.list(machineId).length >= MAX_PANELS_PER_PC) throw new BrowserPanelRefused("browser_panels_full");
+      const id = this.newId();
+      const owner: KeptOwner = { tab_id: id, pane_id: id, placement };
+      const panel: KeptPanel = { id, machine_id: machineId, url, ...drawn, owners: [owner], opened_at: this.now() };
+      this.panels.set(id, panel);
+      this.listed.add(machineId);
+      this.changed();
+      return shown(panel);
+    }
     const found = await this.owner(machine, paneId);
     const { ahead } = found;
     const owner: KeptOwner = { ...found.owner, ...(placement === undefined ? {} : { placement }) };
     // Each Web AI tab owns a separate conversation, even when both start at the home page.
-    let panel = isWebAiUrl(url) ? undefined : [...this.panels.values()].find((kept) => kept.machine_id === machineId && kept.url === url);
+    let panel = isWebAiUrl(url) ? undefined : [...this.panels.values()].find((kept) => kept.machine_id === machineId && kept.url === url && kept.owners[0]?.placement !== "standalone");
     if (panel === undefined) {
       if (this.list(machineId).length >= MAX_PANELS_PER_PC) throw new BrowserPanelRefused("browser_panels_full");
       panel = { id: this.newId(), machine_id: machineId, url, ...drawn, owners: [], opened_at: this.now() };

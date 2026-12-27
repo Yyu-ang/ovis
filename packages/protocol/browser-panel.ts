@@ -49,7 +49,7 @@ export const VIEWER_PROFILE = "viewer" satisfies BrowserPanelProfile;
 export const AGENT_PROFILE = "agent" satisfies BrowserPanelProfile;
 
 /** Where a tab shows a page: `pane`, in the own panel of the pane it stands beside, as an agent placed it. */
-export type BrowserPanelPlacement = "pane";
+export type BrowserPanelPlacement = "pane" | "standalone";
 
 /** A tab that holds a panel open, by the pane the page stands beside; `terminal_id` tells that pane from a later one of the same ID. */
 export interface BrowserPanelOwner {
@@ -77,13 +77,12 @@ export interface BrowserPanelList { panels: BrowserPanel[] }
  * POST /api/browser-panels: `url` opened for the tab of `pane_id`, a pane of the PC `machine_id` (this PC when left
  * out), standing beside that pane; `placement: "pane"` puts it in that pane's own panel whatever the window's settings.
  */
-export interface OpenBrowserPanelRequest {
+export type OpenBrowserPanelRequest = {
+  /** Standalone tabs are local and use their own panel ID for both owner IDs. No PTY is allocated. */
   machine_id?: string;
-  pane_id: string;
   url: string;
   profile?: string;
-  placement?: BrowserPanelPlacement;
-}
+} & ({ placement: "standalone"; pane_id?: never } | { placement?: "pane"; pane_id: string });
 export interface BrowserPanelOpened { panel: BrowserPanel }
 
 /**
@@ -168,10 +167,11 @@ export interface BrowserPanelRoster {
  * tab of the same ID may be a new one.
  */
 export function ownersLeft(owners: readonly BrowserPanelOwner[], lifetime: string | undefined, roster: BrowserPanelRoster): BrowserPanelOwner[] {
-  if (lifetime !== undefined && roster.lifetime !== undefined && lifetime !== roster.lifetime) return [];
+  if (lifetime !== undefined && roster.lifetime !== undefined && lifetime !== roster.lifetime) return owners.filter(owner => owner.placement === "standalone");
   const sameHerdr = lifetime !== undefined && roster.lifetime === lifetime;
   const left: BrowserPanelOwner[] = [];
   for (const owner of owners) {
+    if (owner.placement === "standalone") { left.push(owner); continue; }
     const known = owner.terminal_id !== undefined && owner.terminal_id !== "";
     const own = known ? roster.panes.find((pane) => pane.terminal_id === owner.terminal_id) : roster.panes.find((pane) => pane.pane_id === owner.pane_id && pane.tab_id === owner.tab_id);
     const heir = own ?? (known && !sameHerdr ? undefined : roster.panes.find((pane) => pane.tab_id === owner.tab_id));

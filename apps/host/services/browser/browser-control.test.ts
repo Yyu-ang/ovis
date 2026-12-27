@@ -1020,3 +1020,37 @@ describe("Web AI tasks", () => {
     controls.stop();
   }));
 });
+
+it("keeps standalone tabs across empty rosters and restores only their owners, not live control keys", () => withTempDir("ovis-standalone-", async dir => {
+  const fake = pages();
+  const { panels, controls, roster: changed } = await setup(dir, fake.open, async () => { throw new Error("unexpected roster read"); });
+  changed([]);
+  const open = (url: string) => panels.open({ machineId: "local", paneId: "", url, placement: "standalone" });
+  const a = await open("https://muse.ai/");
+  const b = await open("https://muse.ai/");
+  const page = await open("https://example.org/");
+  expect(a.id).not.toBe(b.id);
+  expect(a.owners).toEqual([{ placement: "standalone", pane_id: a.id, tab_id: a.id }]);
+  await refused(controls.selectWebAi(a.id, b.id, false), "browser_control_not_yours");
+  await refused(controls.start(page.id, a.id), "browser_control_not_yours");
+  const selected = await controls.selectWebAi(a.id, a.id, true);
+  expect(selected.key).toBeUndefined();
+  changed([]);
+  await controls.selectWebAi(a.id, a.id, true);
+  expect(fake.opened).toHaveLength(1);
+  expect(fake.opened[0]!.closed).toBe(false);
+  changed(TWO_TABS);
+  const linked = await panels.open({ machineId: "local", paneId: "w1:p1", url: page.url });
+  expect(linked.id).not.toBe(page.id);
+  changed([]);
+  expect(panels.list()).toEqual([a, b, page]);
+  await panels.close(a.id, a.id);
+  expect(fake.opened[0]!.closed).toBe(true);
+  controls.stop();
+  panels.stop();
+  const machines = [pc([])];
+  const restored = new BrowserPanels({ stateDir: dir, machines: () => machines, forward: async () => 0, release: async () => undefined });
+  restored.observe(machines);
+  expect(restored.list()).toEqual([b, page]);
+  restored.stop();
+}));

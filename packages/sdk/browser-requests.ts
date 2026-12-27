@@ -57,6 +57,9 @@ export function browserRequests(ask: Ask, base: string = BROWSER_PANELS_PATH) {
       const query = [...(after === undefined ? [] : [`after=${after}`]), ...(frame ? [] : ["frame=0"])].join("&");
       return ask<ControlState>(one(id, `/${CONTROL_SEGMENT}${query === "" ? "" : `?${query}`}`), read(signal));
     },
+    async viewStandalone(id: string, signal?: AbortSignal): Promise<BrowserControl> {
+      return (await ask<{ control: BrowserControl }>(one(id, `/${CONTROL_SEGMENT}`), post({ op: "view" }, {}, signal))).control;
+    },
     startControl(id: string, paneId: string, signal?: AbortSignal, fresh = false): Promise<ControlStarted> {
       return ask<ControlStarted>(one(id, `/${CONTROL_SEGMENT}`), post({ pane_id: paneId, ...(fresh ? { fresh } : {}) }, {}, signal));
     },

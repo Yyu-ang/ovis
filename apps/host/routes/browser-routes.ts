@@ -75,8 +75,17 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
       return jsonResponse((framed ? state : { ...state, frame: null }) satisfies ControlState, 200, NO_STORE);
     }
     if (method === "POST") {
-      agentHere();
       const given = await body();
+      if (given?.["op"] === "view" && Object.keys(given).length === 1) {
+        person();
+        const panel = panels.get(id);
+        if (fromSdkCaller(request.headers) || panel.owners[0]?.placement !== "standalone" || panel.runs_in !== "pc" || isWebAiUrl(panel.url)) {
+          throw new BrowserPanelRefused("browser_control_unavailable");
+        }
+        const { control } = await controls.start(id, id, false, "person");
+        return jsonResponse({ control }, 200, NO_STORE);
+      }
+      agentHere();
       if (given === null || Object.keys(given).some((field) => field !== "pane_id" && field !== "fresh") || typeof given["pane_id"] !== "string" || given["pane_id"] === ""
         || (given["fresh"] !== undefined && typeof given["fresh"] !== "boolean")) {
         return fail("invalid_body", "Expected { pane_id } and, optionally, fresh", 400);
@@ -144,13 +153,14 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
     if (method === "GET") return jsonResponse({ panels: panels.list(url.searchParams.get("machine_id") ?? undefined) } satisfies BrowserPanelList, 200, NO_STORE);
     if (method !== "POST") return fail("method_not_allowed", "Use GET or POST", 405);
     const body: unknown = await request.json().catch(() => null);
-    if (!isJsonObject(body) || Object.keys(body).some((key) => !OPEN_FIELDS.has(key)) || typeof body["pane_id"] !== "string" || body["pane_id"] === ""
+    if (!isJsonObject(body) || Object.keys(body).some((key) => !OPEN_FIELDS.has(key)) || (body["placement"] === "standalone"
+        ? body["pane_id"] !== undefined : typeof body["pane_id"] !== "string" || body["pane_id"] === "")
       || typeof body["url"] !== "string" || (body["machine_id"] !== undefined && (typeof body["machine_id"] !== "string" || body["machine_id"] === ""))
-      || (body["profile"] !== undefined && typeof body["profile"] !== "string") || (body["placement"] !== undefined && body["placement"] !== "pane")) {
-      return fail("invalid_body", "Expected { pane_id, url } and, optionally, machine_id, profile and placement", 400);
+      || (body["profile"] !== undefined && typeof body["profile"] !== "string") || (body["placement"] !== undefined && body["placement"] !== "pane" && body["placement"] !== "standalone")) {
+      return fail("invalid_body", "Expected url with pane_id or standalone placement", 400);
     }
     const panel = await panels.open({
-      machineId: body["machine_id"] ?? LOCAL_MACHINE, paneId: body["pane_id"], url: body["url"], profile: body["profile"], placement: body["placement"],
+      machineId: body["machine_id"] ?? LOCAL_MACHINE, paneId: typeof body["pane_id"] === "string" ? body["pane_id"] : "", url: body["url"], profile: body["profile"], placement: body["placement"],
     });
     return jsonResponse({ panel } satisfies BrowserPanelOpened, 200, NO_STORE);
   }

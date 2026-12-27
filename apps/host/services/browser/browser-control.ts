@@ -134,7 +134,9 @@ export class BrowserControls {
 
   /** Whether the panel or the agent's pane is gone from this PC's roster. A roster not read counts as still there. */
   private agentLeft(control: Control): boolean {
-    try { this.options.panels.get(control.panelId); } catch { return true; }
+    try {
+      if (this.options.panels.get(control.panelId).owners[0]?.placement === "standalone") return false;
+    } catch { return true; }
     const local = this.local();
     const panes = local?.state === "connected" ? local.snapshot?.panes : undefined;
     if (panes === undefined) return false;
@@ -147,8 +149,11 @@ export class BrowserControls {
    * agent starting again gets a new key and the old one ends.
    */
   async start(panelId: string, paneId: string, fresh = false, select?: "person" | "agent"): Promise<ControlStarted> {
-    if (this.options.panels.get(panelId).machine_id !== LOCAL_MACHINE) throw new BrowserPanelRefused("browser_control_unavailable");
-    const agent = await this.pane(paneId);
+    const initial = this.options.panels.get(panelId);
+    if (initial.machine_id !== LOCAL_MACHINE) throw new BrowserPanelRefused("browser_control_unavailable");
+    const standalone = initial.owners[0]?.placement === "standalone";
+    if (standalone && paneId !== panelId) throw new BrowserPanelRefused("browser_control_not_yours");
+    const agent = standalone ? { pane_id: panelId, tab_id: panelId } : await this.pane(paneId);
     if (this.stopped) throw new BrowserPanelRefused("browser_control_unavailable");
     // read again after the wait for the roster: the panel may be gone by now
     const panel = this.options.panels.get(panelId);
