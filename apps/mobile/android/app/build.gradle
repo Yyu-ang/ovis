@@ -174,6 +174,7 @@ android {
         preview {
             initWith release
             applicationIdSuffix updateKey ? ".webai38" : ".preview"
+            manifestPlaceholders.privateBeta = updateKey ? "true" : "false"
             buildConfigField "String", "OVIS_UPDATE_PUBLIC_KEY", "\"${updateKey}\""
             buildConfigField "String", "OVIS_UPDATE_TEST_CA", "\"${localCertificate}\""
             versionNameSuffix "-preview.${previewNumber}"
