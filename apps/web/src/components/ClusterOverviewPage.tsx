@@ -1,8 +1,7 @@
 /**
  * The work-cluster overview page (#64), opened at `?overview=1` like the inbox and team pages:
  * left, the cluster canvas (ClusterCanvas); right, what the selected session, workspace or cluster is.
- * Moves and a new cluster save at once through ClusterWriteApi, which is a stub until the data
- * layer's write routes ship; the page keeps a local draft meanwhile.
+ * The live page reads the host roster. Tests can supply an isolated overview and write API.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowUpRight, Folder, LayoutGrid, Lock, Plus, Send, X } from "lucide-react";
@@ -15,17 +14,14 @@ import {
   clusterApiHttp,
   changedAssignments,
   clusterCommandHttp,
-  clusterOverviewFixture,
   commandFailureReason,
   sessionStatusLabel,
   describeSelection,
   effectiveClusterId,
   jumpLinkForSession,
-  loadDraft,
   moveSession,
   moveWorkspace,
   orderedClusters,
-  overlayDraft,
   saveDraft,
   sessionIndex,
   type Assignment,
@@ -45,7 +41,7 @@ import { ClusterCanvas } from "./ClusterCanvas.tsx";
 import "./ClusterOverviewPage.css";
 
 export interface ClusterOverviewPageProps {
-  /** a given overview replaces the fixture and its saved draft: what tests and other feeds pass in */
+  /** a given overview bypasses live loading and polling */
   readonly overview?: Overview;
   readonly writeApi?: ClusterWriteApi;
   readonly commandApi?: ClusterCommandApi;
@@ -156,9 +152,11 @@ export function ClusterOverviewPage({
 }: ClusterOverviewPageProps = {}) {
   const persists = provided === undefined;
   const draftStorage = persists ? (storage === undefined ? browserDraftStorage() : storage) : null;
-  const [overview, setOverview] = useState<Overview>(() => provided ?? overlayDraft(clusterOverviewFixture(), loadDraft(persists && storage !== undefined ? storage : browserDraftStorage())));
-  const [source, setSource] = useState<"fixture" | "live">("fixture");
-  // an injected command API (tests, other feeds) wins; without one only the live overview delivers, the fixture says it did not
+  const [overview, setOverview] = useState<Overview>(() => provided ?? { clusters: [], assignments: [], machines: [] });
+  const [source, setSource] = useState<"fixture" | "loading" | "live" | "failed">(persists ? "loading" : "fixture");
+  const [reload, setReload] = useState(0);
+  const revision = useRef(0);
+  const unsaved = useRef(false);
   const commands: ClusterCommandApi | null = commandApi ?? (source === "live" ? clusterCommandHttp : null);
   const [selection, setSelection] = useState<OverviewSelection>(null);
   const [menu, setMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
@@ -173,19 +171,44 @@ export function ClusterOverviewPage({
 
   useEffect(() => { document.title = t("Cluster overview · Ovis"); }, []);
 
-  // the live overview (GET /api/overview) wins over the fixture; a host without the route leaves the fixture up
+  // A failed or slow host must never leave synthetic sessions on the production canvas.
+  // One request at a time. A move made since it started owns the newer revision.
   useEffect(() => {
-    if (!persists || writeApi.fetchOverview === undefined) return;
+    if (!persists) return;
     let live = true;
-    void writeApi.fetchOverview().then((remote) => {
-      if (!live) return;
-      setOverview(remote);
-      setSource("live");
-      saveDraft(draftStorage, remote);
-    }).catch(() => undefined);
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    let reading = false;
+    const refresh = async () => {
+      if (reading || pendingWrites.current || unsaved.current) return;
+      reading = true;
+      const before = revision.current;
+      try {
+        if (!writeApi.fetchOverview) throw new Error("Missing overview route");
+        const remote = await writeApi.fetchOverview();
+        if (!live || before !== revision.current) return;
+        const sessions = sessionIndex(remote);
+        setOverview(remote);
+        setSource("live");
+        setSelection(current => current && describeSelection(remote, current) === null ? null : current);
+        setMenu(current => current && !sessions.has(current.sessionId) ? null : current);
+        setInstruction(current => current && !sessions.has(current.sessionId) ? null : current);
+      } catch {
+        if (live && before === revision.current) setSource("failed");
+      } finally {
+        reading = false;
+      }
+    };
+    const whenVisible = () => { if (document.visibilityState !== "hidden") void refresh(); };
+    void refresh();
+    const timer = setInterval(whenVisible, 15_000);
+    window.addEventListener("focus", whenVisible);
+    document.addEventListener("visibilitychange", whenVisible);
+    return () => {
+      live = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", whenVisible);
+      document.removeEventListener("visibilitychange", whenVisible);
+    };
+  }, [persists, writeApi, reload]);
 
   useEffect(() => {
     if (menu === null) return;
@@ -228,8 +251,9 @@ export function ClusterOverviewPage({
 
   const runWrites = (writes: OverviewWrite[]): void => {
     if (writes.length === 0) return;
+    revision.current++;
     pendingWrites.current += 1;
-    setSaveState("saving");
+    if (!unsaved.current) setSaveState("saving");
     const assignments = writes.flatMap((write) => write.kind === "assignment" ? [write.assignment] : []);
     const clusters = writes.flatMap((write) => write.kind === "cluster" ? [write.cluster] : []);
     const jobs: Promise<SaveOutcome>[] = [];
@@ -251,10 +275,11 @@ export function ClusterOverviewPage({
           renames: outcomes.flatMap((outcome) => outcome.renames ?? []),
         });
         pendingWrites.current -= 1;
-        if (pendingWrites.current === 0) setSaveState("saved");
+        if (pendingWrites.current === 0 && !unsaved.current) setSaveState("saved");
       })
       .catch(() => {
         pendingWrites.current -= 1;
+        unsaved.current = true;
         setSaveState("failed");
         setNotice(t("Could not reach the data layer; the change is kept on this page."));
       });
@@ -311,6 +336,7 @@ export function ClusterOverviewPage({
   const sendInstruction = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     if (instruction === null) return;
+    if (!sessionIndex(overview).has(instruction.sessionId)) return;
     const text = instruction.text.trim();
     if (text === "") return;
     const sessionId = instruction.sessionId;
@@ -343,6 +369,23 @@ export function ClusterOverviewPage({
       .finally(() => setInstruction(null));
   };
 
+  if (source === "loading" || source === "failed") return (
+    <div className="ov-page" data-testid="cluster-page">
+      <header className="ov-top">
+        <h1>{t("Cluster overview")}</h1>
+        <span role="status" data-testid="ov-source" data-source={source}>
+          {source === "loading" ? t("Loading…") : t("Could not load the cluster overview.")}
+        </span>
+        {source === "failed" && (
+          <button type="button" className="ov-new" data-testid="ov-retry" onClick={() => {
+            setSource("loading");
+            setReload(n => n + 1);
+          }}>{t("Retry")}</button>
+        )}
+      </header>
+    </div>
+  );
+
   const menuSession = menu === null ? null : sessionIndex(overview).get(menu.sessionId)?.session ?? null;
   const menuLeft = menu === null ? 0 : Math.min(menu.x, Math.max(8, (typeof window === "undefined" ? 800 : window.innerWidth) - 232));
   const menuTop = menu === null ? 0 : Math.min(menu.y, Math.max(8, (typeof window === "undefined" ? 600 : window.innerHeight) - 168));
@@ -360,6 +403,16 @@ export function ClusterOverviewPage({
         <div className="ov-top-actions">
           <span className={`ov-source ov-source-${source}`} data-testid="ov-source" data-source={source}>{source === "live" ? t("Live overview") : t("Fixture overview")}</span>
           <span className={`ov-save ov-save-${saveState}`} data-testid="ov-save-state" data-state={saveState}>{saveLabel(saveState)}</span>
+          {saveState === "failed" && persists && (
+            <button type="button" className="ov-new" onClick={() => {
+              if (pendingWrites.current || !window.confirm(t("Discard unsaved changes and reload the overview?"))) return;
+              unsaved.current = false;
+              setNotice(null);
+              setSaveState("idle");
+              setSource("loading");
+              setReload(n => n + 1);
+            }}>{t("Refresh")}</button>
+          )}
           {creating ? (
             <form className="ov-new-form" onSubmit={createCluster}>
               <input

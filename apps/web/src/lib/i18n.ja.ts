@@ -817,6 +817,8 @@ const BASE: Record<string, string> = {
   "Jump to session|cluster overview": "セッションへ移動",
   "Last activity": "最終アクティビティ",
   "Latest report": "最新のレポート",
+  "Could not load the cluster overview.": "クラスタの概要を読み込めませんでした。",
+  "Discard unsaved changes and reload the overview?": "未保存の変更を破棄して概要を再読み込みしますか？",
   "Live overview": "ライブ概要",
   "Locked by hand": "手動でロック済み",
   "More actions…": "その他の操作…",

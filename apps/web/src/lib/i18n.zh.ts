@@ -822,6 +822,8 @@ const BASE: Record<string, string> = {
   "Jump to session|cluster overview": "跳转到会话",
   "Last activity": "近期活动",
   "Latest report": "最新报告",
+  "Could not load the cluster overview.": "无法加载工作聚类总览。",
+  "Discard unsaved changes and reload the overview?": "放弃尚未保存的调整并重新加载总览？",
   "Live overview": "实时总览",
   "Locked by hand": "手动锁定",
   "More actions…": "更多操作…",

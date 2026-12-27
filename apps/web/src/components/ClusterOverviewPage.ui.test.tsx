@@ -151,3 +151,56 @@ it("marks a fixture instruction as not delivered when no host is connected", asy
   expect(notice).toContain("not sent");
   expect(notice).not.toContain("Instruction sent");
 });
+
+async function livePage(fetchOverview: NonNullable<ClusterWriteApi["fetchOverview"]>) {
+  await page.close();
+  page = openPage();
+  await page.render(<ClusterOverviewPage storage={null} writeApi={{ ...writeApi, fetchOverview }} commandApi={commandApi} />);
+}
+
+const focusPage = () => act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
+
+it("never enables fixture actions during the live load and retries a failed host", async () => {
+  const first = Promise.withResolvers<ReturnType<typeof clusterOverviewFixture>>();
+  let attempts = 0;
+  await livePage(() => ++attempts === 1 ? first.promise : Promise.resolve(clusterOverviewFixture()));
+  expect(page.one('[data-testid="ov-source"]').getAttribute("data-source")).toBe("loading");
+  expect(page.container.querySelector("[data-session-id]")).toBeNull();
+  await act(async () => { first.reject(new Error("offline")); });
+  expect(page.one('[data-testid="ov-source"]').getAttribute("data-source")).toBe("failed");
+  expect(page.container.querySelector('[data-testid="ov-new-cluster"]')).toBeNull();
+  await click(page.one('[data-testid="ov-retry"]'));
+  expect(page.one('[data-testid="ov-source"]').getAttribute("data-source")).toBe("live");
+  expect(page.one('[data-session-id="s-edge"]')).toBeTruthy();
+  expect(savedAssignments).toEqual([]);
+});
+
+it("drops a closed session and its open instruction without sending when the window refreshes", async () => {
+  let remote = clusterOverviewFixture();
+  await livePage(async () => remote);
+  await contextMenu(page.one('[data-session-id="s-tray"]'));
+  await click(page.one('[data-testid="ov-menu-send"]'));
+  expect(page.one('[data-testid="ov-instruction-form"]')).toBeTruthy();
+  remote = { ...remote, machines: [] };
+  await focusPage();
+  expect(page.container.querySelector("[data-session-id]")).toBeNull();
+  expect(page.container.querySelector('[data-testid="ov-instruction-form"]')).toBeNull();
+  expect(sent).toEqual([]);
+});
+
+it("ignores a delayed roster response when a manual move was already saved", async () => {
+  const before = clusterOverviewFixture();
+  const next = Promise.withResolvers<typeof before>();
+  let reads = 0;
+  await livePage(() => ++reads === 1 ? Promise.resolve(before) : next.promise);
+  await focusPage();
+  await focusPage();
+  expect(reads).toBe(2);
+  await click(page.one('[data-session-id="s-64-data"]'));
+  const select = page.one<HTMLSelectElement>('[data-testid="ov-move-select"]');
+  select.value = "c-ovis";
+  await fire(select, new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  await act(async () => { next.resolve(before); });
+  expect(page.one('[data-cluster-id="c-ovis"] [data-session-id="s-64-data"]')).toBeTruthy();
+  expect(savedAssignments).toEqual([{ sessionId: "s-64-data", clusterId: "c-ovis" }]);
+});
