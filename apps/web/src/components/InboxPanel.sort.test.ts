@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { INBOX_DEFAULT_SORT, sortInboxReports, type InboxReportView } from "./InboxPanel.tsx";
+import { inboxView, INBOX_DEFAULT_SORT, sortInboxReports, type InboxReportView } from "./InboxPanel.tsx";
+
+it("starts on unread and restores only supported choices", () => {
+  expect([null, "unexpected", "unread", "pending", "all"].map(inboxView)).toEqual(["unread", "unread", "unread", "pending", "all"]);
+});
 
 const report = (partial: Partial<InboxReportView>): InboxReportView => ({
   id: "r", seq: 0, type: "progress", action: false, handled_at: null,

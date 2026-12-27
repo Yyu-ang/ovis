@@ -98,6 +98,14 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
 
   if (pathname === "/api/inbox/delete" && request.method === "POST") {
     const body = await request.json().catch(() => null);
+    if (isJsonObject(body) && "read_ids" in body) {
+      const ids = body["read_ids"];
+      if (Object.keys(body).length !== 1 || !Array.isArray(ids) || ids.length === 0 || ids.length > 2000 ||
+          !ids.every((id: unknown) => typeof id === "string" && id.length > 0 && id.length <= 256)) {
+        return badRequest("invalid_body", "Expected read report IDs");
+      }
+      return jsonResponse({ deleted: store.removeRead(new Set<string>(ids)) });
+    }
     if (!isJsonObject(body) || typeof body.id !== "string") return badRequest("invalid_body", "Expected { id }");
     if (!store.remove(body.id)) return jsonResponse({ error: { code: "not_found", message: "report not found" } }, 404);
     return jsonResponse({ deleted: true });
