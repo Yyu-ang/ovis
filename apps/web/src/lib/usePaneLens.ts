@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import { paneStorageId } from "../../../../packages/protocol/machines.ts";
-import { loadChatView } from "../components/chatViewLoader.ts";
+import { loadChatView, warmIdleChat } from "../components/chatViewLoader.ts";
 import { prefetchPaneConversation } from "./api.ts";
 import { PaneLenses } from "./paneLens.ts";
 import { paneLifetimes } from "./paneLifetime.ts";
@@ -96,6 +96,9 @@ export function usePaneLens({ settings, selectedPaneId, selectedMachineId, selec
     if (terminalPeek !== null) setTerminalPeek(null);
   }
   if (notificationView !== null && !(notificationView === "chat" && selectedPane !== null && selectedAgent === null)) view = notificationView;
+  useEffect(() => {
+    if (view === "terminal" && selectedPaneId && selectedAgent) return warmIdleChat();
+  }, [view, selectedPaneId, selectedAgent]);
   const pressDepsRef = useRef({ lenses, viewPicks, attachOn });
   pressDepsRef.current = { lenses, viewPicks, attachOn };
   const pressPane = useCallback((machineId: string, paneId: string): void => {
