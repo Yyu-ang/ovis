@@ -267,3 +267,61 @@ it("cancels cluster deletion or confirms it once and reloads the host roster", a
   expect(page.one('[data-testid="ov-unassigned"] [data-session-id="s-63"]')).toBeTruthy();
   expect(sent).toEqual([]);
 });
+
+it("holds later moves until the host confirms the first one and keeps a newer selection", async () => {
+  await page.close();
+  page = openPage();
+  const release = Promise.withResolvers<void>();
+  const moves: (string | null)[] = [];
+  const api: ClusterWriteApi = {
+    ...writeApi,
+    saveAssignment: async assignment => {
+      moves.push(assignment.clusterId);
+      await release.promise;
+      return assignment;
+    },
+  };
+  await page.render(<ClusterOverviewPage overview={clusterOverviewFixture()} writeApi={api} />);
+  await click(page.one('[data-session-id="s-64-data"]'));
+  const select = page.one<HTMLSelectElement>('[data-testid="ov-move-select"]');
+  const move = (id: string) => {
+    select.value = id;
+    return fire(select, new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  };
+  await move("c-ovis");
+  expect(select.disabled).toBe(true);
+  expect(page.one<HTMLButtonElement>('[data-testid="ov-new-cluster"]').disabled).toBe(true);
+  await move("c-notes");
+  expect(moves).toEqual(["c-ovis"]);
+  await click(page.one('[data-session-id="s-edge"]'));
+  await act(async () => { release.resolve(); });
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("edge pairing test");
+  await click(page.one('[data-session-id="s-64-data"]'));
+  expect(select.disabled).toBe(false);
+  await move("c-notes");
+  expect(moves).toEqual(["c-ovis", "c-notes"]);
+  expect(page.one('[data-cluster-id="c-notes"] [data-session-id="s-64-data"]')).toBeTruthy();
+});
+
+it("never writes a temporary cluster id or steals focus on server rename", async () => {
+  await page.close();
+  page = openPage();
+  const release = Promise.withResolvers<void>();
+  const api: ClusterWriteApi = {
+    ...writeApi,
+    saveCluster: async cluster => {
+      await release.promise;
+      return { ...cluster, id: "persisted" };
+    },
+  };
+  await page.render(<ClusterOverviewPage overview={clusterOverviewFixture()} writeApi={api} />);
+  await click(page.one('[data-testid="ov-new-cluster"]'));
+  await page.type(page.one('[data-testid="ov-new-cluster-input"]'), "waiting");
+  await submit(page.one('[data-testid="ov-new-cluster-input"]').closest("form")!);
+  await click(page.one('[data-session-id="s-edge"]'));
+  expect(page.one<HTMLSelectElement>('[data-testid="ov-move-select"]').disabled).toBe(true);
+  await act(async () => { release.resolve(); });
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("edge pairing test");
+  expect(page.one('[data-testid="ov-cluster"][data-cluster-id="persisted"]')).toBeTruthy();
+  expect(savedAssignments).toEqual([]);
+});

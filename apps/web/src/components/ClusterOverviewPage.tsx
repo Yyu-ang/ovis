@@ -244,12 +244,16 @@ export function ClusterOverviewPage({
       overviewRef.current = next;
       saveDraft(draftStorage, next);
     }
-    const renamed = selection?.kind === "cluster" && outcome.renames !== undefined
-      ? outcome.renames.find((rename) => rename.from === selection.clusterId)
-      : undefined;
-    if (renamed !== undefined) setSelection({ kind: "cluster", clusterId: renamed.to.id });
+    if (outcome.renames?.length) setSelection(selected => {
+      if (selected?.kind !== "cluster") return selected;
+      const renamed = outcome.renames?.find(rename => rename.from === selected.clusterId);
+      return renamed ? { kind: "cluster", clusterId: renamed.to.id } : selected;
+    });
   };
 
+  // Never overlap optimistic writes: a late reply could replace a more recent move,
+  // or a move could reach the host with a new cluster's temporary client-side id.
+  const editingDisabled = saveState === "saving" || saveState === "failed";
   const runWrites = (writes: OverviewWrite[]): void => {
     if (writes.length === 0) return;
     revision.current++;
@@ -289,12 +293,14 @@ export function ClusterOverviewPage({
   const apply = (next: Overview, extra: OverviewWrite[] = []): void => {
     if (next === overview) return;
     const moves: OverviewWrite[] = changedAssignments(overview, next).map((assignment) => ({ kind: "assignment", assignment }));
+    overviewRef.current = next;
     setOverview(next);
     saveDraft(draftStorage, next);
     runWrites([...moves, ...extra]);
   };
 
   const moveSessionToColumn = (sessionId: string, toColumn: string): void => {
+    if (pendingWrites.current || unsaved.current) return;
     const before = overview;
     const next = moveSession(before, sessionId, toColumn === UNASSIGNED_ID ? null : toColumn, now());
     if (next === before) return;
@@ -304,6 +310,7 @@ export function ClusterOverviewPage({
   };
 
   const moveWorkspaceToColumn = (workspaceId: string, fromColumn: string, toColumn: string): void => {
+    if (pendingWrites.current || unsaved.current) return;
     const before = overview;
     const from = fromColumn === UNASSIGNED_ID ? null : fromColumn;
     const to = toColumn === UNASSIGNED_ID ? null : toColumn;
@@ -316,9 +323,11 @@ export function ClusterOverviewPage({
 
   const createCluster = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
+    if (pendingWrites.current || unsaved.current) return;
     const { overview: next, cluster } = addCluster(overview, clusterName);
     if (next === overview) return;
     setNotice(null);
+    overviewRef.current = next;
     setOverview(next);
     saveDraft(draftStorage, next);
     runWrites([{ kind: "cluster", cluster }]);
@@ -448,11 +457,11 @@ export function ClusterOverviewPage({
                 autoFocus
                 maxLength={60}
               />
-              <button type="submit" className="ov-new-submit" data-testid="ov-new-cluster-submit">{t("Create")}</button>
+              <button type="submit" className="ov-new-submit" data-testid="ov-new-cluster-submit" disabled={editingDisabled}>{t("Create")}</button>
               <button type="button" className="ov-new-cancel" onClick={() => { setCreating(false); setClusterName(""); }} aria-label={t("Cancel new cluster")}><X size={13} /></button>
             </form>
           ) : (
-            <button type="button" className="ov-new" data-testid="ov-new-cluster" onClick={() => setCreating(true)}>
+            <button type="button" className="ov-new" data-testid="ov-new-cluster" disabled={editingDisabled} onClick={() => setCreating(true)}>
               <Plus size={14} aria-hidden="true" />{t("New cluster")}
             </button>
           )}
@@ -467,7 +476,9 @@ export function ClusterOverviewPage({
       )}
 
       <div className="ov-body">
-        <main className="ov-main">
+        <main className="ov-main" onDragStartCapture={event => {
+          if (editingDisabled) { event.preventDefault(); event.stopPropagation(); }
+        }}>
           <ClusterCanvas
             board={board}
             selection={selection}
@@ -509,7 +520,7 @@ export function ClusterOverviewPage({
           {chosenCluster && source === "live" && writeApi.deleteCluster && (
             <div className="ov-actions">
               <button type="button" className="ov-action" data-testid="ov-delete-cluster"
-                disabled={saveState === "saving" || saveState === "failed"} onClick={() => { void deleteCluster(chosenCluster); }}>
+                disabled={editingDisabled} onClick={() => { void deleteCluster(chosenCluster); }}>
                 {t("Delete cluster")}
               </button>
             </div>
@@ -524,7 +535,7 @@ export function ClusterOverviewPage({
               </button>
               {target && proposed && proposed !== (effectiveClusterId(overview, selection.sessionId) ?? UNASSIGNED_ID) && (
                 <button type="button" className="ov-action" data-testid="ov-accept-suggestion"
-                  disabled={saveState === "saving"} onClick={() => moveSessionToColumn(selection.sessionId, proposed)}>
+                  disabled={editingDisabled} onClick={() => moveSessionToColumn(selection.sessionId, proposed)}>
                   {t("Accept suggestion and move to {cluster}", { cluster: target })}
                 </button>
               )}
@@ -532,7 +543,7 @@ export function ClusterOverviewPage({
                 <span>{t("Move to")}</span>
                 <select
                   className="ov-move-select"
-                  data-testid="ov-move-select"
+                  data-testid="ov-move-select" disabled={editingDisabled}
                   value={effectiveClusterId(overview, selection.sessionId) ?? UNASSIGNED_ID}
                   onChange={(event) => moveSessionToColumn(selection.sessionId, event.target.value)}
                 >
