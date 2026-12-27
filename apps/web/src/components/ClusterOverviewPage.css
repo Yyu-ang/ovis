@@ -323,6 +323,9 @@
 
 /* ---- right-click menu ---- */
 .ov-menu {
+  max-height: min(60vh, 320px);
+  max-width: min(90vw, 360px);
+  overflow: auto;
   position: fixed;
   z-index: 40;
   min-width: 208px;

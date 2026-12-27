@@ -151,3 +151,177 @@ it("marks a fixture instruction as not delivered when no host is connected", asy
   expect(notice).toContain("not sent");
   expect(notice).not.toContain("Instruction sent");
 });
+
+async function livePage(fetchOverview: NonNullable<ClusterWriteApi["fetchOverview"]>) {
+  await page.close();
+  page = openPage();
+  await page.render(<ClusterOverviewPage storage={null} writeApi={{ ...writeApi, fetchOverview }} commandApi={commandApi} />);
+}
+
+const focusPage = () => act(async () => { page.window.dispatchEvent(new page.window.Event("focus")); });
+
+it("never enables fixture actions during the live load and retries a failed host", async () => {
+  const first = Promise.withResolvers<ReturnType<typeof clusterOverviewFixture>>();
+  let attempts = 0;
+  await livePage(() => ++attempts === 1 ? first.promise : Promise.resolve(clusterOverviewFixture()));
+  expect(page.one('[data-testid="ov-source"]').getAttribute("data-source")).toBe("loading");
+  expect(page.container.querySelector("[data-session-id]")).toBeNull();
+  await act(async () => { first.reject(new Error("offline")); });
+  expect(page.one('[data-testid="ov-source"]').getAttribute("data-source")).toBe("failed");
+  expect(page.container.querySelector('[data-testid="ov-new-cluster"]')).toBeNull();
+  await click(page.one('[data-testid="ov-retry"]'));
+  expect(page.one('[data-testid="ov-source"]').getAttribute("data-source")).toBe("live");
+  expect(page.one('[data-session-id="s-edge"]')).toBeTruthy();
+  expect(savedAssignments).toEqual([]);
+});
+
+it("drops a closed session and its open instruction without sending when the window refreshes", async () => {
+  let remote = clusterOverviewFixture();
+  await livePage(async () => remote);
+  await contextMenu(page.one('[data-session-id="s-tray"]'));
+  await click(page.one('[data-testid="ov-menu-send"]'));
+  expect(page.one('[data-testid="ov-instruction-form"]')).toBeTruthy();
+  remote = { ...remote, machines: [] };
+  await focusPage();
+  expect(page.container.querySelector("[data-session-id]")).toBeNull();
+  expect(page.container.querySelector('[data-testid="ov-instruction-form"]')).toBeNull();
+  expect(sent).toEqual([]);
+});
+
+it("ignores a delayed roster response when a manual move was already saved", async () => {
+  const before = clusterOverviewFixture();
+  const next = Promise.withResolvers<typeof before>();
+  let reads = 0;
+  await livePage(() => ++reads === 1 ? Promise.resolve(before) : next.promise);
+  await focusPage();
+  await focusPage();
+  expect(reads).toBe(2);
+  await click(page.one('[data-session-id="s-64-data"]'));
+  const select = page.one<HTMLSelectElement>('[data-testid="ov-move-select"]');
+  select.value = "c-ovis";
+  await fire(select, new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  await act(async () => { next.resolve(before); });
+  expect(page.one('[data-cluster-id="c-ovis"] [data-session-id="s-64-data"]')).toBeTruthy();
+  expect(savedAssignments).toEqual([{ sessionId: "s-64-data", clusterId: "c-ovis" }]);
+});
+
+for (const destination of ["c-tools", "unassigned"]) {
+  it(`shows a suggestion for ${destination} without moving a locked session until confirmed`, async () => {
+    const initial = clusterOverviewFixture();
+    const locked = {
+      ...initial, assignments: initial.assignments.map(item => item.sessionId === "s-63"
+        ? { ...item, suggestion: { clusterId: destination, reason: "review this" } } : item),
+    };
+    await livePage(async () => locked);
+    await click(page.one('[data-session-id="s-63"]'));
+    expect(savedAssignments).toEqual([]);
+    const accept = page.one('[data-testid="ov-accept-suggestion"]');
+    const target = initial.clusters.find(cluster => cluster.id === destination)?.name ?? "Unassigned";
+    expect(accept.textContent).toContain(target);
+    await click(accept);
+    expect(savedAssignments).toEqual([{ sessionId: "s-63", clusterId: destination === "unassigned" ? null : destination }]);
+    expect(page.container.querySelector('[data-testid="ov-accept-suggestion"]')).toBeNull();
+    expect(page.one('[data-testid="ov-detail-assignment"]').textContent).toContain("Locked by hand");
+  });
+}
+
+it("limits a workspace menu to its visible sessions and requires an explicit choice", async () => {
+  await contextMenu(page.one('[data-workspace-id="w-ovis"][data-cluster-id="c-ovis"] .ov-workspace-head'));
+  const choices = page.container.querySelectorAll('[data-testid="ov-menu-session"]');
+  expect(choices).toHaveLength(2);
+  expect(page.container.querySelector('[data-testid="ov-menu-send"]')).toBeNull();
+  expect(page.one('[data-testid="ov-context-menu"]').textContent).not.toContain("64-cluster-data");
+  await click(choices[0]!);
+  expect(page.one('[data-testid="ov-menu-jump"]')).toBeTruthy();
+  await click(page.one('[data-testid="ov-menu-send"]'));
+  expect(page.one('[data-testid="ov-instruction-form"]').textContent).toContain(choices[0]!.textContent!);
+  expect(sent).toEqual([]);
+});
+
+it("cancels cluster deletion or confirms it once and reloads the host roster", async () => {
+  await page.close();
+  page = openPage();
+  let remote = clusterOverviewFixture();
+  const removed: string[] = [];
+  const api: ClusterWriteApi = {
+    ...writeApi,
+    fetchOverview: async () => remote,
+    deleteCluster: async id => {
+      removed.push(id);
+      remote = { ...remote, clusters: remote.clusters.filter(cluster => cluster.id !== id),
+        assignments: remote.assignments.map(a => a.clusterId === id ? { ...a, clusterId: null } : a) };
+    },
+  };
+  let consent = false;
+  const prompts: string[] = [];
+  Object.defineProperty(page.window, "confirm", { configurable: true, value: (text: string) => { prompts.push(text); return consent; } });
+  await page.render(<ClusterOverviewPage storage={null} writeApi={api} />);
+  await click(page.one('[data-cluster-id="c-ovis"] .ov-cluster-head'));
+  await click(page.one('[data-testid="ov-delete-cluster"]'));
+  expect(removed).toEqual([]);
+  expect(prompts[0]).toContain("ovis release");
+  consent = true;
+  await click(page.one('[data-testid="ov-delete-cluster"]'));
+  expect(removed).toEqual(["c-ovis"]);
+  expect(page.container.querySelector('[data-testid="ov-cluster"][data-cluster-id="c-ovis"]')).toBeNull();
+  expect(page.one('[data-testid="ov-unassigned"] [data-session-id="s-63"]')).toBeTruthy();
+  expect(sent).toEqual([]);
+});
+
+it("holds later moves until the host confirms the first one and keeps a newer selection", async () => {
+  await page.close();
+  page = openPage();
+  const release = Promise.withResolvers<void>();
+  const moves: (string | null)[] = [];
+  const api: ClusterWriteApi = {
+    ...writeApi,
+    saveAssignment: async assignment => {
+      moves.push(assignment.clusterId);
+      await release.promise;
+      return assignment;
+    },
+  };
+  await page.render(<ClusterOverviewPage overview={clusterOverviewFixture()} writeApi={api} />);
+  await click(page.one('[data-session-id="s-64-data"]'));
+  const select = page.one<HTMLSelectElement>('[data-testid="ov-move-select"]');
+  const move = (id: string) => {
+    select.value = id;
+    return fire(select, new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  };
+  await move("c-ovis");
+  expect(select.disabled).toBe(true);
+  expect(page.one<HTMLButtonElement>('[data-testid="ov-new-cluster"]').disabled).toBe(true);
+  await move("c-notes");
+  expect(moves).toEqual(["c-ovis"]);
+  await click(page.one('[data-session-id="s-edge"]'));
+  await act(async () => { release.resolve(); });
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("edge pairing test");
+  await click(page.one('[data-session-id="s-64-data"]'));
+  expect(select.disabled).toBe(false);
+  await move("c-notes");
+  expect(moves).toEqual(["c-ovis", "c-notes"]);
+  expect(page.one('[data-cluster-id="c-notes"] [data-session-id="s-64-data"]')).toBeTruthy();
+});
+
+it("never writes a temporary cluster id or steals focus on server rename", async () => {
+  await page.close();
+  page = openPage();
+  const release = Promise.withResolvers<void>();
+  const api: ClusterWriteApi = {
+    ...writeApi,
+    saveCluster: async cluster => {
+      await release.promise;
+      return { ...cluster, id: "persisted" };
+    },
+  };
+  await page.render(<ClusterOverviewPage overview={clusterOverviewFixture()} writeApi={api} />);
+  await click(page.one('[data-testid="ov-new-cluster"]'));
+  await page.type(page.one('[data-testid="ov-new-cluster-input"]'), "waiting");
+  await submit(page.one('[data-testid="ov-new-cluster-input"]').closest("form")!);
+  await click(page.one('[data-session-id="s-edge"]'));
+  expect(page.one<HTMLSelectElement>('[data-testid="ov-move-select"]').disabled).toBe(true);
+  await act(async () => { release.resolve(); });
+  expect(page.one('[data-testid="ov-detail-title"]').textContent).toBe("edge pairing test");
+  expect(page.one('[data-testid="ov-cluster"][data-cluster-id="persisted"]')).toBeTruthy();
+  expect(savedAssignments).toEqual([]);
+});

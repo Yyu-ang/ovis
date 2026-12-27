@@ -1,3 +1,4 @@
+import { UNASSIGNED_ID } from "../../../../packages/protocol/cluster-overview.ts";
 import type {
   Assignment,
   AssignmentSource,
@@ -82,11 +83,13 @@ export interface FlattenedOverview {
 function assignmentFrom(value: OverviewLikeAssignment): Assignment {
   const suggestion = value.suggestion === null
     ? null
-    : {
-        clusterId: value.suggestion.clusterId,
-        reason: value.suggestion.reason,
-        ...(value.suggestion.action === undefined ? {} : { action: value.suggestion.action }),
-      };
+    : value.suggestion.clusterId === UNASSIGNED_ID
+      ? { clusterId: null, reason: value.suggestion.reason, action: "remove" as const }
+      : {
+          clusterId: value.suggestion.clusterId,
+          reason: value.suggestion.reason,
+          ...(value.suggestion.action === undefined ? {} : { action: value.suggestion.action }),
+        };
   return {
     sessionId: value.sessionId,
     clusterId: value.clusterId,

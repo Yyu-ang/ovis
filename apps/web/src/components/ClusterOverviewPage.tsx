@@ -1,8 +1,7 @@
 /**
  * The work-cluster overview page (#64), opened at `?overview=1` like the inbox and team pages:
  * left, the cluster canvas (ClusterCanvas); right, what the selected session, workspace or cluster is.
- * Moves and a new cluster save at once through ClusterWriteApi, which is a stub until the data
- * layer's write routes ship; the page keeps a local draft meanwhile.
+ * The live page reads the host roster. Tests can supply an isolated overview and write API.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowUpRight, Folder, LayoutGrid, Lock, Plus, Send, X } from "lucide-react";
@@ -15,21 +14,19 @@ import {
   clusterApiHttp,
   changedAssignments,
   clusterCommandHttp,
-  clusterOverviewFixture,
   commandFailureReason,
   sessionStatusLabel,
   describeSelection,
   effectiveClusterId,
   jumpLinkForSession,
-  loadDraft,
   moveSession,
   moveWorkspace,
   orderedClusters,
-  overlayDraft,
   saveDraft,
   sessionIndex,
   type Assignment,
   type BoardStats,
+  type BoardWorkspaceGroup,
   type Cluster,
   type ClusterCommandApi,
   type ClusterWriteApi,
@@ -45,7 +42,7 @@ import { ClusterCanvas } from "./ClusterCanvas.tsx";
 import "./ClusterOverviewPage.css";
 
 export interface ClusterOverviewPageProps {
-  /** a given overview replaces the fixture and its saved draft: what tests and other feeds pass in */
+  /** a given overview bypasses live loading and polling */
   readonly overview?: Overview;
   readonly writeApi?: ClusterWriteApi;
   readonly commandApi?: ClusterCommandApi;
@@ -156,12 +153,14 @@ export function ClusterOverviewPage({
 }: ClusterOverviewPageProps = {}) {
   const persists = provided === undefined;
   const draftStorage = persists ? (storage === undefined ? browserDraftStorage() : storage) : null;
-  const [overview, setOverview] = useState<Overview>(() => provided ?? overlayDraft(clusterOverviewFixture(), loadDraft(persists && storage !== undefined ? storage : browserDraftStorage())));
-  const [source, setSource] = useState<"fixture" | "live">("fixture");
-  // an injected command API (tests, other feeds) wins; without one only the live overview delivers, the fixture says it did not
+  const [overview, setOverview] = useState<Overview>(() => provided ?? { clusters: [], assignments: [], machines: [] });
+  const [source, setSource] = useState<"fixture" | "loading" | "live" | "failed">(persists ? "loading" : "fixture");
+  const [reload, setReload] = useState(0);
+  const revision = useRef(0);
+  const unsaved = useRef(false);
   const commands: ClusterCommandApi | null = commandApi ?? (source === "live" ? clusterCommandHttp : null);
   const [selection, setSelection] = useState<OverviewSelection>(null);
-  const [menu, setMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<({ x: number; y: number } & ({ sessionId: string } | { group: BoardWorkspaceGroup })) | null>(null);
   const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
   const [creating, setCreating] = useState(false);
   const [clusterName, setClusterName] = useState("");
@@ -173,19 +172,44 @@ export function ClusterOverviewPage({
 
   useEffect(() => { document.title = t("Cluster overview · Ovis"); }, []);
 
-  // the live overview (GET /api/overview) wins over the fixture; a host without the route leaves the fixture up
+  // A failed or slow host must never leave synthetic sessions on the production canvas.
+  // One request at a time. A move made since it started owns the newer revision.
   useEffect(() => {
-    if (!persists || writeApi.fetchOverview === undefined) return;
+    if (!persists) return;
     let live = true;
-    void writeApi.fetchOverview().then((remote) => {
-      if (!live) return;
-      setOverview(remote);
-      setSource("live");
-      saveDraft(draftStorage, remote);
-    }).catch(() => undefined);
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    let reading = false;
+    const refresh = async () => {
+      if (reading || pendingWrites.current || unsaved.current) return;
+      reading = true;
+      const before = revision.current;
+      try {
+        if (!writeApi.fetchOverview) throw new Error("Missing overview route");
+        const remote = await writeApi.fetchOverview();
+        if (!live || before !== revision.current) return;
+        const sessions = sessionIndex(remote);
+        setOverview(remote);
+        setSource("live");
+        setSelection(current => current && describeSelection(remote, current) === null ? null : current);
+        setMenu(current => current && ("group" in current || !sessions.has(current.sessionId)) ? null : current);
+        setInstruction(current => current && !sessions.has(current.sessionId) ? null : current);
+      } catch {
+        if (live && before === revision.current) setSource("failed");
+      } finally {
+        reading = false;
+      }
+    };
+    const whenVisible = () => { if (document.visibilityState !== "hidden") void refresh(); };
+    void refresh();
+    const timer = setInterval(whenVisible, 15_000);
+    window.addEventListener("focus", whenVisible);
+    document.addEventListener("visibilitychange", whenVisible);
+    return () => {
+      live = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", whenVisible);
+      document.removeEventListener("visibilitychange", whenVisible);
+    };
+  }, [persists, writeApi, reload]);
 
   useEffect(() => {
     if (menu === null) return;
@@ -220,16 +244,21 @@ export function ClusterOverviewPage({
       overviewRef.current = next;
       saveDraft(draftStorage, next);
     }
-    const renamed = selection?.kind === "cluster" && outcome.renames !== undefined
-      ? outcome.renames.find((rename) => rename.from === selection.clusterId)
-      : undefined;
-    if (renamed !== undefined) setSelection({ kind: "cluster", clusterId: renamed.to.id });
+    if (outcome.renames?.length) setSelection(selected => {
+      if (selected?.kind !== "cluster") return selected;
+      const renamed = outcome.renames?.find(rename => rename.from === selected.clusterId);
+      return renamed ? { kind: "cluster", clusterId: renamed.to.id } : selected;
+    });
   };
 
+  // Never overlap optimistic writes: a late reply could replace a more recent move,
+  // or a move could reach the host with a new cluster's temporary client-side id.
+  const editingDisabled = saveState === "saving" || saveState === "failed";
   const runWrites = (writes: OverviewWrite[]): void => {
     if (writes.length === 0) return;
+    revision.current++;
     pendingWrites.current += 1;
-    setSaveState("saving");
+    if (!unsaved.current) setSaveState("saving");
     const assignments = writes.flatMap((write) => write.kind === "assignment" ? [write.assignment] : []);
     const clusters = writes.flatMap((write) => write.kind === "cluster" ? [write.cluster] : []);
     const jobs: Promise<SaveOutcome>[] = [];
@@ -251,10 +280,11 @@ export function ClusterOverviewPage({
           renames: outcomes.flatMap((outcome) => outcome.renames ?? []),
         });
         pendingWrites.current -= 1;
-        if (pendingWrites.current === 0) setSaveState("saved");
+        if (pendingWrites.current === 0 && !unsaved.current) setSaveState("saved");
       })
       .catch(() => {
         pendingWrites.current -= 1;
+        unsaved.current = true;
         setSaveState("failed");
         setNotice(t("Could not reach the data layer; the change is kept on this page."));
       });
@@ -263,12 +293,14 @@ export function ClusterOverviewPage({
   const apply = (next: Overview, extra: OverviewWrite[] = []): void => {
     if (next === overview) return;
     const moves: OverviewWrite[] = changedAssignments(overview, next).map((assignment) => ({ kind: "assignment", assignment }));
+    overviewRef.current = next;
     setOverview(next);
     saveDraft(draftStorage, next);
     runWrites([...moves, ...extra]);
   };
 
   const moveSessionToColumn = (sessionId: string, toColumn: string): void => {
+    if (pendingWrites.current || unsaved.current) return;
     const before = overview;
     const next = moveSession(before, sessionId, toColumn === UNASSIGNED_ID ? null : toColumn, now());
     if (next === before) return;
@@ -278,6 +310,7 @@ export function ClusterOverviewPage({
   };
 
   const moveWorkspaceToColumn = (workspaceId: string, fromColumn: string, toColumn: string): void => {
+    if (pendingWrites.current || unsaved.current) return;
     const before = overview;
     const from = fromColumn === UNASSIGNED_ID ? null : fromColumn;
     const to = toColumn === UNASSIGNED_ID ? null : toColumn;
@@ -290,15 +323,36 @@ export function ClusterOverviewPage({
 
   const createCluster = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
+    if (pendingWrites.current || unsaved.current) return;
     const { overview: next, cluster } = addCluster(overview, clusterName);
     if (next === overview) return;
     setNotice(null);
+    overviewRef.current = next;
     setOverview(next);
     saveDraft(draftStorage, next);
     runWrites([{ kind: "cluster", cluster }]);
     setClusterName("");
     setCreating(false);
     setSelection({ kind: "cluster", clusterId: cluster.id });
+  };
+
+  const deleteCluster = async (cluster: Cluster) => {
+    if (!writeApi.deleteCluster || pendingWrites.current || unsaved.current || typeof window.confirm !== "function") return;
+    if (!window.confirm(t("Delete cluster “{cluster}”? Its sessions will move to Unassigned and stay open.", { cluster: cluster.name }))) return;
+    revision.current++;
+    pendingWrites.current++;
+    setSource("loading");
+    try {
+      await writeApi.deleteCluster(cluster.id);
+      setNotice(null);
+      setSelection(null);
+      setSaveState("saved");
+    } catch {
+      setNotice(t("Could not delete the cluster."));
+    } finally {
+      pendingWrites.current--;
+      setReload(n => n + 1);
+    }
   };
 
   const jumpToSession = (sessionId: string): void => {
@@ -311,6 +365,7 @@ export function ClusterOverviewPage({
   const sendInstruction = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     if (instruction === null) return;
+    if (!sessionIndex(overview).has(instruction.sessionId)) return;
     const text = instruction.text.trim();
     if (text === "") return;
     const sessionId = instruction.sessionId;
@@ -343,9 +398,29 @@ export function ClusterOverviewPage({
       .finally(() => setInstruction(null));
   };
 
-  const menuSession = menu === null ? null : sessionIndex(overview).get(menu.sessionId)?.session ?? null;
+  if (source === "loading" || source === "failed") return (
+    <div className="ov-page" data-testid="cluster-page">
+      <header className="ov-top">
+        <h1>{t("Cluster overview")}</h1>
+        <span role="status" data-testid="ov-source" data-source={source}>
+          {source === "loading" ? t("Loading…") : t("Could not load the cluster overview.")}
+        </span>
+        {source === "failed" && (
+          <button type="button" className="ov-new" data-testid="ov-retry" onClick={() => {
+            setSource("loading");
+            setReload(n => n + 1);
+          }}>{t("Retry")}</button>
+        )}
+      </header>
+    </div>
+  );
+
+  const chosenCluster = selection?.kind === "cluster" ? overview.clusters.find(cluster => cluster.id === selection.clusterId) : undefined;
+  const proposed = detail?.suggestion?.clusterId;
+  const target = proposed === UNASSIGNED_ID ? t("Unassigned") : overview.clusters.find(cluster => cluster.id === proposed)?.name;
+  const menuSession = menu === null || "group" in menu ? null : sessionIndex(overview).get(menu.sessionId)?.session ?? null;
   const menuLeft = menu === null ? 0 : Math.min(menu.x, Math.max(8, (typeof window === "undefined" ? 800 : window.innerWidth) - 232));
-  const menuTop = menu === null ? 0 : Math.min(menu.y, Math.max(8, (typeof window === "undefined" ? 600 : window.innerHeight) - 168));
+  const menuTop = menu === null ? 0 : Math.min(menu.y, Math.max(8, (typeof window === "undefined" ? 600 : window.innerHeight) - ("group" in menu ? 328 : 168)));
 
   return (
     <div className="ov-page" data-testid="cluster-page">
@@ -360,6 +435,16 @@ export function ClusterOverviewPage({
         <div className="ov-top-actions">
           <span className={`ov-source ov-source-${source}`} data-testid="ov-source" data-source={source}>{source === "live" ? t("Live overview") : t("Fixture overview")}</span>
           <span className={`ov-save ov-save-${saveState}`} data-testid="ov-save-state" data-state={saveState}>{saveLabel(saveState)}</span>
+          {saveState === "failed" && persists && (
+            <button type="button" className="ov-new" onClick={() => {
+              if (pendingWrites.current || typeof window.confirm !== "function" || !window.confirm(t("Discard unsaved changes and reload the overview?"))) return;
+              unsaved.current = false;
+              setNotice(null);
+              setSaveState("idle");
+              setSource("loading");
+              setReload(n => n + 1);
+            }}>{t("Refresh")}</button>
+          )}
           {creating ? (
             <form className="ov-new-form" onSubmit={createCluster}>
               <input
@@ -372,11 +457,11 @@ export function ClusterOverviewPage({
                 autoFocus
                 maxLength={60}
               />
-              <button type="submit" className="ov-new-submit" data-testid="ov-new-cluster-submit">{t("Create")}</button>
+              <button type="submit" className="ov-new-submit" data-testid="ov-new-cluster-submit" disabled={editingDisabled}>{t("Create")}</button>
               <button type="button" className="ov-new-cancel" onClick={() => { setCreating(false); setClusterName(""); }} aria-label={t("Cancel new cluster")}><X size={13} /></button>
             </form>
           ) : (
-            <button type="button" className="ov-new" data-testid="ov-new-cluster" onClick={() => setCreating(true)}>
+            <button type="button" className="ov-new" data-testid="ov-new-cluster" disabled={editingDisabled} onClick={() => setCreating(true)}>
               <Plus size={14} aria-hidden="true" />{t("New cluster")}
             </button>
           )}
@@ -391,13 +476,16 @@ export function ClusterOverviewPage({
       )}
 
       <div className="ov-body">
-        <main className="ov-main">
+        <main className="ov-main" onDragStartCapture={event => {
+          if (editingDisabled) { event.preventDefault(); event.stopPropagation(); }
+        }}>
           <ClusterCanvas
             board={board}
             selection={selection}
             onSelect={setSelection}
             onMoveSession={moveSessionToColumn}
             onMoveWorkspace={moveWorkspaceToColumn}
+            onWorkspaceMenu={(group, at) => setMenu({ group, ...at })}
             onSessionMenu={(sessionId, at) => setMenu({ sessionId, x: at.x, y: at.y })}
           />
         </main>
@@ -429,6 +517,14 @@ export function ClusterOverviewPage({
 
           {detail === null ? <Legend overview={overview} /> : <DetailPanel detail={detail} status={detail.status} />}
 
+          {chosenCluster && source === "live" && writeApi.deleteCluster && (
+            <div className="ov-actions">
+              <button type="button" className="ov-action" data-testid="ov-delete-cluster"
+                disabled={editingDisabled} onClick={() => { void deleteCluster(chosenCluster); }}>
+                {t("Delete cluster")}
+              </button>
+            </div>
+          )}
           {selection?.kind === "session" && (
             <div className="ov-actions">
               <button type="button" className="ov-action" onClick={() => jumpToSession(selection.sessionId)}>
@@ -437,11 +533,17 @@ export function ClusterOverviewPage({
               <button type="button" className="ov-action" onClick={() => setInstruction({ sessionId: selection.sessionId, text: "" })}>
                 <Send size={13} aria-hidden="true" />{t("Send instruction")}
               </button>
+              {target && proposed && proposed !== (effectiveClusterId(overview, selection.sessionId) ?? UNASSIGNED_ID) && (
+                <button type="button" className="ov-action" data-testid="ov-accept-suggestion"
+                  disabled={editingDisabled} onClick={() => moveSessionToColumn(selection.sessionId, proposed)}>
+                  {t("Accept suggestion and move to {cluster}", { cluster: target })}
+                </button>
+              )}
               <label className="ov-move-field">
                 <span>{t("Move to")}</span>
                 <select
                   className="ov-move-select"
-                  data-testid="ov-move-select"
+                  data-testid="ov-move-select" disabled={editingDisabled}
                   value={effectiveClusterId(overview, selection.sessionId) ?? UNASSIGNED_ID}
                   onChange={(event) => moveSessionToColumn(selection.sessionId, event.target.value)}
                 >
@@ -461,17 +563,29 @@ export function ClusterOverviewPage({
           style={{ left: `${menuLeft}px`, top: `${menuTop}px` }}
           onPointerDown={(event) => event.stopPropagation()}
         >
-          <div className="ov-menu-head">{menuSession?.title ?? t("Session")}</div>
-          <button type="button" className="ov-menu-item" data-testid="ov-menu-jump" onClick={() => { const id = menu.sessionId; setMenu(null); jumpToSession(id); }}>
-            <ArrowUpRight size={13} aria-hidden="true" />{t("Jump to session|cluster overview")}
-          </button>
-          <button type="button" className="ov-menu-item" data-testid="ov-menu-send" onClick={() => { const id = menu.sessionId; setMenu(null); setInstruction({ sessionId: id, text: "" }); }}>
-            <Send size={13} aria-hidden="true" />{t("Send instruction")}
-          </button>
-          <div className="ov-menu-sep" aria-hidden="true" />
-          <button type="button" className="ov-menu-item ov-menu-more" disabled title={t("Reserved: more actions can be added here")}>
-            <Folder size={13} aria-hidden="true" />{t("More actions…")}
-          </button>
+          {"group" in menu ? (
+            <>
+              <div className="ov-menu-head">{t("Choose a session")}</div>
+              {menu.group.sessions.map(({ session }) => (
+                <button key={session.id} type="button" className="ov-menu-item" data-testid="ov-menu-session"
+                  onClick={() => setMenu({ sessionId: session.id, x: menu.x, y: menu.y })}>{session.title}</button>
+              ))}
+            </>
+          ) : (
+            <>
+              <div className="ov-menu-head">{menuSession?.title ?? t("Session")}</div>
+              <button type="button" className="ov-menu-item" data-testid="ov-menu-jump" onClick={() => { const id = menu.sessionId; setMenu(null); jumpToSession(id); }}>
+                <ArrowUpRight size={13} aria-hidden="true" />{t("Jump to session|cluster overview")}
+              </button>
+              <button type="button" className="ov-menu-item" data-testid="ov-menu-send" onClick={() => { const id = menu.sessionId; setMenu(null); setInstruction({ sessionId: id, text: "" }); }}>
+                <Send size={13} aria-hidden="true" />{t("Send instruction")}
+              </button>
+              <div className="ov-menu-sep" aria-hidden="true" />
+              <button type="button" className="ov-menu-item ov-menu-more" disabled title={t("Reserved: more actions can be added here")}>
+                <Folder size={13} aria-hidden="true" />{t("More actions…")}
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

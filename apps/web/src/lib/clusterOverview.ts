@@ -1,6 +1,6 @@
 /**
  * Work-cluster overview (#64): the three-party data contract shared by this page, the data layer and the
- * classifier; the fixture the page runs on until the data layer ships; and the pure moves the page makes
+ * classifier, a sample roster for tests, and the pure moves the page makes
  * on it. Field names are the contract's: fields may grow, never be renamed.
  *
  *   Cluster    { id, name, order }
@@ -8,10 +8,10 @@
  *   Overview   { clusters[], assignments[], machines[{ id, name, workspaces[{ id, name, sessions[...] }] }] }
  */
 import { linkSearch, slugOf } from "./deepLink.ts";
-import { getJson, postJson } from "./api.ts";
+import { getJson, postJson, sendJson } from "./api.ts";
 import { t } from "./i18n.ts";
 import {
-  SESSION_STATUS_PRIORITY, assignmentBody, clusterBody, validSessionStatus,
+  SESSION_STATUS_PRIORITY, UNASSIGNED_ID, assignmentBody, clusterBody, validSessionStatus,
   type Assignment, type AssignmentSource, type Cluster, type ClusterSuggestion,
   type Overview, type OverviewMachine, type OverviewSession, type OverviewWorkspace, type SessionStatus,
 } from "../../../../packages/protocol/cluster-overview.ts";
@@ -24,7 +24,7 @@ export type AssignmentSuggestion = ClusterSuggestion;
 export const SESSION_STATUSES: readonly SessionStatus[] = SESSION_STATUS_PRIORITY;
 
 /** A cluster's id stands for "no cluster" in drop targets and selects, never in a stored Assignment. */
-export const UNASSIGNED_ID = "unassigned";
+export { UNASSIGNED_ID };
 export const UNASSIGNED_NAME = "Unassigned";
 
 /**
@@ -224,7 +224,7 @@ export function buildBoard(overview: Overview): OverviewBoard {
 
 /**
  * Puts one session in a cluster (or back to unassigned with null). A move by hand is the user's: it is
- * locked so a later agent suggestion cannot undo it, and keeps whatever suggestion the row already had.
+ * locked so a later agent suggestion cannot undo it. Moving to the suggested target consumes that suggestion.
  * An unknown session or cluster, or a drop where the session already is, returns the same overview.
  */
 export function moveSession(overview: Overview, sessionId: string, toClusterId: string | null, now: string): Overview {
@@ -232,7 +232,8 @@ export function moveSession(overview: Overview, sessionId: string, toClusterId: 
   if (toClusterId !== null && findCluster(overview, toClusterId) === undefined) return overview;
   const current = assignmentOf(overview, sessionId);
   if (current !== undefined && current.clusterId === toClusterId) return overview;
-  const next: Assignment = { sessionId, clusterId: toClusterId, locked: true, source: "user", updatedAt: now, suggestion: current?.suggestion ?? null };
+  const accepted = current?.suggestion?.clusterId === (toClusterId ?? UNASSIGNED_ID);
+  const next: Assignment = { sessionId, clusterId: toClusterId, locked: true, source: "user", updatedAt: now, suggestion: accepted ? null : current?.suggestion ?? null };
   const assignments = current === undefined
     ? [...overview.assignments, next]
     : overview.assignments.map((assignment) => assignment.sessionId === sessionId ? next : assignment);
@@ -436,13 +437,15 @@ export function jumpLinkForSession(overview: Overview, sessionId: string): strin
  *   POST /api/clusters/assign     -> { assignment, applied }
  *   POST /api/clusters/assignments-> { assignments, applied } (one workspace drag, one call)
  *   POST /api/clusters            -> { cluster } (the store hands out the cluster id)
- * The stub answers with what it was given: the fixture page runs on it, and so does a host without the routes.
+ *   DELETE /api/clusters/:id      -> saved cluster state
+ * Tests can provide a stub which answers with the assignment it was given.
  */
 export interface ClusterWriteApi {
   fetchOverview?(): Promise<Overview>;
   saveAssignment(assignment: Assignment): Promise<Assignment>;
   saveAssignments?(assignments: readonly Assignment[]): Promise<Assignment[]>;
   saveCluster(cluster: Cluster): Promise<Cluster>;
+  deleteCluster?(clusterId: string): Promise<void>;
 }
 
 export const clusterApiStub: ClusterWriteApi = {
@@ -494,6 +497,7 @@ export function parseOverviewResponse(value: unknown): Overview | null {
 
 /** The live routes: the host's cluster routes (#64, merged in beta). */
 export const clusterApiHttp: ClusterWriteApi = {
+  deleteCluster: async clusterId => { await sendJson(`/api/clusters/${encodeURIComponent(clusterId)}`, "DELETE", {}); },
   fetchOverview: async () => {
     const overview = parseOverviewResponse(await getJson<unknown>("/api/overview"));
     if (overview === null) throw new Error("the overview response is not shaped like the cluster overview contract");

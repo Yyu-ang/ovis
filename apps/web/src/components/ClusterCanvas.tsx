@@ -30,6 +30,7 @@ export interface ClusterCanvasProps {
   /** column is a cluster id, or UNASSIGNED_ID for the unassigned box */
   readonly onMoveSession: (sessionId: string, toColumn: string) => void;
   readonly onMoveWorkspace: (workspaceId: string, fromColumn: string, toColumn: string) => void;
+  readonly onWorkspaceMenu: (group: BoardWorkspaceGroup, at: { x: number; y: number }) => void;
   readonly onSessionMenu: (sessionId: string, at: { x: number; y: number }) => void;
 }
 
@@ -84,7 +85,7 @@ function SessionTile({
 
 function WorkspaceBox({
   group, columnId, selectedWorkspaceId, selectedSessionId, onSelectWorkspace, onSelectSession,
-  onDragWorkspaceStart, onDragSessionStart, onDragEnd, onSessionMenu,
+  onDragWorkspaceStart, onDragSessionStart, onDragEnd, onSessionMenu, onWorkspaceMenu,
 }: {
   readonly group: BoardWorkspaceGroup;
   readonly columnId: string;
@@ -95,6 +96,7 @@ function WorkspaceBox({
   readonly onDragWorkspaceStart: (workspaceId: string, columnId: string, event: DragEvent<HTMLElement>) => void;
   readonly onDragSessionStart: (sessionId: string, columnId: string, event: DragEvent<HTMLElement>) => void;
   readonly onDragEnd: () => void;
+  readonly onWorkspaceMenu: (group: BoardWorkspaceGroup, at: { x: number; y: number }) => void;
   readonly onSessionMenu: (sessionId: string, at: { x: number; y: number }) => void;
 }) {
   return (
@@ -103,6 +105,12 @@ function WorkspaceBox({
       data-testid="ov-workspace"
       data-workspace-id={group.workspaceId}
       data-cluster-id={columnId}
+      onContextMenu={event => {
+        if (event.defaultPrevented) return;
+        event.preventDefault();
+        onSelectWorkspace(group.workspaceId);
+        onWorkspaceMenu(group, { x: event.clientX, y: event.clientY });
+      }}
     >
       <button
         type="button"
@@ -135,7 +143,7 @@ function WorkspaceBox({
   );
 }
 
-export function ClusterCanvas({ board, selection, onSelect, onMoveSession, onMoveWorkspace, onSessionMenu }: ClusterCanvasProps) {
+export function ClusterCanvas({ board, selection, onSelect, onMoveSession, onMoveWorkspace, onSessionMenu, onWorkspaceMenu }: ClusterCanvasProps) {
   const [drag, setDrag] = useState<CanvasDrag | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const selectedWorkspaceId = selection?.kind === "workspace" ? selection.workspaceId : null;
@@ -208,6 +216,7 @@ export function ClusterCanvas({ board, selection, onSelect, onMoveSession, onMov
                 onDragSessionStart={(sessionId, from, event) => startDrag({ kind: "session", id: sessionId, from }, event)}
                 onDragEnd={endDrag}
                 onSessionMenu={onSessionMenu}
+                onWorkspaceMenu={onWorkspaceMenu}
               />
             ))}
         </div>
