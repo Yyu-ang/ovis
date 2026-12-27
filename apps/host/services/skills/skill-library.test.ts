@@ -26,7 +26,7 @@ describe("SkillLibraryStore", () => {
     expect(updated.ok).toBe(true);
     if (!updated.ok) throw new Error("expected update to succeed");
     expect(store.get(created.skill.id)?.body).toBe("Deploy the code v2.");
-    expect(store.list().skills[0]?.updated_at > created.skill.updated_at).toBe(true);
+    expect(store.list().skills[0]!.updated_at > created.skill.updated_at).toBe(true);
   });
 
   it("rejects a duplicate name case-insensitively", () => {
@@ -43,7 +43,7 @@ describe("SkillLibraryStore", () => {
     expect(created.ok).toBe(true);
     if (!created.ok) throw new Error("expected create to succeed");
     expect(store.update(created.skill.id, {}).ok).toBe(false);
-    expect(store.update("missing", { body: "x" }).code).toBe("skill_not_found");
+    expect(store.update("missing", { body: "x" })).toMatchObject({ ok: false, code: "skill_not_found" });
     expect(store.remove("missing").ok).toBe(false);
   });
 

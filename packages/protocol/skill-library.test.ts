@@ -43,9 +43,9 @@ describe("ovisSkillInputFrom", () => {
     expect(ovisSkillInputFrom({ body: "b" }).ok).toBe(false);
     expect(ovisSkillInputFrom({ name: "ok" }).ok).toBe(false);
     expect(ovisSkillInputFrom({ name: "ok", body: "  " }).ok).toBe(false);
-    expect(ovisSkillInputFrom({ name: "a b", body: "b" }).code).toBe("invalid_skill_name");
-    expect(ovisSkillInputFrom({ name: "ok", body: "b", description: 5 }).code).toBe("invalid_skill_description");
-    expect(ovisSkillInputFrom({ name: "ok", body: "b".repeat(20001) }).code).toBe("invalid_skill_body");
+    expect(ovisSkillInputFrom({ name: "a b", body: "b" })).toMatchObject({ ok: false, code: "invalid_skill_name" });
+    expect(ovisSkillInputFrom({ name: "ok", body: "b", description: 5 })).toMatchObject({ ok: false, code: "invalid_skill_description" });
+    expect(ovisSkillInputFrom({ name: "ok", body: "b".repeat(20001) })).toMatchObject({ ok: false, code: "invalid_skill_body" });
   });
 });
 
@@ -114,8 +114,8 @@ describe("expandOvisSkillReferences", () => {
 
 describe("filterOvisSkills", () => {
   const skills = [
-    { id: "1", name: "deploy", description: "Deploy code", body: "Do the deploy." },
-    { id: "2", name: "audit", description: "", body: "Run the audit." },
+    { id: "1", name: "deploy", description: "Deploy code", body: "Do the deploy.", created_at: "t", updated_at: "t" },
+    { id: "2", name: "audit", description: "", body: "Run the audit.", created_at: "t", updated_at: "t" },
   ];
   it("lists all for an empty query", () => {
     expect(filterOvisSkills(skills, "")).toEqual(skills);

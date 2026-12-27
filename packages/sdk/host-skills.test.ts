@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createHostHttp } from "./host-http.ts";
 import { createSkillsRequests } from "./host-skills.ts";
 
-type Call = { url: string; init?: RequestInit };
+type Call = { url: string; init: RequestInit | undefined };
 
 const calls: Call[] = [];
 

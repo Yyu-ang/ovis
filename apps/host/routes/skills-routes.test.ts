@@ -53,7 +53,9 @@ describe("handleSkillsRequest", () => {
     expect(syncBody.skills).toHaveLength(1);
     expect(typeof syncBody.host_id).toBe("string");
 
-    const id = (await (await call(store, "/api/skills")).json() as { skills: Array<{ id: string }> }).skills[0]!.id;
+    const list = await call(store, "/api/skills");
+    expect(list?.status).toBe(200);
+    const id = (await list!.json() as { skills: Array<{ id: string }> }).skills[0]!.id;
     const got = await call(store, `/api/skills/${id}`);
     expect(got?.status).toBe(200);
     const patched = await call(store, `/api/skills/${id}`, "PATCH", { body: "New body." });

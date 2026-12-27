@@ -576,9 +576,9 @@ describe("review round 1", () => {
     const acting = controls.act(panelId, key, { kind: "type", text: "z" }).then(() => null, (error: unknown) => error);
     await typing.began;
     const input = controls.input(panelId, { kind: "click", x: 3, y: 3 }).then(() => null, (error: unknown) => error);
-    panels.close(panelId);
+    const closing = panels.close(panelId);
     typing.release();
-    await acting;
+    await Promise.all([acting, closing]);
     expect(await input).toMatchObject({ code: "browser_control_ended" });
     expect(fake.sent).toEqual(["1 type z"]);
   }));

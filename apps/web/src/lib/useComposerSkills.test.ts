@@ -58,7 +58,7 @@ describe("useComposerSkills", () => {
       expect(command.source).toBe("skill");
       expect(command.trigger).toBe("@");
       expect(command.origin).toBe("user");
-      expect(command.ovisLibraryId).toBe(command.id.replace("ovis-skill:", ""));
+      expect(command.ovisLibraryId).toBe(command.id!.replace("ovis-skill:", ""));
       const expected = [deploy, test].find((item) => item.name === command.name)!;
       expect(command.description).toBe(expected.description !== "" ? expected.description : expected.body.split("\n")[0]!.trim());
     }
