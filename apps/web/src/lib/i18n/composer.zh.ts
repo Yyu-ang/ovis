@@ -81,6 +81,7 @@ export const COMPOSER_ZH: Record<string, string> = {
   "Waiting for omp to start…": "正在等待 omp 启动…",
   "Next turn": "下一轮",
   "Waits for Send now": "按“立即发送”后发送",
+  "Waiting for Agy. Check the terminal before using Send now.": "正在等待 Agy。使用“立即发送”前，请先检查终端是否需要操作。",
   "Waits for Agy to be ready · background: {task} · Send now delivers it at once": "Agy 就绪后发送 · 后台：{task} · 按“立即发送”可马上送达",
   "Not confirmed as sent now · if Agy queued it, it sends when Agy is ready": "未确认已立即发送 · 如果 Agy 已将其排入队列，会在就绪后发送",
   "Discard saved copy": "丢弃已保存的副本",
