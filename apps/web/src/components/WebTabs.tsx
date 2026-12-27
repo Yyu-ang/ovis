@@ -21,6 +21,8 @@ import { SplitDividers } from "./SplitDividers.tsx";
 import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
 import { pageSearch } from "../lib/pageQuery.ts";
 import { readLink } from "../lib/deepLink.ts";
+import { keepSelection, readKeptSelection } from "../lib/keptWebSelection.ts";
+import { inAndroidApp } from "../lib/nativeApp.ts";
 import { panelUrl } from "../lib/webPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu } from "./RowMenu.tsx";
@@ -68,6 +70,8 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   useSyncExternalStore(browserPanels.subscribe, browserPanels.snapshot, browserPanels.snapshot);
   const scope = serverIdOfPath(window.location.pathname);
   const key = scope ? lastTab + ":" + scope : lastTab;
+  /** This PC, as the kept selection is filed under it: one PC's tab never shows on another. */
+  const pc = scope ?? "local";
   const [landing] = useState(() => {
     const query = pageSearch();
     const id = new URLSearchParams(query).get("web_panel_id");
@@ -78,6 +82,8 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   });
   const pendingFocus = useRef(landing.alert);
   const restore = useRef(landing.restore);
+  /** Whether this person has chosen here, so a kept selection never lands over their own. */
+  const chosen = useRef(false);
   const [selected, setSelected] = useState<string | null>(landing.alert);
   const [beside, setBeside] = useState<string | null>(null);
   const [ratio, setRatio] = useState(() => limitRatio(Number(storage(key + ":ratio")) || 0.5));
@@ -93,13 +99,15 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   const choose = useCallback((id: string | null, other: string | null) => {
     pendingFocus.current = null;
     restore.current = false;
+    chosen.current = true;
     setEditing(false);
     setPicker(null);
     setSelected(id);
     setBeside(other);
     save(key, id);
     save(key + ":beside", other);
-  }, [key]);
+    keepSelection(pc, { tab: id });
+  }, [key, pc]);
   const terminal = useCallback(() => choose(null, null), [choose]);
   const select = (id: string, split = false) => {
     const tab = tabs.find(item => item.id === id);
@@ -168,6 +176,17 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
     if (restore.current && tabs.length > 0) {
       restore.current = false;
       const saved = storage(key);
+      if (inAndroidApp()) {
+        // Android's WebView can drop the write in choose when the app is force-stopped. The tab this
+        // PC kept is read once, and only while this person has not chosen one of their own: a kept
+        // entry is the authority and localStorage is its mirror, so it stands even over a stale value.
+        void readKeptSelection(pc).then((kept) => {
+          if (chosen.current || !kept?.tab) return;
+          if (!browserPanels.list().some(tab => tab.id === kept.tab)) return;
+          setSelected(kept.tab);
+          save(key, kept.tab);
+        });
+      }
       if (saved) {
         // Only a matching local standalone panel can become current. If a
         // later sync brings it back, keep this choice, not another window's.

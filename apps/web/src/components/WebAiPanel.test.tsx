@@ -7,6 +7,8 @@ import { host } from "../lib/host.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { WebAiPanel } from "./WebAiPanel.tsx";
+import { androidApp, indexedDBFixture, settle } from "../lib/indexedDBFixture.ts";
+import { keptSelectionEnv } from "../lib/keptWebSelection.ts";
 
 const control: BrowserControl = {
   panel_id: "a", machine_id: "local", runs_in: "pc", profile: "agent", agent: { tab_id: "t", pane_id: "p" },
@@ -265,4 +267,31 @@ it("sizes an attached viewport to the real frame while keeping coordinates in th
   await page.type(page.one("textarea"), "unsent");
   await click("Send");
   expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(0);
+});
+
+const realKept = keptSelectionEnv.indexedDB;
+afterEach(() => { keptSelectionEnv.indexedDB = realKept; });
+
+it("shows the view this PC kept when the app lost its own localStorage write", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page.window);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("chat");
+});
+
+it("shows nothing kept where the browser has no IndexedDB, as it then reads its mirror alone", async () => {
+  keptSelectionEnv.indexedDB = null;
+  androidApp(page.window);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
+});
+
+it("keeps one PC's view out of another's", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ ["b".repeat(32)]: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page.window);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
 });
