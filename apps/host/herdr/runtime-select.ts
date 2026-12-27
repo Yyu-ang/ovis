@@ -20,7 +20,8 @@ export function callRuntime(socketPath: string, id: string, method: string, para
 
 /** The address a dial to `socketPath` reaches (legacy/socket.ts): what client.ts's focus queue keys a runtime by. */
 export function dialAddress(socketPath: string): string {
-  return socketAddress(socketPath);
+  // A served in-process address is not a Windows named pipe. Keep it intact for queued tab and split actions.
+  return servedWire(socketPath)?.address ?? socketAddress(socketPath);
 }
 
 /** An events subscription, for subscribeEvents (client.ts); `nextId` names its request once the runtime is chosen. */
