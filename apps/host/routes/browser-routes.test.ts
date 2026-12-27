@@ -339,7 +339,20 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const viewed = await call(viewAt, { address: "100.64.0.7", window: true }, view);
     expect(viewed.status).toBe(200);
     expect(Object.keys(viewed.body)).toEqual(["control"]);
-    expect(navigated.splice(0)).toEqual(["https://example.org/"]);
+    const relayedView = await call(viewAt, relay, view);
+    expect(relayedView.status).toBe(200);
+    expect(Object.keys(relayedView.body)).toEqual(["control"]);
+    const aiPanel = await call(BROWSER_PANELS_PATH, relay, { method: "POST", body: { ...standalone, url: "https://muse.ai/" } });
+    expect(aiPanel.status).toBe(200);
+    const aiId = (aiPanel.body["panel"] as { id: string }).id;
+    const aiPath = `${BROWSER_PANELS_PATH}/${aiId}`;
+    const choose = { method: "POST", body: { op: "select", pane_id: aiId } };
+    const mobile = await call(aiPath + "/control/web-ai", relay, choose);
+    expect(mobile.status).toBe(200);
+    expect(mobile.body["key"]).toBeUndefined();
+    expect(code(await call(aiPath + "/control/web-ai", {}, choose))).toBe("403 browser_control_person_only");
+    await call(aiPath, relay, { method: "DELETE" });
+    expect(navigated.splice(0)).toEqual(["https://example.org/", "https://muse.ai/"]);
     await call(viewAt.slice(0, -"/control".length), { window: true }, { method: "DELETE" });
 
     const web = await sdk.browser.open("t1", "https://chatgpt.com/");

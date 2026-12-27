@@ -48,6 +48,7 @@ export interface BrowserControlsOptions {
 }
 
 interface Control {
+  readonly ready: ReturnType<typeof Promise.withResolvers<boolean>>;
   readonly panelId: string;
   readonly agent: ControlAgent;
   /** an empty profile of its own instead of the agent profile */
@@ -153,13 +154,19 @@ export class BrowserControls {
     if (initial.machine_id !== LOCAL_MACHINE) throw new BrowserPanelRefused("browser_control_unavailable");
     const standalone = initial.owners[0]?.placement === "standalone";
     if (standalone && paneId !== panelId) throw new BrowserPanelRefused("browser_control_not_yours");
+    // Standalone IDs identify tabs, never agents. Only the signed-in window can attach, without a driver key.
+    if (standalone && select !== "person") throw new BrowserPanelRefused("browser_control_person_only");
     const agent = standalone ? { pane_id: panelId, tab_id: panelId } : await this.pane(paneId);
     if (this.stopped) throw new BrowserPanelRefused("browser_control_unavailable");
     // read again after the wait for the roster: the panel may be gone by now
     const panel = this.options.panels.get(panelId);
     const held = this.controls.get(panelId);
     if (held !== undefined) {
-      if (select === "person") return { control: this.shown(held), key: "" };
+      if (select === "person") {
+        // A remount may find the control before its first navigation has completed.
+        if (!await held.ready.promise || held.ended) throw new BrowserPanelRefused("browser_control_ended");
+        return { control: this.shown(held), key: "" };
+      }
       if (!sameAgent(held.agent, agent) && !this.agentLeft(held)) throw new BrowserPanelRefused("browser_control_held");
       if (select === "agent" && sameAgent(held.agent, agent)) {
         // Selecting a conversation must not navigate it, release a person's hold or expose a previous key.
@@ -176,7 +183,7 @@ export class BrowserControls {
     const key = this.newKey();
     const control: Control = {
       ...(isWebAiUrl(panel.url) ? { webAi: new WebAiPage(panel.url) } : {}),
-      panelId, agent, fresh, keyHash: hash(key), startedAt: this.now(), page: null, holder: "agent", personUntil: 0, lastAction: null,
+      ready: Promise.withResolvers<boolean>(), panelId, agent, fresh, keyHash: hash(key), startedAt: this.now(), page: null, holder: "agent", personUntil: 0, lastAction: null,
       lane: Promise.resolve(), turn: 0, inflight: null, ended: false, release: undefined, cdp: new Set(),
     };
     // kept before the first await: a second agent asking meanwhile finds it held
@@ -213,6 +220,7 @@ export class BrowserControls {
     // its pane, its panel or its browser went while the page loaded: no key for a control that is gone
     if (control.ended) throw new BrowserPanelRefused("browser_control_ended");
     this.changed(panelId);
+    control.ready.resolve(true);
     const cdp = this.cdp?.url(panelId) ?? null;
     return { control: this.shown(control), key, ...(cdp === null ? {} : { cdp: { url: cdp, header: KEY_HEADER } }) };
   }
@@ -543,6 +551,7 @@ export class BrowserControls {
   private end(control: Control): void {
     if (control.ended) return;
     control.ended = true;
+    control.ready.resolve(false);
     clearTimeout(control.release);
     if (this.controls.get(control.panelId) === control) this.controls.delete(control.panelId);
     for (const socket of [...control.cdp]) socket.close("browser_control_ended");
