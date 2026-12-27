@@ -222,7 +222,7 @@ describe("prebuilt package updates", () => {
     const feedBytes = readFileSync(fixture.feedFile);
     let archiveCalls = 0;
     const fetchFile = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input);
+      const url = input instanceof Request ? input.url : input.toString();
       if (url.endsWith("ovis-beta-package.json")) return new Response(feedBytes, { status: 200 });
       if (url.endsWith(asset.file)) {
         archiveCalls += 1;

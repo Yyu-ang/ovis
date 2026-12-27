@@ -556,7 +556,7 @@ export function commandFailureReason(error: unknown): { code: string | null; det
       : typeof record.message === "string" ? record.message : "";
     return { code, detail };
   }
-  return { code: null, detail: error === undefined || error === null ? "" : String(error) };
+  return { code: null, detail: typeof error === "string" || typeof error === "number" || typeof error === "boolean" || typeof error === "bigint" || typeof error === "symbol" ? String(error) : "" };
 }
 
 export type OverviewWrite =

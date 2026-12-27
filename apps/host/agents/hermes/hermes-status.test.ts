@@ -27,6 +27,13 @@ describe("what a Hermes composer says of its turn", () => {
 });
 
 describe("what a Hermes status line says of its context", () => {
+  it("ignores title sequences ending in BEL or ST before the context row", () => {
+    for (const end of ["\u0007", "\u001b\\"]) {
+      expect(hermesStatusContext("\u001b]0;example" + end + "☤ fixture-model · 156K/1M · [██░░░░░░░░] 15%"))
+        .toEqual({ used: 156_000, window: 1_000_000 });
+    }
+  });
+
   it("reads used/window from the status line, not from a cumulative total", () => {
     expect(hermesStatusContext(" ☤ agent-high · 156K/1M · [██░░░░░░░░] 15% · ◎ 97.6% · ◷ 4.9s · ↑ 65 t/s · 1.9d · ⏱ 50秒 · ◉ focus"))
       .toEqual({ used: 156_000, window: 1_000_000 });

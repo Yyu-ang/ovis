@@ -50,7 +50,7 @@ it("draws a box per cluster with its name, session count and per-status counts",
 
 it("shows a workspace box under every cluster that holds one of its sessions", () => {
   const boxes = page.container.querySelectorAll('[data-workspace-id="w-ovis"]');
-  expect([...boxes].map((box) => box.getAttribute("data-cluster-id")).sort()).toEqual(["c-ovis", "c-tools", "unassigned"]);
+  expect([...boxes].map((box) => box.getAttribute("data-cluster-id")).sort((a,b) => (a ?? "").localeCompare(b ?? ""))).toEqual(["c-ovis", "c-tools", "unassigned"]);
   const inTools = page.one('[data-testid="ov-workspace"][data-workspace-id="w-ovis"][data-cluster-id="c-tools"]');
   expect(inTools.querySelectorAll('[data-testid="ov-session"]').length).toBe(1);
   const inRelease = page.one('[data-testid="ov-workspace"][data-workspace-id="w-ovis"][data-cluster-id="c-ovis"]');
