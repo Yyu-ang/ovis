@@ -932,7 +932,7 @@ export async function runPlugin(): Promise<void> {
     case "task": return await exitAfterOutput(await (await import("./task-cmd.ts")).runTaskCommand(args));
     case "inbox": return await exitAfterOutput(await (await import("./inbox-cmd.ts")).runInboxCommand(args));
     case "skill": return await exitAfterOutput(
-      // ovis-report / ovis-coordinator are this fork's skills (skill-cmd.ts); the rest is upstream's
+      // ovis-report / ovis-coordinator / ovis-terminal are this fork's skills (skill-cmd.ts); the rest is upstream's
       args.some((arg) => arg === "ovis-report" || arg === "ovis-coordinator" || arg === "ovis-terminal" || arg === "update" || arg === "uninstall" || arg === "--ssh" || arg === "--client")
         ? await (await import("./skill-cmd.ts")).runSkillCommand(args)
         : await skillCommand(args));

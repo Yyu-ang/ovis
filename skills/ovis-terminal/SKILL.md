@@ -56,12 +56,11 @@ The card starts in the refining state and is handed to the coordinator automatic
 
 ## Refine and return a plan (完善回交)
 
-Coordinator work: prepare the card (prints the injection packet), investigate
+Choose one coordinator. Without --print the Host starts preparation. For manual refinement, use only the read-only --print form below, investigate
 read-only, then submit a structured plan. See the `ovis-coordinator` skill for the
 plan shape and rules:
 
 ```sh
-ovis task prepare <REQ-id>
 ovis task prepare <REQ-id> --print
 ovis task submit-plan <REQ-id> --file plan.json
 ```
@@ -80,7 +79,7 @@ While refining: do not edit the target project and do not dispatch anything.
 
 ## Confirm and dispatch (派发)
 
-Confirm a card with an optional executor/machine/workspace/pane override (the
+Only after the person approves this specific plan and target, confirm a card with an optional executor/machine/workspace/pane override (the
 person may edit these in the card too). Preflight checks readiness first:
 
 ```sh
@@ -95,7 +94,7 @@ Dispatch the confirmed card (idempotent against double clicks and retries):
 ovis task dispatch <REQ-id>
 ```
 
-If a PC is offline the card waits with the reason shown; retry after it returns:
+If a PC is offline, read the current state after it returns. Retry only with approval and after checking that the target did not already start:
 
 ```sh
 ovis task retry <REQ-id>
@@ -105,7 +104,7 @@ Never dispatch before confirmation.
 
 ## Report and read the notification center (汇报)
 
-Report a result to the notification center (Inbox), optionally linked to a
+Reports can sync to other PCs. Send only authorized summaries, remove secrets, and review any attachment before sharing. Report a result to the notification center (Inbox), optionally linked to a
 requirement. Use `ovis report` standalone or `ovis task report` to link to a card:
 
 ```sh
@@ -141,11 +140,11 @@ ovis task list --state refining
 ovis task create --team team-1 "给 Ovis 增加一个终端操作技能"
 
 # 3. Refine and submit the plan (coordinator)
-ovis task prepare REQ-abc123
+ovis task prepare REQ-abc123 --print
 # ... investigate read-only, write plan.json ...
 ovis task submit-plan REQ-abc123 --file plan.json
 
-# 4. Confirm and dispatch (after the person reviews the plan)
+# 4. Confirm and dispatch (only after the person explicitly approves this plan and target)
 ovis task preflight REQ-abc123
 ovis task confirm REQ-abc123 --executor alice --machine home-server --workspace ovis
 ovis task dispatch REQ-abc123
@@ -161,7 +160,7 @@ ovis inbox mark <report-id> --handled
 
 ## Rules
 
-- Never dispatch before confirmation. Confirm first, then dispatch.
+- Require the person’s explicit approval of this plan and target before confirm, dispatch or retry. A successful preflight grants no permission.
 - While refining, do not edit the target project and do not dispatch anything.
 - Report summaries must be at most 100 characters; put longer text in `--detail`
   or `--detail-file` (see the `ovis-report` skill for when and how to report).
@@ -171,30 +170,12 @@ ovis inbox mark <report-id> --handled
   This skill works from a terminal, not the web panel.
 - Do not change herdr-mcp and do not depend on the panel.
 
-## Installing this skill per client
+## Use from another PC
 
-Copy this folder (`skills/ovis-terminal/`) into the client skill directory on each
-PC where agents should use it; the `ovis` command itself comes with the Ovis install
-on that PC and needs no per-PC configuration.
-
-- Claude Code: `~/.claude/skills/ovis-terminal/`
-- Codex: `~/.codex/skills/ovis-terminal/`
-- Hermes: the Hermes skills directory configured for the profile in use
-- Pi / other agents with a skills folder: `<skills-dir>/ovis-terminal/`
-
-Or install with the Ovis CLI:
-
-```sh
-ovis skill install ovis-terminal
-ovis skill status
-ovis skill update ovis-terminal
-ovis skill uninstall ovis-terminal
-```
-
-Add `--ssh user@host` for another PC.
-
-For clients without skill support, add one line to their standing instructions:
-"When you need to operate the Team Desk requirement center or the notification
-center from a terminal, use the `ovis task`, `ovis report` and `ovis inbox`
-commands; read `ovis task read <REQ-id>` for a card and `ovis inbox read <id>`
-for a report, and never dispatch before confirmation."
+Run `ovis skill show ovis-terminal` in the authorized terminal to read the bundled instructions.
+To install a local copy, run `ovis skill install ovis-terminal --client codex` on the target PC.
+Replace `codex` with `claude`, `agents`, `pi` or `hermes` for another installed client.
+Use `ovis skill status ovis-terminal --client codex` to compare with the bundled text.
+Remove a matching copy with `ovis skill uninstall ovis-terminal --client codex`.
+For a different version, review and back up the previous copy before moving it aside and installing again.
+The command leaves global instructions and unrelated files alone.
