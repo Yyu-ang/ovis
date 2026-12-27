@@ -328,6 +328,33 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const at = `${BROWSER_PANELS_PATH}/${panel.id}/control`;
     const start = { method: "POST", body: { pane_id: "t1" } };
 
+    const standalone = { placement: "standalone", url: "https://example.org/" };
+    expect(code(await call(BROWSER_PANELS_PATH, { window: true }, { method: "POST", body: { ...standalone, pane_id: "t1" } }))).toBe("400 invalid_body");
+    const opened = await call(BROWSER_PANELS_PATH, { window: true }, { method: "POST", body: standalone });
+    expect(opened.status).toBe(200);
+    const viewAt = `${BROWSER_PANELS_PATH}/${(opened.body["panel"] as { id: string }).id}/control`;
+    const view = { method: "POST", body: { op: "view" } };
+    expect(code(await call(viewAt, { auth: `Device ${watcher.token}`, window: true }, view))).toBe("403 read_only");
+    expect(code(await call(viewAt, {}, view))).toBe("403 browser_control_person_only");
+    const viewed = await call(viewAt, { address: "100.64.0.7", window: true }, view);
+    expect(viewed.status).toBe(200);
+    expect(Object.keys(viewed.body)).toEqual(["control"]);
+    const relayedView = await call(viewAt, relay, view);
+    expect(relayedView.status).toBe(200);
+    expect(Object.keys(relayedView.body)).toEqual(["control"]);
+    const aiPanel = await call(BROWSER_PANELS_PATH, relay, { method: "POST", body: { ...standalone, url: "https://muse.ai/" } });
+    expect(aiPanel.status).toBe(200);
+    const aiId = (aiPanel.body["panel"] as { id: string }).id;
+    const aiPath = `${BROWSER_PANELS_PATH}/${aiId}`;
+    const choose = { method: "POST", body: { op: "select", pane_id: aiId } };
+    const mobile = await call(aiPath + "/control/web-ai", relay, choose);
+    expect(mobile.status).toBe(200);
+    expect(mobile.body["key"]).toBeUndefined();
+    expect(code(await call(aiPath + "/control/web-ai", {}, choose))).toBe("403 browser_control_person_only");
+    await call(aiPath, relay, { method: "DELETE" });
+    expect(navigated.splice(0)).toEqual(["https://example.org/", "https://muse.ai/"]);
+    await call(viewAt.slice(0, -"/control".length), { window: true }, { method: "DELETE" });
+
     const web = await sdk.browser.open("t1", "https://chatgpt.com/");
     const ai = `${BROWSER_PANELS_PATH}/${web.panel.id}/control/web-ai`;
     const select = { method: "POST", body: { op: "select", pane_id: "t1" } };

@@ -61,4 +61,10 @@ export const BROWSER_KO: Record<string, string> = {
   "Reload {site}": "{site} 새로고침",
   "Your message": "내 메시지",
   "Message {site}": "{site}에 메시지 보내기",
+  "New tab options": "새 탭 옵션",
+  "Enter an HTTP or HTTPS address without credentials.": "인증 정보가 없는 HTTP 또는 HTTPS 주소를 입력하세요.",
+  "Open web page": "웹 페이지 열기",
+  "This window cannot display that address.": "이 창에서 해당 주소를 표시할 수 없습니다.",
+  "Web tabs": "웹 탭",
+  "Close web tab {name}": "웹 탭 {name} 닫기",
 };

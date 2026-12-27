@@ -21,6 +21,7 @@
  */
 import { ApiError, routeMissing } from "@ovis/sdk/host";
 import { isBrowserRefusal, pcPanels, type BrowserPanel, type BrowserRefusal } from "../../../../packages/protocol/browser-panel.ts";
+import { LOCAL_MACHINE } from "../../../../packages/protocol/machines.ts";
 import { host } from "./host.ts";
 
 const OTHER_FAILURES = ["pane_not_found", "machine_not_found", "machine_offline", "owner_only", "read_only"] as const;
@@ -159,7 +160,7 @@ export class BrowserPanelStore {
 
   /** The panels `tabId` holds on that PC, the one opened last at the end. */
   forTab(machineId: string, tabId: string): BrowserPanel[] {
-    return this.keeper(machineId).panels.filter((panel) => panel.machine_id === machineId && panel.owners.some((owner) => owner.tab_id === tabId)).sort((a, b) => a.opened_at - b.opened_at);
+    return this.keeper(machineId).panels.filter((panel) => panel.machine_id === machineId && panel.owners.some((owner) => owner.placement !== "standalone" && owner.tab_id === tabId)).sort((a, b) => a.opened_at - b.opened_at);
   }
 
   /**
@@ -304,6 +305,15 @@ export class BrowserPanelStore {
    */
   reopened(panelId: string, tabId: string, machineId?: string): void {
     this.keeper(machineId).ended.delete(holdKey(panelId, tabId));
+  }
+
+  async openStandalone(url: string): Promise<BrowserPanel> {
+    const panel = await this.own.requests.open({ machine_id: LOCAL_MACHINE, placement: "standalone", url });
+    this.own.edits += 1;
+    this.own.offer = true;
+    this.own.panels = [...this.own.panels.filter(kept => kept.id !== panel.id), panel];
+    this.changed();
+    return panel;
   }
 
   show(shown: ShownPanel): void {

@@ -182,3 +182,40 @@ it("pauses on verification and checks the existing page without reselecting or r
   expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "read"]);
   expect(document.body.textContent).toContain("Ready");
 });
+
+it("reselects a standalone page once when a restored tab outlives its host, with no task replay or hand-back", async () => {
+  const standalone = (active: boolean) => page.render(<SettingsProvider>
+    <WebAiPanel provider="muse" standalone id="a" pane="a" active={active} driven={driven} />
+  </SettingsProvider>);
+  await standalone(true);
+  await click("Chat");
+  await page.type(page.one("textarea"), "unsent draft");
+  await standalone(false);
+  request.mockRejectedValueOnce(new ApiError("/control/web-ai", 409, "ended", "browser_control_ended"));
+  await standalone(true);
+  expect(select.mock.calls.map(([id, pane]) => [id, pane])).toEqual([["a", "a"], ["a", "a"]]);
+  expect(request.mock.calls.map(([, command]) => command.op)).toEqual(["read", "read", "read"]);
+  expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("unsent draft");
+  expect(document.body.textContent).not.toContain("ended");
+  await click("Web page");
+  expect(document.body.textContent).not.toContain("agent");
+  expect(document.querySelector(".browser-control-status")).toBeNull();
+});
+
+it("does not resume a blocked standalone page until Retry and bounds failed reselect attempts", async () => {
+  request.mockResolvedValueOnce({ ...initial, status: "blocked", detail: "Verification" });
+  const standalone = (active: boolean) => page.render(<SettingsProvider>
+    <WebAiPanel provider="muse" standalone id="a" pane="a" active={active} driven={driven} />
+  </SettingsProvider>);
+  await standalone(true);
+  await standalone(false);
+  await standalone(true);
+  expect(request).toHaveBeenCalledTimes(1);
+  const ended = new ApiError("/control/web-ai", 409, "ended", "browser_control_ended");
+  request.mockRejectedValueOnce(ended).mockRejectedValueOnce(ended);
+  await click("Retry");
+  expect(select).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls.map(([, command]) => command.op)).toEqual(["read", "read", "read"]);
+  await click("Retry");
+  expect(document.body.textContent).toContain("Ready");
+});

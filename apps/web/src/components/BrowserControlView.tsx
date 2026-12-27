@@ -17,7 +17,7 @@ export interface BrowserControlViewProps {
   touchInput?: boolean;
   state: ControlState;
   onInput: (input: PersonInput) => void;
-  onHandBack: () => void;
+  onHandBack?: () => void;
 }
 
 function said(t: Translate, action: ControlAction): string {
@@ -109,11 +109,11 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
         maxWidth: touchInput ? `calc(100cqh * ${CONTROL_VIEWPORT.width / CONTROL_VIEWPORT.height})` : undefined,
         aspectRatio: `${CONTROL_VIEWPORT.width} / ${CONTROL_VIEWPORT.height}` }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
-      <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={t("The agent's page. Click, scroll or type here to take it over.")}
+      <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={onHandBack ? t("The agent's page. Click, scroll or type here to take it over.") : t("Web page")}
         autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
         onKeyDown={onKeyDown} onInput={(event) => { if (!(event.nativeEvent as InputEvent).isComposing) sendTyped(); }} onCompositionEnd={() => setTimeout(sendTyped)} />
       {frame === null
-        ? <p className="m-0 p-[var(--space-4)] text-sm text-text-dim">{t("Starting the agent's browser…")}</p>
+        ? <p className="m-0 p-[var(--space-4)] text-sm text-text-dim">{onHandBack ? t("Starting the agent's browser…") : t("Opening…")}</p>
         : <img className="block h-full w-full select-none" src={frame.data} alt="" draggable={false} />}
     </div>
   );
@@ -124,7 +124,7 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
           them beside another: what was last done goes under the sentence once less than a short phrase's width is left
           beside it, the button goes under them rather than out of the panel, and the sentence itself breaks only once
           it has a line to itself. */}
-      <div className={cn(
+      {onHandBack && <div className={cn(
         "browser-control-status flex flex-none flex-wrap items-center gap-x-[var(--space-2)] gap-y-[var(--space-1)] border-b border-border-hairline px-[var(--space-3)] py-[var(--space-2)] text-sm",
         person ? "bg-elevated" : "bg-status-working-tint",
       )} role="status">
@@ -138,7 +138,7 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
         </span>
         {done !== null && <span className="browser-control-action min-w-0 flex-[1_1_8rem] truncate text-text-dim" title={done}>{done}</span>}
         {person && <button type="button" className="btn browser-control-back ms-auto min-w-0 max-w-full" onClick={() => onHandBack()}><span className="min-w-0 truncate">{t("Let the agent continue")}</span></button>}
-      </div>
+      </div>}
       {touchInput ? <div className="web-ai-viewport">{screen}</div> : screen}
     </div>
   );

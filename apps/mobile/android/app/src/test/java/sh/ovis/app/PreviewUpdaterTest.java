@@ -14,6 +14,29 @@ import org.json.JSONException;
 import org.junit.Test;
 
 public class PreviewUpdaterTest {
+    @Test
+    public void readyIsBoundToTheExactCachedFileAndExpiresOnEviction() throws IOException {
+        java.nio.file.Path dir = Files.createTempDirectory("ovis-update");
+        java.nio.file.Path first = dir.resolve("ovis-preview-first.apk");
+        java.nio.file.Path next = dir.resolve("ovis-preview-next.apk");
+        try {
+            Files.write(first, new byte[] {1});
+            Files.write(next, new byte[] {2});
+            String id = PreviewUpdater.candidate("ready", first.toFile());
+            assertEquals("ovis-preview-first.apk", id);
+            assertFalse(id.equals(PreviewUpdater.candidate("ready", next.toFile())));
+            assertNull(PreviewUpdater.candidate("checking", first.toFile()));
+            Files.delete(first);
+            assertNull(PreviewUpdater.candidate("ready", first.toFile()));
+            Files.write(next, new byte[0]);
+            assertNull(PreviewUpdater.candidate("ready", next.toFile()));
+        } finally {
+            Files.deleteIfExists(first);
+            Files.deleteIfExists(next);
+            Files.deleteIfExists(dir);
+        }
+    }
+
     private static final String FEED = "https://preview.example:17512/android/";
     private static final String SHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

@@ -52,6 +52,7 @@ type KnownAgent = Pick<AgentCatalogEntry, "id" | "name" | "kind">;
 const HOME = "~";
 
 export interface SetupGuideProps {
+  tabBar?: ReactNode;
   state: GuideState;
   hidden?: boolean;
   dispatch: (event: GuideEvent) => void;
@@ -187,6 +188,7 @@ export function SetupGuide(props: SetupGuideProps) {
             {<StepList page={page} agent={catalog !== null && agentRows(catalog, ready).some((row) => installedHere(row, ready))} />}
             <button type="button" className="icon-button justify-self-end -me-[var(--space-2)]" aria-label={t("Close setup")} title={t("Close setup")} onClick={onClose}><X aria-hidden="true" /></button>
           </header>
+          {props.tabBar}
           <p className="visually-hidden" role="status">{announced}</p>
           {body}
         </SetupGuidePopup>

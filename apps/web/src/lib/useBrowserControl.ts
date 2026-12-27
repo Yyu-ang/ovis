@@ -49,7 +49,8 @@ export function useBrowserControl(panelId: string | null, requests: Requests = h
         if (stop.signal.aborted) return;
         // a closed panel has no control to read; the panel itself leaves through the panel store
         if (error instanceof ApiError && error.code === "browser_panel_closed") { setRead(null); return; }
-        retry = setTimeout(() => next(after), RETRY_MS);
+        // A restarted host starts a new sequence. A cursor from the previous host can stall the first fresh frame.
+        retry = setTimeout(() => next(), RETRY_MS);
       });
     };
     next();
