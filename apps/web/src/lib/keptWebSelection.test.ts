@@ -38,3 +38,10 @@ it("keeps nothing that is not a tab id or one of the two views", async () => {
   expect(usable({ tab: "a b/c", view: "chat", at: 1 }, 2)).toEqual({ tab: null, view: "chat" });
   expect(usable({ tab: "t", view: "docs" as never, at: 1 }, 2)).toEqual({ tab: "t", view: null });
 });
+
+it("drops a lapsed entry rather than leaving it to be read past its week", async () => {
+  const fixture = indexedDBFixture({ [pc]: { tab: "t", view: "chat", at: 1000 } });
+  keptSelectionEnv.indexedDB = fixture.indexedDB;
+  expect(await readKeptSelection(pc, 1000 + KEPT_SELECTION_LAPSE_MS + 1)).toBeNull();
+  expect(fixture.rows.has(pc)).toBe(false);
+});

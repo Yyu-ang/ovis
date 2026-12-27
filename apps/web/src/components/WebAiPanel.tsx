@@ -60,18 +60,20 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
     if (!standalone || !inAndroidApp()) return;
     let stop = false;
     void readKeptSelection(pc).then((kept) => {
-      if (stop || chosen.current || kept?.view == null) return;
+      // A view belongs to the tab that was showing it and to nothing else: a tab this person opened
+      // since never inherits it, and one opened after this page went never receives it.
+      if (stop || chosen.current || kept?.view == null || kept.tab !== id) return;
       setView(kept.view);
       try { window.localStorage.setItem(storageKey, kept.view); } catch { /* session only */ }
     });
     return () => { stop = true; };
-  }, [pc, standalone, storageKey]);
+  }, [id, pc, standalone, storageKey]);
   const switchView = (next: WebAiView) => {
     chosen.current = true;
     setView(next);
     if (!standalone) return;
     try { window.localStorage.setItem(storageKey, next); } catch { /* session only */ }
-    keepSelection(pc, { view: next });
+    if (inAndroidApp()) keepSelection(pc, { view: next });
   };
   const [snapshot, setSnapshot] = useState<WebAiState | null>(null);
   const [failure, setFailure] = useState("");

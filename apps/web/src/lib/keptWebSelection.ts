@@ -62,10 +62,6 @@ function open(): Promise<IDBDatabase | null> {
   });
 }
 
-/**
- * Backs up the parts of the selection `patch` names, keeping the rest of what this PC already kept.
- * The read and the write share one transaction, so two callers never drop each other's fact.
- */
 /** Writes are filed one at a time, so two callers never read each other's half-written record. */
 let writing: Promise<unknown> = Promise.resolve();
 
@@ -98,21 +94,24 @@ export function keepSelection(pc: string, patch: Partial<KeptSelection>): void {
   });
 }
 
-/** What this PC kept, or null: nothing kept, a lapsed entry (which is dropped), or no IndexedDB at all. */
+/**
+ * What this PC kept, or null: nothing kept, a lapsed entry (which is dropped here), or no IndexedDB
+ * at all. The transaction is readwrite because a lapsed entry has to be deleted in the same pass; a
+ * readonly one refuses the delete, which would leave it to be read past its week.
+ */
 export async function readKeptSelection(pc: string, now = Date.now()): Promise<KeptSelection | null> {
   const db = await open();
   if (!db) return null;
   try {
     return await new Promise<KeptSelection | null>((resolve) => {
       let transaction: IDBTransaction;
-      try { transaction = db.transaction(STORE, "readonly"); } catch { resolve(null); return; }
+      try { transaction = db.transaction(STORE, "readwrite"); } catch { resolve(null); return; }
       const store = transaction.objectStore(STORE);
       const read = store.get(pc);
       read.onsuccess = () => {
         const kept = usable(read.result as Stored | undefined, now);
-        // A lapsed entry is dropped rather than read past its week.
         if (!kept && read.result) {
-          try { store.delete(pc); } catch { /* Nothing more to do. */ }
+          try { store.delete(pc); } catch { /* The entry stays; every read refuses it all the same. */ }
         }
         resolve(kept);
       };

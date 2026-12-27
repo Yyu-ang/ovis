@@ -303,13 +303,18 @@ it("only restores the selected PC's saved tab and ignores later writes from othe
 });
 
 const realKept = keptSelectionEnv.indexedDB;
-afterEach(() => { keptSelectionEnv.indexedDB = realKept; });
+afterEach(async () => {
+  // Let a kept read and its write finish inside act: one landing after the page closed would leave
+  // React's act scope open, and the file run after this one would render nothing.
+  await act(async () => { await settle(250); });
+  keptSelectionEnv.indexedDB = realKept;
+});
 
 it("opens the tab this PC kept when the app lost its own localStorage write", async () => {
   kept.push(panel("chosen_1", WEB_AI_URLS.muse));
   await browserPanels.refresh();
   keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "chosen_1", view: null, at: Date.now() } }).indexedDB;
-  androidApp(page.window);
+  androidApp(page);
   await show();
   await act(async () => { await settle(); });
   expect(tabs.current?.id).toBe("chosen_1");
@@ -319,7 +324,7 @@ it("opens nothing by itself where this PC kept nothing", async () => {
   kept.push(panel("chosen_1", WEB_AI_URLS.muse));
   await browserPanels.refresh();
   keptSelectionEnv.indexedDB = null;
-  androidApp(page.window);
+  androidApp(page);
   await show();
   await act(async () => { await settle(); });
   expect(tabs.current).toBeUndefined();
@@ -330,7 +335,27 @@ it("never opens a kept tab over an explicit landing", async () => {
   kept.push(panel("chosen_1", WEB_AI_URLS.muse));
   await browserPanels.refresh();
   keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "chosen_1", view: null, at: Date.now() } }).indexedDB;
-  androidApp(page.window);
+  androidApp(page);
+  await show();
+  await act(async () => { await settle(); });
+  expect(tabs.current).toBeUndefined();
+});
+
+it("never selects a kept tab that is gone", async () => {
+  kept.push(panel("chosen_1", WEB_AI_URLS.muse));
+  await browserPanels.refresh();
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "gone_9", view: null, at: Date.now() } }).indexedDB;
+  androidApp(page);
+  await show();
+  await act(async () => { await settle(); });
+  expect(tabs.current).toBeUndefined();
+});
+
+it("opens another PC's kept tab on no page of this one", async () => {
+  kept.push(panel("chosen_1", WEB_AI_URLS.muse));
+  await browserPanels.refresh();
+  keptSelectionEnv.indexedDB = indexedDBFixture({ ["b".repeat(32)]: { tab: "chosen_1", view: null, at: Date.now() } }).indexedDB;
+  androidApp(page);
   await show();
   await act(async () => { await settle(); });
   expect(tabs.current).toBeUndefined();

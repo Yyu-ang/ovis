@@ -106,7 +106,7 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
     setBeside(other);
     save(key, id);
     save(key + ":beside", other);
-    keepSelection(pc, { tab: id });
+    if (inAndroidApp()) keepSelection(pc, { tab: id });
   }, [key, pc]);
   const terminal = useCallback(() => choose(null, null), [choose]);
   const select = (id: string, split = false) => {
@@ -182,7 +182,8 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
         // entry is the authority and localStorage is its mirror, so it stands even over a stale value.
         void readKeptSelection(pc).then((kept) => {
           if (chosen.current || !kept?.tab) return;
-          if (!browserPanels.list().some(tab => tab.id === kept.tab)) return;
+          // The same tabs the bar shows: a panel this page would not draw is never made current.
+          if (!tabs.some(tab => tab.id === kept.tab)) return;
           setSelected(kept.tab);
           save(key, kept.tab);
         });

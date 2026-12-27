@@ -274,7 +274,7 @@ afterEach(() => { keptSelectionEnv.indexedDB = realKept; });
 
 it("shows the view this PC kept when the app lost its own localStorage write", async () => {
   keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
-  androidApp(page.window);
+  androidApp(page);
   await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
   await act(async () => { await settle(); });
   expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("chat");
@@ -282,7 +282,7 @@ it("shows the view this PC kept when the app lost its own localStorage write", a
 
 it("shows nothing kept where the browser has no IndexedDB, as it then reads its mirror alone", async () => {
   keptSelectionEnv.indexedDB = null;
-  androidApp(page.window);
+  androidApp(page);
   await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
   await act(async () => { await settle(); });
   expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
@@ -290,8 +290,43 @@ it("shows nothing kept where the browser has no IndexedDB, as it then reads its 
 
 it("keeps one PC's view out of another's", async () => {
   keptSelectionEnv.indexedDB = indexedDBFixture({ ["b".repeat(32)]: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
-  androidApp(page.window);
+  androidApp(page);
   await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
   await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
+});
+
+it("uses the kept view over a stale one this device left behind", async () => {
+  page.window.localStorage.setItem("ovis:web-ai-view:local:a", "web");
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("chat");
+});
+
+it("never gives one tab the view another tab kept", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="b" pane="b" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:b")).toBeNull();
+});
+
+it("never stands over the view this person chose before the kept read returned", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }, { delay: 40 }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await click("Web page");
+  await act(async () => { await settle(90); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("web");
+});
+
+it("reads nothing after the page is gone", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }, { delay: 40 }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await page.render(<></>);
+  await act(async () => { await settle(90); });
   expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
 });
