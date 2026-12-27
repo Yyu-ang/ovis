@@ -16,6 +16,7 @@
  * Chrome's sandbox stays on. Where it cannot start (a container, a distribution that restricts user namespaces), the
  * control is refused unless the person running Ovis set OVIS_BROWSER_NO_SANDBOX=1.
  */
+import { FrameRecovery } from "./frame-recovery.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readlinkSync, rmdirSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
@@ -465,31 +466,39 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     /** the frames that wait for their acknowledgement, and whether Chrome may have dropped what it drew after them */
     let waiting = 0;
     let crowded = false;
-    let rest: ReturnType<typeof setTimeout> | undefined;
-    /**
-     * What Chrome dropped of a page that rests by now never comes by itself: shows the page as it is, unless a frame comes
-     * first. The screencast runs on: stopped as another page comes, it does not start again.
-     */
-    const catchUp = (): void => {
+    const recovery = new FrameRecovery(2 * FRAME_GAP_MS, async () => {
       crowded = false;
-      const before = last;
-      void call("Page.captureScreenshot", FRAME).then(({ data }) => {
-        if (last === before) show(data as string, CONTROL_VIEWPORT.width, CONTROL_VIEWPORT.height);
-      }, () => undefined);
-    };
+      return (await call("Page.captureScreenshot", FRAME))["data"] as string;
+    }, data => show(data, CONTROL_VIEWPORT.width, CONTROL_VIEWPORT.height));
+    let mainPainted = false;
+    offs.push(
+      () => recovery.close(),
+      pipe.on("Page.frameNavigated", ({ frame, type }) => {
+        if ((frame as { id: string }).id !== targetId) return;
+        mainPainted = false;
+        crowded = false;
+        recovery.navigate(type === "BackForwardCacheRestore");
+      }, sessionId),
+      pipe.on("Page.lifecycleEvent", ({ name, frameId }) => {
+        if (name !== "firstPaint" || (mainPainted && frameId !== targetId)) return;
+        mainPainted = true;
+        recovery.paint();
+      }, sessionId),
+      pipe.on("Page.loadEventFired", () => recovery.loaded(), sessionId),
+    );
+    void call("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => undefined);
     offs.push(pipe.on("Page.screencastFrame", (params) => {
       const data = params["data"] as string;
       const metadata = params["metadata"] as { deviceWidth: number; deviceHeight: number };
       waiting += 1;
       // frames that show nothing new take their places too; a busy server may never see three wait at once
       crowded ||= waiting === FRAMES_AHEAD || (waiting > 1 && data !== last);
+      recovery.frame(data !== last, crowded);
       show(data, metadata.deviceWidth, metadata.deviceHeight);
       setTimeout(() => {
         waiting -= 1;
         void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined);
       }, FRAME_GAP_MS);
-      clearTimeout(rest);
-      if (crowded) rest = setTimeout(catchUp, 2 * FRAME_GAP_MS);
     }, sessionId));
     await call("Page.startScreencast", { ...FRAME, maxWidth: CONTROL_VIEWPORT.width, maxHeight: CONTROL_VIEWPORT.height });
     running.exits.add(exit);
