@@ -10,6 +10,8 @@ import { BrowserControlView } from "./BrowserControlView.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { CHAT_BUBBLE_CLS, CHAT_TURN_CLS, CHAT_TURN_USER_CLS } from "./chatClasses.ts";
 import { serverIdOfPath } from "../lib/shellMode.ts";
+import { keepSelection, readKeptSelection } from "../lib/keptWebSelection.ts";
+import { inAndroidApp } from "../lib/nativeApp.ts";
 import "./WebAiPanel.css";
 
 function statusText(status: WebAiState["status"], site: string, t: Translate): string {
@@ -40,19 +42,38 @@ interface Props {
 export function WebAiPanel(props: Props) {
   const pc = serverIdOfPath(window.location.pathname) ?? "local";
   const storageKey = `ovis:web-ai-view:${pc}:${props.id}`;
-  return <ConnectedChat key={storageKey} {...props} storageKey={storageKey} />;
+  return <ConnectedChat key={storageKey} {...props} pc={pc} storageKey={storageKey} />;
 }
 
-function ConnectedChat({ id, pane, active, driven, provider, standalone = false, external = false, onStatus, storageKey }: Props & { storageKey: string }) {
+function ConnectedChat({ id, pane, active, driven, provider, standalone = false, external = false, onStatus, pc, storageKey }: Props & { pc: string; storageKey: string }) {
   const site = provider === "muse" ? "Muse" : "ChatGPT";
   const t = useT();
   const [view, setView] = useState<WebAiView>(() => {
     try { return standalone && window.localStorage.getItem(storageKey) === "chat" ? "chat" : "web"; }
     catch { return "web"; }
   });
+  const chosen = useRef(false);
+  // Android's WebView can drop the localStorage write below when the app is force-stopped. What this
+  // PC kept is read once, and only while this person has not chosen a view of their own: a kept
+  // entry is the authority and localStorage is its mirror, so it stands even over a stale value.
+  useEffect(() => {
+    if (!standalone || !inAndroidApp()) return;
+    let stop = false;
+    void readKeptSelection(pc).then((kept) => {
+      // A view belongs to the tab that was showing it and to nothing else: a tab this person opened
+      // since never inherits it, and one opened after this page went never receives it.
+      if (stop || chosen.current || kept?.view == null || kept.tab !== id) return;
+      setView(kept.view);
+      try { window.localStorage.setItem(storageKey, kept.view); } catch { /* session only */ }
+    });
+    return () => { stop = true; };
+  }, [id, pc, standalone, storageKey]);
   const switchView = (next: WebAiView) => {
+    chosen.current = true;
     setView(next);
-    try { if (standalone) window.localStorage.setItem(storageKey, next); } catch { /* session only */ }
+    if (!standalone) return;
+    try { window.localStorage.setItem(storageKey, next); } catch { /* session only */ }
+    if (inAndroidApp()) keepSelection(pc, { view: next });
   };
   const [snapshot, setSnapshot] = useState<WebAiState | null>(null);
   const [failure, setFailure] = useState("");
