@@ -36,6 +36,8 @@ public class OvisMessagingService extends FirebaseMessagingService {
     public static final String EXTRA_WORKSPACE = "sh.ovis.push.workspace_id";
     public static final String EXTRA_PANE = "sh.ovis.push.pane_id";
 
+    public static final String EXTRA_WEB_PANEL = "sh.ovis.push.web_panel_id";
+
     private static final String CHANNEL = "agent-alerts";
     private static final String TAG = "OvisPush";
 
@@ -74,7 +76,9 @@ public class OvisMessagingService extends FirebaseMessagingService {
         );
         Intent open = getPackageManager().getLaunchIntentForPackage(getPackageName());
         String pane = field(alert, "pane_id");
-        if (open != null && pane != null) {
+        String webPanel = field(alert, "web_panel_id");
+        boolean target = webPanel == null ? pane != null : pane == null && webPanel.matches("[A-Za-z0-9_-]{8,64}");
+        if (open != null && target) {
             String endpoint = field(alert, "endpoint");
             open.setAction(ACTION_OPEN_ALERT)
                 .putExtra(EXTRA_ORIGIN, endpoint == null ? null : PushStore.originOf(this, endpoint))
@@ -82,15 +86,16 @@ public class OvisMessagingService extends FirebaseMessagingService {
                 .putExtra(EXTRA_MACHINE, field(alert, "machine_id"))
                 .putExtra(EXTRA_WORKSPACE, field(alert, "workspace_id"))
                 .putExtra(EXTRA_PANE, pane)
+                .putExtra(EXTRA_WEB_PANEL, webPanel)
                 .putExtra(AlertProof.EXTRA, PushStore.alertProof(this));
         }
         // one tap per notification: Android tells PendingIntents apart by their intent's action, data
         // and component, never its extras, so a shared one would open the latest alert's pane from
         // every notification. The tag, in the data, is what the notification is shown under, so the
         // same alert again replaces both; a request code alone (a hash of the tag) could collide.
-        if (open != null && pane != null) open.setData(Uri.fromParts("ovis-alert", tag, null));
+        if (open != null && target) open.setData(Uri.fromParts("ovis-alert", tag, null));
         // the account service's ring: one generic line naming no pane, read from what this phone decrypted
-        if (open != null && alert != null && pane == null && ACCOUNT_RING_TAG.equals(field(alert, "tag"))) {
+        if (open != null && alert != null && pane == null && webPanel == null && ACCOUNT_RING_TAG.equals(field(alert, "tag"))) {
             open.setAction(ACTION_OPEN_RING)
                 .putExtra(AlertProof.EXTRA, PushStore.alertProof(this))
                 .setData(Uri.fromParts("ovis-ring", tag, null));

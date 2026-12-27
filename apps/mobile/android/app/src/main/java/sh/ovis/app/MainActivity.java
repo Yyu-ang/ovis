@@ -1317,6 +1317,7 @@ public class MainActivity extends BridgeActivity {
             intent.getStringExtra(OvisMessagingService.EXTRA_MACHINE),
             intent.getStringExtra(OvisMessagingService.EXTRA_WORKSPACE),
             intent.getStringExtra(OvisMessagingService.EXTRA_PANE),
+            intent.getStringExtra(OvisMessagingService.EXTRA_WEB_PANEL),
             BuildConfig.APP_ORIGIN
         );
         if (alert == null) return false;
