@@ -5,6 +5,7 @@ import { handleAgentsRequest } from "./agents-routes.ts";
 import { handleAgentCatalogRequest } from "./agent-catalog-routes.ts";
 import { handleIntegrationsRequest } from "./integrations-routes.ts";
 import { handleAgentSkillsRequest } from "./agent-skills-routes.ts";
+import { handleSkillsRequest } from "./skills-routes.ts";
 import { appBuild } from "../services/updates/app-revision.ts";
 import { homedir } from "node:os";
 import { handleFileRequest } from "./file-routes.ts";
@@ -62,6 +63,9 @@ export async function askedRoutes(route: RouteRequest): Promise<RouteAnswer> {
     ...options.agentSkillsUser ?? { home: homedir(), env: process.env }, version: appBuild.version(),
   }));
   if (agentSkillsResponse) return agentSkillsResponse;
+
+  const skillsResponse = await handleSkillsRequest(request, url, pathname, ctx.services.skills);
+  if (skillsResponse) return skillsResponse;
 
   const fileScope = serverFileScope(options);
 

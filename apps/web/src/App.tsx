@@ -11,6 +11,7 @@ import { prefetchAgentKinds } from "./lib/dialogCache.ts";
 import { warmPaneSwitch } from "./lib/hoverPrefetch.ts";
 import { hostedAccountItems, openGroupItems, useGroupClosedWhenEmpty, useMoreMenu } from "./lib/moreMenu.ts";
 import { displayPaneTitle, tabPaneTitle } from "./components/SidebarParts.tsx";
+import { resetOvisSkillLibrary } from "./lib/ovisSkills.ts";
 import { endSignIn } from "./lib/signOut.ts";
 import { type PaneActions } from "./components/PaneCanvas.tsx";
 import { MachineSessionsProvider } from "./lib/machineSessionContext.tsx";
@@ -247,6 +248,9 @@ export function App() {
   const exposure = health?.lan_exposure ?? health?.direct_exposure;
   const exposureDirect = !health?.lan_exposure || health.lan_exposure.direct === true;
   const noticeScope = serverIdOfPath(window.location.pathname) ?? "";
+  // Skill bodies belong to the signed-in host. A new access scope must not
+  // reuse previews, known names or asynchronous results from its predecessor.
+  useLayoutEffect(() => resetOvisSkillLibrary, [noticeScope, locked, auth?.authenticated, auth?.role, auth?.via, auth?.portal?.user]);
   const directNotice = useDirectNotice(noticeScope, directHostOf(health));
   const accountSignedIn = useAccountSignedIn();
   const relayNoticeInfo = relayNoticeOf(health, accountSignedIn !== null);
@@ -362,6 +366,7 @@ export function App() {
 
 
   const unlock = useCallback(() => {
+    resetOvisSkillLibrary();
     setLocked(false);
     void loadHealth();
     void load();
@@ -383,6 +388,7 @@ export function App() {
   }, [unlock]);
 
   const lock = useCallback(async () => {
+    resetOvisSkillLibrary();
     setDrawerOpen(false);
     // before signOut: the unsubscribe call needs the cookie, and a locked device must stop
     // receiving pane titles

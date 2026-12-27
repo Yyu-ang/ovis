@@ -5,6 +5,7 @@ import { createMachinesRequests } from "./host-machines.ts";
 import { createPanesRequests } from "./host-panes.ts";
 import { createFilesRequests } from "./host-files.ts";
 import { createWorkspacesRequests } from "./host-workspaces.ts";
+import { createSkillsRequests } from "./host-skills.ts";
 import { browserRequests } from "./browser-requests.ts";
 import { machinePath } from "../protocol/machines.ts";
 
@@ -29,6 +30,7 @@ export function createHostClient(options: HostHttpOptions) {
     panes: createPanesRequests(http),
     files: createFilesRequests(http),
     workspaces: createWorkspacesRequests(http),
+    skills: createSkillsRequests(http),
     browser: browserRequests(http.getJson),
     /** the browser panels a paired PC's own Ovis keeps (relay, address), asked through this server in that PC's own words */
     pcBrowser: (machineId: string) => browserRequests(http.getJson, machinePath(machineId, "browser-panels")),
