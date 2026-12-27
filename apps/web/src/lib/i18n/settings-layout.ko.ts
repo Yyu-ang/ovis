@@ -28,7 +28,6 @@ export const SETTINGS_LAYOUT_KO: Record<string, string> = {
   "Imported themes": "가져온 테마",
   "Remove theme {name}": "{name} 테마 지우기",
   "More settings": "설정 더 보기",
-  "Experimental": "실험 기능",
   "Start a replaced server again": "다른 PC의 교체된 서버 다시 시작",
   "{count} changed": "{count}개 바꿈",
   "Hidden": "숨김",

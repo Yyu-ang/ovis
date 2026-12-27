@@ -845,6 +845,11 @@ const BASE: Record<string, string> = {
   "{count} session": "{count} セッション",
   "{count} sessions": "{count} セッション",
   "{machines} machines · {clusters} clusters": "{machines} 台のマシン · {clusters} 個のクラスター",
+  "Experimental": "試験的な機能",
+  "Checking for updates…": "更新を確認しています…",
+  "Up to date.": "最新の状態です。",
+  "Ovis v{version} is available.": "Ovis v{version} が利用可能です。",
+  "Restarting the app": "アプリを再起動中",
 };
 
 export const JA_PARTS: Record<string, Record<string, string>> = {
