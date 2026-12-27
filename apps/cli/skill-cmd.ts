@@ -5,7 +5,8 @@
  * copy in place and never duplicates the trigger line or touches other config.
  * Uninstall removes only the skill folder this command manages.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import terminalSkill from "../../skills/ovis-terminal/SKILL.md" with { type: "text" };
+import { lstatSync, unlinkSync, rmdirSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,8 +16,10 @@ export const SKILL_USAGE = `Usage: ovis skill install <ovis-report|ovis-coordina
        ovis skill update <ovis-report|ovis-coordinator> [--ssh user@host]
        ovis skill status [--ssh user@host]
        ovis skill uninstall <ovis-report|ovis-coordinator> [--ssh user@host]
+       ovis skill show ovis-terminal
+       ovis skill install|status|uninstall ovis-terminal --client claude|codex|agents|pi|hermes
 Detects installed agent clients and installs into each one's skills folder.
-Prints one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
+Show prints Markdown. Other commands print one JSON line. Exit codes: 0 ok, 1 failed, 2 bad arguments.
 `;
 export const SKILL_HELP = `${SKILL_USAGE}\nSkills live in the Ovis repo (skills/) as the single source; install copies them per client.\n`;
 
@@ -159,6 +162,36 @@ console.log(JSON.stringify({host:${JSON.stringify(host)},skill:name,action:comma
   return JSON.parse(ran.stdout.trim().split("\n").pop() ?? "null") as unknown;
 }
 
+// The terminal skill is opt-in. Never source it from the caller's working directory or edit global instructions.
+function terminalCopy(home: string, action: string, clientId: string): unknown {
+  const client = localClients(home, clientId)[0];
+  if (!client) throw new Error("Choose one installed agent client");
+  let dir = home;
+  for (const component of [...client.skillsDir.split("/"), "ovis-terminal"]) {
+    dir = join(dir, component);
+    const item = lstatSync(dir, { throwIfNoEntry: false });
+    if (item && !item.isDirectory()) throw new Error("Refusing a linked or non-directory skills path");
+    if (!item && action === "install") mkdirSync(dir);
+  }
+  const path = join(dir, "SKILL.md");
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (file && !file.isFile()) throw new Error("Refusing a linked skill");
+  const matches = !!file && file.size === Buffer.byteLength(terminalSkill) && readFileSync(path, "utf8") === terminalSkill;
+  if (action === "status") return { path, installed: !!file, matches };
+  if (file && !matches) throw new Error("Different skill found. Review and back it up before replacing it.");
+  if (action === "uninstall") {
+    if (matches) {
+      unlinkSync(path);
+      try { rmdirSync(dir); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw err;
+      }
+    }
+  } else if (!matches) {
+    writeFileSync(path, terminalSkill, { flag: "wx" });
+  }
+  return { path, installed: action !== "uninstall" };
+}
+
 export async function runSkillCommand(
   args: readonly string[],
   deps: { home?: string; stdout?: (t: string) => void; stderr?: (t: string) => void } = {},
@@ -167,6 +200,18 @@ export async function runSkillCommand(
   const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text));
   const [command, ...rest] = args;
   if (command === undefined || command === "--help" || command === "-h" || command === "help") { stdout(SKILL_HELP); return 0; }
+  if (rest.includes("ovis-terminal")) {
+    if (command === "show" && rest.length === 1) { stdout(terminalSkill); return 0; }
+    if (!["install", "status", "uninstall"].includes(command) || rest.length !== 3 ||
+        rest[0] !== "ovis-terminal" || rest[1] !== "--client" || !rest[2]) { stderr(SKILL_USAGE); return 2; }
+    try {
+      stdout(JSON.stringify(terminalCopy(deps.home ?? homedir(), command, rest[2])) + "\n");
+      return 0;
+    } catch (error) {
+      stdout(JSON.stringify({ error: { code: "failed", message: error instanceof Error ? error.message : String(error) } }) + "\n");
+      return 1;
+    }
+  }
   if (!["install", "update", "status", "uninstall"].includes(command)) { stderr(SKILL_USAGE); return 2; }
   const flag = (flagName: string): string | undefined => {
     const at = rest.indexOf(flagName);
