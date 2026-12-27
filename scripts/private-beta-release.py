@@ -77,7 +77,16 @@ def component(folder, web=False):
     return info, path
 
 
-def create(win, feed):
+def web_floor(archive, apk, version, legacy):
+    name = "assets/ovis-bundled-web-version.txt"
+    if legacy and apk in (123644, 123645, 123646) and name not in archive.namelist():
+        return None
+    require(archive.namelist().count(name) == 1 and type(version) is int and version > 0
+            and archive.read(name) == str(version).encode("ascii"), "Bundled web version mismatch")
+    return version
+
+
+def create(win, feed, legacy=False):
     build, host = windows(win)
     apk, package = component(feed)
     web, bundle = component(feed / "web", True)
@@ -85,13 +94,17 @@ def create(win, feed):
             and web["kind"] == "ovis-android-web-v1" and web["api"] == web["bridge"] == 1
             and web["minApk"] <= apk["versionCode"] <= web["maxApk"], "Incompatible Android package")
     with ZipFile(package) as app, ZipFile(bundle) as shell:
+        floor = web_floor(app, apk["versionCode"], web["version"], legacy)
         require(json.loads(shell.read("build.json")) == build, "Windows and Android build revisions differ")
         prefix = "assets/shell/"
         names = [n[len(prefix):] for n in app.namelist() if n.startswith(prefix) and not n.endswith("/")]
         require(sorted(names) == sorted(shell.namelist()) and len(names) == len(set(names)), "Asset list mismatch")
         for name in names:
             require(app.read(prefix + name) == shell.read(name), "Shell asset mismatch")
-    return dict(format="ovis-private-release-v1", build=build, windows=host, android=apk, web=web)
+    result = dict(format="ovis-private-release-v1", build=build, windows=host, android=apk, web=web)
+    if floor is not None:
+        result["bundledWebVersion"] = floor
+    return result
 
 
 def main():
@@ -100,13 +113,16 @@ def main():
     parser.add_argument("--android", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--legacy", action="store_true", help="Verify pre-floor indexes for APK 123644–123646 only")
     args = parser.parse_args()
-    release = create(args.windows, args.android)
+    require(not args.legacy or args.verify, "Legacy mode only permits verification")
+    release = create(args.windows, args.android, args.legacy)
     data = (json.dumps(release, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf8")
     index, sig = args.out / "release.json", args.out / "release.json.sig"
     if args.verify:
-        authenticate(index.read_bytes(), sig)
-        require(index.read_bytes() == data, "Release index mismatch")
+        snapshot = index.read_bytes()
+        authenticate(snapshot, sig)
+        require(snapshot == data, "Release index mismatch")
     else:
         signature = authenticate(data)
         args.out.mkdir(parents=True, exist_ok=False)

@@ -198,9 +198,28 @@ android {
     }
 }
 
+// Package the same non-secret version used by BuildConfig. The APK signature covers it,
+// and release tooling can compare the OTA floor without decoding DEX or exposing a key.
+abstract class WritePreviewWebVersion extends DefaultTask {
+    @Input abstract Property<Integer> getWebVersion()
+    @OutputDirectory abstract DirectoryProperty getStampDir()
+
+    @TaskAction void writeVersion() {
+        def output = stampDir.file("ovis-bundled-web-version.txt").get().asFile
+        output.parentFile.mkdirs()
+        output.setText(webVersion.get().toString(), "UTF-8")
+    }
+}
+
 androidComponents {
     onVariants(selector().withBuildType("preview")) { variant ->
         variant.outputs.each { it.versionCode.set(1000 + previewNumber) }
+        if (updateKey) {
+            def stamp = tasks.register("writePreviewWebVersion", WritePreviewWebVersion) {
+                webVersion.set(bundledWebVersion)
+            }
+            variant.sources.assets.addGeneratedSourceDirectory(stamp) { it.stampDir }
+        }
     }
     onVariants(selector().withBuildType("nightly")) { variant ->
         if (nightlyVersionCode != null) variant.outputs.each { it.versionCode.set(nightlyVersionCode) }
