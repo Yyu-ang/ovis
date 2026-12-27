@@ -77,7 +77,10 @@ public final class BetaUpdateActivity extends Activity {
         action.setText(ready ? (zh ? "安装" : "Install") : (zh ? "检查更新" : "Check for updates"));
         action.setEnabled(true);
         action.setOnClickListener(view -> {
-            if (ready) PreviewUpdater.install(this);
+            if (ready) {
+                PreviewUpdater.install(this, state.optString("candidate"));
+                showState(PreviewUpdater.state(this));
+            }
             else check();
         });
     }
