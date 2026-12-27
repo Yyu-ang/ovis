@@ -843,6 +843,11 @@ const BASE: Record<string, string> = {
   "{count} session": "세션 {count}개",
   "{count} sessions": "세션 {count}개",
   "{machines} machines · {clusters} clusters": "PC {machines}대 · 클러스터 {clusters}개",
+  "Experimental": "실험 기능",
+  "Checking for updates…": "업데이트 확인 중…",
+  "Up to date.": "최신 상태입니다.",
+  "Ovis v{version} is available.": "Ovis v{version}이 나왔습니다.",
+  "Restarting the app": "앱 다시 시작하는 중",
 };
 
 export const KO_PARTS: Record<string, Record<string, string>> = {

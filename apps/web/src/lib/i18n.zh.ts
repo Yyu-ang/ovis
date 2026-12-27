@@ -850,6 +850,11 @@ const BASE: Record<string, string> = {
   "{count} session": "{count} 个会话",
   "{count} sessions": "{count} 个会话",
   "{machines} machines · {clusters} clusters": "{machines} 台机器 · {clusters} 个集群",
+  "Experimental": "实验功能",
+  "Checking for updates…": "正在检查更新…",
+  "Up to date.": "已是最新版本。",
+  "Ovis v{version} is available.": "Ovis v{version} 已发布。",
+  "Restarting the app": "正在重启应用",
 };
 
 export const ZH_PARTS: Record<string, Record<string, string>> = {
