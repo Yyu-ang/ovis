@@ -4,6 +4,17 @@ For a ChatGPT or Muse task the person requested, run the SDK locally on the Ovis
 Pass `provider: "muse"` to `web_ai.open` for https://muse.ai/. Muse is the default. ChatGPT is experimental and requires an explicit `provider: "chatgpt"`.
 Choose only the requested site. If its composer is unavailable, check the Web view before sending.
 The first call opens a new panel. Select an existing one with `web_ai.list` and `web_ai.select` (panelId and paneId).
+A workspace Web AI tab has a stable panel ID and label. Discovery lists its site root and connection state,
+never a control key or the current chat address. To work on a standalone tab the person must explicitly
+authorize your real terminal pane on that tab. Selecting it does not grant generic browser control.
+A disconnected attachment must be reconnected by the person. Never target a replacement tab by URL.
+
+The current website chat can change while the panel stays open. Inspect `state.conversation` for the
+current visit ID, title and safe address. The TypeScript driver remembers the last observed visit and
+can also take `{ conversationId: state.conversation?.id }` on send, interrupt and reload. After a
+conversation change, re-read and confirm the intended destination. For CLI or MCP pass the
+`conversation.id` from `web_ai.read` as `conversationId` on each send and interrupt. This guard is
+required for standalone sessions. An agent cannot reload an attached tab. Never replay a send on failure.
 The CLI, MCP and TypeScript client use the same controls. Discover the CLI schema with
 `ovis sdk describe web_ai.send`. Keep the returned controlKey in memory, out of logs, files and shell history.
 

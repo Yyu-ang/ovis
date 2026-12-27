@@ -7,6 +7,9 @@ import { useT, type Translate } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import type { BrowserControlView as Driven } from "../lib/useBrowserControl.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
+import { Markdown } from "./Markdown.tsx";
+import { CHAT_BUBBLE_CLS, CHAT_TURN_CLS, CHAT_TURN_USER_CLS } from "./chatClasses.ts";
+import { serverIdOfPath } from "../lib/shellMode.ts";
 import "./WebAiPanel.css";
 
 function statusText(status: WebAiState["status"], site: string, t: Translate): string {
@@ -30,16 +33,37 @@ interface Props {
   active: boolean;
   driven: Driven;
   standalone?: boolean;
+  external?: boolean;
+  onStatus?: (state: WebAiState) => void;
 }
 
-export function WebAiPanel({ id, pane, active, driven, provider, standalone = false }: Props) {
+export function WebAiPanel(props: Props) {
+  const pc = serverIdOfPath(window.location.pathname) ?? "local";
+  const storageKey = `ovis:web-ai-view:${pc}:${props.id}`;
+  return <ConnectedChat key={storageKey} {...props} storageKey={storageKey} />;
+}
+
+function ConnectedChat({ id, pane, active, driven, provider, standalone = false, external = false, onStatus, storageKey }: Props & { storageKey: string }) {
   const site = provider === "muse" ? "Muse" : "ChatGPT";
   const t = useT();
-  const [view, setView] = useState<WebAiView>("web");
+  const [view, setView] = useState<WebAiView>(() => {
+    try { return standalone && window.localStorage.getItem(storageKey) === "chat" ? "chat" : "web"; }
+    catch { return "web"; }
+  });
+  const switchView = (next: WebAiView) => {
+    setView(next);
+    try { if (standalone) window.localStorage.setItem(storageKey, next); } catch { /* session only */ }
+  };
   const [snapshot, setSnapshot] = useState<WebAiState | null>(null);
   const [failure, setFailure] = useState("");
   const [actionError, setActionError] = useState<{ message: string; handBack?: boolean } | null>(null);
   const [draft, setDraft] = useState("");
+  const lastVisit = useRef<string | undefined>(undefined);
+  const statusListener = useRef(onStatus);
+  statusListener.current = onStatus;
+  useEffect(() => {
+    if (snapshot) statusListener.current?.(snapshot);
+  }, [snapshot?.conversation?.id, snapshot?.conversation?.title, snapshot?.status, snapshot?.task_id, snapshot?.detail]);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
   const visible = usePageVisible();
@@ -53,6 +77,15 @@ export function WebAiPanel({ id, pane, active, driven, provider, standalone = fa
     if (verification.current) return;
     verification.current = next.status === "blocked";
     if (verification.current) setView("web");
+    if (next.conversation && lastVisit.current !== next.conversation.id) {
+      // A draft belongs to its destination. A different site conversation never inherits it.
+      if (lastVisit.current) {
+        setDraft("");
+        setActionError(null);
+      }
+      following.current = true;
+      lastVisit.current = next.conversation.id;
+    }
     setSnapshot(next);
     setFailure("");
   };
@@ -77,6 +110,7 @@ export function WebAiPanel({ id, pane, active, driven, provider, standalone = fa
       } catch (error) {
         if (stop.signal.aborted) return;
         setFailure(reason(error));
+        if (external) setSnapshot(null);
         if (!selected.current) {
           try {
             const info = await host.browser.webAi(id, { op: "diagnostics" }, undefined, stop.signal);
@@ -87,7 +121,7 @@ export function WebAiPanel({ id, pane, active, driven, provider, standalone = fa
           if (error instanceof ApiError && error.code === "browser_control_ended") {
             selected.current = false;
             // Reconnect once to the same person-owned tab, never replay a task or refresh a challenge.
-            if (standalone && recover && !verification.current) await read(false);
+            if (standalone && !external && recover && !verification.current) await read(false);
             return;
           }
           timer = setTimeout(() => void read(), 3000);
@@ -108,7 +142,10 @@ export function WebAiPanel({ id, pane, active, driven, provider, standalone = fa
     setBusy(true);
     setActionError(null);
     try {
-      const next = await host.browser.webAi(id, command);
+      const expected = snapshot?.conversation?.id;
+      const guarded = expected && (command.op === "send" || command.op === "interrupt" || command.op === "reload")
+        ? { ...command, conversation_id: expected } : command;
+      const next = await host.browser.webAi(id, guarded);
       accept(next);
       if (command.op === "send") {
         following.current = true;
@@ -128,29 +165,31 @@ export function WebAiPanel({ id, pane, active, driven, provider, standalone = fa
   };
   const diagnostics = snapshot?.diagnostics;
   const status = snapshot?.status ?? "loading";
+  const agent = !standalone || (!!driven.state?.control && driven.state.control.agent.pane_id !== id);
   const person = driven.state?.control?.holder === "person";
-  const ready = active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
+  const destinationKnown = !standalone || !!snapshot?.conversation?.id;
+  const ready = destinationKnown && active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
   return (
     <section className="web-ai-panel min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
       <div className="web-ai-tools">
         <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
-          <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => setView("web")}>{t("Web page")}</button>
-          <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => setView("chat")}>{t("Chat")}</button>
+          <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => switchView("web")}>{t("Web page")}</button>
+          <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => switchView("chat")}>{t("Chat")}</button>
           <span className="min-w-0 flex-auto text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
-          {!standalone && (person
+          {agent && (person
             ? view === "chat" && <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
             : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>)}
-          {status === "generating" && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
+          {status === "generating" && <button type="button" className="btn" disabled={busy || !destinationKnown} onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
         </div>
-        <details className="flex-none border-b border-border px-[var(--space-3)] py-[var(--space-1)] text-xs text-text-dim wrap-anywhere">
+        {(!standalone || !!failure || status === "error" || !destinationKnown) && <details className="flex-none border-b border-border px-[var(--space-3)] py-[var(--space-1)] text-xs text-text-dim wrap-anywhere">
           <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
           <p>{!standalone && t("Agent browser") + " · "}{diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
           <p>{snapshot?.url} · {id}</p>
-          <button type="button" className="btn" disabled={!active || busy || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
-        </details>
+          <button type="button" className="btn" disabled={!active || busy || (external && !destinationKnown) || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
+        </details>}
         {(failure || actionError || snapshot?.detail || status === "blocked") && <div className="flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-2)] wrap-anywhere" role="alert">
           <span className="min-w-0 flex-1">{actionError?.message || failure || snapshot?.detail}</span>
-          {status === "error" && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
+          {status === "error" && destinationKnown && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
           <button type="button" className="btn" disabled={busy} onClick={() => {
             if (actionError?.handBack && person) { handBack(); return; }
             verification.current = false;
@@ -162,18 +201,26 @@ export function WebAiPanel({ id, pane, active, driven, provider, standalone = fa
       </div>
       {view === "web" ? (
         <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
-          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} {...(!standalone && { onHandBack: handBack })} touchInput />}
+          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} {...(agent && { onHandBack: handBack })} external={external} touchInput />}
         </div>
       ) : <>
-        <div ref={log} className="min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {
+        <div ref={log} className="chat-transcript min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {
           following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
         }}>
-          {snapshot?.messages.map(({ role, text }, index) => (
-            <article key={index} className="mb-[var(--space-4)] whitespace-pre-wrap wrap-anywhere">
-              <strong className="mb-[var(--space-1)] block text-xs text-text-dim">{role === "assistant" ? site : t("Your message")}</strong>
-              {text}
-            </article>
-          ))}
+          {snapshot?.conversation && <header className="mb-[var(--space-3)] break-words text-xs text-text-dim">
+            <strong className="block text-sm text-text-strong">{snapshot.conversation.title || site}</strong>
+            <span className="wrap-anywhere">{snapshot.conversation.url} · {snapshot.conversation.site_id ?? snapshot.conversation.id}</span>
+          </header>}
+          {snapshot?.partial && <p className="text-xs text-text-dim">{t("Some items are only available in Web view.")}</p>}
+          <div role="log" aria-busy={status === "generating"} key={snapshot?.conversation?.id}>
+            {snapshot?.messages.map(({ role, text }, index, all) => (
+              <article key={index} aria-label={role === "assistant" ? site : t("Your message")}
+                className={`mb-[var(--space-4)] wrap-anywhere ${role === "user" ? CHAT_TURN_USER_CLS : CHAT_TURN_CLS + " chat-turn-agent"}`}>
+                {role === "user" ? <div className={CHAT_BUBBLE_CLS + " whitespace-pre-wrap"}>{text}</div>
+                  : <Markdown streaming={index === all.length - 1 && status === "generating"}>{text}</Markdown>}
+              </article>
+            ))}
+          </div>
         </div>
         <form className="flex flex-none items-end gap-[var(--space-2)] border-t border-border p-[var(--space-2)]" onSubmit={event => {
           event.preventDefault();

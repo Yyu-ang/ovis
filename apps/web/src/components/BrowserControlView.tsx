@@ -15,6 +15,7 @@ import { cn } from "./ui/cn.ts";
 
 export interface BrowserControlViewProps {
   touchInput?: boolean;
+  external?: boolean;
   state: ControlState;
   onInput: (input: PersonInput) => void;
   onHandBack?: () => void;
@@ -37,7 +38,7 @@ function said(t: Translate, action: ControlAction): string {
 
 const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
 
-export function BrowserControlView({ state, onInput, onHandBack, touchInput }: BrowserControlViewProps) {
+export function BrowserControlView({ state, onInput, onHandBack, touchInput, external }: BrowserControlViewProps) {
   const t = useT();
   const typing = useRef<HTMLTextAreaElement>(null);
   const touch = useRef<{ pointer: number; x: number; y: number; moved: boolean; box: DOMRect } | null>(null);
@@ -103,11 +104,13 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput }: B
     sendTyped();
     onInput({ kind: "press", key: event.key });
   };
+  // Existing tabs retain their own screen size. Input still uses the shared logical viewport.
+  const size = external && frame && frame.width > 0 && frame.height > 0 ? frame : CONTROL_VIEWPORT;
   const screen = (
     <div className="browser-control-page relative w-full flex-none cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
       style={{ touchAction: touchInput ? "none" : undefined,
-        maxWidth: touchInput ? `calc(100cqh * ${CONTROL_VIEWPORT.width / CONTROL_VIEWPORT.height})` : undefined,
-        aspectRatio: `${CONTROL_VIEWPORT.width} / ${CONTROL_VIEWPORT.height}` }}
+        maxWidth: touchInput ? `calc(100cqh * ${size.width / size.height})` : undefined,
+        aspectRatio: `${size.width} / ${size.height}` }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
       <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={onHandBack ? t("The agent's page. Click, scroll or type here to take it over.") : t("Web page")}
         autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}

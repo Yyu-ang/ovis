@@ -111,8 +111,9 @@ export function parseWebAiSession(value: unknown): WebAiSession | null {
 
 export type WebAiCommand =
   | { op: "select"; pane_id: string }
-  | { op: "state" | "read" | "interrupt" | "takeOver" | "diagnostics" | "reload" }
-  | { op: "send"; text: string }
+  | { op: "state" | "read" | "takeOver" | "diagnostics" }
+  | { op: "interrupt" | "reload"; conversation_id?: string }
+  | { op: "send"; text: string; conversation_id?: string }
   | { op: "wait"; task_id: string; timeout_ms?: number };
 
 export interface WebAiSelected {
@@ -121,7 +122,20 @@ export interface WebAiSelected {
   key?: string;
 }
 
+export interface WebAiConversation {
+  /** Host-issued guard for this visit. Changes on navigation or reload even if a page address is reused. */
+  id: string;
+  /** The site's public identifier when the page actually exposes one. */
+  site_id?: string;
+  title: string;
+  url: string;
+}
+
 export interface WebAiState {
+  /** Per-page metadata, never a workspace label or a substitute for the panel ID. */
+  conversation?: WebAiConversation;
+  /** The website shows content that is absent from the text transcript. */
+  partial?: boolean;
   messages: { role: "user" | "assistant"; text: string }[];
   status: "loading" | "ready" | "generating" | "complete" | "blocked" | "interrupted" | "error";
   url: string;

@@ -592,13 +592,13 @@ export async function invokeSurface(
     case "web_ai.reload": {
       const driver = target.webAi.driver(args.panelId, args.controlKey);
       switch (toolName) {
-        case "web_ai.send": return driver.send(args.text, { signal });
+        case "web_ai.send": return driver.send(args.text, { signal, conversationId: args.conversationId });
         case "web_ai.wait": return driver.wait(args.taskId, { signal, timeoutMs: args.timeoutMs });
         case "web_ai.state": return driver.state({ signal });
         case "web_ai.read": return driver.read({ signal });
-        case "web_ai.interrupt": return driver.interrupt({ signal });
+        case "web_ai.interrupt": return driver.interrupt({ signal, conversationId: args.conversationId });
         case "web_ai.take_over": return driver.takeOver({ signal });
-        case "web_ai.reload": return driver.reload({ signal });
+        case "web_ai.reload": return driver.reload({ signal, conversationId: args.conversationId });
       }
     }
     // browser.*

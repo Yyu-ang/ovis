@@ -797,8 +797,8 @@ const SURFACE_SPECS = [
   },
   {
     name: "web_ai.send", category: "browser", access: "write",
-    description: "Submit one prompt to the current conversation. Use the returned task_id with web_ai.wait.",
-    schema: z.strictObject({ ...BROWSER_DRIVER_FIELDS, text: z.string().max(MAX_TYPED_TEXT).refine(text => text.trim() !== "") }),
+    description: "Submit one prompt. Pass conversationId from web_ai.read (required for standalone tabs). Use the returned task_id with web_ai.wait.",
+    schema: z.strictObject({ ...BROWSER_DRIVER_FIELDS, conversationId: z.string().min(1).max(128).optional(), text: z.string().max(MAX_TYPED_TEXT).refine(text => text.trim() !== "") }),
   },
   {
     name: "web_ai.wait", category: "browser", access: "write",
@@ -817,8 +817,8 @@ const SURFACE_SPECS = [
   },
   {
     name: "web_ai.interrupt", category: "browser", access: "write",
-    description: "Stop the current generation on the selected site.",
-    schema: BROWSER_DRIVER_SCHEMA,
+    description: "Stop the selected generation. Pass conversationId from web_ai.read (required for standalone tabs).",
+    schema: z.strictObject({ ...BROWSER_DRIVER_FIELDS, conversationId: z.string().min(1).max(128).optional() }),
   },
   {
     name: "web_ai.take_over", category: "browser", access: "write",
@@ -827,8 +827,8 @@ const SURFACE_SPECS = [
   },
   {
     name: "web_ai.reload", category: "browser", access: "write",
-    description: "Reload a failed page without submitting a prompt.",
-    schema: BROWSER_DRIVER_SCHEMA,
+    description: "Reload a managed page without submitting a prompt. Pass conversationId to guard against navigation. Attached tabs cannot be reloaded by an agent.",
+    schema: z.strictObject({ ...BROWSER_DRIVER_FIELDS, conversationId: z.string().min(1).max(128).optional() }),
   },
 
   // browser.*

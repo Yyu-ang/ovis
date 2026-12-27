@@ -184,8 +184,9 @@ it("pauses on verification and checks the existing page without reselecting or r
 });
 
 it("reselects a standalone page once when a restored tab outlives its host, with no task replay or hand-back", async () => {
+  const personal = { ...driven, state: { ...driven.state, control: { ...control, agent: { tab_id: "a", pane_id: "a" } } } };
   const standalone = (active: boolean) => page.render(<SettingsProvider>
-    <WebAiPanel provider="muse" standalone id="a" pane="a" active={active} driven={driven} />
+    <WebAiPanel provider="muse" standalone id="a" pane="a" active={active} driven={personal} />
   </SettingsProvider>);
   await standalone(true);
   await click("Chat");
@@ -218,4 +219,50 @@ it("does not resume a blocked standalone page until Retry and bounds failed rese
   expect(request.mock.calls.map(([, command]) => command.op)).toEqual(["read", "read", "read"]);
   await click("Retry");
   expect(document.body.textContent).toContain("Ready");
+});
+
+it("binds draft and send to the current website visit without relabeling the stable tab", async () => {
+  const states: string[] = [];
+  const open = (active: boolean) => page.render(<SettingsProvider>
+    <WebAiPanel provider="muse" standalone external id="a" pane="a" active={active} driven={driven}
+      onStatus={s => states.push(s.status)} />
+  </SettingsProvider>);
+  const first = { ...initial, conversation: { id: "first", title: "At home", url: "https://muse.ai/" } };
+  request.mockResolvedValue(first);
+  await open(true);
+  await click("Chat");
+  expect(page.one("header").textContent).toContain("At home");
+  await page.type(page.one("textarea"), "local draft");
+  await open(false);
+  request.mockResolvedValue({ ...first, conversation: { ...first.conversation, id: "second", title: "Elsewhere" },
+    messages: [{ role: "assistant", text: "another thread" }], status: "complete" });
+  await open(true);
+  expect(page.one("header").textContent).toContain("Elsewhere");
+  expect(page.one(".web-ai-panel").getAttribute("data-session")).toBe("a");
+  expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("");
+  expect(page.one("article").textContent).toContain("another thread");
+  expect(states).toEqual(["ready", "complete"]);
+  await page.type(page.one("textarea"), "second draft");
+  await click("Send");
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toEqual([["a", { op: "send", text: "second draft", conversation_id: "second" }]]);
+  await page.render(<div />);
+  await open(true);
+  expect(page.one("textarea").getAttribute("aria-label")).toBe("Message Muse");
+  expect(document.querySelector(".browser-control-page")).toBeNull();
+});
+
+it("sizes an attached viewport to the real frame while keeping coordinates in the logical viewport", async () => {
+  const input: PersonInput[] = [];
+  const attached = { ...driven, input: (event: PersonInput) => input.push(event),
+    state: { ...driven.state, frame: { width: 720, height: 960, data: "data:image/png;base64," } } };
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" id="a" pane="a" standalone external active driven={attached} /></SettingsProvider>);
+  const frame = page.one<HTMLDivElement>(".browser-control-page");
+  expect(frame.style.aspectRatio).toBe("720 / 960");
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 360, 480);
+  frame.dispatchEvent(new page.window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 180, clientY: 240 }) as unknown as Event);
+  expect(input).toEqual([{ kind: "click", x: 640, y: 400 }]);
+  await click("Chat");
+  await page.type(page.one("textarea"), "unsent");
+  await click("Send");
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(0);
 });
