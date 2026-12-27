@@ -52,8 +52,9 @@ There is no page API that can set the server, install code or bypass verificatio
 
 On the next launch that opens the bundled shell, the app consumes the trial before use.
 It checks the signature, target and file digest again before serving any downloaded copy.
-The existing native page check waits for a rendered shell with a mounted root and no boot
-placeholder. A main-frame failure or opening timeout restarts with the last confirmed version.
+The native trial check waits for a rendered root with the relay's explicit mounted marker,
+no boot placeholder and no crash or load-failure page. While a trial is active the updater
+defers newer packages, including downloads that began before this trial. A main-frame failure or opening timeout restarts with the last confirmed version.
 Process death before confirmation also leaves the last good version selected for the next
 launch. A corrupt active copy falls back to the previous compatible copy, then the APK.
 This tests startup only. Problems after startup may still need a manual rollback.

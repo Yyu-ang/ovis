@@ -120,6 +120,60 @@ public class WebBundleStoreTest {
         }
     }
 
+    @Test public void runningTrialBlocksNewerUntilConfirmationOrRollback() throws Exception {
+        stage(1);
+        confirm(1);
+        stage(2);
+        byte[] zip = zip("assets/main.js");
+        WebBundleStore.Release next = verify(manifest(3, zip));
+        try (WebBundleStore.Bundle trial = store.select()) {
+            assertFalse(store.newer(next));
+            assertFalse(store.stage(next, new ByteArrayInputStream(zip)));
+            store.confirm(trial);
+            assertFalse(trial.trial);
+        }
+        assertTrue(store.stage(next, new ByteArrayInputStream(zip)));
+        try (WebBundleStore.Bundle crashed = store.select()) {
+            assertTrue(crashed.trial);
+            stage(4);
+            store = reopen(123644);
+            assertFalse(store.newer(verify(manifest(4, zip))));
+            try (WebBundleStore.Bundle restored = store.select()) {
+                assertEquals(2, restored.release.version);
+                assertFalse(restored.trial);
+            }
+            store.confirm(crashed);
+            assertTrue(crashed.trial);
+        }
+        stage(4);
+        confirm(4);
+    }
+
+    @Test public void activeTrialPreventsPublicationOfAlreadyStartedDownload() throws Exception {
+        stage(1);
+        confirm(1);
+        stage(2);
+        byte[] zip = zip("assets/main.js");
+        WebBundleStore.Release next = verify(manifest(3, zip));
+        WebBundleStore.Bundle[] running = new WebBundleStore.Bundle[1];
+        // Deterministic interleaving: the activity starts the trial while the network is reading.
+        ByteArrayInputStream incoming = new ByteArrayInputStream(zip) {
+            @Override public synchronized int read(byte[] b, int off, int len) {
+                if (running[0] == null) running[0] = store.select();
+                return super.read(b, off, len);
+            }
+        };
+        assertFalse(store.stage(next, incoming));
+        try (WebBundleStore.Bundle trial = running[0]) {
+            assertTrue(trial.trial);
+            assertEquals(2, trial.release.version);
+        }
+        try (WebBundleStore.Bundle restored = store.select()) {
+            assertEquals(1, restored.release.version);
+        }
+        assertTrue(store.newer(next));
+    }
+
     @Test public void manualRollbackBlocksPendingAndLateConfirmation() throws Exception {
         stage(1);
         confirm(1);
