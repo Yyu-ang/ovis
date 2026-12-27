@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { connect } from "node:net";
 import { runInNewContext } from "node:vm";
-import { KEY_HEADER, PERSON_HOLD_MS, type ControlFrame } from "../../../../packages/protocol/browser-control.ts";
+import { KEY_HEADER, PERSON_HOLD_MS, type AgentAction, type ControlFrame } from "../../../../packages/protocol/browser-control.ts";
 import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
@@ -37,8 +37,8 @@ function pages() {
       url: () => url, title: () => "Test page",
       navigate: async (to: string, signal?: AbortSignal) => {
         const stopped = new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(new Error("wait stopped")), { once: true }));
-        await Promise.race([step("navigate", ""), stopped]);
         url = to;
+        await Promise.race([step("navigate", ""), stopped]);
       },
       evaluate: async (script: string) => {
         await step("evaluate", "");
@@ -52,7 +52,7 @@ function pages() {
       type: async (text: string) => step("type", `${n} type ${text}`),
       press: async (key: string) => step("press", `${n} press ${key}`),
       scroll: async (dx: number, dy: number) => step("scroll", `${n} scroll ${dx},${dy}`),
-      screenshot: async () => "iVBORw0KGgo=",
+      screenshot: async () => { await step("screenshot", ""); return "iVBORw0KGgo="; },
       close() { page.closed = true; },
       frame: onFrame,
       crash: onExit,
@@ -60,12 +60,12 @@ function pages() {
     opened.push(page);
     return page;
   };
-  /** The next call of `kind` stays pending until the returned function is called; it resolves once that call began. */
-  const hold = (kind: string): { began: Promise<void>; release: () => void } => {
+  /** The next call of `kind` stays pending until it is released or failed; `began` resolves once that call began. */
+  const hold = (kind: string): { began: Promise<void>; release: () => void; fail: () => void } => {
     const gate = Promise.withResolvers<void>();
     const began = Promise.withResolvers<void>();
     held.set(kind, { gate, began });
-    return { began: began.promise, release: () => gate.resolve() };
+    return { began: began.promise, release: () => gate.resolve(), fail: () => gate.reject(new Error("the page failed")) };
   };
   return { open, sent, opened, hold, wires };
 }
@@ -274,14 +274,14 @@ describe("the person takes over", () => {
     expect(fake.sent).toEqual(["1 scroll 0,120", "1 press Escape"]);
   }));
 
-  it("the agent may still look, and drives again once handed back or once the person has left the page alone", () => withTempDir("ovis-control-", async (dir) => {
+  it("the agent may not even look, and drives again once handed back or once the person has left the page alone", () => withTempDir("ovis-control-", async (dir) => {
     const fake = pages();
     const { controls, panelId, tick } = await setup(dir, fake.open);
     const { key } = await controls.start(panelId, "w1:p1");
     const taken = await controls.input(panelId, { kind: "click", x: 1, y: 2 });
     expect(taken).toMatchObject({ holder: "person", person_until: 1_000 + PERSON_HOLD_MS, last_action: { by: "person", kind: "take-over" } });
-    expect(await controls.act(panelId, key, { kind: "read" })).toMatchObject({ kind: "read", page: { text: "hello" } });
-    expect(await controls.act(panelId, key, { kind: "screenshot" })).toMatchObject({ kind: "screenshot", mime: "image/png" });
+    await refused(controls.act(panelId, key, { kind: "read" }), "browser_control_paused");
+    await refused(controls.act(panelId, key, { kind: "screenshot" }), "browser_control_paused");
     await refused(controls.act(panelId, key, { kind: "navigate", url: "http://localhost:5173/next" }), "browser_control_paused");
 
     expect(controls.handBack(panelId)).toMatchObject({ holder: "agent", last_action: { by: "person", kind: "hand-back" } });
@@ -294,6 +294,129 @@ describe("the person takes over", () => {
     tick(1);
     await controls.act(panelId, key, { kind: "press", key: "a" });
     expect(fake.sent.at(-1)).toBe("1 press a");
+  }));
+
+  it("a page they took is theirs until they give it back, however long they leave it and whatever they do in it", () => withTempDir("ovis-control-", async (dir) => {
+    const fake = pages();
+    const { controls, panelId, tick } = await setup(dir, fake.open);
+    await refused(() => controls.take(panelId), "browser_control_ended");
+    const { key } = await controls.start(panelId, "w1:p1");
+    const taken = controls.take(panelId);
+    expect(taken).toMatchObject({ holder: "person", url: "http://localhost:5173/", last_action: { by: "person", kind: "take-over" } });
+    // no time at which it goes back by itself
+    expect(taken).not.toHaveProperty("person_until");
+    // the hold of a page they only use, which ends by itself, does not shorten this one
+    await controls.input(panelId, { kind: "text", text: "hi" });
+    tick(7 * 24 * 60 * 60_000);
+    await refused(controls.act(panelId, key, { kind: "read" }), "browser_control_paused");
+    expect((await controls.state(panelId)).control).toMatchObject({ holder: "person", last_action: { by: "person", kind: "take-over" } });
+
+    expect(controls.handBack(panelId)).toMatchObject({ holder: "agent", last_action: { by: "person", kind: "hand-back" } });
+    expect(await controls.act(panelId, key, { kind: "read" })).toMatchObject({ page: { text: "hello" } });
+  }));
+
+  it("the agent neither ends the control nor starts a new one under them", () => withTempDir("ovis-control-", async (dir) => {
+    const fake = pages();
+    const { controls, panelId } = await setup(dir, fake.open);
+    const { key } = await controls.start(panelId, "w1:p1");
+    controls.take(panelId);
+    await refused(controls.start(panelId, "w1:p1"), "browser_control_paused");
+    await refused(() => controls.endByAgent(panelId, key), "browser_control_paused");
+    expect(fake.opened.map((page) => page.closed)).toEqual([false]);
+    controls.handBack(panelId);
+    controls.endByAgent(panelId, key);
+    expect(fake.opened.map((page) => page.closed)).toEqual([true]);
+  }));
+
+  it("a page they take while it first loads: the agent gets its key, and is not told where the page is", () => withTempDir("ovis-control-", async (dir) => {
+    const fake = pages();
+    const { controls, panelId } = await setup(dir, fake.open);
+    const loading = fake.hold("navigate");
+    const starting = controls.start(panelId, "w1:p1");
+    await loading.began;
+    controls.take(panelId);
+    const { key, control } = await starting;
+    expect(control).toMatchObject({ holder: "person", url: "", title: "", last_action: { by: "person", kind: "take-over" } });
+    await refused(controls.act(panelId, key, { kind: "read" }), "browser_control_paused");
+    controls.handBack(panelId);
+    expect(await controls.act(panelId, key, { kind: "read" })).toMatchObject({ page: { url: "http://localhost:5173/" } });
+  }));
+
+  type Way = (panel: Awaited<ReturnType<typeof setup>>) => Promise<unknown>;
+  /** The two ways a person comes to hold the page, each with how it goes back to the agent. */
+  const HOLDS: Record<"used" | "took", { hold: Way; giveBack: Way }> = {
+    used: {
+      hold: ({ controls, panelId }) => controls.input(panelId, { kind: "click", x: 1, y: 2 }),
+      // they leave it alone, and the next look at the control finds their hold over
+      giveBack: ({ controls, panelId, tick }) => { tick(PERSON_HOLD_MS); return controls.state(panelId); },
+    },
+    took: {
+      hold: async ({ controls, panelId }) => controls.take(panelId),
+      giveBack: async ({ controls, panelId }) => controls.handBack(panelId),
+    },
+  };
+
+  it.each(["used", "took"] as const)("what was under way as they %s the page tells nothing of it, done or failed, though it is the agent's again by then", (how) => withTempDir("ovis-control-", async (dir) => {
+    const { hold, giveBack } = HOLDS[how];
+    const fake = pages();
+    const panel = await setup(dir, fake.open);
+    const { controls, panelId } = panel;
+    const { key } = await controls.start(panelId, "w1:p1");
+    const answer = (action: AgentAction) => controls.act(panelId, key, action).catch((error: unknown) => error);
+    const running: { call: string; action: AgentAction }[] = [
+      { call: "evaluate", action: { kind: "read" } },
+      { call: "screenshot", action: { kind: "screenshot" } },
+      { call: "click", action: { kind: "click", x: 5, y: 6 } },
+      { call: "press", action: { kind: "press", key: "a" } },
+    ];
+    for (const { call, action } of running) {
+      for (const end of ["release", "fail"] as const) {
+        const page = fake.hold(call);
+        const underWay = answer(action);
+        const inTurn = answer({ kind: "read" });
+        await page.began;
+        const held = hold(panel);
+        await giveBack(panel);
+        page[end]();
+        expect(await underWay).toMatchObject({ code: "browser_control_paused" });
+        expect(await inTurn).toMatchObject({ code: "browser_control_paused" });
+        await held;
+        // nor is it shown as what was last done
+        expect((await controls.state(panelId)).control?.last_action?.by).toBe("person");
+      }
+    }
+  }));
+
+  it.each(["used", "took"] as const)("a tool on the page's DevTools Protocol hears nothing once they %s it, and connects anew once it is the agent's again", (how) => withTempDir("ovis-control-", async (dir) => {
+    const { hold, giveBack } = HOLDS[how];
+    const fake = pages();
+    const panel = await setup(dir, fake.open, undefined, true);
+    const { controls, panelId } = panel;
+    try {
+      const { cdp, key } = await controls.start(panelId, "w1:p1");
+      const agent = await tool(cdp!.url, key);
+      const session = await agent.attached();
+      const wire = fake.wires[0]!;
+      wire.hold("Runtime.evaluate");
+      const waiting = agent.call("Runtime.evaluate", { expression: "code.value", awaitPromise: true }, session);
+      await soon(() => wire.forwarded.length === 1);
+      const before = agent.messages.length;
+
+      await hold(panel);
+      expect((await waiting).result).toMatchObject({ exceptionDetails: { exception: { description: expect.stringContaining("browser_control_paused") } } });
+      wire.event({ method: "Network.requestWillBeSent", params: { request: { url: "https://example.com/?code=123456" } }, sessionId: session });
+      expect((await agent.call("Page.captureScreenshot", {}, session)).error?.data).toBe("browser_control_paused");
+      expect(agent.messages.slice(before).filter((message) => message.method !== undefined)).toEqual([]);
+      expect(await handshake(cdp!.url, { [KEY_HEADER]: key })).toMatchObject({ status: 409, body: { error: { code: "browser_control_paused" } } });
+
+      await giveBack(panel);
+      expect((await agent.closed).code).toBe(CLOSE_ENDED);
+      const again = await tool(cdp!.url, key);
+      expect((await again.call("Page.captureScreenshot", {}, await again.attached())).result).toEqual({ method: "Page.captureScreenshot" });
+      again.close();
+    } finally {
+      controls.stop();
+    }
   }));
 });
 
@@ -447,13 +570,13 @@ describe("review round 1", () => {
 
   it("says the person's input did not reach the page when the control ended before its turn", () => withTempDir("ovis-control-", async (dir) => {
     const fake = pages();
-    const { controls, panelId } = await setup(dir, fake.open);
+    const { controls, panels, panelId } = await setup(dir, fake.open);
     const { key } = await controls.start(panelId, "w1:p1");
     const typing = fake.hold("type");
     const acting = controls.act(panelId, key, { kind: "type", text: "z" }).then(() => null, (error: unknown) => error);
     await typing.began;
     const input = controls.input(panelId, { kind: "click", x: 3, y: 3 }).then(() => null, (error: unknown) => error);
-    controls.endByAgent(panelId, key);
+    panels.close(panelId);
     typing.release();
     await acting;
     expect(await input).toMatchObject({ code: "browser_control_ended" });
@@ -631,36 +754,6 @@ describe("an agent's own DevTools Protocol connection", () => {
     }
   }));
 
-  it("acts on the page only while the agent holds it: the person's hold refuses what acts, naming browser_control_paused, and reads still answer", () => withTempDir("ovis-control-", async (dir) => {
-    const fake = pages();
-    const { controls, panelId, tick } = await setup(dir, fake.open, undefined, true);
-    try {
-      const { cdp, key } = await controls.start(panelId, "w1:p1");
-      const agent = await tool(cdp!.url, key);
-      const session = await agent.attached();
-      const press = { type: "mousePressed", x: 5, y: 5, button: "left", clickCount: 1 };
-      await controls.input(panelId, { kind: "click", x: 1, y: 1 });
-      const paused = await agent.call("Input.dispatchMouseEvent", press, session);
-      expect(paused.error).toMatchObject({ code: -32000, data: "browser_control_paused" });
-      expect(paused.error?.message).toContain("browser_control_paused");
-      const script = await agent.call("Runtime.evaluate", { expression: "location.href = 'https://example.org/'" }, session);
-      expect(script.result).toMatchObject({ exceptionDetails: { exception: { description: expect.stringContaining("browser_control_paused") } } });
-      expect((await agent.call("Page.captureScreenshot", {}, session)).result).toEqual({ method: "Page.captureScreenshot" });
-      controls.handBack(panelId);
-      expect((await agent.call("Input.dispatchMouseEvent", press, session)).result).toEqual({ method: "Input.dispatchMouseEvent" });
-      // and once the person has left the page alone long enough
-      await controls.input(panelId, { kind: "press", key: "Tab" });
-      expect((await agent.call("Input.dispatchMouseEvent", press, session)).error?.data).toBe("browser_control_paused");
-      tick(PERSON_HOLD_MS);
-      expect((await agent.call("Input.dispatchMouseEvent", press, session)).result).toEqual({ method: "Input.dispatchMouseEvent" });
-      expect(fake.wires[0]!.forwarded.map((one) => one.method)).toEqual(["Page.captureScreenshot", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]);
-      expect(fake.sent).toEqual(["1 click 1,1", "1 press Tab"]);
-      agent.close();
-    } finally {
-      controls.stop();
-    }
-  }));
-
   it("closes when the control ends: by the agent, on a new start, with the agent's pane, with the page and with the server", () => withTempDir("ovis-control-", async (dir) => {
     const fake = pages();
     const { controls, panelId, roster } = await setup(dir, fake.open, undefined, true);
@@ -776,7 +869,9 @@ describe("Web AI tasks", () => {
     const page = fake.opened[0]!;
     page.evaluate = async () => ({ url: "https://chatgpt.com/c/one?hide=1", messages: [], userId: "", ready: true });
     const held = await controls.webAi(first.id, initial.key!, { op: "takeOver" });
-    expect(held.url).toBe("https://chatgpt.com/c/one");
+    expect(held).toMatchObject({ status: "blocked", url: "", messages: [], task_id: null, control: { holder: "person", title: "", url: "" } });
+    const viewed = await controls.webAi(first.id, null, { op: "state" });
+    expect(viewed.url).toBe("https://chatgpt.com/c/one");
     await controls.input(first.id, { kind: "text", text: "abc" });
     tick(PERSON_HOLD_MS * 2);
     await refused(controls.selectWebAi(first.id, "w1:p2", false), "browser_control_not_yours");
@@ -1006,6 +1101,11 @@ describe("Web AI tasks", () => {
     await expect(controls.webAi(id, key!, wait)).rejects.toThrow("no longer belongs");
     await expect(controls.webAi(id, key!, { op: "interrupt" })).rejects.toThrow("No matching");
     messages.push({ role: "user", text: "two" });
+    const during = controls.webAi(id, key!, { op: "wait", task_id: second.task_id!, timeout_ms: 2500 });
+    await controls.webAi(id, null, { op: "takeOver" });
+    controls.handBack(id);
+    await refused(during, "browser_control_paused");
+    expect((await controls.webAi(id, key!, { op: "state" })).task_id).toBe(second.task_id);
     const waiting = controls.webAi(id, key!, { op: "wait", task_id: second.task_id!, timeout_ms: 2500 });
     await controls.webAi(id, key!, { op: "interrupt" });
     expect((await waiting).status).toBe("interrupted");
