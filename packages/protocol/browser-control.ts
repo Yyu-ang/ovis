@@ -13,8 +13,10 @@
  *   Neither the viewer's cookies and sign-ins nor the PC user's own browser profile are used, and the agent never
  *   reaches another tab: one control is one page (`target_id`).
  * - `agent`: the pane that started it. Only the key that start returned drives it (the server keeps its sha256).
- * - `holder`: who acts now. `person` from the moment the person uses the page in the panel until they hand it back
- *   or leave it alone for `PERSON_HOLD_MS`; the agent's actions are refused meanwhile, none is queued for later.
+ * - `holder`: who has the page now. `person` from the moment the person uses the page in the panel until they hand it
+ *   back or leave it alone for `PERSON_HOLD_MS`, or from the moment they take it until they hand it back, however long
+ *   that is. Meanwhile the agent can neither act on the page nor learn what is on it: its actions, reads and
+ *   screenshots are refused (`browser_control_paused`), the ones under way included, and none is queued for later.
  * The control ends with that pane, with the panel, or when the agent ends it. One agent drives a page at a time.
  *
  * Who may do what:
@@ -24,10 +26,13 @@
  * - The page may be any web page: `navigate` takes any http(s) address without a user name or password
  *   (`browser_not_web` for any other), and the page follows links, redirects and the windows it opens anywhere.
  * - The person's side (input, hand-back) is answered only for a request with an Origin header, as an Ovis window's
- *   are, or one through the relay, and never one that carries the agent's key (`browser_control_person_only`). The
- *   SDK and the CLI send no Origin; a program that forges one is not told apart from a window. A device that
- *   drives this PC, through the relay or over the network too, sees the page's frames and may take it over, as it may
- *   type into its terminals; a device that only watches sees who holds the page and what was done, never the page.
+ *   are, or one through the relay, and never one that carries the agent's key or names an SDK caller
+ *   (`browser_control_person_only`). A program that forges a window's request is not told apart from a window. A device
+ *   that drives this PC, through the relay or over the network too, sees the page's frames and may take it over, as it
+ *   may type into its terminals; a device that only watches sees who holds the page and what was done, never the page.
+ * - While the person holds the page, a caller that may be an agent (one that names an SDK caller, or a program on this
+ *   PC that is no window) reads of the control who holds it and since when, with no address, title or frame. No agent
+ *   ends the control, starts a new one or closes the panel then (`browser_control_paused`).
  *
  * The agent may also speak the Chrome DevTools Protocol to its page, for a tool that drives a browser by it
  * (Playwright's `connectOverCDP`): the start answers `cdp`, a WebSocket address on this PC's loopback, a listener of
@@ -35,9 +40,10 @@
  * this PC itself, with the key in KEY_HEADER and no Origin. The connection sees one browser holding one page, the
  * control's, on a session of its own beside the server's (apps/host/services/browser/agent-cdp.ts): its cookie reads
  * are refused and network events reach it without cookies (a script it runs in the page sees what `document.cookie`
- * shows), it sends no file, opens no other page and keeps the page's CONTROL_VIEWPORT, and while the person holds the
- * page a command that acts on it is answered with an error naming `browser_control_paused`. It closes when the control
- * ends.
+ * shows), it sends no file, opens no other page and keeps the page's CONTROL_VIEWPORT. While the person holds the page
+ * every command is answered with an error naming `browser_control_paused`, the ones under way included, no event comes
+ * and a new connection is refused. It closes once the page is the agent's again, as what the tool knew of the page is
+ * old by then and it connects anew, and when the control ends.
  */
 import { browserPanelUrl } from "./browser-panel.ts";
 
@@ -54,7 +60,7 @@ export const INPUT_SEGMENT = "input";
 export const HAND_BACK_SEGMENT = "hand-back";
 export const KEY_HEADER = "x-ovis-browser-key";
 
-/** How long the page stays the person's after their last input, unless they hand it back sooner. */
+/** How long a page the person only used stays theirs after their last input, unless they hand it back sooner. */
 export const PERSON_HOLD_MS = 10_000;
 /** How long a read with `after` waits for a change before it answers with what is there. */
 export const CONTROL_WAIT_MS = 25_000;
@@ -94,7 +100,10 @@ export interface BrowserControl {
   /** the one page (a CDP target) the control drives */
   target_id: string;
   holder: ControlHolder;
-  /** while the person holds it: when the page goes back to the agent unless they act again (server clock, ms) */
+  /**
+   * while the person uses it: when the page goes back to the agent unless they act again (server clock, ms); absent for
+   * a page they took, which is theirs until they hand it back
+   */
   person_until?: number;
   url: string;
   title: string;

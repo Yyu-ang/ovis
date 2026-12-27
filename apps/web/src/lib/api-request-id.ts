@@ -11,6 +11,7 @@ function request(page: Transport, url: string, init?: RequestInit): Promise<Resp
   if (target.pathname === "/api/connection-diagnostics") return page.fetch(url, init);
   const headers = new Headers(init?.headers);
   if (isMachinePath(target.pathname) && !headers.has("x-herdr-machine")) headers.set("x-herdr-machine", "1");
+  // the host also tells a window's read by it from an agent's, while a person holds an agent's page (browser-routes.ts)
   if (!headers.has("x-request-id")) {
     // getRandomValues works on plain-HTTP LAN origins too; randomUUID does not.
     const hex = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte, index) => {

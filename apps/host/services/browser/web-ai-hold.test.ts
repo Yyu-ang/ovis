@@ -73,13 +73,15 @@ it("keeps the person in control when an SDK with an Origin asks for input, hand-
   expect(f.inputs).toEqual(["typed", "closed"]);
 }));
 
-it("leaves ordinary browser controls unchanged", () => withTempDir("ovis-ordinary-", async dir => {
+it("protects ordinary browser controls from an SDK carrying an Origin", () => withTempDir("ovis-ordinary-", async dir => {
   using f = await setup(dir, "https://example.com/");
-  expect(await f.person("input", true)).toBe(200);
-  expect(await f.person("hand-back", true)).toBe(200);
+  expect(await f.person("input", true)).toBe(403);
   expect(await f.person("input", false)).toBe(200);
+  expect(await f.person("hand-back", true)).toBe(403);
+  expect(() => f.controls.endByAgent(f.id, f.key)).toThrow();
+  expect(await f.person("hand-back", false)).toBe(200);
   f.controls.endByAgent(f.id, f.key);
-  expect(f.inputs).toEqual(["typed", "typed", "closed"]);
+  expect(f.inputs).toEqual(["typed", "closed"]);
 }));
 
 it("does not create a hold for a cancelled Web AI command", () => withTempDir("ovis-cancelled-", async dir => {
@@ -98,4 +100,35 @@ it("withholds late transcript reads from a key that has since been replaced", ()
   f.resume.resolve();
   await expect(read).rejects.toMatchObject({ code: "browser_control_not_yours" });
   expect((await f.controls.webAi(f.id, next.key!, { op: "read" })).status).toBe("ready");
+}));
+
+it("discards a late Web AI read even if the person gave the page back before it finished", () => withTempDir("ovis-held-read-", async dir => {
+  using f = await setup(dir);
+  const read = f.controls.webAi(f.id, f.key, { op: "read" });
+  await f.reading.promise;
+  f.controls.take(f.id);
+  f.controls.handBack(f.id);
+  f.resume.resolve();
+  await expect(read).rejects.toMatchObject({ code: "browser_control_paused" });
+  expect((await f.controls.webAi(f.id, f.key, { op: "read" })).status).toBe("ready");
+}));
+
+it("allows selection but hides the held Web AI page and refuses task reads until hand-back", () => withTempDir("ovis-held-state-", async dir => {
+  using f = await setup(dir);
+  f.resume.resolve();
+  const initial = await f.select();
+  expect((await f.controls.webAi(f.id, initial.key!, { op: "state" })).status).toBe("ready");
+  await f.controls.webAi(f.id, null, { op: "takeOver" });
+  const selected = await f.select();
+  expect(selected.control).toMatchObject({ holder: "person", url: "", title: "", target_id: "" });
+  for (const op of ["state", "diagnostics"] as const) {
+    const state = await f.controls.webAi(f.id, selected.key!, { op });
+    expect(state).toMatchObject({ status: "blocked", url: "", messages: [], task_id: null });
+    expect(state.conversation).toBeUndefined();
+  }
+  await expect(f.controls.webAi(f.id, selected.key!, { op: "read" })).rejects.toMatchObject({ code: "browser_control_paused" });
+  await expect(f.controls.webAi(f.id, selected.key!, { op: "wait", task_id: "old" })).rejects.toMatchObject({ code: "browser_control_paused" });
+  expect((await f.controls.webAi(f.id, null, { op: "read" })).status).toBe("ready");
+  f.controls.handBack(f.id);
+  expect((await f.controls.webAi(f.id, selected.key!, { op: "state" })).status).toBe("ready");
 }));

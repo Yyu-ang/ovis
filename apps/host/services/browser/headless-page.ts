@@ -42,6 +42,8 @@ export interface PageWire {
    * function returned cancels it: no answer is heard for it after that.
    */
   forward(method: string, params: Record<string, unknown>, sessionId: string, answer: (reply: CdpReply) => void): () => void;
+  /** stops the page that is on its way, whichever session asked for it */
+  stopLoading(): void;
   /** hears every event of the browser, those of this server's own session included: the listener keeps its own */
   listen(listener: (event: CdpEvent) => void): () => void;
   /** the browser's `Browser.getVersion` */
@@ -86,11 +88,14 @@ export type OpenPage = (events: PageEvents, options?: PageOptions) => Promise<Co
 export const AGENT_BROWSER_DIR = "agent-browser";
 const LOAD_WAIT_MS = 30_000;
 /**
- * The least time between two frames of the page. Chrome sends no frame before the last one is acknowledged, so a page
- * that scrolls or animates is shown at about 10 frames a second: at its own rate (up to 60) the frames' decoding, here
- * and in the window that shows them, took turns with the terminal and doubled its slowest key echoes.
+ * How long the acknowledgement of a frame is held back. Chrome sends FRAMES_AHEAD frames that wait for theirs and drops
+ * what it draws meanwhile, so a page that scrolls or animates is shown at about 22 frames a second: at its own rate (up
+ * to 60) the frames' decoding, here and in the window that shows them, took turns with the terminal and doubled its
+ * slowest key echoes.
  */
 const FRAME_GAP_MS = 100;
+const FRAMES_AHEAD = 3;
+const FRAME = { format: "jpeg", quality: 60 };
 const CALL_WAIT_MS = 30_000;
 /** How long an agent's own call waits (agent-cdp.ts): its tool sets its own waits, which may be longer than this server's. */
 const AGENT_CALL_WAIT_MS = 10 * 60_000;
@@ -435,7 +440,8 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     const call = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> => pipe.call(method, params, sessionId);
     await call("Page.enable");
     await call("Emulation.setFocusEmulationEnabled", { enabled: true });
-    await call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: 1, mobile: false });
+    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: 1, mobile: false });
+    await setView();
     let url = "about:blank";
     let title = "";
     const look = async (): Promise<void> => {
@@ -450,12 +456,42 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
       if (typeof info.url === "string") url = info.url;
       if (typeof info.title === "string") title = info.title;
     }));
+    let last = "";
+    const show = (data: string, width: number, height: number): void => {
+      if (data === last) return;
+      last = data;
+      onFrame({ data: `data:image/jpeg;base64,${data}`, width, height });
+    };
+    /** the frames that wait for their acknowledgement, and whether Chrome may have dropped what it drew after them */
+    let waiting = 0;
+    let crowded = false;
+    let rest: ReturnType<typeof setTimeout> | undefined;
+    /**
+     * What Chrome dropped of a page that rests by now never comes by itself: shows the page as it is, unless a frame comes
+     * first. The screencast runs on: stopped as another page comes, it does not start again.
+     */
+    const catchUp = (): void => {
+      crowded = false;
+      const before = last;
+      void call("Page.captureScreenshot", FRAME).then(({ data }) => {
+        if (last === before) show(data as string, CONTROL_VIEWPORT.width, CONTROL_VIEWPORT.height);
+      }, () => undefined);
+    };
     offs.push(pipe.on("Page.screencastFrame", (params) => {
+      const data = params["data"] as string;
       const metadata = params["metadata"] as { deviceWidth: number; deviceHeight: number };
-      onFrame({ data: `data:image/jpeg;base64,${params["data"] as string}`, width: metadata.deviceWidth, height: metadata.deviceHeight });
-      setTimeout(() => void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined), FRAME_GAP_MS);
+      waiting += 1;
+      // frames that show nothing new take their places too; a busy server may never see three wait at once
+      crowded ||= waiting === FRAMES_AHEAD || (waiting > 1 && data !== last);
+      show(data, metadata.deviceWidth, metadata.deviceHeight);
+      setTimeout(() => {
+        waiting -= 1;
+        void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined);
+      }, FRAME_GAP_MS);
+      clearTimeout(rest);
+      if (crowded) rest = setTimeout(catchUp, 2 * FRAME_GAP_MS);
     }, sessionId));
-    await call("Page.startScreencast", { format: "jpeg", quality: 60, maxWidth: CONTROL_VIEWPORT.width, maxHeight: CONTROL_VIEWPORT.height });
+    await call("Page.startScreencast", { ...FRAME, maxWidth: CONTROL_VIEWPORT.width, maxHeight: CONTROL_VIEWPORT.height });
     running.exits.add(exit);
     const mouse = (type: string, x: number, y: number, extra: Record<string, unknown> = {}) => call("Input.dispatchMouseEvent", { type, x, y, ...extra });
     const key = async (pressed: string): Promise<void> => {
@@ -469,8 +505,13 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     const wire: PageWire = {
       targetId,
       attach: async () => (await pipe.call("Target.attachToTarget", { targetId, flatten: true }))["sessionId"] as string,
-      detach: (session) => void pipe.call("Target.detachFromTarget", { sessionId: session }).catch(() => undefined),
+      detach: (session) => {
+        void pipe.call("Target.detachFromTarget", { sessionId: session }).catch(() => undefined);
+        // a session that had set the view's size takes this server's with it as it ends
+        void setView().catch(() => undefined);
+      },
       forward: (method, params, session, answer) => pipe.forward(method, params, session, answer),
+      stopLoading: () => void call("Page.stopLoading").catch(() => undefined),
       listen: (listener) => pipe.tap(listener),
       version: () => pipe.call("Browser.getVersion"),
       info: async () => (await pipe.call("Target.getTargetInfo", { targetId }))["targetInfo"] as Record<string, unknown>,

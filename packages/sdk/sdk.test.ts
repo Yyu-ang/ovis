@@ -27,17 +27,18 @@ function jsonResp(body: unknown, status = 200): Response {
 }
 
 describe("createHttpTransport", () => {
-  it("sends a caller's labels only where they are plain names, and never fails a request over one", async () => {
+  it("sends a caller's labels only where they are plain names, says that it is one all the same, and never fails a request over one", async () => {
     const seen: Headers[] = [];
     const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
       seen.push(new Headers(init?.headers));
       return jsonResp({ ok: true });
     }) as typeof fetch;
-    for (const client of ["日本語", { name: "ovis-sdk", tool: "도구" }, { name: "bad name", tool: "terminals.send" }, { name: "mcp:claude-code", tool: "terminals.send" }]) {
+    for (const client of ["日本語", () => undefined, { name: "ovis-sdk", tool: "도구" }, { name: "bad name", tool: "terminals.send" }, { name: "mcp:claude-code", tool: "terminals.send" }]) {
       await createHttpTransport({ url: "https://host.example:4190", client, fetchImpl }).fetch("/api/session");
     }
+    await createHttpTransport({ url: "https://host.example:4190", fetchImpl }).fetch("/api/session", { headers: { "x-ovis-client": "" } });
     expect(seen.map((headers) => [headers.get("x-ovis-client"), headers.get("x-ovis-tool")])).toEqual([
-      [null, null], ["ovis-sdk", null], [null, null], ["mcp:claude-code", "terminals.send"],
+      ["sdk", null], ["sdk", null], ["ovis-sdk", null], ["sdk", "terminals.send"], ["mcp:claude-code", "terminals.send"], ["sdk", null],
     ]);
   });
 
