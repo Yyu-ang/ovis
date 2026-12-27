@@ -197,6 +197,59 @@ async function main() {
     await a.close();
     await wait(() => !bridge.list().length);
     console.log("Cross-provider revoke, focus, detach without closing, reconnect with new ID, close passed");
+
+    // Deterministically hold two real browser completions, without adding test hooks to the extension.
+    // No secrets are entered. This check is limited to the intercepted fixture profile.
+    const pause = async (method: "attach" | "capture") => worker.evaluate(kind => {
+      const scope = globalThis as typeof globalThis & {
+        chrome: { debugger: Record<"attach" | "sendCommand", (...args: unknown[]) => Promise<unknown>> };
+        resume?: () => void;
+      };
+      const api = scope.chrome.debugger;
+      const key = kind === "attach" ? "attach" : "sendCommand";
+      const original = api[key];
+      api[key] = async (...args: unknown[]) => {
+        const result = await original.apply(api, args);
+        if (kind === "attach" || args[1] === "Page.captureScreenshot") {
+          api[key] = original;
+          await new Promise<void>(resolve => { scope.resume = resolve; });
+          delete scope.resume;
+        }
+        return result;
+      };
+    }, method);
+    const paused = async () => {
+      for (let i = 0; i < 120; i++) {
+        if (await worker.evaluate(() => "resume" in globalThis)) return;
+        await Bun.sleep(50);
+      }
+      throw Error("No browser completion to release");
+    };
+    const resume = async () => worker.evaluate(() => (globalThis as typeof globalThis & { resume: () => void }).resume());
+    await pause("attach");
+    const attaching = authorize(b, bridge.pair().code);
+    await paused();
+    await b.goto("https://muse.ai/");
+    assert.equal(await attaching, false);
+    await resume();
+    await Bun.sleep(200);
+    assert.equal(bridge.list().length, 0);
+    assert(await authorize(b, bridge.pair().code));
+    console.log("Cancelled pending attach and reattached the original tab");
+    await pause("capture");
+    let protectedFrames = 0;
+    await bridge.open(bridge.list()[0]!.id, { onExit: () => {}, onFrame: () => { protectedFrames++; } });
+    await paused();
+    await b.evaluate(() => {
+      const field = document.createElement("input");
+      field.type = "password";
+      document.body.prepend(field);
+    });
+    await resume();
+    await wait(() => !bridge.list().length);
+    assert.equal(protectedFrames, 0);
+    assert.equal(b.isClosed(), false);
+    console.log("Sensitive field during capture revoked the grant before frame delivery");
   } finally {
     bridge.stop();
     await context.close();
