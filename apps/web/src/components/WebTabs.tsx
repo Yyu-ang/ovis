@@ -20,6 +20,7 @@ import { UiDialog, UiDialogBody, UiDialogTitle, UiDialogHeader, UiDialogFooter }
 import { SplitDividers } from "./SplitDividers.tsx";
 import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
 import { pageSearch } from "../lib/pageQuery.ts";
+import { readLink } from "../lib/deepLink.ts";
 import { panelUrl } from "../lib/webPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu } from "./RowMenu.tsx";
@@ -67,13 +68,18 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   useSyncExternalStore(browserPanels.subscribe, browserPanels.snapshot, browserPanels.snapshot);
   const scope = serverIdOfPath(window.location.pathname);
   const key = scope ? lastTab + ":" + scope : lastTab;
-  const [alertTab] = useState(() => {
-    const id = new URLSearchParams(pageSearch()).get("web_panel_id");
-    return id && BROWSER_PANEL_ID.test(id) ? id : null;
+  const [landing] = useState(() => {
+    const query = pageSearch();
+    const id = new URLSearchParams(query).get("web_panel_id");
+    const link = readLink(query);
+    const alert = id && BROWSER_PANEL_ID.test(id) ? id : null;
+    const explicit = link.pane || link.workspace || link.view || link.file || link.settings || link.create || link.machine !== LOCAL_MACHINE;
+    return { alert, restore: !alert && !explicit };
   });
-  const pendingFocus = useRef(alertTab);
-  const [selected, setSelected] = useState(() => alertTab || storage(key));
-  const [beside, setBeside] = useState(() => alertTab ? null : storage(key + ":beside"));
+  const pendingFocus = useRef(landing.alert);
+  const restore = useRef(landing.restore);
+  const [selected, setSelected] = useState<string | null>(landing.alert);
+  const [beside, setBeside] = useState<string | null>(null);
   const [ratio, setRatio] = useState(() => limitRatio(Number(storage(key + ":ratio")) || 0.5));
   const [editing, setEditing] = useState(false);
   const [picker, setPicker] = useState<{ reconnect?: BrowserPanel; split?: boolean } | null>(null);
@@ -86,6 +92,7 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   const partner = !current ? null : beside === terminalSlot ? workspace.id ? terminalSlot : null : tabs.find(tab => tab.id === beside && tab.id !== selected)?.id ?? null;
   const choose = useCallback((id: string | null, other: string | null) => {
     pendingFocus.current = null;
+    restore.current = false;
     setEditing(false);
     setPicker(null);
     setSelected(id);
@@ -156,9 +163,23 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
     if (!enabled) return;
     const pending = pendingFocus.current;
     if (pending && tabs.some(tab => tab.id === pending)) select(pending);
+    // The WebView can mount while locked or before the host has listed any
+    // panels. Read the PC's layout when there is a real candidate, once.
+    if (restore.current && tabs.length > 0) {
+      restore.current = false;
+      const saved = storage(key);
+      if (saved) {
+        // Only a matching local standalone panel can become current. If a
+        // later sync brings it back, keep this choice, not another window's.
+        setSelected(saved);
+        setBeside(storage(key + ":beside"));
+        setRatio(limitRatio(Number(storage(key + ":ratio")) || 0.5));
+      }
+    }
     const receive = (data: unknown) => {
       if (!data || typeof data !== "object" || !("type" in data) || data.type !== "select-web-tab"
         || !("id" in data) || typeof data.id !== "string" || !BROWSER_PANEL_ID.test(data.id)) return false;
+      restore.current = false;
       if (tabs.some(tab => tab.id === data.id)) select(data.id);
       else {
         // A tap can arrive before the first panel list, including on Android without a worker.

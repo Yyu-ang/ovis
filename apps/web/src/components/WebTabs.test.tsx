@@ -242,3 +242,60 @@ it("handles Android notification taps without a service worker, even when the pa
   await show(false);
   expect(tap("panel_0001")).toBe(false);
 });
+
+it("restores an explicit choice that becomes readable only after unlock and the first empty panel list", async () => {
+  await show(false);
+  await show();
+  expect(tabs.current).toBeUndefined();
+  page.window.localStorage.setItem("ovis:active-web-tab", "chosen_1");
+  page.window.localStorage.setItem("ovis:active-web-tab:beside", "second_2");
+  page.window.localStorage.setItem("ovis:active-web-tab:ratio", "0.63");
+  kept.push(panel("second_2", WEB_AI_URLS.muse), panel("chosen_1", WEB_AI_URLS.muse));
+  await act(async () => browserPanels.refresh());
+  expect(tabs.current?.id).toBe("chosen_1");
+  expect(tabs.partner).toBe("second_2");
+  expect(tabs.ratio).toBe(0.63);
+});
+
+it("never elects the only web tab or steals focus after an explicit terminal choice", async () => {
+  await show();
+  kept.push(panel("chosen_1", WEB_AI_URLS.muse));
+  await act(async () => browserPanels.refresh());
+  expect(tabs.current).toBeUndefined();
+  page.window.localStorage.setItem("ovis:active-web-tab", "chosen_1");
+  await act(async () => browserPanels.refresh());
+  expect(tabs.current).toBeUndefined();
+  await act(async () => tabs.terminal());
+  page.window.localStorage.setItem("ovis:active-web-tab", "chosen_1");
+  await act(async () => browserPanels.refresh());
+  expect(tabs.current).toBeUndefined();
+  expect(select).not.toHaveBeenCalled();
+});
+
+it.each(["pane=p1", "ws=w1&view=chat", "view=terminal", "file=src%2Fmain.ts"])("respects an explicit landing over remembered web selection (%s)", async (query) => {
+  page.window.history.replaceState(null, "", "/?" + query);
+  page.window.localStorage.setItem("ovis:active-web-tab", "chosen_1");
+  kept.push(panel("chosen_1", WEB_AI_URLS.muse));
+  await browserPanels.refresh();
+  await show();
+  expect(tabs.current).toBeUndefined();
+  expect(select).not.toHaveBeenCalled();
+});
+
+it("only restores the selected PC's saved tab and ignores later writes from other windows", async () => {
+  const pc = "a".repeat(32);
+  page.window.history.replaceState(null, "", "/s/" + pc + "/");
+  page.window.localStorage.setItem("ovis:active-web-tab", "direct_1");
+  page.window.localStorage.setItem("ovis:active-web-tab:" + "b".repeat(32), "other_22");
+  page.window.localStorage.setItem("ovis:active-web-tab:" + pc, "correct3");
+  kept.push(panel("other_22", WEB_AI_URLS.muse), panel("direct_1", WEB_AI_URLS.muse));
+  await browserPanels.refresh();
+  await show(false);
+  expect(tabs.current).toBeUndefined();
+  await show();
+  expect(tabs.current).toBeUndefined();
+  page.window.localStorage.setItem("ovis:active-web-tab:" + pc, "other_22");
+  kept.push(panel("correct3", WEB_AI_URLS.muse));
+  await act(async () => browserPanels.refresh());
+  expect(tabs.current?.id).toBe("correct3");
+});
