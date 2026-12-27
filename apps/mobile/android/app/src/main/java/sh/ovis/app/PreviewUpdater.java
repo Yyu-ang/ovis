@@ -161,8 +161,23 @@ final class PreviewUpdater {
      * The state in Settings → About's shape (apps/web/src/lib/desktopUpdate.ts AppUpdate), with the app's name for the row and,
      * in the Nightly, Get beta updates as the channel: "beta" on, "stable" off.
      */
+    static String candidate(String phase, File file) {
+        return "ready".equals(phase) && file != null && file.isFile() && file.length() > 0 ? file.getName() : null;
+    }
+
+    private static void failed(String reason) {
+        phase = "failed";
+        update = null;
+        error = reason;
+        downloaded = null;
+        offered = null;
+    }
+
     static synchronized JSObject state(Context context) {
+        String id = candidate(phase, downloaded);
+        if ("ready".equals(phase) && id == null) failed("Update file missing. Check for updates again.");
         JSObject state = new JSObject();
+        if (id != null) state.put("candidate", id);
         state.put("version", BuildConfig.VERSION_NAME);
         state.put("phase", enabled() ? phase : "off");
         state.put("name", context.getString(R.string.app_name));
@@ -250,13 +265,15 @@ final class PreviewUpdater {
         }
         check(activity, (state) -> {
             String version = state.optString("update", "");
-            if (!"ready".equals(state.optString("phase")) || version.isEmpty() || version.equals(offered) || activity.isFinishing()) return;
-            offered = version;
+            String id = state.optString("candidate");
+            if (!"ready".equals(state.optString("phase")) || version.isEmpty() || id.equals(offered)
+                    || activity.isFinishing() || activity.isDestroyed()) return;
+            offered = id;
             String name = activity.getString(R.string.app_name);
             new AlertDialog.Builder(activity)
                 .setTitle(korean ? name + " " + version + " 준비됨" : name + " " + version + " is ready")
                 .setMessage(korean ? "새 버전을 지금 설치할까요?" : "Install the new version now?")
-                .setPositiveButton(korean ? "업데이트" : "Update", (dialog, which) -> install(activity))
+                .setPositiveButton(korean ? "업데이트" : "Update", (dialog, which) -> install(activity, id))
                 .setNegativeButton(korean ? "나중에" : "Later", null)
                 .show();
         });
@@ -266,20 +283,37 @@ final class PreviewUpdater {
      * Hands the downloaded APK to the system installer; until this app may install apps, opens the setting that
      * allows it instead (the user comes back and installs).
      */
-    static void install(Activity activity) {
-        File file;
-        synchronized (PreviewUpdater.class) {
-            file = "ready".equals(phase) ? downloaded : null;
-        }
-        if (file == null || !file.isFile()) return;
-        if (!activity.getPackageManager().canRequestPackageInstalls()) {
-            activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName())));
+    static synchronized void install(Activity activity, String expected) {
+        String id = candidate(phase, downloaded);
+        if ("ready".equals(phase) && id == null) failed("Update file missing. Check for updates again.");
+        // An older PC-served Settings page has no candidate field. Ask explicitly for the current
+        // version instead of assuming it is the version that was shown by that page.
+        if (id != null && expected == null) {
+            new AlertDialog.Builder(activity)
+                .setTitle(activity.getString(R.string.app_name))
+                .setMessage("Install " + update + "?")
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> install(activity, id))
+                .show();
             return;
         }
-        Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", file);
-        activity.startActivity(new Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        if (id == null || !id.equals(expected)) {
+            android.widget.Toast.makeText(activity, "Update changed or missing. Check for updates again.", android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            if (!activity.getPackageManager().canRequestPackageInstalls()) {
+                activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName())));
+                return;
+            }
+            Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", downloaded);
+            activity.startActivity(new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (android.content.ActivityNotFoundException | IllegalArgumentException | SecurityException unavailable) {
+            failed("Cannot open the Android installer. Check for updates again.");
+            android.widget.Toast.makeText(activity, error, android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     private static HttpURLConnection open(String address) throws IOException {

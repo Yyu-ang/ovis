@@ -24,13 +24,14 @@ export function readAppName(value: unknown): string {
  */
 export function usePreviewAppUpdate(): PhoneAppUpdate | null {
   const [native] = useState(() => hasNativeMethod("HerdrShell", "previewUpdate"));
-  const [state, setState] = useState<AppUpdate | null>(null);
+  const [state, setState] = useState<(AppUpdate & { candidate?: string }) | null>(null);
   const [name, setName] = useState("Ovis Preview");
   const ask = useCallback(async (action: PreviewAction, options: Record<string, unknown> = {}) => {
     const raw = await callNative<unknown>("HerdrShell", "previewUpdate", { action, ...options });
     const answer = readAppUpdate(raw);
     if (answer) {
-      setState(answer);
+      const candidate = (raw as { candidate?: unknown }).candidate;
+      setState(typeof candidate === "string" ? { ...answer, candidate } : answer);
       setName(readAppName(raw));
     }
     return answer;
@@ -50,7 +51,9 @@ export function usePreviewAppUpdate(): PhoneAppUpdate | null {
       setState((now) => now && { ...now, phase: "failed", error: error instanceof Error ? error.message : String(error) });
     });
   }, [ask]);
-  const install = useCallback(() => { void ask("install").catch(() => {}); }, [ask]);
+  const install = useCallback(() => {
+    void ask("install", state?.candidate ? { candidate: state.candidate } : {}).catch(() => {});
+  }, [ask, state?.candidate]);
   // the switch follows the app's answer, so a setting that was not saved leaves it as it was
   const setChannel = useCallback((channel: UpdateChannel) => { void ask("channel", { channel }).catch(() => {}); }, [ask]);
   return native && state && state.phase !== "off"
