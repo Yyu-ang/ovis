@@ -87,7 +87,8 @@ export function createWebAiApi(transport: OvisTransport, browser: BrowserApi, ma
   return {
     async list(options?: BrowserPanelOptions) {
       localOnly();
-      return webAiSessions(await browser.list(options));
+      // Standalone tabs are person-owned. Their public panel IDs must never stand in for an agent pane.
+      return webAiSessions((await browser.list(options)).filter(panel => !panel.owners.some(owner => owner.placement === "standalone")));
     },
     async open(paneId: string, options?: BrowserPanelOptions & { provider?: WebAiProvider | undefined }) {
       localOnly();

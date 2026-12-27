@@ -29,9 +29,10 @@ interface Props {
   pane: string;
   active: boolean;
   driven: Driven;
+  standalone?: boolean;
 }
 
-export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
+export function WebAiPanel({ id, pane, active, driven, provider, standalone = false }: Props) {
   const site = provider === "muse" ? "Muse" : "ChatGPT";
   const t = useT();
   const [view, setView] = useState<WebAiView>("web");
@@ -61,7 +62,7 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
     if (!visible || !active || busy || verification.current) return;
     const stop = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
-    const read = async (): Promise<void> => {
+    const read = async (recover = true): Promise<void> => {
       try {
         if (!selected.current) {
           await host.browser.webAiSelect(id, pane, stop.signal);
@@ -85,6 +86,8 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
           // A restarted host may still have the panel but no running Chromium target.
           if (error instanceof ApiError && error.code === "browser_control_ended") {
             selected.current = false;
+            // Reconnect once to the same person-owned tab, never replay a task or refresh a challenge.
+            if (standalone && recover && !verification.current) await read(false);
             return;
           }
           timer = setTimeout(() => void read(), 3000);
@@ -134,14 +137,14 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
           <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => setView("web")}>{t("Web page")}</button>
           <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => setView("chat")}>{t("Chat")}</button>
           <span className="min-w-0 flex-auto text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
-          {person
+          {!standalone && (person
             ? view === "chat" && <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
-            : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>}
+            : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>)}
           {status === "generating" && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
         </div>
         <details className="flex-none border-b border-border px-[var(--space-3)] py-[var(--space-1)] text-xs text-text-dim wrap-anywhere">
           <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
-          <p>{t("Agent browser")} · {diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
+          <p>{!standalone && t("Agent browser") + " · "}{diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
           <p>{snapshot?.url} · {id}</p>
           <button type="button" className="btn" disabled={!active || busy || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
         </details>
@@ -159,7 +162,7 @@ export function WebAiPanel({ id, pane, active, driven, provider }: Props) {
       </div>
       {view === "web" ? (
         <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
-          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} onHandBack={handBack} touchInput />}
+          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} {...(!standalone && { onHandBack: handBack })} touchInput />}
         </div>
       ) : <>
         <div ref={log} className="min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {
