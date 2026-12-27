@@ -1,7 +1,7 @@
 import { Activity, Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ChevronDown, Globe, Plus, Terminal, X, Columns2, Monitor, Ellipsis, Pencil, ExternalLink, Unlink, Link, Maximize2 } from "lucide-react";
 import { ApiError } from "@ovis/sdk/host";
-import { browserPanelUrl, isLocalhostPage, type BrowserPanel, type BrowserTarget } from "../../../../packages/protocol/browser-panel.ts";
+import { BROWSER_PANEL_ID, browserPanelUrl, isLocalhostPage, type BrowserPanel, type BrowserTarget } from "../../../../packages/protocol/browser-panel.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import { alertPcAllowed, paneAlertsMuted, showWebTabNotification } from "../lib/notifications.ts";
 import { currentPaneMutes } from "../lib/paneMutes.ts";
@@ -67,7 +67,11 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   useSyncExternalStore(browserPanels.subscribe, browserPanels.snapshot, browserPanels.snapshot);
   const scope = serverIdOfPath(window.location.pathname);
   const key = scope ? lastTab + ":" + scope : lastTab;
-  const [alertTab] = useState(() => new URLSearchParams(pageSearch()).get("web_panel_id"));
+  const [alertTab] = useState(() => {
+    const id = new URLSearchParams(pageSearch()).get("web_panel_id");
+    return id && BROWSER_PANEL_ID.test(id) ? id : null;
+  });
+  const pendingFocus = useRef(alertTab);
   const [selected, setSelected] = useState(() => alertTab || storage(key));
   const [beside, setBeside] = useState(() => alertTab ? null : storage(key + ":beside"));
   const [ratio, setRatio] = useState(() => limitRatio(Number(storage(key + ":ratio")) || 0.5));
@@ -81,6 +85,7 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   const current = tabs.find(tab => tab.id === selected);
   const partner = !current ? null : beside === terminalSlot ? workspace.id ? terminalSlot : null : tabs.find(tab => tab.id === beside && tab.id !== selected)?.id ?? null;
   const choose = useCallback((id: string | null, other: string | null) => {
+    pendingFocus.current = null;
     setEditing(false);
     setPicker(null);
     setSelected(id);
@@ -148,12 +153,28 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
     }
   });
   useEffect(() => {
-    if (!enabled || !navigator.serviceWorker) return;
-    const receive = (event: MessageEvent) => {
-      if (event.data?.type === "select-web-tab" && tabs.some(tab => tab.id === event.data.id)) select(event.data.id);
+    if (!enabled) return;
+    const pending = pendingFocus.current;
+    if (pending && tabs.some(tab => tab.id === pending)) select(pending);
+    const receive = (data: unknown) => {
+      if (!data || typeof data !== "object" || !("type" in data) || data.type !== "select-web-tab"
+        || !("id" in data) || typeof data.id !== "string" || !BROWSER_PANEL_ID.test(data.id)) return false;
+      if (tabs.some(tab => tab.id === data.id)) select(data.id);
+      else {
+        // A tap can arrive before the first panel list, including on Android without a worker.
+        pendingFocus.current = data.id;
+        void browserPanels.refresh();
+      }
+      return true;
     };
-    navigator.serviceWorker.addEventListener("message", receive);
-    return () => navigator.serviceWorker.removeEventListener("message", receive);
+    const fromWorker = (event: MessageEvent) => { receive(event.data); };
+    const fromApp = (event: Event) => { if (receive((event as CustomEvent<unknown>).detail)) event.preventDefault(); };
+    window.addEventListener("ovis-select-web-tab", fromApp);
+    navigator.serviceWorker?.addEventListener("message", fromWorker);
+    return () => {
+      window.removeEventListener("ovis-select-web-tab", fromApp);
+      navigator.serviceWorker?.removeEventListener("message", fromWorker);
+    };
   });
   return { tabs, current, select, terminal, open, openWebAi, close, editing, setEditing, notice, picker, setPicker,
     editingTab, setEditingTab, grant, setGrant, workspace, update, status, statuses, partner, ratio, resize, choose };

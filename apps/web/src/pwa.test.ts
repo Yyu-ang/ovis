@@ -404,7 +404,8 @@ describe("a PC's worker in the hosted shell", () => {
       await done;
     };
     const click = (paneId: string | null) => fire("notificationclick", { notification: { data: { pane_id: paneId, machine_id: "local" }, close: () => undefined } });
-    return { click, push: () => fire("push", { data: { json: () => ({ title: "t" }) } }), opened, shown };
+    const webTap = (id: string) => fire("notificationclick", { notification: { data: { web_panel_id: id }, close: () => undefined } });
+    return { click, webTap, push: (id?: string) => fire("push", { data: { json: () => ({ title: "t", web_panel_id: id }) } }), opened, shown };
   }
 
   it("opens a tap in the PC's own scope, not the shell's front page", async () => {
@@ -412,6 +413,20 @@ describe("a PC's worker in the hosted shell", () => {
     await worker.click("w1:p1");
     await worker.click(null);
     expect(worker.opened).toEqual([`/s/${ID}/#machine=local&pane=w1%3Ap1&view=chat`, `/s/${ID}/`]);
+  });
+
+  it("keeps browser notifications separate from terminal targets on both warm and cold launches", async () => {
+    const other = windowAt(`/s/${OTHER}/`);
+    const own = windowAt(`/s/${ID}/`);
+    const worker = scoped([other, own]);
+    await worker.push("panel_01");
+    expect(worker.shown[0]).toMatchObject({ tag: "ovis-web:panel_01", data: { web_panel_id: "panel_01", pane_id: null } });
+    await worker.webTap("panel_01");
+    expect(other.told).toEqual([]);
+    expect(own.told[0]).toEqual({ type: "select-web-tab", id: "panel_01" });
+    const cold = scoped([]);
+    await cold.webTap("panel_01");
+    expect(cold.opened).toEqual([`/s/${ID}/#web_panel_id=panel_01`]);
   });
 
   it("never hands a tap to another PC's window on the same origin", async () => {

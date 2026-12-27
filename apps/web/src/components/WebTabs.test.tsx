@@ -226,3 +226,19 @@ it("restores a disconnected tab without selecting it until the user chooses the 
   expect(tabs.current?.label).toBe("Notes");
   expect(tabs.current?.id).toBe("stable");
 });
+
+it("handles Android notification taps without a service worker, even when the panel list is still loading", async () => {
+  const tap = (id: string) => {
+    const event = new page.window.CustomEvent("ovis-select-web-tab", { cancelable: true, detail: { type: "select-web-tab", id } });
+    page.window.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  await show();
+  expect(tap("../invalid")).toBe(false);
+  kept.push(panel("panel_0001", WEB_AI_URLS.muse));
+  await act(async () => { expect(tap("panel_0001")).toBe(true); });
+  expect(tabs.current?.id).toBe("panel_0001");
+  await act(async () => tabs.terminal());
+  await show(false);
+  expect(tap("panel_0001")).toBe(false);
+});
