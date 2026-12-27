@@ -21,6 +21,7 @@ import { cn } from "./ui/cn.ts";
 import { AgentMark } from "./AgentMark.tsx";
 
 export interface InboxReportView extends InboxReport {
+  readonly delete_ref?: string;
   readonly state: InboxReportState;
 }
 
@@ -424,7 +425,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
 
   const remove = (report: InboxReportView): Promise<void> => {
     if (typeof window.confirm !== "function" || !window.confirm(t("Delete this report from this PC?"))) return Promise.resolve();
-    return mutate(() => postJson("/api/inbox/delete", { id: report.id }));
+    return mutate(() => postJson("/api/inbox/delete", { id: report.id, delete_ref: report.delete_ref }));
   };
 
   const savePrefs = async (next: InboxNotifyPrefs): Promise<void> => {
@@ -503,11 +504,11 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
     report.workspace, report.machine, report.ai, typeLabel(report.type), report.body, report.requirement_id ?? "",
   ].some((text) => text.toLowerCase().includes(query)));
   const visibleReports = sortInboxReports(matched, sort, typeLabel);
-  const readIds = visibleReports.filter(r => r.state.read).map(r => r.id);
+  const readIds = visibleReports.flatMap(r => r.state.read && r.delete_ref ? [r.delete_ref] : []).slice(0, 2000);
   const clearRead = () => {
     if (!readIds.length || typeof window.confirm !== "function" ||
         !window.confirm(t("Delete {count} visible read reports from this PC?", { count: String(readIds.length) }))) return;
-    void mutate(() => postJson("/api/inbox/delete", { read_ids: readIds }));
+    void mutate(() => postJson("/api/inbox/delete", { read_refs: readIds }));
   };
   const clearFilters = (): void => {
     setFilterMachine(""); setFilterWorkspace(""); setFilterAi(""); setFilterType(""); setShowArchived(false); setSearch("");
