@@ -126,3 +126,44 @@ it("withholds the departing transcript if a website changes its address before r
   expect(fresh.conversation!.site_id).toBe("b");
   expect(fresh.messages).toEqual(state.messages);
 });
+
+for (const variant of ["no IDs", "same path", "blocked", "failed"]) {
+  it(`hides stale rows and refuses writes during navigation with ${variant}`, async () => {
+    const { page, state, operations } = attached();
+    const session = new WebAiPage(url);
+    const read = () => session.run(page, { op: "read" }, noGuard);
+    if (variant === "no IDs") { state.userId = ""; state.userIds = []; }
+    const old = await read();
+    state.key = "B";
+    if (variant !== "same path") state.url = url + "c/b";
+    state.blocked = variant === "blocked";
+    state.failed = variant === "failed";
+    const next = await read();
+    expect(next.conversation!.id).not.toBe(old.conversation!.id);
+    expect(next.status).toBe(state.blocked ? "blocked" : state.failed ? "error" : "loading");
+    expect(next.messages).toEqual([]);
+    expect(next.conversation!.title).toBe("");
+    state.blocked = state.failed = false;
+    expect((await read()).messages).toEqual([]);
+    state.busy = true;
+    await expect(session.run(page, { op: "interrupt", conversation_id: next.conversation!.id }, noGuard, true)).rejects.toThrow();
+    state.busy = false;
+    await expect(session.run(page, { op: "send", text: "unsafe", conversation_id: next.conversation!.id }, noGuard)).rejects.toThrow();
+    expect(operations.every(op => op === "snapshot")).toBe(true);
+    state.messages = [{ role: "user", text: "new question" }];
+    if (state.userId) { state.userId = "b"; state.userIds = ["b"]; }
+    expect((await read()).messages).toEqual(state.messages);
+  });
+}
+
+it("expires drafts when an empty tab restores history without changing its URL or navigation key", async () => {
+  const { page, state, operations } = attached();
+  const session = new WebAiPage(url);
+  state.messages = [];
+  state.userId = "";
+  state.userIds = [];
+  const empty = await session.run(page, { op: "read" }, noGuard);
+  state.messages = [{ role: "user", text: "restored" }];
+  await expect(session.run(page, { op: "send", text: "unsafe", conversation_id: empty.conversation!.id }, noGuard)).rejects.toThrow("conversation changed");
+  expect(operations.every(op => op === "snapshot")).toBe(true);
+});

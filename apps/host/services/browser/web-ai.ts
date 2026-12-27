@@ -50,8 +50,8 @@ export class WebAiFailure extends Error {}
 export class WebAiPage {
   private readonly provider: WebAiProvider;
   private visit: string = randomUUID();
-  private retiringUser: string | null = null;
-  private seen: (WebAiTarget & { documentId: string }) | null = null;
+  private retiring = false;
+  private seen: (WebAiTarget & { documentId: string; prompt: string }) | null = null;
 
   constructor(url: string) {
     const provider = webAiProvider(url);
@@ -76,7 +76,7 @@ export class WebAiPage {
     if (!data || webAiProvider(data.url) !== this.provider) {
       this.task = null;
       this.seen = null;
-      this.retiringUser = null;
+      this.retiring = false;
       this.visit = randomUUID();
       const failed = page.url().startsWith("chrome-error:") || page.url().startsWith("edge-error:");
       return { url: webAiAddress(page.url()), messages: [], task_id: null, status: failed ? "error" : "blocked",
@@ -84,6 +84,7 @@ export class WebAiPage {
     }
 
     const current = target(data);
+    const prompt = data.messages.filter(m => m.role === "user").at(-1)?.text ?? "";
     const previous = this.seen;
     const siteId = conversation(data.url);
     const priorTask = this.task;
@@ -100,30 +101,29 @@ export class WebAiPage {
       (!priorTask.submittedUser || priorTask.submittedUser === data.userId) &&
       data.messages.filter(m => m.role === "user").at(-1)?.text.trim().replace(/\s+/g, " ") === priorTask.text &&
       (data.userId ? data.userId !== priorTask.previousUser : current.users === priorTask.users + 1);
-    const changed = differentDocument || ((moved || disjoint) && !assigned);
+    const hydrated = !priorTask && previous?.users === 0 && current.users > 0;
+    const changed = differentDocument || hydrated || ((moved || disjoint) && !assigned);
+    // SPA routes and same-path history entries may advance before their virtual list.
+    // Wait for new rows even under a verification overlay, or when the site omits IDs.
+    this.retiring = !!previous && !differentDocument && (this.retiring || (!!moved && !assigned)) &&
+      previous.users > 0 && current.users > 0 &&
+      (previous.userId && current.userId ? previous.userId === current.userId : previous.prompt === prompt);
     if (changed) {
-      // During a SPA switch the URL can advance before the virtual list. Do not expose the
-      // departing transcript or enable the new composer against its previous message marker.
-      this.retiringUser = previous && !differentDocument && previous.url !== current.url &&
-        new URL(previous.url).pathname !== "/" && previous.userId && previous.userId === current.userId ? previous.userId : null;
       this.visit = randomUUID();
       this.task = null;
     }
-    this.seen = { ...current, documentId: data.documentId };
+    this.seen = { ...current, documentId: data.documentId, prompt };
     const task = this.task;
     const url = webAiAddress(data.url);
     const result = (status: Result["status"], detail = ""): Result => ({
-      status, detail, url, messages: data.messages, task_id: this.task?.id ?? null,
+      status, detail, url, messages: this.retiring ? [] : data.messages, task_id: this.task?.id ?? null,
       ...(data.partial && { partial: true }),
-      conversation: { id: this.visit, title: data.title ?? "", url, ...(siteId && { site_id: siteId }) },
+      conversation: { id: this.visit, title: this.retiring ? "" : data.title ?? "", url, ...(siteId && { site_id: siteId }) },
     });
-    if (this.retiringUser && this.retiringUser === current.userId && !data.blocked && !data.failed) {
-      return { ...result("loading"), messages: [], conversation: { id: this.visit, title: "", url } };
-    }
-    this.retiringUser = null;
     if (changed && priorTask) return result("error", "The conversation changed.");
     if (data.blocked) return result("blocked", "Keep this tab open. Complete verification or dismiss the dialog in Web view.");
     if (data.failed) return result("error", "The site reported an error. Check Web view before retrying.");
+    if (this.retiring) return result("loading", "Waiting for the conversation to load.");
     const last = data.messages.at(-1);
     if (task) {
       const users = data.messages.filter(message => message.role === "user");
@@ -200,6 +200,7 @@ export class WebAiPage {
       }
       const state = await this.read(page, before);
       this.checkVisit(command);
+      if (this.retiring) throw new WebAiFailure("The conversation changed.");
       const users = before.messages.filter(message => message.role === "user");
       // "generating" also covers a submission not yet confirmed and history loading above it.
       const task = this.task;
@@ -224,7 +225,7 @@ export class WebAiPage {
       await page.navigate(webAiProvider(state.url) === this.provider ? webAiAddress(state.url) : WEB_AI_URLS[this.provider]);
       this.task = null;
       this.seen = null;
-      this.retiringUser = null;
+      this.retiring = false;
       this.visit = randomUUID();
     }
     return this.read(page);
