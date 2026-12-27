@@ -14,6 +14,18 @@ import sh.ovis.app.Home.Screen;
 public class HomeTest {
     private static final boolean HOSTED = true, BUNDLED_BUILD = false;
 
+    @Test public void trialRequiresMountedRelayWithoutAppCrashOrLoadFailure() {
+        String root = "{\"shell\":true,\"root\":true,\"boot\":false,\"children\":1,\"loading\":false";
+        assertTrue(Home.drawn(root + "}"));
+        assertFalse(Home.drawn(root + "}", true));
+        assertFalse(Home.drawn(root + ",\"mounted\":false,\"crashed\":false}", true));
+        // Both AppLoadFailed before mount and RenderBoundary's AppCrash after mount have a root child.
+        assertFalse(Home.drawn(root + ",\"mounted\":false,\"crashed\":true}", true));
+        assertFalse(Home.drawn(root + ",\"mounted\":true,\"crashed\":true}", true));
+        assertFalse(Home.drawn(root + ",\"mounted\":true,\"crashed\":\"false\"}", true));
+        assertTrue(Home.drawn(root + ",\"mounted\":true,\"crashed\":false}", true));
+    }
+
     @Test
     public void aSavedPcOpensDirectlyWhateverElseHolds() {
         assertEquals(Screen.PC, Home.screen(HOSTED, true, false, false, false));
