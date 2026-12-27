@@ -150,9 +150,8 @@ import { linkSelects, useLinkLanding, useMachineGone, useNotificationTargets, us
 import { useAddressBar } from "./lib/useAddressBar.ts";
 import { sessionMenuLines, sizeWords, useSessionStats, workedWords } from "./lib/sessionStats.ts";
 import { LazyFilesHost, LazySurface } from "./components/LazySurface.tsx";
-import { FilesDialog, SettingsDialog, SetupGuide } from "./components/lazySurfaces.ts";
+import { FilesDialog, SettingsDialog, SetupGuide, TeamDeskPanel } from "./components/lazySurfaces.ts";
 import { InboxPanel, navigateToInboxReport, useInbox } from "./components/InboxPanel.tsx";
-import { TeamDeskPanel } from "./components/TeamDeskPanel.tsx";
 import { FileViewer } from "./components/lazyViewers.ts";
 
 import { AppHeader, AppStarting } from "./AppHeader.tsx";
@@ -985,7 +984,9 @@ export function App() {
         onJump={(target) => { if (target.machineId !== null) selectTarget(target.machineId, target.paneId); }}
       />
 
-      <TeamDeskPanel open={teamOpen} onClose={() => setTeamOpen(false)} machines={machines} onJump={onTeamJump} />
+      {teamOpen && <LazySurface mode="sheet" onClose={() => setTeamOpen(false)}>
+        <TeamDeskPanel open onClose={() => setTeamOpen(false)} machines={machines} onJump={onTeamJump} />
+      </LazySurface>}
 
       <AppDialogs
         settings={settings} hiddenMachines={hiddenMachines} auth={auth} security={security} readBridgeHealth={readBridgeHealth} machineSessions={machineSessions}
