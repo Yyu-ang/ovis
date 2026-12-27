@@ -61,4 +61,10 @@ export const BROWSER_JA: Record<string, string> = {
   "Reload {site}": "{site} を再読み込み",
   "Your message": "あなたのメッセージ",
   "Message {site}": "{site} に送信",
+  "New tab options": "新しいタブの種類",
+  "Enter an HTTP or HTTPS address without credentials.": "認証情報を含まない HTTP または HTTPS アドレスを入力してください。",
+  "Open web page": "ウェブページを開く",
+  "This window cannot display that address.": "このウィンドウではこのアドレスを表示できません。",
+  "Web tabs": "ウェブタブ",
+  "Close web tab {name}": "ウェブタブ {name} を閉じる",
 };

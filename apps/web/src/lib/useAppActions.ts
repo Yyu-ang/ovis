@@ -32,6 +32,7 @@ import type { useNewSessionMachine, useNewSessionState } from "./useNewSessionDi
 import type { useCommandPalette } from "./useCommandPalette.ts";
 import type { useRenameRequest } from "./useRenameRequest.ts";
 import type { useSearchRequest } from "./useSearchRequest.ts";
+import type { useWebTabs } from "../components/WebTabs.tsx";
 import type { useFilePanels } from "./useFilePanels.ts";
 import type { useSettingsDialog } from "./useSettingsDialog.ts";
 import type { useLayoutRefused, useMoveRefused } from "./useLayoutNotice.ts";
@@ -100,7 +101,7 @@ export interface AppActionInputs {
   revealFiles: ReturnType<typeof useFilePanels>["revealFiles"];
   canReopenPanel: ReturnType<typeof useFilePanels>["canReopenPanel"];
   reopenClosedPanel: ReturnType<typeof useFilePanels>["reopenClosedPanel"];
-  openWebAi: ReturnType<typeof useFilePanels>["openWebAi"];
+  openWebAi: ReturnType<typeof useWebTabs>["openWebAi"];
   setLayoutNotice: (notice: string) => void;
   openWebPage: ReturnType<typeof useFilePanels>["openWebPage"];
   selectedSearchable: boolean;
@@ -352,7 +353,7 @@ export function useAppActions({
       reopenPanel: canReopenPanel ? () => { setDrawerOpen(false); reopenClosedPanel(); } : null,
       // the page is this PC's whichever PC is selected: the browser reaches it under the app's own host,
       // which in the hosted shell is not the PC (and its frame-src frames no other port)
-      openWebAi: selectedMachineId === LOCAL_MACHINE && selectedPaneId !== null && auth?.role !== "watch" && shellMode() !== "relay" ? (provider) => {
+      openWebAi: selectedMachineId === LOCAL_MACHINE && !guideShown && auth?.role !== "watch" && shellMode() !== "relay" ? (provider) => {
         setDrawerOpen(false);
         void openWebAi(provider).catch((err: unknown) => setLayoutNotice(err instanceof ApiError ? err.detail : String(err)));
       } : null,

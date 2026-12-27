@@ -61,4 +61,10 @@ export const BROWSER_ZH: Record<string, string> = {
   "Reload {site}": "重新加载 {site}",
   "Your message": "你的消息",
   "Message {site}": "给 {site} 发消息",
+  "New tab options": "新建标签页选项",
+  "Enter an HTTP or HTTPS address without credentials.": "请输入不含账号密码的 HTTP 或 HTTPS 地址。",
+  "Open web page": "打开网页",
+  "This window cannot display that address.": "当前窗口无法显示此地址。",
+  "Web tabs": "网页标签页",
+  "Close web tab {name}": "关闭网页标签页 {name}",
 };
