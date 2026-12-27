@@ -306,10 +306,11 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const watcher = devices.pair(devices.startPairing().code, "Viewer", "watch");
     if (watcher === null) throw new Error("the watching device did not pair");
     const relayed: ServerContext["peer"] = { kind: "relay", device: { id: "aaaaaaaaaaaaaaaa", label: "Phone", role: "drive" }, sessionId: "s", serverId: "0123456789abcdef0123456789abcdef", key: "" };
-    interface Who { readonly address?: string | null; readonly peer?: ServerContext["peer"]; readonly auth?: string | null; readonly window?: boolean; readonly forwardedFor?: string }
+    interface Who { readonly address?: string | null; readonly peer?: ServerContext["peer"]; readonly auth?: string | null; readonly window?: boolean; readonly sameOrigin?: boolean; readonly forwardedFor?: string }
     const relay: Who = { address: null, peer: relayed, auth: null };
     const call = async (path: string, who: Who, init: { method?: string; body?: unknown; key?: string } = {}) => {
       const headers = new Headers({ host: new URL(origin).host, "x-herdr-machine": "1" });
+      if (who.sameOrigin) headers.set("sec-fetch-site", "same-origin");
       if (who.window === true) headers.set("origin", origin);
       if (who.auth !== null) headers.set("authorization", who.auth ?? `Bearer ${token}`);
       if (who.forwardedFor !== undefined) headers.set("x-forwarded-for", who.forwardedFor);
@@ -359,6 +360,8 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const mobile = await call(aiPath + "/control/web-ai", relay, choose);
     expect(mobile.status).toBe(200);
     expect(mobile.body["key"]).toBeUndefined();
+    const pageRead = await call(aiPath + "/control", { sameOrigin: true });
+    expect(pageRead.body).toMatchObject({ control: { title: "App" } });
     const hidden = await call(aiPath + "/control", {});
     expect(hidden.body).toMatchObject({ frame: null, control: { url: "", title: "" } });
     const rename = { method: "POST", body: { label: "Research" } };

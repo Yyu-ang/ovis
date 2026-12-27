@@ -77,8 +77,10 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
       if (seq !== undefined && !Number.isSafeInteger(seq)) return fail("invalid_query", "after is a whole number", 400);
       const state = await controls.state(id, seq, request.signal);
       // a device that only watches sees who holds the page and what was done, never the page
+      // Same-origin GET fetches generally omit Origin. Keep agent-key requests out of the window path.
+      const windowRead = personCaller(route) || (!request.headers.has(KEY_HEADER) && request.headers.get("sec-fetch-site") === "same-origin");
       if (state.control && panels.get(id).owners[0]?.placement === "standalone" &&
-          (permissions.readOnly || !personCaller(route) || fromSdkCaller(request.headers))) {
+          (permissions.readOnly || !windowRead || fromSdkCaller(request.headers))) {
         return jsonResponse({ ...state, control: { ...state.control, url: "", title: "" }, frame: null }, 200, NO_STORE);
       }
       const framed = url.searchParams.get("frame") !== "0" && !permissions.readOnly;
