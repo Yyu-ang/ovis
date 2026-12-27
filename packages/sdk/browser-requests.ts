@@ -1,6 +1,6 @@
 import {
   BROWSER_PANELS_PATH,
-  type BrowserPanel, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type OpenBrowserPanelRequest,
+  type BrowserPanel, type BrowserTarget, type BrowserTabUpdate, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type OpenBrowserPanelRequest,
 } from "../protocol/browser-panel.ts";
 import {
   ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER,
@@ -29,6 +29,21 @@ export function browserRequests(ask: Ask, base: string = BROWSER_PANELS_PATH) {
     async list(machineId?: string, signal?: AbortSignal): Promise<BrowserPanel[]> {
       const url = machineId === undefined ? base : `${base}?machine_id=${encodeURIComponent(machineId)}`;
       return (await ask<BrowserPanelList>(url, read(signal))).panels;
+    },
+    pairExtension(signal?: AbortSignal): Promise<{ code: string; expires: number }> {
+      return ask(`${base}/extension/pair`, post({}, {}, signal));
+    },
+    async targets(signal?: AbortSignal): Promise<BrowserTarget[]> {
+      return (await ask<{ targets: BrowserTarget[] }>(`${base}/extension/targets`, post({}, {}, signal))).targets;
+    },
+    async updateTab(id: string, changes: BrowserTabUpdate, signal?: AbortSignal): Promise<BrowserPanel> {
+      return (await ask<BrowserPanelOpened>(one(id, "/tab"), post(changes, {}, signal))).panel;
+    },
+    async focusTab(id: string, signal?: AbortSignal): Promise<void> {
+      await ask(one(id, "/focus"), post({}, {}, signal));
+    },
+    async allowAgent(id: string, paneId: string | null, signal?: AbortSignal): Promise<void> {
+      await ask(one(id, "/delegate"), post({ pane_id: paneId }, {}, signal));
     },
     async open(request: OpenBrowserPanelRequest, signal?: AbortSignal): Promise<BrowserPanel> {
       const init = { method: "POST", headers: { ...FROM_APP, "content-type": "application/json" }, body: JSON.stringify(request), ...(signal && { signal }) };

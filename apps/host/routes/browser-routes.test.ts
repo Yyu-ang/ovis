@@ -328,6 +328,15 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const at = `${BROWSER_PANELS_PATH}/${panel.id}/control`;
     const start = { method: "POST", body: { pane_id: "t1" } };
 
+    for (const action of ["pair", "targets"]) {
+      const path = BROWSER_PANELS_PATH + "/extension/" + action;
+      expect((await call(path, {}, { method: "POST" })).status).toBe(403);
+      expect((await call(path, { window: true, auth: `Device ${watcher.token}` }, { method: "POST" })).status).toBe(403);
+      const reply = await call(path, relay, { method: "POST" });
+      expect(reply.status).toBe(200);
+      if (action === "targets") expect(reply.body).toEqual({ targets: [] });
+      else expect(typeof reply.body["code"]).toBe("string");
+    }
     const standalone = { placement: "standalone", url: "https://example.org/" };
     expect(code(await call(BROWSER_PANELS_PATH, { window: true }, { method: "POST", body: { ...standalone, pane_id: "t1" } }))).toBe("400 invalid_body");
     const opened = await call(BROWSER_PANELS_PATH, { window: true }, { method: "POST", body: standalone });
@@ -350,6 +359,14 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const mobile = await call(aiPath + "/control/web-ai", relay, choose);
     expect(mobile.status).toBe(200);
     expect(mobile.body["key"]).toBeUndefined();
+    const hidden = await call(aiPath + "/control", {});
+    expect(hidden.body).toMatchObject({ frame: null, control: { url: "", title: "" } });
+    const rename = { method: "POST", body: { label: "Research" } };
+    expect((await call(aiPath + "/tab", {}, rename)).status).toBe(403);
+    expect((await call(aiPath + "/tab", relay, rename)).body).toMatchObject({ panel: { label: "Research" } });
+    expect((await call(aiPath + "/tab", relay, { method: "POST", body: { url: "https://example.org/" } })).status).toBe(400);
+    expect((await call(aiPath + "/delegate", {}, { method: "POST", body: { pane_id: "t1" } })).status).toBe(403);
+    expect((await call(aiPath + "/delegate", relay, { method: "POST", body: { pane_id: null } })).status).toBe(200);
     expect(code(await call(aiPath + "/control/web-ai", {}, choose))).toBe("403 browser_control_person_only");
     await call(aiPath, relay, { method: "DELETE" });
     expect(navigated.splice(0)).toEqual(["https://example.org/", "https://muse.ai/"]);

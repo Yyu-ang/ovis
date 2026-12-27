@@ -423,7 +423,7 @@ describe("browser-panels.json", () => {
   it("never writes over a file a newer Ovis wrote", () => withTempDir("ovis-panels-", async (dir) => {
     silenced = spyOn(console, "error").mockImplementation(() => {});
     const path = join(dir, BROWSER_PANELS_FILE);
-    const newer = JSON.stringify({ v: 4, panels: [{ id: "panel-9999", runs_in: "pc" }] });
+    const newer = JSON.stringify({ v: 5, panels: [{ id: "panel-9999", runs_in: "pc" }] });
     writeFileSync(path, newer);
     const { panels } = registry(dir, here());
     expect(panels.list()).toEqual([]);

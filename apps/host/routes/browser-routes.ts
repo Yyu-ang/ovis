@@ -5,7 +5,7 @@
  */
 import {
   BROWSER_PANEL_ID, BROWSER_PANELS_PATH,
-  type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened,
+  type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type BrowserTabUpdate,
 } from "../../../packages/protocol/browser-panel.ts";
 import {
   ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, MAX_TYPED_TEXT, agentAction, personInput,
@@ -18,14 +18,20 @@ import { errorResponse } from "../herdr/worded-errors.ts";
 import { deviceAuthorizationValue } from "../services/access/auth.ts";
 import { isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { ActionFailed, type BrowserControls } from "../services/browser/browser-control.ts";
-import { BrowserPanelRefused, type BrowserPanels } from "../services/browser/browser-panels.ts";
+import { BrowserPanelRefused, tabText, type BrowserPanels } from "../services/browser/browser-panels.ts";
 import { MachineForwardError } from "../services/machines/port-forward.ts";
 import { updateRequestAllowed } from "../services/updates/update-api.ts";
 import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
 const fail = (code: string, message: string, status: number): Response => jsonResponse({ error: { code, message } }, status, NO_STORE);
-const OPEN_FIELDS = new Set(["machine_id", "pane_id", "url", "profile", "placement"]);
+const OPEN_FIELDS = new Set(["machine_id", "pane_id", "url", "profile", "placement", "workspace_id", "connection_id"]);
+
+function requireWindow(route: RouteRequest): void {
+  if (!personCaller(route) || fromSdkCaller(route.request.headers) || route.permissions.readOnly) {
+    throw new BrowserPanelRefused("browser_control_person_only");
+  }
+}
 
 /**
  * Whether a request may be the person's side of a control (input, hand-back), never one that carries the agent's key:
@@ -71,6 +77,10 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
       if (seq !== undefined && !Number.isSafeInteger(seq)) return fail("invalid_query", "after is a whole number", 400);
       const state = await controls.state(id, seq, request.signal);
       // a device that only watches sees who holds the page and what was done, never the page
+      if (state.control && panels.get(id).owners[0]?.placement === "standalone" &&
+          (permissions.readOnly || !personCaller(route) || fromSdkCaller(request.headers))) {
+        return jsonResponse({ ...state, control: { ...state.control, url: "", title: "" }, frame: null }, 200, NO_STORE);
+      }
       const framed = url.searchParams.get("frame") !== "0" && !permissions.readOnly;
       return jsonResponse((framed ? state : { ...state, frame: null }) satisfies ControlState, 200, NO_STORE);
     }
@@ -113,14 +123,20 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
       return jsonResponse(await controls.selectWebAi(id, pane, window), 200, NO_STORE);
     }
     const caller = window ? null : key;
-    if (op === "send" && only("text") && typeof text === "string" && text.trim() && text.length <= MAX_TYPED_TEXT) {
-      return jsonResponse(await controls.webAi(id, caller, { op, text }, request.signal), 200, NO_STORE);
+    const conversation = given?.["conversation_id"];
+    if (conversation !== undefined && !tabText(conversation)) return fail("invalid_body", "Invalid conversation", 400);
+    const binding = typeof conversation === "string" ? { conversation_id: conversation } : {};
+    if (op === "send" && only("text", "conversation_id") && typeof text === "string" && text.trim() && text.length <= MAX_TYPED_TEXT) {
+      return jsonResponse(await controls.webAi(id, caller, { op, text, ...binding }, request.signal), 200, NO_STORE);
     }
     if (op === "wait" && only("task_id", "timeout_ms") && typeof task === "string" && task.length > 0 && task.length <= 128
       && (timeout === undefined || (typeof timeout === "number" && Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 30_000))) {
       return jsonResponse(await controls.webAi(id, caller, { op, task_id: task, timeout_ms: timeout ?? 25_000 }, request.signal), 200, NO_STORE);
     }
-    if (only() && (op === "state" || op === "read" || op === "takeOver" || op === "interrupt" || op === "diagnostics" || op === "reload")) {
+    if ((op === "interrupt" || op === "reload") && only("conversation_id")) {
+      return jsonResponse(await controls.webAi(id, caller, { op, ...binding }, request.signal), 200, NO_STORE);
+    }
+    if (only() && (op === "state" || op === "read" || op === "takeOver" || op === "diagnostics")) {
       return jsonResponse(await controls.webAi(id, caller, { op }, request.signal), 200, NO_STORE);
     }
     return fail("invalid_body", "Invalid Web AI command.", 400);
@@ -159,13 +175,59 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
       || (body["profile"] !== undefined && typeof body["profile"] !== "string") || (body["placement"] !== undefined && body["placement"] !== "pane" && body["placement"] !== "standalone")) {
       return fail("invalid_body", "Expected url with pane_id or standalone placement", 400);
     }
+    const workspaceId = body["workspace_id"];
+    const connectionId = body["connection_id"];
+    if ((connectionId !== undefined && !tabText(connectionId)) || (workspaceId !== undefined && !tabText(workspaceId))
+      || ((connectionId !== undefined || workspaceId !== undefined) && body["placement"] !== "standalone")) {
+      return fail("invalid_body", "Invalid standalone tab", 400);
+    }
+    if (connectionId !== undefined) requireWindow(route);
     const panel = await panels.open({
+      workspaceId, connectionId,
       machineId: body["machine_id"] ?? LOCAL_MACHINE, paneId: typeof body["pane_id"] === "string" ? body["pane_id"] : "", url: body["url"], profile: body["profile"], placement: body["placement"],
     });
     return jsonResponse({ panel } satisfies BrowserPanelOpened, 200, NO_STORE);
   }
+  if (rest.length === 2 && rest[0] === "extension" && (rest[1] === "pair" || rest[1] === "targets")) {
+    setRequestRoute(`${BROWSER_PANELS_PATH}/extension/${rest[1]}`);
+    if (method !== "POST") return fail("method_not_allowed", "Use POST", 405);
+    requireWindow(route);
+    if (rest[1] === "targets") return jsonResponse({ targets: panels.targets() }, 200, NO_STORE);
+    try { return jsonResponse(panels.extensions.pair(), 200, NO_STORE); }
+    catch { throw new BrowserPanelRefused("extension_unavailable"); }
+  }
   const id = rest[0]!;
   if (!BROWSER_PANEL_ID.test(id)) return fail("not_found", "not found", 404);
+  const action = rest[1];
+  if (rest.length === 2 && (action === "tab" || action === "focus" || action === "delegate")) {
+    setRequestRoute(`${BROWSER_PANELS_PATH}/:id/${action}`);
+    if (method !== "POST") return fail("method_not_allowed", "Use POST", 405);
+    requireWindow(route);
+    if (action === "focus") {
+      const connection = panels.get(id).connection;
+      if (connection?.state !== "connected") throw new BrowserPanelRefused("extension_unavailable");
+      try { await panels.extensions.focus(connection.id); }
+      catch { throw new BrowserPanelRefused("extension_unavailable"); }
+      return jsonResponse({ ok: true }, 200, NO_STORE);
+    }
+    const body: unknown = await request.json().catch(() => null);
+    if (!isJsonObject(body)) return fail("invalid_body", "Expected an object", 400);
+    if (action === "delegate") {
+      const pane = body["pane_id"];
+      if (!controls || Object.keys(body).length !== 1 || (pane !== null && !tabText(pane))) return fail("invalid_body", "Expected pane_id or null", 400);
+      await controls.allowAgent(id, pane);
+      return jsonResponse({ ok: true }, 200, NO_STORE);
+    }
+    const changes: BrowserTabUpdate = {};
+    for (const [field, value] of Object.entries(body)) {
+      if (field === "workspace_id" && (value === null || tabText(value))) changes.workspace_id = value;
+      else if (field === "connection_id" && tabText(value)) changes.connection_id = value;
+      else if (field === "label" && (value === "" || tabText(value))) changes.label = value;
+      else return fail("invalid_body", "Invalid tab setting", 400);
+    }
+    if (!Object.keys(changes).length) return fail("invalid_body", "Empty tab update", 400);
+    return jsonResponse({ panel: panels.updateTab(id, changes) }, 200, NO_STORE);
+  }
   if (rest[1] === CONTROL_SEGMENT && controls !== null) return control(route, panels, controls, id, rest.slice(2));
   if (rest.length > 2 || (rest.length === 2 && rest[1] !== "display")) return fail("not_found", "not found", 404);
   if (rest.length === 2) {
@@ -178,6 +240,7 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
   setRequestRoute(`${BROWSER_PANELS_PATH}/:id`);
   if (method === "GET") return jsonResponse({ panel: panels.get(id) } satisfies BrowserPanelOpened, 200, NO_STORE);
   if (method !== "DELETE") return fail("method_not_allowed", "Use GET or DELETE", 405);
+  if (panels.get(id).connection) requireWindow(route);
   const closed = await panels.close(id, url.searchParams.get("tab_id") ?? undefined);
   // the tab that let go may be the one its agent drives from, and a panel no tab holds has no page to drive
   controls?.observe();

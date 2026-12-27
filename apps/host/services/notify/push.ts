@@ -954,6 +954,14 @@ export function createPushService(options: PushServiceOptions): PushService {
       await broadcast({ ...message, ...where(key, machineId), tag: paneNotificationTag(paneId, machineId) }, "normal", to);
     },
 
+    async onWebAi(panelId, site, status, worked) {
+      if (options.inUse?.() || muted("local", panelId)) return;
+      const kind = status === "done" ? "done" : "input";
+      const to = [...store().values()].filter(s => wants(s, kind, "local") && delayFor(s.alerts ?? DEFAULT_ALERTS, status, worked) !== null);
+      if (!to.length) return;
+      await broadcast({ ...statusMessage(panelId, site, status), pane_id: null, web_panel_id: panelId, tag: "ovis-web:" + panelId }, "normal", to);
+    },
+
     async onTerminalsLost(machineId = "local") {
       const to = [...store().values()].filter((subscription) => {
         const prefs = subscription.alerts ?? DEFAULT_ALERTS;

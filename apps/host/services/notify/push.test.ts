@@ -71,6 +71,16 @@ function subscribed(options: Partial<Parameters<typeof createPushService>[0]> = 
   return push;
 }
 
+it("routes Web AI notifications without a terminal or conversation data and respects presence", async () => {
+  let active = true;
+  const push = subscribed({ inUse: () => active });
+  await push.onWebAi!("a", "Muse", "done", 60000);
+  expect(fake.received).toHaveLength(0);
+  active = false;
+  await push.onWebAi!("a", "Muse", "done", 60000);
+  expect(fake.received[0]?.payload).toMatchObject({ pane_id: null, web_panel_id: "a", title: "Muse", tag: "ovis-web:a", kind: "done" });
+});
+
 describe("parseSubscription", () => {
   it("accepts what a browser's PushSubscription.toJSON() produces", () => {
     const browserJson = { ...fake.subscription, expirationTime: null };

@@ -59,7 +59,29 @@ export interface BrowserPanelOwner {
   placement?: BrowserPanelPlacement;
 }
 
+/** A single live tab grant. Neither its id nor the public panel id is an agent credential. */
+export interface BrowserTarget {
+  id: string;
+  url: string;
+  browser: string;
+  title: string;
+  host: string;
+  windowId: number;
+  tabId: number;
+  attached: boolean;
+}
+
+export interface BrowserTabUpdate {
+  label?: string;
+  workspace_id?: string | null;
+  connection_id?: string;
+}
+
 export interface BrowserPanel {
+  label?: string;
+  workspace_id?: string;
+  /** A stable Ovis tab survives loss of the specific, ephemeral extension grant. */
+  connection?: { id: string; browser: string; state: "connected" | "disconnected" };
   id: string;
   machine_id: string;
   /** the page as its PC names it, such as `http://localhost:5173/`, or a site's address */
@@ -82,7 +104,7 @@ export type OpenBrowserPanelRequest = {
   machine_id?: string;
   url: string;
   profile?: string;
-} & ({ placement: "standalone"; pane_id?: never } | { placement?: "pane"; pane_id: string });
+} & ({ placement: "standalone"; pane_id?: never; workspace_id?: string; connection_id?: string } | { placement?: "pane"; pane_id: string });
 export interface BrowserPanelOpened { panel: BrowserPanel }
 
 /**

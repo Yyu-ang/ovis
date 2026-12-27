@@ -37,6 +37,7 @@ const MAX_SCROLL_STEPS = 100;
 
 export interface BrowserControlsOptions {
   panels: BrowserPanels;
+  onWebAi?: ((id: string, site: "Muse" | "ChatGPT", status: "done" | "blocked", worked: number) => Promise<void>) | undefined;
   machines(): readonly Machine[];
   /** this PC's roster read now, for a pane the kept one does not show yet */
   localSnapshot?: (() => Promise<SessionSnapshot>) | undefined;
@@ -50,11 +51,14 @@ export interface BrowserControlsOptions {
 interface Control {
   readonly ready: ReturnType<typeof Promise.withResolvers<boolean>>;
   readonly panelId: string;
-  readonly agent: ControlAgent;
+  agent: ControlAgent;
+  readonly standalone: boolean;
+  readonly attachment?: string;
   /** an empty profile of its own instead of the agent profile */
   readonly fresh: boolean;
   keyHash: Buffer;
   webAi?: WebAiPage;
+  alert?: { visit: string; task: string | null; started: number; timer?: ReturnType<typeof setTimeout> } | undefined;
   readonly startedAt: number;
   page: ControlledPage | null;
   holder: BrowserControl["holder"];
@@ -101,7 +105,10 @@ export class BrowserControls {
     // goes with it. Only the panel is checked here; a pane is checked against a roster as it comes (observe)
     this.unsubscribe = options.panels.subscribe(() => {
       for (const control of [...this.controls.values()]) {
-        try { options.panels.get(control.panelId); } catch { this.end(control); }
+        try {
+          const link = options.panels.get(control.panelId).connection;
+          if (link?.id !== control.attachment || link?.state === "disconnected") this.end(control);
+        } catch { this.end(control); }
       }
     });
   }
@@ -160,6 +167,7 @@ export class BrowserControls {
     if (this.stopped) throw new BrowserPanelRefused("browser_control_unavailable");
     // read again after the wait for the roster: the panel may be gone by now
     const panel = this.options.panels.get(panelId);
+    if (panel.connection?.state === "disconnected") throw new BrowserPanelRefused("extension_unavailable");
     const held = this.controls.get(panelId);
     if (held !== undefined) {
       if (select === "person") {
@@ -183,6 +191,7 @@ export class BrowserControls {
     const key = this.newKey();
     const control: Control = {
       ...(isWebAiUrl(panel.url) ? { webAi: new WebAiPage(panel.url) } : {}),
+      standalone, ...(panel.connection ? { attachment: panel.connection.id } : {}),
       ready: Promise.withResolvers<boolean>(), panelId, agent, fresh, keyHash: hash(key), startedAt: this.now(), page: null, holder: "agent", personUntil: 0, lastAction: null,
       lane: Promise.resolve(), turn: 0, inflight: null, ended: false, release: undefined, cdp: new Set(),
     };
@@ -191,7 +200,10 @@ export class BrowserControls {
     this.changed(panelId);
     let page: ControlledPage;
     try {
-      page = await this.options.openPage({
+      const open: OpenPage = panel.connection
+        ? events => this.options.panels.extensions.open(panel.connection!.id, events)
+        : this.options.openPage;
+      page = await open({
         onFrame: (frame) => {
           if (this.controls.get(panelId) !== control) return;
           this.watch(panelId).frame = frame;
@@ -210,7 +222,8 @@ export class BrowserControls {
       throw new BrowserPanelRefused("browser_control_ended");
     }
     control.page = page;
-    await this.turn(control, async () => {
+    // The attached page already has a live document, history and draft. Never issue a navigation to bind it.
+    if (!panel.connection) await this.turn(control, async () => {
       const stop = new AbortController();
       control.inflight = stop;
       try { await page.navigate(panel.url, stop.signal); } catch { /* the page says why itself (a dev server not up yet): the control stands */ }
@@ -221,7 +234,7 @@ export class BrowserControls {
     if (control.ended) throw new BrowserPanelRefused("browser_control_ended");
     this.changed(panelId);
     control.ready.resolve(true);
-    const cdp = this.cdp?.url(panelId) ?? null;
+    const cdp = standalone ? null : this.cdp?.url(panelId) ?? null;
     return { control: this.shown(control), key, ...(cdp === null ? {} : { cdp: { url: cdp, header: KEY_HEADER } }) };
   }
 
@@ -248,6 +261,7 @@ export class BrowserControls {
   private keyed(panelId: string, key: string): Control {
     const control = this.controls.get(panelId);
     if (control === undefined) throw new BrowserPanelRefused("browser_control_ended");
+    if (control.standalone && (!control.agent.terminal_id || !this.grantLive(control))) throw new BrowserPanelRefused("browser_control_not_yours");
     const given = hash(key);
     if (!timingSafeEqual(given, control.keyHash)) throw new BrowserPanelRefused("browser_control_not_yours");
     return control;
@@ -272,6 +286,7 @@ export class BrowserControls {
 
   async act(panelId: string, key: string, action: AgentAction): Promise<ActionResult> {
     const control = this.keyed(panelId, key);
+    if (control.standalone) throw new BrowserPanelRefused("browser_control_person_only");
     // any web page, as a panel's page is; never a file, a browser page or a script
     if (action.kind === "navigate" && controlUrl(action.url) === null) throw new BrowserPanelRefused("browser_not_web");
     const looks = action.kind === "read" || action.kind === "screenshot";
@@ -392,9 +407,42 @@ export class BrowserControls {
     this.changed(control.panelId);
   }
 
+  private rotateGrant(control: Control, agent: ControlAgent): void {
+    control.agent = agent;
+    control.turn++;
+    control.keyHash = hash(this.newKey());
+    this.changed(control.panelId);
+  }
+
+  /** A person can lend the Web AI task API, never generic input, navigation or DevTools. No grant survives close. */
+  async allowAgent(panelId: string, paneId: string | null): Promise<void> {
+    const control = this.controls.get(panelId);
+    if (!control?.standalone || !control.webAi || !control.page) throw new BrowserPanelRefused("browser_control_ended");
+    const before = control.keyHash;
+    const agent = paneId === null ? { pane_id: panelId, tab_id: panelId } : await this.pane(paneId);
+    if (control.ended || before !== control.keyHash) throw new BrowserPanelRefused("browser_control_ended");
+    if (paneId !== null && (!agent.terminal_id || paneId === panelId)) throw new BrowserPanelRefused("pane_not_found");
+    this.rotateGrant(control, agent);
+  }
+
+  private grantLive(control: Control): boolean {
+    const local = this.local();
+    return local?.state === "connected" && !!local.snapshot?.panes.some(pane =>
+      pane.pane_id === control.agent.pane_id && pane.terminal_id === control.agent.terminal_id);
+  }
+
   async selectWebAi(panelId: string, paneId: string, person: boolean): Promise<WebAiSelected> {
     const panel = this.options.panels.get(panelId);
     if (!isWebAiUrl(panel.url)) throw new BrowserPanelRefused("browser_not_web");
+    if (!person && panel.owners[0]?.placement === "standalone") {
+      const active = this.controls.get(panelId);
+      if (paneId === panelId) throw new BrowserPanelRefused("browser_control_person_only");
+      if (!active?.agent.terminal_id || paneId !== active.agent.pane_id || !this.grantLive(active)) throw new BrowserPanelRefused("browser_control_not_yours");
+      const key = this.newKey();
+      active.keyHash = hash(key);
+      if (active.holder === "agent") active.turn++;
+      return { control: this.shown(active), key };
+    }
     if (!panel.owners.some(owner => owner.pane_id === paneId)) throw new BrowserPanelRefused("browser_control_not_yours");
     const { control, key } = await this.start(panelId, paneId, false, person ? "person" : "agent");
     return person ? { control } : { control, key };
@@ -404,14 +452,26 @@ export class BrowserControls {
     const panel = this.options.panels.get(panelId);
     if (!isWebAiUrl(panel.url)) throw new BrowserPanelRefused("browser_not_web");
     const control = key === null ? this.controls.get(panelId) : this.keyed(panelId, key);
+    if (key !== null && control?.standalone && (command.op === "reload" || command.op === "takeOver")) {
+      throw new BrowserPanelRefused("browser_control_person_only");
+    }
     const diagnostics = webAiDiagnostics();
+    if (panel.connection) {
+      diagnostics.browser = panel.connection.browser;
+      diagnostics.proxy = "External browser settings";
+    }
     if (command.op === "diagnostics") {
+      const lost = panel.connection?.state === "disconnected";
       return {
         diagnostics, control: control ? this.shown(control) : null, messages: [], task_id: null, url: panel.url,
-        status: diagnostics.browser ? "loading" : "error", detail: diagnostics.browser ? "" : "No Chrome, Chromium, Edge or Brave found.",
+        status: !lost && diagnostics.browser ? "loading" : "error",
+        detail: lost ? "Reconnect the browser extension." : diagnostics.browser ? "" : "No Chrome, Chromium, Edge or Brave found.",
       };
     }
     if (!control?.page || !control.webAi || signal?.aborted) throw new BrowserPanelRefused("browser_control_ended");
+    if (control.standalone && (command.op === "send" || command.op === "interrupt") && !command.conversation_id) {
+      throw new ActionFailed("Read the current conversation before acting.");
+    }
     const page = control.page;
     const changes = command.op === "send" || command.op === "interrupt" || command.op === "reload";
     if (command.op === "takeOver") this.hold(control, true);
@@ -442,7 +502,8 @@ export class BrowserControls {
       });
       if (control.ended) throw new BrowserPanelRefused("browser_control_ended");
       // A selection can replace the key while the browser is returning its transcript.
-      if (key !== null && !changes) this.keyed(panelId, key);
+      if (key !== null) this.keyed(panelId, key);
+      this.observeTurn(control, result);
       this.options.panels.rememberConversation(panelId, result.url);
       if (changes) {
         control.lastAction = { by: key === null ? "person" : "agent", at: this.now(),
@@ -512,6 +573,7 @@ export class BrowserControls {
 
   endByAgent(panelId: string, key: string): void {
     const control = this.keyed(panelId, key);
+    if (control.standalone) throw new BrowserPanelRefused("browser_control_person_only");
     if (control.webAi && this.shown(control).holder === "person") throw new BrowserPanelRefused("browser_control_paused");
     this.end(control);
   }
@@ -525,6 +587,7 @@ export class BrowserControls {
     const control = this.keyed(panelId, key);
     const page = control.page;
     if (control.ended || page === null) throw new BrowserPanelRefused("browser_control_ended");
+    if (control.standalone) throw new BrowserPanelRefused("browser_control_person_only");
     const keyHash = control.keyHash;
     const session = new AgentCdp(page.wire, {
       refusal: () => {
@@ -548,9 +611,35 @@ export class BrowserControls {
     };
   }
 
+  // Continue a known generation while the phone sleeps. A different visit must never finish its alert.
+  private observeTurn(control: Control, state: Pick<WebAiState, "status" | "conversation" | "task_id" | "url">): void {
+    const notify = this.options.onWebAi;
+    if (!notify || !control.standalone) return;
+    const previous = control.alert;
+    clearTimeout(previous?.timer);
+    control.alert = undefined;
+    const visit = state.conversation?.id;
+    if (!visit) return;
+    const same = previous?.visit === visit && previous.task === state.task_id;
+    const started = same ? previous.started : this.now();
+    const worked = this.now() - started;
+    if (state.status === "generating" || (same && state.status === "loading")) {
+      if (worked >= 600_000) return;
+      const timer = setTimeout(() => {
+        if (!control.ended) void this.webAi(control.panelId, null, { op: "state" }).catch(() => {});
+      }, 3000);
+      timer.unref();
+      control.alert = { visit, task: state.task_id, started, timer };
+    } else if (same && (state.status === "complete" || state.status === "blocked")) {
+      const site = webAiProvider(state.url) === "muse" ? "Muse" : "ChatGPT";
+      void notify(control.panelId, site, state.status === "complete" ? "done" : "blocked", worked).catch(() => {});
+    }
+  }
+
   private end(control: Control): void {
     if (control.ended) return;
     control.ended = true;
+    clearTimeout(control.alert?.timer);
     control.ready.resolve(false);
     clearTimeout(control.release);
     if (this.controls.get(control.panelId) === control) this.controls.delete(control.panelId);
@@ -587,7 +676,12 @@ export class BrowserControls {
 
   /** Ends each control whose panel or agent pane is gone. */
   observe(): void {
-    for (const control of [...this.controls.values()]) if (this.agentLeft(control)) this.end(control);
+    for (const control of [...this.controls.values()]) {
+      if (this.agentLeft(control)) this.end(control);
+      else if (control.standalone && control.agent.terminal_id && !this.grantLive(control)) {
+        this.rotateGrant(control, { pane_id: control.panelId, tab_id: control.panelId });
+      }
+    }
   }
 
   stop(): void {
