@@ -3,6 +3,8 @@
 Everything for a Google Play upload: the upload key, the build, the store listing and the App
 content answers.
 
+The [private Preview web updater](web-updates.md) is disabled in Google Play builds.
+
 ## 1. The upload key (the owner runs this, once)
 
 Play App Signing keeps the key that signs the app on phones; you upload builds signed with your
