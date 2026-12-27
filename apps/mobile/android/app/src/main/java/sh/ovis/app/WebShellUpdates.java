@@ -27,7 +27,7 @@ final class WebShellUpdates {
     static synchronized WebBundleStore store(Context context) {
         if (!BuildConfig.SHELL_BUNDLED || !UpdateTrust.enabled()) return null;
         if (instance == null) instance = new WebBundleStore(new File(context.getNoBackupFilesDir(), "ovis-web"),
-            BuildConfig.OVIS_UPDATE_PUBLIC_KEY, BuildConfig.APPLICATION_ID, BuildConfig.APP_ORIGIN, BuildConfig.VERSION_CODE);
+            BuildConfig.OVIS_UPDATE_PUBLIC_KEY, BuildConfig.APPLICATION_ID, BuildConfig.APP_ORIGIN, BuildConfig.VERSION_CODE, BuildConfig.BUNDLED_WEB_VERSION);
         return instance;
     }
 

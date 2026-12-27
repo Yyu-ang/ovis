@@ -3,11 +3,21 @@ import type { UpdateChannel } from "../../../../packages/protocol/update.ts";
 import { readAppUpdate, type AppUpdate, type DesktopAppUpdate } from "./desktopUpdate.ts";
 import { callNative, hasNativeMethod } from "./nativeApp.ts";
 
-type PreviewAction = "state" | "check" | "install" | "channel";
+type PreviewAction = "state" | "check" | "install" | "channel" | "web";
+
+interface PreviewState extends AppUpdate {
+  candidate?: string;
+  latest?: string;
+  notes?: string;
+  verifying: boolean;
+  webUpdates: boolean;
+}
 
 export interface PhoneAppUpdate extends DesktopAppUpdate {
   /** the app's own name (Ovis Preview, Ovis Nightly) */
   name: string;
+  state: PreviewState;
+  manageWeb: () => void;
 }
 
 /** An app from before the name was sent is a preview build: it was the only one with a feed */
@@ -24,14 +34,23 @@ export function readAppName(value: unknown): string {
  */
 export function usePreviewAppUpdate(): PhoneAppUpdate | null {
   const [native] = useState(() => hasNativeMethod("HerdrShell", "previewUpdate"));
-  const [state, setState] = useState<(AppUpdate & { candidate?: string }) | null>(null);
+  const [state, setState] = useState<PreviewState | null>(null);
   const [name, setName] = useState("Ovis Preview");
-  const ask = useCallback(async (action: PreviewAction, options: Record<string, unknown> = {}) => {
+  const ask = useCallback(async (action: PreviewAction, options: Record<string, unknown> = {}, progressOnly = false) => {
     const raw = await callNative<unknown>("HerdrShell", "previewUpdate", { action, ...options });
     const answer = readAppUpdate(raw);
     if (answer) {
-      const candidate = (raw as { candidate?: unknown }).candidate;
-      setState(typeof candidate === "string" ? { ...answer, candidate } : answer);
+      const { candidate, latest, notes, verifying, webUpdates, code } = raw as Record<string, unknown>;
+      setState(now => progressOnly && !now?.verifying &&
+        now?.phase !== "checking" && now?.phase !== "downloading" ? now : {
+        ...answer,
+        version: typeof code === "number" ? answer.version + " (" + code + ")" : answer.version,
+        ...(typeof candidate === "string" && { candidate }),
+        ...(typeof latest === "string" && { latest }),
+        ...(typeof notes === "string" && { notes }),
+        verifying: verifying === true,
+        webUpdates: webUpdates === true,
+      });
       setName(readAppName(raw));
     }
     return answer;
@@ -43,9 +62,23 @@ export function usePreviewAppUpdate(): PhoneAppUpdate | null {
       if (now?.phase === "checking" || now?.phase === "downloading") return ask("check");
     }).catch(() => {});
   }, [native, ask]);
-  // the native check answers once it and any download are over: until then the row says it is checking
+  // The check resolves only at completion. Poll lightweight state while busy, never start
+  // a second download. Late progress cannot replace a final response or a newer candidate.
+  const busy = state?.phase === "checking" || state?.phase === "downloading" || state?.verifying;
+  useEffect(() => {
+    if (!busy) return;
+    let open = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try { await ask("state", {}, true); }
+      catch { /* The outstanding check still reports completion. */ }
+      finally { if (open) timer = setTimeout(() => { void refresh(); }, 400); }
+    };
+    timer = setTimeout(() => { void refresh(); }, 400);
+    return () => { open = false; clearTimeout(timer); };
+  }, [busy, ask]);
   const check = useCallback(() => {
-    setState((now) => now && { ...now, phase: "checking", error: null });
+    setState((now) => now && { ...now, phase: "checking", error: null, notes: "", latest: "" });
     // a refused check ends the checking phase, so the row can be tried again
     void ask("check").catch((error: unknown) => {
       setState((now) => now && { ...now, phase: "failed", error: error instanceof Error ? error.message : String(error) });
@@ -57,6 +90,6 @@ export function usePreviewAppUpdate(): PhoneAppUpdate | null {
   // the switch follows the app's answer, so a setting that was not saved leaves it as it was
   const setChannel = useCallback((channel: UpdateChannel) => { void ask("channel", { channel }).catch(() => {}); }, [ask]);
   return native && state && state.phase !== "off"
-    ? { state, name, installing: false, check, install, setChannel: state.channel === null ? null : setChannel }
+    ? { state, name, installing: state.verifying, check, install, manageWeb: () => { void ask("web").catch(() => {}); }, setChannel: state.channel === null ? null : setChannel }
     : null;
 }

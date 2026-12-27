@@ -12,6 +12,13 @@ public class BetaApkTest {
     private static final String ROOT = "https://localhost:18481/android/";
     private static final String SIGNER = "ab".repeat(32);
 
+    @Test public void acceptsLegacyAndBoundedSignedNotes() throws Exception {
+        assertEquals("", BetaApk.parse(manifest().toString(), ROOT).notes);
+        assertEquals("Changes", BetaApk.parse(manifest().put("notes", "Changes").toString(), ROOT).notes);
+        assertThrows(JSONException.class, () -> BetaApk.parse(manifest().put("notes", 3).toString(), ROOT));
+        assertThrows(JSONException.class, () -> BetaApk.parse(manifest().put("notes", "x".repeat(1201)).toString(), ROOT));
+    }
+
     private static JSONObject manifest() throws JSONException {
         return new JSONObject().put("format", "ovis-beta-apk-v1").put("packageName", BetaApk.PACKAGE)
             .put("versionCode", 1002).put("versionName", "1.0-preview.2").put("apk", "Ovis-1002.apk")

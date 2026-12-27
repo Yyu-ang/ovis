@@ -104,6 +104,21 @@ public class WebBundleStoreTest {
         assertNull(new WebBundleStore(root, "invalid", APP, ORIGIN, 123644).select());
     }
 
+    @Test public void upgradedApkSupersedesOldActiveAndPendingWebBundles() throws Exception {
+        stage(2);
+        confirm(2);
+        stage(3);
+        store = new WebBundleStore(root, Base64.getEncoder().encodeToString(pair.getPublic().getEncoded()), APP, ORIGIN, 123647, 4);
+        assertNull(store.select());
+        assertFalse(store.trialRunning());
+        assertFalse(store.newer(verify(manifest(4, zip("assets/main.js")))));
+        stage(5);
+        confirm(5);
+        stage(6);
+        try (WebBundleStore.Bundle trial = store.select()) { assertTrue(trial.trial); }
+        try (WebBundleStore.Bundle stable = store.select()) { assertEquals(5, stable.release.version); }
+    }
+
     @Test public void failedTrialCannotLoopOrReplay() throws Exception {
         stage(1);
         confirm(1);

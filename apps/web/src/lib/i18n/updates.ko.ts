@@ -4,6 +4,8 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const UPDATES_KO: Record<string, string> = {
+  "Published version {version}": "배포 버전 {version}",
+  "Manage web updates": "웹 업데이트 관리",
   "Updates": "업데이트",
   "Running {version}": "{version} 실행 중",
   "Installing dependencies and building…": "의존성 설치와 빌드 중…",

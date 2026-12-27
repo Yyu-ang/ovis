@@ -34,8 +34,14 @@ final class WebBundleStore {
     private final String app;
     private final String origin;
     private final int apk;
+    private final int bundledVersion;
 
     WebBundleStore(File dir, String key, String app, String origin, int apk) {
+        this(dir, key, app, origin, apk, 0);
+    }
+
+    WebBundleStore(File dir, String key, String app, String origin, int apk, int bundledVersion) {
+        this.bundledVersion = bundledVersion;
         this.dir = dir;
         this.state = new File(dir, "state.json");
         this.key = key;
@@ -111,8 +117,8 @@ final class WebBundleStore {
 
     // A trial must either confirm or give the last known good shell the next launch.
     // Check again at publication because the download can outlive another activity's startup.
-    private static boolean canStage(JSONObject state, Release release) {
-        return !state.optBoolean("paused") && !state.has("trial") && release.version > state.optInt("high", 0);
+    private boolean canStage(JSONObject state, Release release) {
+        return !state.optBoolean("paused") && !state.has("trial") && release.version > Math.max(bundledVersion, state.optInt("high", 0));
     }
 
     synchronized boolean trialRunning() throws IOException { return read().has("trial"); }
@@ -203,7 +209,10 @@ final class WebBundleStore {
 
     private Release receipt(JSONObject value) throws IOException {
         try {
-            return verify(Base64.getDecoder().decode(value.getString("manifest")), value.getString("signature"));
+            Release release = verify(Base64.getDecoder().decode(value.getString("manifest")), value.getString("signature"));
+            // A new APK can contain a newer shell than the last confirmed or pending OTA.
+            if (release.version <= bundledVersion) throw new IOException("Web update superseded by APK");
+            return release;
         } catch (JSONException | IllegalArgumentException malformed) {
             throw new IOException(malformed);
         }
