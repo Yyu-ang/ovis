@@ -33,4 +33,3 @@ it("installs only the bundled terminal skill and preserves local instructions an
     expect(readFileSync(join(folder, "notes"), "utf8")).toBe("notes");
     expect(readFileSync(instructions, "utf8")).toBe("mine");
   }));
-
