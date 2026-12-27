@@ -306,10 +306,11 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const watcher = devices.pair(devices.startPairing().code, "Viewer", "watch");
     if (watcher === null) throw new Error("the watching device did not pair");
     const relayed: ServerContext["peer"] = { kind: "relay", device: { id: "aaaaaaaaaaaaaaaa", label: "Phone", role: "drive" }, sessionId: "s", serverId: "0123456789abcdef0123456789abcdef", key: "" };
-    interface Who { readonly address?: string | null; readonly peer?: ServerContext["peer"]; readonly auth?: string | null; readonly window?: boolean; readonly forwardedFor?: string }
+    interface Who { readonly address?: string | null; readonly peer?: ServerContext["peer"]; readonly auth?: string | null; readonly window?: boolean; readonly sameOrigin?: boolean; readonly forwardedFor?: string }
     const relay: Who = { address: null, peer: relayed, auth: null };
     const call = async (path: string, who: Who, init: { method?: string; body?: unknown; key?: string } = {}) => {
       const headers = new Headers({ host: new URL(origin).host, "x-herdr-machine": "1" });
+      if (who.sameOrigin) headers.set("sec-fetch-site", "same-origin");
       if (who.window === true) headers.set("origin", origin);
       if (who.auth !== null) headers.set("authorization", who.auth ?? `Bearer ${token}`);
       if (who.forwardedFor !== undefined) headers.set("x-forwarded-for", who.forwardedFor);
@@ -328,6 +329,15 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const at = `${BROWSER_PANELS_PATH}/${panel.id}/control`;
     const start = { method: "POST", body: { pane_id: "t1" } };
 
+    for (const action of ["pair", "targets"]) {
+      const path = BROWSER_PANELS_PATH + "/extension/" + action;
+      expect((await call(path, {}, { method: "POST" })).status).toBe(403);
+      expect((await call(path, { window: true, auth: `Device ${watcher.token}` }, { method: "POST" })).status).toBe(403);
+      const reply = await call(path, relay, { method: "POST" });
+      expect(reply.status).toBe(200);
+      if (action === "targets") expect(reply.body).toEqual({ targets: [] });
+      else expect(typeof reply.body["code"]).toBe("string");
+    }
     const standalone = { placement: "standalone", url: "https://example.org/" };
     expect(code(await call(BROWSER_PANELS_PATH, { window: true }, { method: "POST", body: { ...standalone, pane_id: "t1" } }))).toBe("400 invalid_body");
     const opened = await call(BROWSER_PANELS_PATH, { window: true }, { method: "POST", body: standalone });
@@ -350,6 +360,16 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const mobile = await call(aiPath + "/control/web-ai", relay, choose);
     expect(mobile.status).toBe(200);
     expect(mobile.body["key"]).toBeUndefined();
+    const pageRead = await call(aiPath + "/control", { sameOrigin: true });
+    expect(pageRead.body).toMatchObject({ control: { title: "App" } });
+    const hidden = await call(aiPath + "/control", {});
+    expect(hidden.body).toMatchObject({ frame: null, control: { url: "", title: "" } });
+    const rename = { method: "POST", body: { label: "Research" } };
+    expect((await call(aiPath + "/tab", {}, rename)).status).toBe(403);
+    expect((await call(aiPath + "/tab", relay, rename)).body).toMatchObject({ panel: { label: "Research" } });
+    expect((await call(aiPath + "/tab", relay, { method: "POST", body: { url: "https://example.org/" } })).status).toBe(400);
+    expect((await call(aiPath + "/delegate", {}, { method: "POST", body: { pane_id: "t1" } })).status).toBe(403);
+    expect((await call(aiPath + "/delegate", relay, { method: "POST", body: { pane_id: null } })).status).toBe(200);
     expect(code(await call(aiPath + "/control/web-ai", {}, choose))).toBe("403 browser_control_person_only");
     await call(aiPath, relay, { method: "DELETE" });
     expect(navigated.splice(0)).toEqual(["https://example.org/", "https://muse.ai/"]);

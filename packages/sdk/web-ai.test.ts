@@ -90,3 +90,23 @@ describe("Web AI tasks", () => {
     expect(requests).toBe(2);
   });
 });
+
+it("exposes stable connection metadata only and binds both SDK and surface writes to the selected chat", async () => {
+  const commands: unknown[] = [];
+  await using client = makeFakeClient((url, init) => {
+    if (new URL(url).pathname === "/api/browser-panels") return Response.json({ panels: [{
+      id: panelId, url: "https://muse.ai/c/private?q=token", owners: [{ placement: "standalone" }],
+      label: "Personal", connection: { id: "private-tab-handle", state: "connected", browser: "Edge" },
+    }] });
+    const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}");
+    commands.push(body);
+    return Response.json({ conversation: { id: "visit", url: "https://muse.ai/", title: "A" } });
+  });
+  expect(await client.webAi.list()).toEqual([{ id: panelId, url: "https://muse.ai/", label: "Personal", provider: "muse", source: "attached",
+    connection: "connected", views: ["web", "chat"] }]);
+  const driver = client.webAi.driver(panelId, credentials.controlKey);
+  await driver.read();
+  await driver.send("hello");
+  await invokeSurface(client, "web_ai.interrupt", { ...credentials, conversationId: "earlier" });
+  expect(commands).toEqual([{ op: "read" }, { op: "send", text: "hello", conversation_id: "visit" }, { op: "interrupt", conversation_id: "earlier" }]);
+});

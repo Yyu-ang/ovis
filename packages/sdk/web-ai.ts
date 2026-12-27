@@ -1,6 +1,6 @@
 import { BROWSER_REFUSALS } from "../protocol/browser-panel.ts";
 import { MAX_TYPED_TEXT } from "../protocol/browser-control.ts";
-import { WEB_AI_URLS, webAiSessions, type WebAiProvider, type WebAiState } from "../protocol/web-ai.ts";
+import { WEB_AI_URLS, WEB_AI_VIEWS, webAiProvider, type WebAiProvider, type WebAiState } from "../protocol/web-ai.ts";
 import { browserRequests } from "./browser-requests.ts";
 import type { BrowserApi, BrowserPanelOptions } from "./browser.ts";
 import { OvisError } from "./errors.ts";
@@ -23,24 +23,39 @@ export function createWebAiApi(transport: OvisTransport, browser: BrowserApi, ma
       throw new OvisError({ kind: "usage", code: "browser_wrong_pc", message: "Web AI runs on the local host." });
     }
   }
+  type TargetOptions = BrowserPanelOptions & { conversationId?: string | undefined };
   function driver(panelId: string, controlKey: string) {
     localOnly();
     requireValue(panelId, "panelId");
     requireValue(controlKey, "controlKey");
+    let visit: string | undefined;
+    let latest = 0;
+    function target(options?: TargetOptions) {
+      const expected = options?.conversationId ?? visit;
+      if (expected === undefined) return {};
+      requireValue(expected, "conversationId");
+      return { conversation_id: expected };
+    }
+    async function observe(request: Promise<WebAiState>) {
+      const seq = ++latest;
+      const state = await request;
+      if (seq === latest && state.conversation) visit = state.conversation.id;
+      return state;
+    }
     return {
       panelId, controlKey,
-      async send(text: string, options?: BrowserPanelOptions) {
+      async send(text: string, options?: TargetOptions) {
         requireValue(text, "text");
         if (text.length > MAX_TYPED_TEXT) {
           throw new OvisError({ kind: "usage", code: "invalid_arguments", message: `Web AI accepts up to ${MAX_TYPED_TEXT} characters.` });
         }
-        return requests.webAi(panelId, { op: "send", text }, controlKey, options?.signal);
+        return observe(requests.webAi(panelId, { op: "send", text, ...target(options) }, controlKey, options?.signal));
       },
-      state: (options?: BrowserPanelOptions) => requests.webAi(panelId, { op: "state" }, controlKey, options?.signal),
-      read: (options?: BrowserPanelOptions) => requests.webAi(panelId, { op: "read" }, controlKey, options?.signal),
-      interrupt: (options?: BrowserPanelOptions) => requests.webAi(panelId, { op: "interrupt" }, controlKey, options?.signal),
-      takeOver: (options?: BrowserPanelOptions) => requests.webAi(panelId, { op: "takeOver" }, controlKey, options?.signal),
-      reload: (options?: BrowserPanelOptions) => requests.webAi(panelId, { op: "reload" }, controlKey, options?.signal),
+      state: (options?: BrowserPanelOptions) => observe(requests.webAi(panelId, { op: "state" }, controlKey, options?.signal)),
+      read: (options?: BrowserPanelOptions) => observe(requests.webAi(panelId, { op: "read" }, controlKey, options?.signal)),
+      interrupt: (options?: TargetOptions) => observe(requests.webAi(panelId, { op: "interrupt", ...target(options) }, controlKey, options?.signal)),
+      takeOver: (options?: BrowserPanelOptions) => observe(requests.webAi(panelId, { op: "takeOver" }, controlKey, options?.signal)),
+      reload: (options?: TargetOptions) => observe(requests.webAi(panelId, { op: "reload", ...target(options) }, controlKey, options?.signal)),
       async wait(taskId: string, options?: BrowserPanelOptions & { timeoutMs?: number | undefined }): Promise<WebAiState> {
         requireValue(taskId, "taskId");
         const timeout = options?.timeoutMs ?? 120_000;
@@ -87,8 +102,16 @@ export function createWebAiApi(transport: OvisTransport, browser: BrowserApi, ma
   return {
     async list(options?: BrowserPanelOptions) {
       localOnly();
-      // Standalone tabs are person-owned. Their public panel IDs must never stand in for an agent pane.
-      return webAiSessions((await browser.list(options)).filter(panel => !panel.owners.some(owner => owner.placement === "standalone")));
+      // Discovery conveys no grant, tab handle, transcript or dynamic (possibly private) address.
+      return (await browser.list(options)).flatMap(panel => {
+        const provider = webAiProvider(panel.url);
+        return provider ? [{
+          id: panel.id, provider, url: WEB_AI_URLS[provider], views: WEB_AI_VIEWS,
+          label: panel.label || (provider === "muse" ? "Muse" : "ChatGPT"),
+          source: panel.connection ? "attached" as const : "managed" as const,
+          ...(panel.connection && { connection: panel.connection.state }),
+        }] : [];
+      });
     },
     async open(paneId: string, options?: BrowserPanelOptions & { provider?: WebAiProvider | undefined }) {
       localOnly();

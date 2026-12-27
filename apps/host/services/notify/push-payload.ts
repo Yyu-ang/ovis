@@ -218,6 +218,7 @@ export interface PushService {
   firstStatus(paneId: string, created: AgentStatus, status: AgentStatus, machineId?: string, reported?: AgentStatus): Promise<void>;
   onStatus(paneId: string, status: AgentStatus, machineId?: string, reported?: AgentStatus): Promise<void>;
   onEnded(paneId: string, machineId?: string): Promise<void>;
+  onWebAi?: (panelId: string, site: "Muse" | "ChatGPT", status: "done" | "blocked", worked: number) => Promise<void>;
   /** every terminal of the PC lost its program at once (herdr-core's holder died): one alert for the PC, as an ended one */
   onTerminalsLost(machineId?: string): Promise<void>;
   onFailed(paneId: string, machineId?: string, failedBeforeQueuedTurn?: true): Promise<void>;

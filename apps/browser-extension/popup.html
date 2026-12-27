@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Ovis Web AI</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.5 system-ui; }
+  body { width: 310px; margin: 18px; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  input, button { font: inherit; width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid GrayText; }
+  input { margin-top: 4px; }
+  button { margin-top: 10px; background: #186452; color: white; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .55; }
+  #status { margin: 8px 0 0; }
+</style>
+<h1>Ovis Web AI</h1>
+<strong id="target"></strong>
+<form hidden>
+  <p id="warning">Share this tab’s live page and chat with Ovis on this computer. Authorized devices and agents can read and interact with it, including when you switch chats. Never enter credentials while sharing.</p>
+  <label>One-time code from your own Ovis Host<input required type="password" autocomplete="off" maxlength="56"></label>
+  <button>Connect this tab</button>
+</form>
+<button id="end" hidden>Stop sharing</button>
+<p id="status" role="status"></p>
+<script type="module" src="popup.js"></script>
+</html>

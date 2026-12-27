@@ -1,4 +1,5 @@
 import "./platform/adopt-legacy-env.ts";
+import { ExtensionBridge } from "./services/browser/extension-bridge.ts";
 import { BrowserPanels } from "./services/browser/browser-panels.ts";
 import { BrowserControls } from "./services/browser/browser-control.ts";
 import { AGENT_BROWSER_DIR, AgentBrowser } from "./services/browser/headless-page.ts";
@@ -1144,6 +1145,7 @@ export function createServer(
   });
   // a panel goes with its tab: each roster this server reads says which tabs are left (BrowserPanels.observe)
   const browserPanels = machines ? new BrowserPanels({
+    extensions: new ExtensionBridge(),
     stateDir, machines: () => machines.list(), localSnapshot: core.passiveSnapshot,
     forward: (id, remotePort, bind, signal) => machines.forwardWebPort(id, remotePort, bind, server.port ?? DEFAULT_PORT, signal, "panel"),
     release: (id, remotePort, bind) => machines.releaseWebPort(id, remotePort, bind),
@@ -1154,7 +1156,7 @@ export function createServer(
   // Keep the visible browser warm across panel changes. Closed targets and fresh contexts are still disposed.
   const agentBrowser = new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR), process.env["OVIS_BROWSER_HEADED"] === "1" ? 300_000 : 0);
   const browserControls = browserPanels && machines
-    ? new BrowserControls({ panels: browserPanels, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: agentBrowser.openPage, cdp: true }) : null;
+    ? new BrowserControls({ panels: browserPanels, onWebAi: push.onWebAi, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: agentBrowser.openPage, cdp: true }) : null;
   if (browserPanels) machines?.subscribe((event) => {
     if (event.type !== "machines") return;
     browserPanels.observe(event.machines);

@@ -5,7 +5,7 @@ import { ArrowLeft, ArrowRight, ArrowRightToLine, Bot, ChevronDown, CopyX, Ellip
 
 import { flushSync } from "react-dom";
 import "./TabStrip.css";
-import { NewTabButtons, WebTabsContext } from "./WebTabs.tsx";
+import { NewTabButtons, WebTabsContext, WebTabItems } from "./WebTabs.tsx";
 
 import type { HerdrPane, HerdrTab, PaneInfo, SessionSnapshot, TabMoved, WorkspaceInfo } from "../../../../packages/protocol/protocol.ts";
 import { MAX_LABEL_CHARS } from "../../../../packages/protocol/labels.ts";
@@ -849,12 +849,12 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
                 ),
         )}
         role="tablist"
-        onClickCapture={event => { if ((event.target as Element).closest('[role="tab"]')) webTabs?.terminal(); }}
+        onClickCapture={event => { if ((event.target as Element).closest('[role="tab"][data-tab-id]')) webTabs?.terminal(); }}
         onPointerDownCapture={(event) => { if (event.currentTarget.contains(event.target as Node)) typingAtPress.current = typingInPane(); }} aria-label={t("Tabs of {workspace}", { workspace: workspace.label })} aria-busy={reorder.moving} onKeyDown={onKeyDown} onScroll={onScroll}
         onFocus={(event) => { if (event.target.getAttribute("role") === "tab") focusedTab.current = event.target; }}
         onBlur={(event) => { if (event.relatedTarget !== null) focusedTab.current = null; }}>
         {tabs.map((tab, index) => inRow !== null && !inRow.has(index) ? null : <RosterPanes key={tab.tab_id} machineId={machineId} panes={panesOf(tab)}>{(own) => {
-          const active = tab.tab_id === selectedPane.tab_id;
+          const active = tab.tab_id === selectedPane.tab_id && !(machineId === "local" && webTabs?.current && !webTabs.partner);
           const status = statusOf(own);
           // A split tab showing one pane takes that pane's name and mark. The sheet keeps the tab's own.
           const open = soloPanes && active && own.length > 1 ? own.find((pane) => pane.pane_id === selectedPane.pane_id) ?? selectedPane : undefined;
@@ -1094,6 +1094,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
             </div>
           );
         }}</RosterPanes>)}
+        {webTabs && closable && machineId === "local" && !phoneRow && <WebTabItems workspace={workspace.workspace_id} />}
         {!phoneRow && webTabs && closable && machineId === "local" ? (
           <NewTabButtons onTerminal={newTerminal} prefetch={() => prefetchAgentKinds(machineId, fetchAgentKinds)} />
         ) : !phoneRow && (

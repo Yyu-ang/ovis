@@ -15,13 +15,14 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import {
   AGENT_PROFILE, BROWSER_PANEL_ID, BROWSER_REFUSALS, MAX_PANELS_PER_PC, VIEWER_PROFILE, browserPanelPort, browserPanelUrl, forwardedPanelUrl,
-  isLocalhostPage, ownersLeft, type BrowserPanel, type BrowserPanelDisplay, type BrowserPanelOwner, type BrowserPanelPlacement, type BrowserRefusal,
+  isLocalhostPage, ownersLeft, type BrowserPanel, type BrowserPanelDisplay, type BrowserPanelOwner, type BrowserTarget, type BrowserTabUpdate, type BrowserPanelPlacement, type BrowserRefusal,
 } from "../../../../packages/protocol/browser-panel.ts";
 import { isWebAiUrl, webAiProvider } from "../../../../packages/protocol/web-ai.ts";
 import { LOCAL_MACHINE, type Machine } from "../../../../packages/protocol/machines.ts";
 import type { SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import { isJsonObject } from "../../platform/http.ts";
 import { damagedCopy, readStateDocument, writeStateDocument } from "../../platform/state-document.ts";
+import type { ExtensionBridge } from "./extension-bridge.ts";
 import { MachineForwardError } from "../machines/port-forward.ts";
 
 export const BROWSER_PANELS_FILE = "browser-panels.json";
@@ -29,7 +30,9 @@ export const BROWSER_PANELS_FILE = "browser-panels.json";
  * Version 3 protects independent tabs from older roster cleanup. Otherwise use 2 for a site (`runs_in: pc`) or an owner's `placement`, which a reader of version 1
  * would drop; 1 otherwise, which every release reads. A file of a newer version is kept as it is and never written.
  */
-const FILE_VERSION = 3;
+// An older reader must never restore an extension connection as an Ovis-owned browser.
+const FILE_VERSION = 4;
+const STANDALONE_VERSION = 3;
 const LINKED_VERSION = 2;
 const PLAIN_VERSION = 1;
 const FORWARD_BIND = "127.0.0.1";
@@ -40,6 +43,9 @@ const FORWARD_BIND = "127.0.0.1";
 export const ROSTER_LAG_MS = 15_000;
 
 const OTHER_REFUSALS = {
+  invalid_tab: { status: 400, message: "Invalid web tab settings." },
+  extension_unavailable: { status: 409, message: "This browser tab is no longer connected. Authorize a tab to reconnect." },
+  extension_busy: { status: 409, message: "This tab is already associated with another session." },
   machine_not_found: { status: 404, message: "PC not found" },
   pane_not_found: { status: 404, message: "This pane is closed." },
   owner_only: { status: 403, message: "Only the owner, from a device signed in or paired to drive this PC, can open a port of an SSH PC." },
@@ -75,9 +81,14 @@ export interface OpenPanel {
   url: string;
   profile?: string | undefined;
   placement?: BrowserPanelPlacement | undefined;
+  workspaceId?: string | undefined;
+  connectionId?: string | undefined;
 }
 
+type Bridge = Pick<ExtensionBridge, "list" | "open" | "pair" | "focus" | "disconnect" | "stop" | "subscribe">;
+
 export interface BrowserPanelsOptions {
+  extensions?: Bridge;
   stateDir: string;
   machines(): readonly Machine[];
   /** this PC's roster read now, for a pane the kept one does not show yet */
@@ -93,6 +104,9 @@ type KeptOwner = BrowserPanelOwner & { herdr_lifetime?: string };
 type KeptPanel = Omit<BrowserPanel, "owners"> & { owners: KeptOwner[] };
 
 const text = (value: unknown): value is string => typeof value === "string" && value !== "";
+
+export const tabText = (value: unknown): value is string =>
+  text(value) && value.length <= 128 && value.trim().length > 0 && !/[\p{Cc}]/u.test(value);
 
 function ownerOf(value: unknown): KeptOwner | null {
   if (!isJsonObject(value) || !text(value["tab_id"]) || !text(value["pane_id"])) return null;
@@ -120,7 +134,17 @@ function keptPanel(value: unknown): KeptPanel | null {
     owners.length !== 1 || owner.tab_id !== value["id"] || owner.pane_id !== value["id"] || owner.terminal_id !== undefined
     || owner.herdr_lifetime !== undefined || value["machine_id"] !== LOCAL_MACHINE
   ))) return null;
-  return { id: value["id"], machine_id: value["machine_id"], url, ...drawn, owners: owners as KeptOwner[], opened_at: value["opened_at"] };
+  const extra: Pick<BrowserPanel, "connection" | "label" | "workspace_id"> = {};
+  const link = value["connection"];
+  if (link !== undefined) {
+    if (owners[0]?.placement !== "standalone" || !isWebAiUrl(url) || !isJsonObject(link)
+      || !tabText(link["id"]) || !tabText(link["browser"])) return null;
+    // A disk record is never an authorization, even if the browser reused its numeric tab id.
+    extra.connection = { id: link["id"], browser: link["browser"], state: "disconnected" };
+  }
+  if (tabText(value["label"])) extra.label = value["label"];
+  if (tabText(value["workspace_id"])) extra.workspace_id = value["workspace_id"];
+  return { ...extra, id: value["id"], machine_id: value["machine_id"], url, ...drawn, owners: owners as KeptOwner[], opened_at: value["opened_at"] };
 }
 
 const shown = (panel: KeptPanel): BrowserPanel => ({ ...panel, owners: panel.owners.map(({ herdr_lifetime: _lifetime, ...owner }) => owner) });
@@ -153,6 +177,53 @@ export class BrowserPanels {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? (() => `bp_${randomBytes(12).toString("hex")}`);
     this.load();
+    this.unsubscribe = options.extensions?.subscribe(() => {
+      const live = new Set(options.extensions!.list().map(target => target.id));
+      let changed = false;
+      for (const panel of this.panels.values()) {
+        const link = panel.connection;
+        if (link?.state !== "connected" || live.has(link.id)) continue;
+        panel.connection = { ...link, state: "disconnected" };
+        changed = true;
+      }
+      if (changed) this.changed();
+    });
+  }
+
+  private readonly unsubscribe: (() => void) | undefined;
+
+  get extensions(): Bridge {
+    if (!this.options.extensions) throw new BrowserPanelRefused("extension_unavailable");
+    return this.options.extensions;
+  }
+
+  targets(): BrowserTarget[] {
+    const used = new Set(this.list().map(p => p.connection?.id));
+    return this.extensions.list().map(({ id, url, browser, title, host, tabId, windowId }) => ({ id, url, browser, title, host, tabId, windowId, attached: used.has(id) }));
+  }
+
+  private claim(id: string, url: string): NonNullable<BrowserPanel["connection"]> {
+    const target = this.targets().find(item => item.id === id);
+    if (!target || !isWebAiUrl(url) || target.url !== url) throw new BrowserPanelRefused("extension_unavailable");
+    if (target.attached) throw new BrowserPanelRefused("extension_busy");
+    return { id, browser: target.browser, state: "connected" };
+  }
+
+  updateTab(id: string, changes: BrowserTabUpdate): BrowserPanel {
+    const panel = this.held(id);
+    if (panel.owners[0]?.placement !== "standalone") throw new BrowserPanelRefused("invalid_tab");
+    if (changes.connection_id !== undefined) {
+      if (!panel.connection || panel.connection.state !== "disconnected") throw new BrowserPanelRefused("extension_busy");
+      panel.connection = this.claim(changes.connection_id, panel.url);
+    }
+    if (changes.label !== undefined) {
+      if (changes.label.trim()) panel.label = changes.label.trim();
+      else delete panel.label;
+    }
+    if (changes.workspace_id === null) delete panel.workspace_id;
+    else if (changes.workspace_id !== undefined) panel.workspace_id = changes.workspace_id;
+    this.changed();
+    return shown(panel);
   }
 
   private load(): void {
@@ -170,7 +241,7 @@ export class BrowserPanels {
       console.error(`${this.path} was written by a newer Ovis; browser panels start empty here and that file is left as it is`);
       return;
     }
-    const rows = (version === FILE_VERSION || version === LINKED_VERSION || version === PLAIN_VERSION) && Array.isArray(document?.["panels"]) ? document["panels"] as unknown[] : null;
+    const rows = (version === FILE_VERSION || version === STANDALONE_VERSION || version === LINKED_VERSION || version === PLAIN_VERSION) && Array.isArray(document?.["panels"]) ? document["panels"] as unknown[] : null;
     this.damaged = rows === null;
     for (const row of rows ?? []) {
       const panel = keptPanel(row);
@@ -192,7 +263,8 @@ export class BrowserPanels {
       const panels = [...this.panels.values()];
       const newer = panels.some((panel) => panel.runs_in === "pc" || panel.owners.some((owner) => owner.placement !== undefined));
       const standalone = panels.some(panel => panel.owners[0]?.placement === "standalone");
-      const v = standalone ? FILE_VERSION : newer ? LINKED_VERSION : PLAIN_VERSION;
+      const extended = panels.some(panel => panel.connection || panel.label || panel.workspace_id);
+      const v = extended ? FILE_VERSION : standalone ? STANDALONE_VERSION : newer ? LINKED_VERSION : PLAIN_VERSION;
       writeStateDocument(this.path, JSON.stringify({ v, panels }), this.damaged);
       this.damaged = false;
       this.unsaved = false;
@@ -254,6 +326,8 @@ export class BrowserPanels {
 
   /** Ends what this keeps waiting, with the server. */
   stop(): void {
+    this.unsubscribe?.();
+    this.options.extensions?.stop();
     clearTimeout(this.recheck);
     this.recheck = undefined;
   }
@@ -263,7 +337,7 @@ export class BrowserPanels {
    * a new one. A localhost page is the pane's own PC's; a site opens on this PC alone, whose agent browser draws it.
    * Every refusal leaves what is kept as it was.
    */
-  async open({ machineId, paneId, url: given, profile, placement }: OpenPanel): Promise<BrowserPanel> {
+  async open({ machineId, paneId, url: given, profile, placement, workspaceId, connectionId }: OpenPanel): Promise<BrowserPanel> {
     const url = browserPanelUrl(given);
     if (url === null) throw new BrowserPanelRefused("browser_not_web");
     const drawn = drawnBy(url);
@@ -279,6 +353,8 @@ export class BrowserPanels {
       const id = this.newId();
       const owner: KeptOwner = { tab_id: id, pane_id: id, placement };
       const panel: KeptPanel = { id, machine_id: machineId, url, ...drawn, owners: [owner], opened_at: this.now() };
+      if (workspaceId) panel.workspace_id = workspaceId;
+      if (connectionId) panel.connection = this.claim(connectionId, url);
       this.panels.set(id, panel);
       this.listed.add(machineId);
       this.changed();
@@ -311,7 +387,7 @@ export class BrowserPanels {
   rememberConversation(id: string, url: string): void {
     const panel = this.held(id);
     // Only validated conversation paths may replace a panel's original address.
-    if (webAiProvider(panel.url) !== "chatgpt" || webAiProvider(url) !== "chatgpt") return;
+    if (panel.connection || webAiProvider(panel.url) !== "chatgpt" || webAiProvider(url) !== "chatgpt") return;
     const { origin, pathname } = new URL(url);
     if (!/^\/c\/[a-zA-Z0-9_-]+$/.test(pathname) || panel.url === origin + pathname) return;
     this.panels.set(id, { ...panel, url: origin + pathname });
@@ -361,6 +437,7 @@ export class BrowserPanels {
     panel.owners = owners;
     if (owners.length > 0) return true;
     this.panels.delete(panel.id);
+    if (panel.connection?.state === "connected") this.extensions.disconnect(panel.connection.id);
     return false;
   }
 
