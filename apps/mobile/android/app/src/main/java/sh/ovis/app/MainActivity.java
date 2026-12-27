@@ -114,6 +114,8 @@ public class MainActivity extends BridgeActivity {
         "  return JSON.stringify({" +
         "    shell: document.querySelector('meta[name=\"ovis-shell\"]') !== null," +
         "    root: root !== null," +
+        "    mounted: root !== null && root.dataset.relayShell === 'mounted'," +
+        "    crashed: root !== null && root.querySelector('.app-crash') !== null," +
         "    boot: root !== null && root.querySelector(':scope > .boot') !== null," +
         "    children: root === null ? 0 : root.childElementCount," +
         "    loading: document.readyState === 'loading'" +
@@ -937,7 +939,7 @@ public class MainActivity extends BridgeActivity {
                     || view.getUrl() == null || !PCStore.belongs(view.getUrl(), openingPc)) return;
                 try {
                     // the script's answer comes as a JSON string holding its JSON
-                    if (Home.drawn(new org.json.JSONArray("[" + value + "]").getString(0))) {
+                    if (Home.drawn(new org.json.JSONArray("[" + value + "]").getString(0), shell != null && shell.trial())) {
                         if (shell != null && shell.trial()) shell.confirm();
                         if (home == Home.Phase.LOADING) home(Home.Event.LOADED);
                         else hideOpening();

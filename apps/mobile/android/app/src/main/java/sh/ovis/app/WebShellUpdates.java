@@ -99,16 +99,28 @@ final class WebShellUpdates {
             boolean success = false;
             try {
                 if (store.paused()) return;
+                if (store.trialRunning()) {
+                    message = "Web update deferred until startup completes";
+                    return;
+                }
                 byte[] manifest = UpdateTrust.fetch("web/version.json", WebBundleStore.MAX_MANIFEST);
                 String signature = new String(UpdateTrust.fetch("web/version.json.sig", 256), StandardCharsets.US_ASCII);
                 WebBundleStore.Release release = store.verify(manifest, signature);
                 if (store.newer(release)) {
                     HttpsURLConnection connection = UpdateTrust.open("web/" + release.filename());
-                    try (InputStream input = connection.getInputStream()) { store.stage(release, input); }
+                    try (InputStream input = connection.getInputStream()) {
+                        if (!store.stage(release, input)) {
+                            message = "Web update deferred until startup completes";
+                            return;
+                        }
+                    }
                     finally { connection.disconnect(); }
                     if (store.paused()) return;
                     message = "Staged web release " + release.version + " for next launch";
                     Log.i("OvisWeb", message);
+                } else if (store.trialRunning()) {
+                    message = "Web update deferred until startup completes";
+                    return;
                 } else message = "No newer compatible web release";
                 success = true;
             } catch (IOException | RuntimeException failure) {

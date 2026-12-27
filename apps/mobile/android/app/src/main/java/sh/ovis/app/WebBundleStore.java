@@ -106,8 +106,16 @@ final class WebBundleStore {
 
     synchronized boolean newer(Release release) throws IOException {
         JSONObject current = read();
-        return !current.optBoolean("paused") && release.version > current.optInt("high", 0);
+        return canStage(current, release);
     }
+
+    // A trial must either confirm or give the last known good shell the next launch.
+    // Check again at publication because the download can outlive another activity's startup.
+    private static boolean canStage(JSONObject state, Release release) {
+        return !state.optBoolean("paused") && !state.has("trial") && release.version > state.optInt("high", 0);
+    }
+
+    synchronized boolean trialRunning() throws IOException { return read().has("trial"); }
 
     synchronized boolean paused() throws IOException { return read().optBoolean("paused"); }
 
@@ -115,7 +123,10 @@ final class WebBundleStore {
         Files.createDirectories(dir.toPath());
         JSONObject current = read();
         try {
-            if (paused) current.remove("pending");
+            if (paused) {
+                current.remove("pending");
+                current.remove("trial");
+            }
             save(current.put("paused", paused));
         } catch (JSONException malformed) {
             throw new IOException(malformed);
@@ -142,8 +153,8 @@ final class WebBundleStore {
     }
 
     /** One downloader. No state lock is held over network reads or archive validation. */
-    void stage(Release release, InputStream input) throws IOException {
-        if (!newer(release)) return;
+    boolean stage(Release release, InputStream input) throws IOException {
+        if (!newer(release)) return false;
         Files.createDirectories(dir.toPath());
         prune();
         File tmp = File.createTempFile("incoming-", ".tmp", dir);
@@ -176,10 +187,11 @@ final class WebBundleStore {
             try {
                 synchronized (this) {
                     JSONObject current = read();
-                    if (current.optBoolean("paused") || release.version <= current.optInt("high", 0)) return;
+                    if (!canStage(current, release)) return false;
                     Files.move(tmp.toPath(), new File(dir, release.filename()).toPath(),
                         StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                     save(current.put("high", release.version).put("pending", release.receipt));
+                    return true;
                 }
             } catch (JSONException malformed) {
                 throw new IOException(malformed);
@@ -204,8 +216,16 @@ final class WebBundleStore {
             JSONObject current = read();
             if (current.optBoolean("paused")) return null;
             JSONObject pending = current.optJSONObject("pending");
-            if (pending != null) {
+            if (current.has("trial")) {
+                // The previous activity died or was restarted before confirming. Skip all
+                // candidates on this launch, including one offered while the trial was running.
+                pending = null;
+                current.remove("trial");
                 current.remove("pending");
+                save(current);
+            } else if (pending != null) {
+                current.remove("pending");
+                current.put("trial", current.getInt("high"));
                 save(current);
             }
             for (String slot : new String[] { "pending", "active", "previous" }) {
@@ -222,6 +242,10 @@ final class WebBundleStore {
                     }
                     return bundle;
                 } catch (IOException | IllegalArgumentException invalid) {
+                    if (slot.equals("pending")) {
+                        current.remove("trial");
+                        save(current);
+                    }
                     // A missing, corrupt or incompatible copy cannot be used. Try the next local slot.
                 }
             }
@@ -234,8 +258,9 @@ final class WebBundleStore {
     synchronized void confirm(Bundle bundle) throws IOException {
         if (!bundle.trial) return;
         JSONObject current = read();
-        if (current.optBoolean("paused") || current.optInt("high", 0) != bundle.release.version) return;
+        if (current.optBoolean("paused") || current.optInt("trial", 0) != bundle.release.version) return;
         try {
+            current.remove("trial");
             current.put("previous", current.optJSONObject("active"));
             current.put("active", bundle.release.receipt);
             save(current);
