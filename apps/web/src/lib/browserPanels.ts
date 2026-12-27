@@ -307,13 +307,20 @@ export class BrowserPanelStore {
     this.keeper(machineId).ended.delete(holdKey(panelId, tabId));
   }
 
-  async openStandalone(url: string): Promise<BrowserPanel> {
-    const panel = await this.own.requests.open({ machine_id: LOCAL_MACHINE, placement: "standalone", url });
+  async openStandalone(url: string, workspaceId?: string, connectionId?: string): Promise<BrowserPanel> {
+    const panel = await this.own.requests.open({ machine_id: LOCAL_MACHINE, placement: "standalone", url,
+      ...(workspaceId && { workspace_id: workspaceId }), ...(connectionId && { connection_id: connectionId }) });
+    this.acceptStandalone(panel);
+    return panel;
+  }
+
+  acceptStandalone(panel: BrowserPanel): void {
     this.own.edits += 1;
     this.own.offer = true;
-    this.own.panels = [...this.own.panels.filter(kept => kept.id !== panel.id), panel];
+    this.own.panels = this.own.panels.some(kept => kept.id === panel.id)
+      ? this.own.panels.map(kept => kept.id === panel.id ? panel : kept)
+      : [...this.own.panels, panel];
     this.changed();
-    return panel;
   }
 
   show(shown: ShownPanel): void {

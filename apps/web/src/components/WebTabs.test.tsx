@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { act } from "react";
 import type { BrowserPanel } from "../../../../packages/protocol/browser-panel.ts";
-import { WEB_AI_URLS } from "../../../../packages/protocol/web-ai.ts";
+import { WEB_AI_URLS, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
 import { host } from "../lib/host.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
@@ -148,4 +148,81 @@ it("refuses localhost through the hosted shell without requesting a port or embe
   await act(async () => page.one<HTMLButtonElement>('button[type="submit"]').click());
   expect(open).not.toHaveBeenCalled();
   expect(page.one('[role="alert"]').textContent).toContain("through the relay");
+});
+
+it("keeps two same-site connections distinct, persists their split, and renames without touching the chat", async () => {
+  const left = panel("left", WEB_AI_URLS.muse);
+  const right = { ...panel("right", WEB_AI_URLS.muse), connection: { id: "grant", state: "connected" as const, browser: "Edge" } };
+  kept.push(left, right);
+  const update = spyOn(host.browser, "updateTab").mockResolvedValue({ ...right, label: "Research", workspace_id: "lab" });
+  restore.push(() => update.mockRestore());
+  await browserPanels.refresh();
+  await show();
+  await act(async () => tabs.select("left"));
+  await act(async () => tabs.select("right", true));
+  expect(page.one('[role="separator"]')).toBeDefined();
+  await act(async () => tabs.resize(0.63));
+  await act(async () => tabs.update(right, { label: "Research", workspace_id: "lab" }));
+  expect(tabs.current?.label).toBe("Research");
+  expect(tabs.partner).toBe("left");
+  expect(select.mock.calls.map(([id]) => id)).toEqual(["left", "right"]);
+  await page.render(<div />);
+  await show();
+  expect(tabs.current?.id).toBe("right");
+  expect(tabs.ratio).toBe(0.63);
+  expect(tabs.partner).toBe("left");
+  expect(tabs.current?.connection?.id).toBe("grant");
+  await act(async () => tabs.select("right"));
+  expect(document.querySelector('[role="separator"]')).toBeNull();
+});
+
+it("keeps the Ovis name across chat switches and alerts only for the matching turn under the PC's preferences", async () => {
+  kept.push({ ...panel("p", WEB_AI_URLS.muse), label: "My tab" });
+  await browserPanels.refresh();
+  const notices: string[] = [];
+  function Watching({ muted }: { muted: boolean }) {
+    tabs = useWebTabs(true, text => notices.push(text), {
+      machine: { id: "local", name: "Desk", kind: "local", state: "connected", enabled: true, snapshot: null, error: null },
+      alerts: { done: "always", input: true, pcs_off: muted ? ["Desk"] : [] },
+    });
+    return null;
+  }
+  const emit = (visit: string, task: string, status: WebAiState["status"]) => act(async () => tabs.status("p", {
+    control: null, task_id: task, status, messages: [], detail: "", url: WEB_AI_URLS.muse,
+    diagnostics: { host: "Desk", browser: "Edge", proxy: "system" },
+    conversation: { id: visit, title: "Website " + visit, url: WEB_AI_URLS.muse },
+  }));
+  await page.render(<SettingsProvider><Watching muted={false} /></SettingsProvider>);
+  await emit("a", "1", "generating");
+  await emit("b", "1", "complete");
+  await emit("b", "2", "generating");
+  await emit("b", "3", "complete");
+  expect(notices).toEqual([]);
+  await emit("b", "4", "generating");
+  await emit("b", "4", "complete");
+  await emit("b", "4", "complete");
+  expect(notices).toEqual(["My tab · Reply complete"]);
+  await emit("b", "4", "blocked");
+  expect(notices).toHaveLength(2);
+  await page.render(<SettingsProvider><Watching muted /></SettingsProvider>);
+  await emit("b", "4", "generating");
+  await emit("b", "4", "complete");
+  expect(notices).toHaveLength(2);
+  expect(tabs.tabs[0]!.label).toBe("My tab");
+});
+
+it("restores a disconnected tab without selecting it until the user chooses the replacement grant", async () => {
+  const linked = { ...panel("stable", WEB_AI_URLS.muse), label: "Notes", connection: { id: "old", state: "disconnected" as const, browser: "Edge" } };
+  kept.push(linked);
+  await browserPanels.refresh();
+  const update = spyOn(host.browser, "updateTab").mockResolvedValue({ ...linked, connection: { id: "new", state: "connected", browser: "Edge" } });
+  restore.push(() => update.mockRestore());
+  await show();
+  await act(async () => tabs.select("stable"));
+  expect(select).not.toHaveBeenCalled();
+  expect(document.body.textContent).toContain("Browser disconnected");
+  await act(async () => tabs.update(linked, { connection_id: "new" }));
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(tabs.current?.label).toBe("Notes");
+  expect(tabs.current?.id).toBe("stable");
 });

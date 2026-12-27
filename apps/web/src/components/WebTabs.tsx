@@ -1,14 +1,25 @@
-import { Activity, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ChevronDown, Globe, Plus, Terminal, X } from "lucide-react";
+import { Activity, Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ChevronDown, Globe, Plus, Terminal, X, Columns2, Monitor, Ellipsis, Pencil, ExternalLink, Unlink, Link, Maximize2 } from "lucide-react";
 import { ApiError } from "@ovis/sdk/host";
-import { browserPanelUrl, isLocalhostPage, type BrowserPanel } from "../../../../packages/protocol/browser-panel.ts";
-import { LOCAL_MACHINE } from "../../../../packages/protocol/machines.ts";
-import { WEB_AI_URLS, webAiProvider, type WebAiProvider } from "../../../../packages/protocol/web-ai.ts";
+import { browserPanelUrl, isLocalhostPage, type BrowserPanel, type BrowserTarget } from "../../../../packages/protocol/browser-panel.ts";
+import { usePageVisible } from "../lib/visibility.ts";
+import { alertPcAllowed, paneAlertsMuted, showWebTabNotification } from "../lib/notifications.ts";
+import { currentPaneMutes } from "../lib/paneMutes.ts";
+import { dropletAllows } from "../lib/droplet.ts";
+import type { AlertPrefs } from "../../../../packages/protocol/notify-policy.ts";
+import { LOCAL_MACHINE, pcAlertKey, type Machine } from "../../../../packages/protocol/machines.ts";
+import { WEB_AI_URLS, webAiProvider, type WebAiProvider, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
 import { host } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { useBrowserControl } from "../lib/useBrowserControl.ts";
-import { shellMode } from "../lib/shellMode.ts";
+import { MAX_LABEL_CHARS } from "../../../../packages/protocol/labels.ts";
+import { MIN_SPLIT_RATIO, splitDividers } from "../lib/split.ts";
+import { useMediaQuery } from "../lib/useMediaQuery.ts";
+import { UiDialog, UiDialogBody, UiDialogTitle, UiDialogHeader, UiDialogFooter } from "./ui/Dialog.tsx";
+import { SplitDividers } from "./SplitDividers.tsx";
+import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
+import { pageSearch } from "../lib/pageQuery.ts";
 import { panelUrl } from "../lib/webPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu } from "./RowMenu.tsx";
@@ -17,38 +28,138 @@ import { WebAiPanel } from "./WebAiPanel.tsx";
 const lastTab = "ovis:active-web-tab";
 const reason = (error: unknown) => error instanceof ApiError ? error.detail : String(error);
 
-export function useWebTabs(enabled: boolean, notice: (message: string) => void) {
+const terminalSlot = "@terminal";
+const storage = (key: string) => {
+  try { return window.localStorage.getItem(key); } catch { return null; }
+};
+const save = (key: string, value: string | null) => {
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch { /* The host keeps sessions when local layout storage is unavailable. */ }
+};
+
+interface Workspace {
+  id?: string | undefined;
+  host?: string | undefined;
+  panes?: readonly { pane_id: string; label?: string | null; workspace_id: string }[] | undefined;
+  drive?: boolean | undefined;
+  alerts?: AlertPrefs | null;
+  machine?: Machine | null | undefined;
+  pushOn?: boolean;
+  list?: readonly { workspace_id: string; label: string }[] | undefined;
+  show?: (workspace?: string) => void;
+}
+
+interface Progress {
+  status: WebAiState["status"];
+  conversation?: string | undefined;
+  task: string | null;
+  started: number;
+}
+
+export function sessionName(tab: BrowserPanel) {
+  const site = webAiProvider(tab.url);
+  return tab.label || (site === "muse" ? "Muse" : site === "chatgpt" ? "ChatGPT" : new URL(tab.url).host) + " · " + tab.id.slice(-5);
+}
+
+export function useWebTabs(enabled: boolean, notice: (message: string) => void, workspace: Workspace = {}) {
   useSyncExternalStore(browserPanels.subscribe, browserPanels.snapshot, browserPanels.snapshot);
-  const [selected, setSelected] = useState<string | null>(() => {
-    try { return window.localStorage.getItem(lastTab); } catch { return null; }
-  });
+  const scope = serverIdOfPath(window.location.pathname);
+  const key = scope ? lastTab + ":" + scope : lastTab;
+  const [alertTab] = useState(() => new URLSearchParams(pageSearch()).get("web_panel_id"));
+  const [selected, setSelected] = useState(() => alertTab || storage(key));
+  const [beside, setBeside] = useState(() => alertTab ? null : storage(key + ":beside"));
+  const [ratio, setRatio] = useState(() => limitRatio(Number(storage(key + ":ratio")) || 0.5));
   const [editing, setEditing] = useState(false);
+  const [picker, setPicker] = useState<{ reconnect?: BrowserPanel; split?: boolean } | null>(null);
+  const [grant, setGrant] = useState<BrowserPanel | null>(null);
+  const [editingTab, setEditingTab] = useState<BrowserPanel | null>(null);
+  const [statuses, setStatuses] = useState<Record<string, Progress>>({});
+  const t = useT();
   const tabs = enabled ? browserPanels.list().filter(panel => panel.machine_id === LOCAL_MACHINE && panel.owners.some(owner => owner.placement === "standalone")) : [];
   const current = tabs.find(tab => tab.id === selected);
-  const select = useCallback((id: string | null) => {
+  const partner = !current ? null : beside === terminalSlot ? workspace.id ? terminalSlot : null : tabs.find(tab => tab.id === beside && tab.id !== selected)?.id ?? null;
+  const choose = useCallback((id: string | null, other: string | null) => {
     setEditing(false);
+    setPicker(null);
     setSelected(id);
-    try {
-      if (id === null) window.localStorage.removeItem(lastTab);
-      else window.localStorage.setItem(lastTab, id);
-    } catch { /* Storage may be unavailable. The host still keeps the tab. */ }
-  }, []);
-  const terminal = useCallback(() => select(null), [select]);
-  const open = useCallback(async (url: string) => {
+    setBeside(other);
+    save(key, id);
+    save(key + ":beside", other);
+  }, [key]);
+  const terminal = useCallback(() => choose(null, null), [choose]);
+  const select = (id: string, split = false) => {
+    const tab = tabs.find(item => item.id === id);
+    workspace.show?.(tab?.workspace_id);
+    choose(id, split ? (current && current.id !== id ? current.id : workspace.id ? terminalSlot : null) : null);
+  };
+  const open = useCallback(async (url: string, connectionId?: string, split = false) => {
     if (!enabled) return;
-    const panel = await browserPanels.openStandalone(url);
-    select(panel.id);
-  }, [enabled, select]);
-  const openWebAi = useCallback((site: WebAiProvider) => open(WEB_AI_URLS[site]), [open]);
+    const panel = await browserPanels.openStandalone(url, workspace.id, connectionId);
+    choose(panel.id, split ? current?.id ?? (workspace.id ? terminalSlot : null) : null);
+  }, [enabled, workspace.id, choose, current?.id]);
+  const openWebAi = useCallback((site: WebAiProvider, split = false) => open(WEB_AI_URLS[site], undefined, split), [open]);
   const close = (panel: BrowserPanel) => {
     if (panel.id === selected) {
-      const index = tabs.indexOf(panel);
-      select(tabs[index + 1]?.id ?? tabs[index - 1]?.id ?? null);
-    }
+      const peers = tabs.filter(tab => tab.workspace_id === panel.workspace_id);
+      const index = peers.indexOf(panel);
+      choose(partner === terminalSlot ? null : partner ?? peers[index + 1]?.id ?? peers[index - 1]?.id ?? null, null);
+    } else if (panel.id === partner) choose(selected, null);
     browserPanels.letGo(panel.id, panel.id);
   };
-  return { tabs, current, select, terminal, open, openWebAi, close, editing, setEditing, notice };
+  const update = async (tab: BrowserPanel, patch: Parameters<typeof host.browser.updateTab>[1]) => {
+    const updated = await host.browser.updateTab(tab.id, patch);
+    browserPanels.acceptStandalone(updated);
+    if (updated.id === selected && updated.workspace_id !== tab.workspace_id) workspace.show?.(updated.workspace_id);
+  };
+  const resize = (value: number) => {
+    const next = limitRatio(value);
+    setRatio(next);
+    save(key + ":ratio", String(next));
+  };
+  const status = useCallback((id: string, state: WebAiState) => {
+    const { status, task_id: task } = state;
+    const conversation = state.conversation?.id;
+    const now = Date.now();
+    setStatuses(prev => {
+      const last = prev[id];
+      const same = last && last.conversation === conversation && last.task === task;
+      if (same && last.status === status) return prev;
+      return { ...prev, [id]: { status, task, conversation, started: same && last.status === "generating" ? last.started : now } };
+    });
+  }, []);
+  const previous = useRef(statuses);
+  useEffect(() => {
+    const { alerts, machine, pushOn } = workspace;
+    const before = previous.current;
+    previous.current = statuses;
+    if (!alerts || !machine || !alertPcAllowed(alerts, pcAlertKey(machine), machine.name)) return;
+    for (const tab of tabs) {
+      const was = before[tab.id], next = statuses[tab.id];
+      if (!was || !next || was === next || tab.connection?.state === "disconnected" || paneAlertsMuted(currentPaneMutes(), machine.id, tab.id)) continue;
+      if (was.conversation !== next.conversation || was.task !== next.task || !(next.conversation || next.task)) continue;
+      const done = was.status === "generating" && next.status === "complete";
+      if (!done && next.status !== "blocked") continue;
+      if (!dropletAllows(alerts, done ? "done" : "blocked", Date.now() - was.started)) continue;
+      const message = done ? t("Reply complete") : t("Keep this page open. Complete the check here, then choose Retry.");
+      if (!document.hidden) notice(sessionName(tab) + " · " + message);
+      else if (!pushOn) void showWebTabNotification(tab.id, sessionName(tab), message, () => select(tab.id));
+    }
+  });
+  useEffect(() => {
+    if (!enabled || !navigator.serviceWorker) return;
+    const receive = (event: MessageEvent) => {
+      if (event.data?.type === "select-web-tab" && tabs.some(tab => tab.id === event.data.id)) select(event.data.id);
+    };
+    navigator.serviceWorker.addEventListener("message", receive);
+    return () => navigator.serviceWorker.removeEventListener("message", receive);
+  });
+  return { tabs, current, select, terminal, open, openWebAi, close, editing, setEditing, notice, picker, setPicker,
+    editingTab, setEditingTab, grant, setGrant, workspace, update, status, statuses, partner, ratio, resize, choose };
 }
+
+const limitRatio = (n: number) => Math.max(MIN_SPLIT_RATIO, Math.min(1 - MIN_SPLIT_RATIO, n));
 
 type Tabs = ReturnType<typeof useWebTabs>;
 export const WebTabsContext = createContext<Tabs | null>(null);
@@ -68,7 +179,8 @@ export function NewTabButtons({ onTerminal, prefetch }: { onTerminal: () => void
   if (!tabs) return null;
   const title = t("New tab options");
   const terminal = () => { tabs.terminal(); onTerminal(); };
-  const ai = (provider: WebAiProvider) => void tabs.openWebAi(provider).catch(error => tabs.notice(reason(error)));
+  const splitAside = (run: () => void) => tabs.current || tabs.workspace.id ? { aside: { label: t("Open in split"), icon: Columns2, run } } : {};
+  const ai = (provider: WebAiProvider, split = false) => void tabs.openWebAi(provider, split).catch(error => tabs.notice(reason(error)));
   return <div className="web-tab-new sticky right-0 inline-flex flex-none items-center bg-surface-chrome">
     <button type="button" className="icon-button tab-strip-add" aria-label={t("New terminal")} title={t("New terminal")} onFocus={prefetch} onPointerEnter={prefetch}
       onPointerDown={event => {
@@ -87,9 +199,12 @@ export function NewTabButtons({ onTerminal, prefetch }: { onTerminal: () => void
     <button type="button" className="icon-button web-tab-menu" aria-label={title} title={title} aria-haspopup="menu" aria-expanded={!!anchor}
       onClick={event => setAnchor(anchor ? null : event.currentTarget)}><ChevronDown aria-hidden="true" /></button>
     {anchor && <RowMenu anchor={anchor} restoreFocusTo={anchor} title={title} align="end" onClose={() => setAnchor(null)} items={[
-      { id: "terminal", label: t("New terminal"), icon: Terminal, run: terminal },
-      { id: "muse", label: "Muse", icon: Globe, run: () => ai("muse") },
-      { id: "chatgpt", label: "ChatGPT", hint: t("Experimental"), icon: Globe, run: () => ai("chatgpt") },
+      { id: "terminal", label: t("New terminal"), icon: Terminal, run: terminal, ...(tabs.current && { aside: {
+        label: t("Open in split"), icon: Columns2, run: () => { tabs.choose(tabs.current!.id, terminalSlot); onTerminal(); },
+      } }) },
+      { id: "muse", label: "Muse", icon: Globe, run: () => ai("muse"), ...splitAside(() => ai("muse", true)) },
+      { id: "chatgpt", label: "ChatGPT", hint: t("Experimental"), icon: Globe, run: () => ai("chatgpt"), ...splitAside(() => ai("chatgpt", true)) },
+      { id: "existing", label: t("Connect existing browser"), icon: Monitor, run: () => tabs.setPicker({}), ...splitAside(() => tabs.setPicker({ split: true })) },
       { id: "web", label: t("Web page"), icon: Globe, run: () => tabs.setEditing(true) },
     ]} />}
   </div>;
@@ -122,7 +237,8 @@ function PageAddress({ tabs }: { tabs: Tabs }) {
   </form>;
 }
 
-function StandalonePage({ panel }: { panel: BrowserPanel }) {
+function StandalonePage({ panel, status }: { panel: BrowserPanel; status: Tabs["status"] }) {
+  const onStatus = useCallback((state: WebAiState) => status(panel.id, state), [panel.id, status]);
   const t = useT();
   const provider = webAiProvider(panel.url);
   const viewer = panel.runs_in === "viewer";
@@ -155,54 +271,281 @@ function StandalonePage({ panel }: { panel: BrowserPanel }) {
     const timer = window.setTimeout(() => setWaitingTooLong(true), 15000);
     return () => { window.clearTimeout(timer); setWaitingTooLong(false); };
   }, [waiting, attempt]);
-  if (provider) return <WebAiPanel standalone provider={provider} id={panel.id} pane={panel.id} active driven={driven} />;
+  if (provider) return <WebAiPanel standalone external={!!panel.connection} onStatus={onStatus} provider={provider} id={panel.id} pane={panel.id} active driven={driven} />;
   if (viewer && shellMode() === "relay") return <p className="m-auto" role="status">{t("A page on a PC's localhost cannot be shown through the relay. Open Ovis at the PC's own address.")}</p>;
   if (error || (waiting && (waitingTooLong || driven.state !== null))) return <div className="m-auto p-[var(--space-3)]" role="alert">{error || t("Check the browser connection")}
     <button type="button" className="btn" onClick={() => { setStarted(false); setWaitingTooLong(false); setError(""); retry(n => n + 1); }}>{t("Retry")}</button></div>;
   if (viewer && frame) return <iframe className="min-h-0 flex-auto w-full border-0" title={panel.url} src={frame}
     sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads" />;
   if (driven.state?.control) return <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
-    <BrowserControlView state={driven.state} onInput={driven.input} touchInput />
+    <BrowserControlView external={!!panel.connection} state={driven.state} onInput={driven.input} touchInput />
   </div>;
   return <p className="m-auto" role="status">{t("Opening…")}</p>;
+}
+
+function SessionItem({ tab, tabs, sidebar }: { tab: BrowserPanel; tabs: Tabs; sidebar: boolean }) {
+  const t = useT();
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const primary = tabs.current?.id === tab.id;
+  const visible = primary || tabs.partner === tab.id;
+  const name = sessionName(tab);
+  const active = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (primary && !sidebar) active.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [primary, sidebar]);
+  const disconnected = tab.connection?.state === "disconnected";
+  const state = tabs.statuses[tab.id]?.status;
+  const status = disconnected ? t("Browser disconnected") : state === "generating" ? t("Generating reply…")
+    : state === "complete" ? t("Reply complete") : state === "blocked" || state === "error" ? t("Check the browser connection") : "";
+  const close = tab.connection ? t("Disconnect browser tab") : t("Close web tab {name}", { name });
+  const Icon = tab.connection ? Monitor : Globe;
+  const workspace = tabs.workspace.list?.find(item => item.workspace_id === tab.workspace_id);
+  const canSplit = tabs.current?.id === tab.id ? !!tabs.workspace.id : !!tabs.workspace.id || !!tabs.current;
+  return <div className={sidebar
+    ? "flex items-center min-w-0 rounded-md mx-[var(--side-gutter)] hover:bg-[var(--side-hover)]"
+    : "tab-strip-item relative flex items-center flex-none border-r border-border" + (primary ? " is-active bg-[var(--tab-open-bg)]" : "")}>
+    <button type="button" ref={active} {...(sidebar ? { "aria-pressed": visible } : { role: "tab", "aria-selected": primary })}
+      title={[name, tab.connection?.browser, status].filter(Boolean).join(" · ")}
+      className={"inline-flex gap-2 items-center min-w-0 px-2 cursor-pointer border-none text-sm [@media(pointer:coarse)]:min-h-[var(--touch-target)] " +
+        (sidebar ? "flex-1 min-h-[var(--side-row)] text-left" : "h-full min-h-[var(--control-h)] max-w-[14rem]") +
+        (visible ? " text-accent font-semibold" : " text-text-dim hover:text-text-strong")}
+      onClick={() => tabs.select(tab.id)} onDoubleClick={() => tabs.setEditingTab(tab)}
+      onContextMenu={event => { event.preventDefault(); setAnchor(event.currentTarget); }}
+      onKeyDown={event => {
+        if (event.key === "F2") tabs.setEditingTab(tab);
+        else if (event.key === "Delete" && !event.repeat) tabs.close(tab);
+        else if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) setAnchor(event.currentTarget);
+        else return;
+        event.stopPropagation(); event.preventDefault();
+      }}>
+      <Icon className="size-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 truncate">{name}
+        {sidebar && <small className="block truncate text-text-dim">{[workspace?.label, tab.connection?.browser, status].filter(Boolean).join(" · ")}</small>}
+      </span>
+      {status && <span className={"shrink-0 rounded-full size-2 " + (disconnected || state === "error" || state === "blocked" ? "bg-status-blocked" : state === "generating" ? "bg-status-working" : "bg-accent")} role="img" aria-label={status} />}
+    </button>
+    <button type="button" className="icon-button" aria-haspopup="menu" aria-expanded={!!anchor}
+      aria-label={t("Session options for {name}", { name })} onClick={event => setAnchor(event.currentTarget)}><Ellipsis aria-hidden="true" /></button>
+    {!sidebar && <button type="button" className="icon-button" aria-label={close} title={close} onClick={() => tabs.close(tab)}><X aria-hidden="true" /></button>}
+    {anchor && <RowMenu anchor={anchor} title={name} onClose={() => setAnchor(null)} restoreFocusTo={anchor} items={[
+      { id: "rename", icon: Pencil, label: t("Name and workspace"), run: () => tabs.setEditingTab(tab) },
+      ...(visible && tabs.partner ? [{ id: "solo", icon: Maximize2, label: t("Show this session only"), run: () => tabs.select(tab.id) }] : []),
+      ...(canSplit ? [{ id: "split", icon: Columns2, label: primary ? t("Split with terminal") : t("Open in split"), run: () => tabs.select(tab.id, true) }] : []),
+      ...(tab.connection && !disconnected ? [{ id: "focus", icon: ExternalLink, label: t("Show original browser tab"), run: () => { void host.browser.focusTab(tab.id).catch(error => tabs.notice(reason(error))); } }] : []),
+      ...(disconnected ? [{ id: "connect", icon: Link, label: t("Reconnect"), run: () => tabs.setPicker({ reconnect: tab }) }] : []),
+      ...(tabs.workspace.drive && webAiProvider(tab.url) && visible && !disconnected ? [
+        ...(tabs.workspace.panes?.length ? [{ id: "grant", icon: Terminal, label: t("Authorize terminal"), run: () => tabs.setGrant(tab) }] : []),
+        { id: "revoke", icon: Unlink, label: t("Revoke terminal access"), run: () => { void host.browser.allowAgent(tab.id, null).then(() => tabs.notice(t("Terminal access revoked")), error => tabs.notice(reason(error))); } },
+      ] : []),
+      { id: "close", icon: tab.connection ? Unlink : X, label: close, divider: true, run: () => tabs.close(tab) },
+    ]} />}
+  </div>;
+}
+
+export function WebSessionRows({ query }: { query: string }) {
+  const tabs = useContext(WebTabsContext);
+  if (!tabs) return null;
+  const filter = query.trim().toLowerCase();
+  const shown = tabs.tabs.filter(tab => [sessionName(tab), tab.connection?.browser, new URL(tab.url).host,
+    tabs.workspace.list?.find(w => w.workspace_id === tab.workspace_id)?.label].join(" ").toLowerCase().includes(filter));
+  return shown.length > 0 ? <div className="min-h-0 max-h-[36dvh] overflow-y-auto">
+    {shown.map(tab => <SessionItem key={tab.id} tab={tab} tabs={tabs} sidebar />)}
+  </div> : null;
+}
+
+export function WebTabItems({ workspace }: { workspace?: string | undefined }) {
+  const tabs = useContext(WebTabsContext);
+  if (!tabs) return null;
+  return <>{tabs.tabs.filter(tab => !workspace || !tab.workspace_id || workspace === tab.workspace_id || tab.id === tabs.current?.id || tab.id === tabs.partner)
+    .map(tab => <SessionItem key={tab.id} tab={tab} tabs={tabs} sidebar={false} />)}</>;
 }
 
 export function WebTabBar({ fallback, onTerminal }: { fallback: boolean; onTerminal: () => void }) {
   const tabs = useContext(WebTabsContext);
   const t = useT();
-  const selected = useRef<HTMLButtonElement>(null);
-  const id = tabs?.current?.id;
-  useEffect(() => { selected.current?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [id]);
-  if (!tabs) return null;
-  if (!fallback && !tabs.tabs.length) return null;
-  return <div className="web-tab-bar flex flex-none min-w-0 items-center border-b border-border bg-surface-chrome">
-      <div className="flex min-w-0 flex-auto items-center overflow-x-auto" role="group" aria-label={t("Web tabs")}>
-        {tabs.tabs.length > 0 && <button type="button" className="btn flex-none" aria-pressed={!id} onClick={tabs.terminal}>{t("Terminal")}</button>}
-        {tabs.tabs.map((tab, index) => {
-          const site = webAiProvider(tab.url);
-          const label = (site === "muse" ? "Muse" : site === "chatgpt" ? "ChatGPT" : new URL(tab.url).host) + " · " + (index + 1);
-          return <div key={tab.id} className="inline-flex flex-none items-center border-r border-border">
-            <button type="button" className={tab.id === id ? "btn btn-primary" : "btn"} title={tab.url} aria-pressed={tab.id === id} ref={tab.id === id ? selected : undefined} onClick={() => tabs.select(tab.id)}>
-              <span className="max-w-[12rem] truncate">{label}</span>
-            </button>
-            <button type="button" className="icon-button" aria-label={t("Close web tab {name}", { name: label })} onClick={() => tabs.close(tab)}><X aria-hidden="true" /></button>
-          </div>;
-        })}
-      </div>
-      {fallback && <NewTabButtons onTerminal={onTerminal} />}
-    </div>;
+  if (!tabs || !fallback) return null;
+  return <div className="tab-strip-row flex flex-none min-w-0 items-center border-b border-border bg-surface-chrome">
+    <div className="flex min-w-0 flex-auto items-center overflow-x-auto" role="tablist" aria-label={t("Web tabs")}>
+      {tabs.workspace.id && tabs.current && <button type="button" role="tab" className="btn flex-none" aria-selected={false} onClick={tabs.terminal}>{t("Terminal")}</button>}
+      <WebTabItems workspace={tabs.workspace.id} />
+    </div>
+    <NewTabButtons onTerminal={onTerminal} />
+  </div>;
 }
 
-export function WebTabs() {
-  const tabs = useContext(WebTabsContext);
-  if (!tabs) return null;
-  const id = tabs.current?.id;
-  return <>
-    {tabs.editing && <PageAddress tabs={tabs} />}
-    {tabs.tabs.map(panel => <Activity key={panel.id} mode={panel.id === id ? "visible" : "hidden"}>
-      <div className="web-panel-body web-tab-content flex min-h-0 flex-auto flex-col overflow-auto">
-        <StandalonePage panel={panel} />
+function BrowserPicker({ tabs, request }: { tabs: Tabs; request: NonNullable<Tabs["picker"]> }) {
+  const t = useT();
+  const [targets, setTargets] = useState<BrowserTarget[]>([]);
+  const [code, setCode] = useState<{ code: string; expires: number } | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const old = request.reconnect;
+  const close = () => tabs.setPicker(null);
+  useEffect(() => {
+    const stop = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const next = await host.browser.targets(stop.signal);
+        if (!stop.signal.aborted) setTargets(next);
+      } catch (error) {
+        if (!stop.signal.aborted) setError(reason(error));
+      }
+      if (!stop.signal.aborted && code) timer = setTimeout(() => void read(), 2500);
+    };
+    void read();
+    return () => { stop.abort(); clearTimeout(timer); };
+  }, [code, refresh]);
+  useEffect(() => {
+    if (!code) return;
+    const timer = setTimeout(() => setCode(null), Math.max(0, Math.min(120000, code.expires - Date.now())));
+    return () => clearTimeout(timer);
+  }, [code]);
+  const run = (work: () => Promise<void>) => {
+    if (busy) return;
+    setError(""); setBusy(true);
+    void work().catch(error => setError(reason(error))).finally(() => setBusy(false));
+  };
+  const matches = targets.filter(target => !old || (webAiProvider(old.url)
+    ? webAiProvider(target.url) === webAiProvider(old.url) : new URL(target.url).origin === new URL(old.url).origin));
+  return <UiDialog open overModal busy={busy} onClose={close} className="w-[min(100%,560px)]">
+    <UiDialogHeader><UiDialogTitle>{old ? t("Reconnect") + " · " + sessionName(old) : t("Connect existing browser")}</UiDialogTitle></UiDialogHeader>
+    <UiDialogBody>
+      <p className="text-sm text-text-dim">{t("Host")} · {tabs.workspace.host || targets[0]?.host || LOCAL_MACHINE}</p>
+      <p className="my-3 text-sm">{t("Open the Ovis extension on the host tab and enter a one-time code. Disconnecting leaves the original tab open.")}</p>
+      <div className="flex items-center flex-wrap gap-2">
+        {code ? <output className="font-mono text-lg">{code.code} · {t("Valid for two minutes")}</output> :
+          <button className="btn btn-primary" disabled={busy} onClick={() => run(async () => setCode(await host.browser.pairExtension()))}>{t("Get one-time code")}</button>}
+        <button className="btn" disabled={busy} onClick={() => { setError(""); setRefresh(n => n + 1); }}>{t("Refresh")}</button>
       </div>
-    </Activity>)}
+      {matches.length === 0 && <p role="status" className="my-3 text-sm">{t("No authorized tabs available")}</p>}
+      {matches.map(target => <button type="button" key={target.id} className="my-2 w-full rounded-md border border-border p-2 text-left hover:bg-elevated disabled:opacity-60"
+        disabled={target.attached || busy} onClick={() => run(async () => {
+          if (old) {
+            await tabs.update(old, { connection_id: target.id });
+            close();
+          } else await tabs.open(target.url, target.id, request.split);
+        })}>
+        <strong className="block truncate">{target.browser} · {target.host} · {target.title || new URL(target.url).host}</strong>
+        <span className="block text-sm">{t("Window {window} · Tab {tab}", { window: String(target.windowId), tab: String(target.tabId) })}</span>
+        <span className="block truncate text-sm">{target.attached ? t("Already connected") : new URL(target.url).origin + new URL(target.url).pathname} · {target.id.slice(-6)}</span>
+      </button>)}
+      {error && <p role="alert" className="text-status-blocked">{error}</p>}
+    </UiDialogBody>
+    <UiDialogFooter><button type="button" className="btn" disabled={busy} onClick={close}>{t("Cancel")}</button></UiDialogFooter>
+  </UiDialog>;
+}
+
+function SessionDialog({ tabs, tab, grant }: { tabs: Tabs; tab: BrowserPanel; grant: boolean }) {
+  const t = useT();
+  const [name, setName] = useState(tab.label ?? "");
+  const [workspace, setWorkspace] = useState(tab.workspace_id ?? "");
+  const [pane, setPane] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const close = () => { tabs.setEditingTab(null); tabs.setGrant(null); };
+  const submit = async () => {
+    if (busy || (grant && !pane)) return;
+    setBusy(true);
+    try {
+      if (grant) {
+        await host.browser.allowAgent(tab.id, pane);
+        tabs.notice(t("Terminal authorized") + " · " + pane);
+      } else await tabs.update(tab, { label: name.trim(), workspace_id: workspace || null });
+      close();
+    } catch (error) { setError(reason(error)); setBusy(false); }
+  };
+  return <UiDialog open overModal busy={busy} onClose={close} className="w-[min(100%,460px)]">
+    <UiDialogHeader><UiDialogTitle>{grant ? t("Authorize terminal") : t("Name and workspace")}</UiDialogTitle></UiDialogHeader>
+    <form onSubmit={event => { event.preventDefault(); void submit(); }}>
+      <UiDialogBody>
+        {grant ? <>
+          <p className="my-3">{sessionName(tab)} · {t("Allow chat tasks on this connection only. Access ends on disconnect or terminal exit.")}</p>
+          <select className="input w-full" aria-label={t("Terminal")} value={pane} onChange={event => setPane(event.target.value)} required>
+            <option value="">{t("Choose a terminal")}</option>
+            {tabs.workspace.panes?.map(item => <option key={item.pane_id} value={item.pane_id}>{item.label || item.workspace_id} · {item.pane_id}</option>)}
+          </select>
+        </> : <>
+          <input className="input w-full" aria-label={t("Session name")} placeholder={sessionName({ ...tab, label: "" })} value={name} onChange={event => setName(event.target.value)} maxLength={MAX_LABEL_CHARS} />
+          <select className="input w-full mt-3" aria-label={t("Workspace")} value={workspace} onChange={event => setWorkspace(event.target.value)}>
+            <option value="">{t("Default workspace")}</option>
+            {tabs.workspace.list?.map(item => <option key={item.workspace_id} value={item.workspace_id}>{item.label}</option>)}
+          </select>
+        </>}
+        {error && <p role="alert" className="text-status-blocked">{error}</p>}
+      </UiDialogBody>
+      <UiDialogFooter>
+        <button type="button" className="btn" disabled={busy} onClick={close}>{t("Cancel")}</button>
+        <button type="submit" className="btn btn-primary" disabled={busy || (grant && !pane)}>{grant ? t("Authorize terminal") : t("Save")}</button>
+      </UiDialogFooter>
+    </form>
+  </UiDialog>;
+}
+
+/** Observe an already-running task off screen. Never select, resend or poll a blocked page. */
+function PendingReply({ id, onStatus }: { id: string; onStatus: Tabs["status"] }) {
+  useEffect(() => {
+    const stop = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try {
+        const state = await host.browser.webAi(id, { op: "state" }, undefined, stop.signal);
+        if (stop.signal.aborted) return;
+        onStatus(id, state);
+        if (state.status !== "generating") return;
+        timer = setTimeout(() => void read(), 3000);
+      } catch { if (!stop.signal.aborted) timer = setTimeout(() => void read(), 10000); }
+    };
+    timer = setTimeout(() => void read(), 3000);
+    return () => { stop.abort(); clearTimeout(timer); };
+  }, [id, onStatus]);
+  return null;
+}
+
+export function WebTabs({ children }: { children?: ReactNode }) {
+  const tabs = useContext(WebTabsContext);
+  const area = useRef<HTMLDivElement>(null);
+  const visible = usePageVisible();
+  const narrow = useMediaQuery("(max-width: 768px)");
+  const t = useT();
+  const id = tabs?.current?.id;
+  const other = tabs?.partner;
+  const ratio = tabs?.ratio ?? 0.5;
+  const dividers = other && id ? splitDividers({ dir: narrow ? "column" : "row", ratio, first: { slot: other }, second: { slot: id } }) : [];
+  const first = other ? { flex: "0 0 " + ratio * 100 + "%", order: -1 } : undefined;
+  return <>
+    {tabs?.picker && <BrowserPicker tabs={tabs} request={tabs.picker} />}
+    {tabs?.editingTab && <SessionDialog tabs={tabs} tab={tabs.editingTab} grant={false} />}
+    {tabs?.grant && <SessionDialog tabs={tabs} tab={tabs.grant} grant />}
+    {tabs?.editing && <PageAddress tabs={tabs} />}
+    <div ref={area} className={"relative min-h-0 min-w-0 flex-auto " + (other ? "flex " + (narrow ? "flex-col" : "flex-row") : "contents")}>
+      <Activity mode={!id || other === terminalSlot ? "visible" : "hidden"}>
+        <div className={other === terminalSlot ? "flex min-w-0 min-h-0 flex-col" : "contents"} style={other === terminalSlot ? first : undefined}>
+          {children}
+        </div>
+      </Activity>
+      {tabs?.tabs.map(panel => {
+        const shown = panel.id === id || panel.id === other;
+        const disconnected = panel.connection?.state === "disconnected";
+        return <Fragment key={panel.id}>
+          {(!shown || !visible) && !disconnected && tabs.statuses[panel.id]?.status === "generating" && <PendingReply id={panel.id} onStatus={tabs.status} />}
+          <Activity mode={shown ? "visible" : "hidden"}>
+            <div className="web-panel-body web-tab-content flex min-h-0 min-w-0 flex-1 flex-col overflow-auto"
+              style={panel.id === other ? first : undefined} data-web-session={panel.id}>
+              {other && <div className="flex items-center border-b border-border pl-2 text-sm">
+                <span className="truncate flex-1">{sessionName(panel)}</span>
+                <button type="button" className="icon-button" aria-label={t("Show this session only")} onClick={() => tabs.select(panel.id)}><Maximize2 aria-hidden="true" /></button>
+              </div>}
+              {disconnected ? <div className="m-auto p-3" role="status">
+                <p>{t("Browser disconnected")} · {sessionName(panel)}</p>
+                <button className="btn btn-primary" onClick={() => tabs.setPicker({ reconnect: panel })}>{t("Reconnect")}</button>
+              </div> : <StandalonePage panel={panel} key={panel.connection?.id ?? panel.id} status={tabs.status} />}
+            </div>
+          </Activity>
+        </Fragment>;
+      })}
+      {tabs && other && <SplitDividers dividers={dividers} areaRef={area} onResize={(_, value) => tabs.resize(value)} />}
+    </div>
   </>;
 }

@@ -1,7 +1,7 @@
 import { RosterContext, useRosterMachines, useRosterOptionalPane } from "./lib/rosterStore.ts";
 import { cn } from "./components/ui/cn.ts";
 import { PagePcs } from "./components/PagePcs.tsx";
-import { Activity, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bell, CircleHelp, FolderOpen, GitPullRequest, Link, PanelsTopLeft, Search, TextSearch } from "lucide-react";
 
 import type { HerdrPane, PaneDirection } from "../../../packages/protocol/protocol.ts";
@@ -524,7 +524,17 @@ export function App() {
     syncAgentStep(selectedPaneId === null ? null : { machineId: selectedMachineId, paneId: selectedPaneId });
   }, [selectedMachineId, selectedPaneId]);
   const webAllowed = locked === false && selectedMachineId === LOCAL_MACHINE && !viewOnly(LOCAL_MACHINE) && (shellMode() !== "relay" || auth?.role === "drive");
-  const webTabs = useWebTabs(webAllowed, setLayoutNotice);
+  const webTabs = useWebTabs(webAllowed, setLayoutNotice, {
+    id: selectedWorkspace?.workspace_id, host: selectedMachine?.name, list: localSnapshot?.workspaces,
+    drive: auth?.role === "drive", panes: localSnapshot?.panes,
+    alerts: alertsOn ? alerts : null, machine: selectedMachine, pushOn,
+    show: (workspace) => {
+      setDrawerOpen(false);
+      if (!workspace || selectedWorkspace?.workspace_id === workspace) return;
+      const pane = localSnapshot?.panes.find(item => item.workspace_id === workspace);
+      if (pane) selectTarget(LOCAL_MACHINE, pane.pane_id, undefined, false, false);
+    },
+  });
   useEffect(() => { if (webAllowed && !connected) void browserPanels.refresh(); }, [webAllowed, connected]);
   const { openWebAi, terminal: returnToTerminal } = webTabs;
   const actions = useAppActions({
@@ -778,8 +788,8 @@ export function App() {
   const paneSplit = splitOn;
   useShownCount("view_switch_pane", paneSplit, selectedMachineId);
 
-  const guideFront = guideShown && !webTabs.current && !webTabs.editing;
-  const tabBar = <WebTabBar fallback={guideShown || !tabStripMounted || phoneTabRow || (!classicStripInHeader && (!hasTabMenu || !!webTabs.current))} onTerminal={() => {
+  const guideFront = guideShown && !webTabs.current && !webTabs.editing && !webTabs.picker && !webTabs.editingTab && !webTabs.grant;
+  const tabBar = <WebTabBar fallback={guideShown || !tabStripMounted || phoneTabRow || (!classicStripInHeader && (!hasTabMenu || (!!webTabs.current && webTabs.partner !== "@terminal")))} onTerminal={() => {
     if (!selectedPane) { setupGuide.stepAside(); actions.openNewSession(); }
     else void actions.openTerminalTab().catch((error: unknown) => setLayoutNotice(String(error)));
   }} />;
@@ -890,7 +900,6 @@ export function App() {
         {health !== null && <UnconfirmedPcNotices enabled={machineSessions.peek("local")?.socket?.accountOpensAll() === true}
           onSignInAgain={hostedSignIn?.signInAgain} />}
         {!guideFront && tabBar}
-        <WebTabs />
         {setupGuide.guide !== null && <MachineContext.Provider value="local"><LazySurface mode="page" hidden={!guideFront} onClose={setupGuide.close} resetKey={setupGuide.guide.step}><SetupGuide tabBar={guideFront ? tabBar : null} auth={auth} security={security} opensAll={machineSessions.peek("local")?.socket?.accountOpensAll() === true} onEnableAlerts={enableNotifications} settingsOpen={settingsOpen} pushOn={pushOn} sharedSettingsKnown={sharedSettingsKnown} notifications={notifications} hidden={!guideFront} state={setupGuide.guide} dispatch={setupGuide.dispatch} onClose={setupGuide.close} onOpenSettings={(page) => { setSettingsLinkPage(page); setSettingsOpen(true); }}
           onOpenTelemetry={() => { setSettingsLinkPage("about"); setSettingsLinkSection("telemetry"); setSettingsOpen(true); }}
           // the tab was just made: picked before the roster has it, the pick would be released as a closed pane
@@ -900,8 +909,8 @@ export function App() {
           onOpened={(paneId, agentStarted) => { if (agentStarted) actions.agentStarted("local", paneId);
             if (agentStarted && setupGuide.guide?.reopened !== true) { try { armHints(window.localStorage); } catch {} } setupGuide.finish(() => selectTarget("local", paneId)); void load(); }} /></LazySurface></MachineContext.Provider>}
         {/* Keep the native pane's local UI state while covered. Activity tears down its terminal effects. */}
-        {!guideShown && <Activity mode={webTabs.current ? "hidden" : "visible"}>
-        <AppPaneSlots
+        <WebTabs>
+        {!guideShown && <AppPaneSlots
           apple={apple} terminalFontSize={resolvedTerminalFontSize} terminalLineHeight={resolvedTerminalLineHeight} terminalWheelSpeed={settings.terminalWheelSpeed} terminalFontFamily={settings.terminalFontFamily} terminalColors={resolvedEntry.terminal} auth={auth} machines={machines} selectedMachineId={selectedMachineId}
           selectedMachine={selectedMachine} snapshot={snapshot} viewOnly={viewOnly} selectedPaneId={selectedPaneId} terminalPeek={terminalPeek}
           setTerminalPeek={setTerminalPeek} endPeek={endPeek} autoSelected={autoSelected} takesKeyboard={takesKeyboard} noPane={noPane} wideScreen={wideScreen} viewPicks={viewPicks} split={split}
@@ -915,8 +924,8 @@ export function App() {
           activateSlot={activateSlot} closeSlot={closeSlot} selectInSlot={selectInSlot} dockSide={dockSide} splitDragOn={splitDragOn} paneDragOver={paneDragOver}
           paneDragLeave={paneDragLeave} paneDrop={paneDrop} dividers={dividers} resizeDivider={resizeDivider} gridPreview={gridPreview} actions={actions}
           tabsInHeader={tabsInHeader} tabSheet={tabSheet} closeTabSheet={closeTabSheet} classicStripInHeader={classicStripInHeader} paneHeadInMore={paneHeadInMore}
-          paneSplit={paneSplit} />
-        </Activity>}
+          paneSplit={paneSplit} />}
+        </WebTabs>
         <NoticeSlot>
           <SecurityNotice machineId={selectedMachineId} pc={selectedMachine?.name} row={selectedMachine} />
           <RestoreNotice />
