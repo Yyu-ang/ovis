@@ -1,13 +1,14 @@
 import { Activity, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ChevronDown, Globe, Plus, Terminal, X } from "lucide-react";
 import { ApiError } from "@ovis/sdk/host";
-import { browserPanelUrl, type BrowserPanel } from "../../../../packages/protocol/browser-panel.ts";
+import { browserPanelUrl, isLocalhostPage, type BrowserPanel } from "../../../../packages/protocol/browser-panel.ts";
 import { LOCAL_MACHINE } from "../../../../packages/protocol/machines.ts";
 import { WEB_AI_URLS, webAiProvider, type WebAiProvider } from "../../../../packages/protocol/web-ai.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
 import { host } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { useBrowserControl } from "../lib/useBrowserControl.ts";
+import { shellMode } from "../lib/shellMode.ts";
 import { panelUrl } from "../lib/webPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu } from "./RowMenu.tsx";
@@ -106,6 +107,10 @@ function PageAddress({ tabs }: { tabs: Tabs }) {
     if (busy) return;
     const url = browserPanelUrl(address.trim());
     if (!url) { setError(t("Enter an HTTP or HTTPS address without credentials.")); return; }
+    if (shellMode() === "relay" && isLocalhostPage(url)) {
+      setError(t("A page on a PC's localhost cannot be shown through the relay. Open Ovis at the PC's own address."));
+      return;
+    }
     setBusy(true);
     void tabs.open(url).catch(error => { setBusy(false); setError(reason(error)); });
   }}>
@@ -121,16 +126,19 @@ function StandalonePage({ panel }: { panel: BrowserPanel }) {
   const t = useT();
   const provider = webAiProvider(panel.url);
   const viewer = panel.runs_in === "viewer";
-  const driven = useBrowserControl(viewer ? null : panel.id, undefined, true);
+  const [started, setStarted] = useState(false);
+  const driven = useBrowserControl(provider || started ? panel.id : null, undefined, true);
+  const [waitingTooLong, setWaitingTooLong] = useState(false);
   const [error, setError] = useState("");
   const [frame, setFrame] = useState<string | null>(null);
   const [attempt, retry] = useState(0);
   useEffect(() => {
-    if (provider) return;
+    if (provider || (viewer && shellMode() === "relay")) return;
     const stop = new AbortController();
     const open = async () => {
       if (!viewer) {
         await host.browser.viewStandalone(panel.id, stop.signal);
+        if (!stop.signal.aborted) setStarted(true);
       } else {
         const result = await host.browser.display(panel.id, stop.signal);
         const url = panelUrl(result.url, window.location);
@@ -141,13 +149,20 @@ function StandalonePage({ panel }: { panel: BrowserPanel }) {
     void open().catch(error => { if (!stop.signal.aborted) setError(reason(error)); });
     return () => stop.abort();
   }, [attempt, panel.id, provider, t, viewer]);
-  if (provider) return <WebAiPanel provider={provider} id={panel.id} pane={panel.id} active driven={driven} />;
-  if (error) return <div className="m-auto p-[var(--space-3)]" role="alert">{error}
-    <button type="button" className="btn" onClick={() => { setError(""); retry(n => n + 1); }}>{t("Retry")}</button></div>;
+  const waiting = !provider && !viewer && !driven.state?.control && !error;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setTimeout(() => setWaitingTooLong(true), 15000);
+    return () => { window.clearTimeout(timer); setWaitingTooLong(false); };
+  }, [waiting, attempt]);
+  if (provider) return <WebAiPanel standalone provider={provider} id={panel.id} pane={panel.id} active driven={driven} />;
+  if (viewer && shellMode() === "relay") return <p className="m-auto" role="status">{t("A page on a PC's localhost cannot be shown through the relay. Open Ovis at the PC's own address.")}</p>;
+  if (error || (waiting && (waitingTooLong || driven.state !== null))) return <div className="m-auto p-[var(--space-3)]" role="alert">{error || t("Check the browser connection")}
+    <button type="button" className="btn" onClick={() => { setStarted(false); setWaitingTooLong(false); setError(""); retry(n => n + 1); }}>{t("Retry")}</button></div>;
   if (viewer && frame) return <iframe className="min-h-0 flex-auto w-full border-0" title={panel.url} src={frame}
     sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads" />;
   if (driven.state?.control) return <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
-    <BrowserControlView state={driven.state} onInput={driven.input} onHandBack={driven.handBack} touchInput />
+    <BrowserControlView state={driven.state} onInput={driven.input} touchInput />
   </div>;
   return <p className="m-auto" role="status">{t("Opening…")}</p>;
 }

@@ -523,7 +523,7 @@ export function App() {
   useEffect(() => {
     syncAgentStep(selectedPaneId === null ? null : { machineId: selectedMachineId, paneId: selectedPaneId });
   }, [selectedMachineId, selectedPaneId]);
-  const webAllowed = locked === false && selectedMachineId === LOCAL_MACHINE && !viewOnly(LOCAL_MACHINE) && shellMode() !== "relay";
+  const webAllowed = locked === false && selectedMachineId === LOCAL_MACHINE && !viewOnly(LOCAL_MACHINE) && (shellMode() !== "relay" || auth?.role === "drive");
   const webTabs = useWebTabs(webAllowed, setLayoutNotice);
   useEffect(() => { if (webAllowed && !connected) void browserPanels.refresh(); }, [webAllowed, connected]);
   const { openWebAi, terminal: returnToTerminal } = webTabs;

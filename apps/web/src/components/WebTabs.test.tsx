@@ -9,6 +9,7 @@ import { SettingsProvider } from "../lib/settings.ts";
 import { WebTabBar, WebTabs, WebTabsContext, useWebTabs } from "./WebTabs.tsx";
 
 let page: Page;
+let frames: ReturnType<typeof spyOn<typeof host.browser, "controlState">>;
 let select: ReturnType<typeof spyOn<typeof host.browser, "webAiSelect">>;
 let tabs: ReturnType<typeof useWebTabs>;
 let terminal: number;
@@ -26,9 +27,9 @@ beforeEach(async () => {
   terminal = 0;
   kept = [];
   const list = spyOn(host.browser, "list").mockImplementation(async () => kept.slice());
-  const control = spyOn(host.browser, "controlState").mockImplementation(() => new Promise(() => {}));
+  frames = spyOn(host.browser, "controlState").mockImplementation(() => new Promise(() => {}));
   select = spyOn(host.browser, "webAiSelect").mockImplementation(() => new Promise(() => {}));
-  restore.push(() => list.mockRestore(), () => control.mockRestore(), () => select.mockRestore());
+  restore.push(() => list.mockRestore(), () => frames.mockRestore(), () => select.mockRestore());
   await browserPanels.refresh();
 });
 
@@ -102,4 +103,49 @@ it("rejects credentials before opening an ordinary page and retries a failed vie
   await act(async () => page.one<HTMLButtonElement>('[role="alert"] button').click());
   expect(view).toHaveBeenCalledTimes(2);
   expect(open).toHaveBeenCalledTimes(1);
+});
+
+it("reopens the same standalone browser after losing a frame stream without creating a new tab", async () => {
+  const control = {
+    panel_id: "page", machine_id: "local", runs_in: "pc", profile: "agent", agent: { tab_id: "page", pane_id: "page" },
+    target_id: "x", holder: "person", url: "https://example.org/", title: "", last_action: null, started_at: 1,
+  } as const;
+  const view = spyOn(host.browser, "viewStandalone").mockResolvedValue(control);
+  restore.push(() => view.mockRestore());
+  frames.mockResolvedValueOnce({ seq: 3, control, frame: null })
+    .mockResolvedValueOnce({ seq: 4, control: null, frame: null })
+    .mockImplementationOnce(() => new Promise(() => {}))
+    .mockResolvedValueOnce({ seq: 1, control, frame: null });
+  kept.push(panel("page", control.url));
+  await browserPanels.refresh();
+  await show();
+  await act(async () => tabs.select("page"));
+  expect(page.one('[role="alert"]').textContent).toContain("Check the browser connection");
+  await act(async () => page.one<HTMLButtonElement>('[role="alert"] button').click());
+  expect(view.mock.calls.map(([id]) => id)).toEqual(["page", "page"]);
+  expect(document.querySelector(".browser-control-page")).not.toBeNull();
+  expect(document.querySelector(".browser-control-back")).toBeNull();
+  expect(tabs.tabs).toHaveLength(1);
+});
+
+it("refuses localhost through the hosted shell without requesting a port or embedding one", async () => {
+  const meta = document.createElement("meta");
+  meta.name = "ovis-shell";
+  meta.content = "relay";
+  document.head.append(meta);
+  const open = spyOn(host.browser, "open");
+  const display = spyOn(host.browser, "display");
+  restore.push(() => open.mockRestore(), () => display.mockRestore());
+  const url = "http://127.0.0.1:5173/";
+  kept.push({ ...panel("local", url), runs_in: "viewer", profile: "viewer" });
+  await browserPanels.refresh();
+  await show();
+  await act(async () => tabs.select("local"));
+  expect(display).not.toHaveBeenCalled();
+  expect(document.querySelector("iframe")).toBeNull();
+  await act(async () => tabs.setEditing(true));
+  await page.type(page.one<HTMLInputElement>('input[placeholder="https://"]'), url);
+  await act(async () => page.one<HTMLButtonElement>('button[type="submit"]').click());
+  expect(open).not.toHaveBeenCalled();
+  expect(page.one('[role="alert"]').textContent).toContain("through the relay");
 });
