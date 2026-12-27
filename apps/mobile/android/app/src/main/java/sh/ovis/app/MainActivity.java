@@ -618,7 +618,7 @@ public class MainActivity extends BridgeActivity {
                     public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                         if (request.isForMainFrame()) {
                             if (gaveUp && !pageShown) return;
-                            if (gaveWayAtHome()) return;
+                            if (rollbackWebTrial() || gaveWayAtHome()) return;
                             pageFailed = true;
                             PCStore.fail(String.valueOf(error.getDescription()), null);
                         }
@@ -630,7 +630,7 @@ public class MainActivity extends BridgeActivity {
                         // a PC that answers but not with Ovis, such as tailscale serve's 502 while Ovis
                         // is stopped there
                         if (request.isForMainFrame()) {
-                            if (gaveWayAtHome()) return;
+                            if (rollbackWebTrial() || gaveWayAtHome()) return;
                             pageFailed = true;
                             String reason = response.getReasonPhrase();
                             // an SSH PC's tunnel said why itself (OvisSshPlugin), in more words than its 503
@@ -882,10 +882,21 @@ public class MainActivity extends BridgeActivity {
         answerTimer.postDelayed(this::watchOpening, 1000);
     }
 
+    private boolean rollbackWebTrial() {
+        if (shell == null || !shell.trial() || leaving || isFinishing() || isDestroyed()) return false;
+        // The trial was consumed before serving the first request. A new activity gets the last good shell.
+        leaving = true;
+        answerTimer.removeCallbacksAndMessages(null);
+        android.util.Log.w("OvisWeb", "Trial failed to start. Restoring the previous shell.");
+        restart();
+        return true;
+    }
+
     private void watchOpening() {
         if (openingView == null || isFinishing() || isDestroyed()) return;
         long now = SystemClock.elapsedRealtime();
         watch.received(now, TrafficStats.getUidRxBytes(Process.myUid()));
+        if (shell != null && shell.trial() && homeClock.tick(now) >= PCStore.ANSWER_SECONDS * 1000L && rollbackWebTrial()) return;
         if (home == Home.Phase.LOADING) {
             // only time in front counts (Home.Clock): a page that came up while the app was away is asked (askPage)
             // before the time it was away could count against it
@@ -920,12 +931,17 @@ public class MainActivity extends BridgeActivity {
         WebView view = bridge.getWebView();
         String url = view.getUrl();
         if (!watch.isAnswered() || url == null || !PCStore.belongs(url, openingPc)) return;
-        if (home == Home.Phase.LOADING) {
+        if (home == Home.Phase.LOADING || (shell != null && shell.trial())) {
             view.evaluateJavascript(HOME_SCRIPT, (value) -> {
-                if (openingView == null || value == null || "null".equals(value)) return;
+                if (openingView == null || value == null || "null".equals(value) || leaving || pageFailed
+                    || view.getUrl() == null || !PCStore.belongs(view.getUrl(), openingPc)) return;
                 try {
                     // the script's answer comes as a JSON string holding its JSON
-                    if (Home.drawn(new org.json.JSONArray("[" + value + "]").getString(0))) home(Home.Event.LOADED);
+                    if (Home.drawn(new org.json.JSONArray("[" + value + "]").getString(0))) {
+                        if (shell != null && shell.trial()) shell.confirm();
+                        if (home == Home.Phase.LOADING) home(Home.Event.LOADED);
+                        else hideOpening();
+                    }
                 } catch (org.json.JSONException unreadable) {
                 }
             });
@@ -954,6 +970,7 @@ public class MainActivity extends BridgeActivity {
             if (pageShown) answerTimer.post(this::pollPage);
         }
         PreviewUpdater.offer(this, korean());
+        WebShellUpdates.start(this, this::restart);
     }
 
     @Override
@@ -1016,6 +1033,7 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         answerTimer.removeCallbacksAndMessages(null);
         super.onDestroy();
+        if (shell != null) shell.close();
     }
 
         private void followThemeColor(Set<String> origins) {
@@ -1211,6 +1229,10 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
+        if (WebShellUpdates.requested(intent)) {
+            runOnUiThread(() -> WebShellUpdates.manage(this, this::restart));
+            return;
+        }
         String link = takeAppLink(intent, true);
         if ((link != null && openAppLink(link)) || openAlert(intent, true) || openRing(intent, true)) {
             reopen();
