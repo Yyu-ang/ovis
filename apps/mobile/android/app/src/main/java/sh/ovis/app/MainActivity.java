@@ -1491,6 +1491,10 @@ public class MainActivity extends BridgeActivity {
         view.postDelayed(once, LEAVING_WAIT_MS);
     }
 
+    void manageWebUpdates() {
+        WebShellUpdates.manage(this, this::restart);
+    }
+
     private void restart() {
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);

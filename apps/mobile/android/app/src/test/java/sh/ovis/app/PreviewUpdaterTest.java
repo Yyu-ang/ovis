@@ -14,6 +14,25 @@ import org.json.JSONException;
 import org.junit.Test;
 
 public class PreviewUpdaterTest {
+    @Test public void progressUsesSignedSizeAndReservesCompletionForVerification() {
+        assertEquals(0, PreviewUpdater.progress(0, 0));
+        assertEquals(0, PreviewUpdater.progress(0, 1000));
+        assertEquals(83, PreviewUpdater.progress(839, 1000));
+        assertEquals(99, PreviewUpdater.progress(BetaApk.MAX_BYTES, BetaApk.MAX_BYTES));
+    }
+
+    @Test public void refusesReplacedOrMissingCachedApk() throws Exception {
+        java.nio.file.Path file = Files.createTempFile("ovis-update", ".apk");
+        String id = "ovis-preview-" + BetaApk.hex(java.security.MessageDigest.getInstance("SHA-256").digest(new byte[] { 1 })) + ".apk";
+        try {
+            Files.write(file, new byte[] { 1 });
+            PreviewUpdater.verifyCache(file.toFile(), id);
+            Files.write(file, new byte[] { 2 });
+            assertThrows(IOException.class, () -> PreviewUpdater.verifyCache(file.toFile(), id));
+        } finally { Files.deleteIfExists(file); }
+        assertThrows(IOException.class, () -> PreviewUpdater.verifyCache(file.toFile(), id));
+    }
+
     @Test
     public void readyIsBoundToTheExactCachedFileAndExpiresOnEviction() throws IOException {
         java.nio.file.Path dir = Files.createTempDirectory("ovis-update");

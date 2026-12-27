@@ -306,6 +306,10 @@ public class HerdrShellPlugin extends Plugin {
             });
             return;
         }
+        if ("web".equals(action) && UpdateTrust.enabled() && BuildConfig.SHELL_BUNDLED) {
+            MainActivity activity = (MainActivity) getActivity();
+            activity.runOnUiThread(activity::manageWebUpdates);
+        }
         if ("channel".equals(action)) PreviewUpdater.setChecksByItself(getContext(), "beta".equals(call.getString("channel")));
         call.resolve(PreviewUpdater.state(getContext()));
     }

@@ -25,8 +25,10 @@ final class BetaApk {
         final String filename;
         final String signer;
         final long bytes;
+        final String notes;
 
-        Release(PreviewUpdater.Release version, String filename, String signer, long bytes) {
+        Release(PreviewUpdater.Release version, String filename, String signer, long bytes, String notes) {
+            this.notes = notes;
             this.version = version;
             this.filename = filename;
             this.signer = signer;
@@ -46,7 +48,9 @@ final class BetaApk {
                 || !signer.matches("[a-f0-9]{64}") || !body.getString("versionName").matches("[a-zA-Z0-9._+-]{1,100}")) {
             throw new JSONException("Invalid private Beta APK manifest");
         }
-        return new Release(PreviewUpdater.parse(raw, feed), file, signer, bytes);
+        if (body.has("notes") && (!(body.get("notes") instanceof String) || body.getString("notes").length() > 1200))
+            throw new JSONException("Invalid update notes");
+        return new Release(PreviewUpdater.parse(raw, feed), file, signer, bytes, body.optString("notes", ""));
     }
 
     static String hex(byte[] bytes) {

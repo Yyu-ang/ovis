@@ -88,6 +88,46 @@ describe("the Android app's own updates in About", () => {
     expect(calls.at(-1)).toEqual({ action: "install", candidate });
   });
 
+  it("shows verified release metadata and dispatches only the fixed web management action", async () => {
+    const { capacitor, calls } = androidApp({ name: "Ovis Beta", feed: true, nightly: false });
+    const native = capacitor.nativePromise;
+    await mount({ ...capacitor, nativePromise: async (...args: Parameters<typeof native>) => ({
+      ...await native(...args), code: 123647, webUpdates: true, notes: "<b>Signed text</b>", latest: "Beta 17 (123648)",
+    }) });
+    expect(section()?.textContent).toContain("123647");
+    expect(section()?.textContent).toContain("Published version Beta 17 (123648)");
+    expect(section()?.textContent).toContain("<b>Signed text</b>");
+    const manage = [...page.container.querySelectorAll("button")].find(node => node.textContent === "Manage web updates");
+    await act(async () => { manage!.click(); });
+    expect(calls.at(-1)).toEqual({ action: "web" });
+  });
+
+  it("reads progress during a single download and stops polling after verification", async () => {
+    const { capacitor, calls } = androidApp({ feed: true, nightly: false });
+    const native = capacitor.nativePromise;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    let phase = "idle";
+    await mount({ ...capacitor, nativePromise: async (...args: Parameters<typeof native>) => {
+      const raw = await native(...args);
+      if (args[2]?.action === "check") {
+        phase = "downloading";
+        await pending;
+        phase = "ready";
+      }
+      return { ...raw, phase, percent: 63, update: "17" };
+    } });
+    await act(async () => { page.container.querySelector("button")!.click(); });
+    await act(async () => { await Bun.sleep(520); });
+    expect(section()?.textContent).toContain("63%");
+    await act(async () => { finish(); });
+    expect(section()?.textContent).toContain("Restart to Update");
+    const count = calls.length;
+    await act(async () => { await Bun.sleep(520); });
+    expect(calls.length).toBe(count);
+    expect(calls.filter(call => call.action === "check")).toHaveLength(1);
+  });
+
   it("draws nothing in the store app, which has no feed", async () => {
     await mount(androidApp({ name: "Ovis", feed: false, nightly: false }).capacitor);
     expect(section()).toBeNull();

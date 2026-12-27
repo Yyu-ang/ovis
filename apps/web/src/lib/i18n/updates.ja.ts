@@ -4,6 +4,8 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const UPDATES_JA: Record<string, string> = {
+  "Published version {version}": "公開バージョン {version}",
+  "Manage web updates": "ウェブ更新を管理",
   "Updates": "更新",
   "Running {version}": "{version} を実行中",
   "Installing dependencies and building…": "依存関係をインストールしてビルドしています…",

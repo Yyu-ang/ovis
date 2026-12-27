@@ -32,7 +32,7 @@ function inspect(tools: string, apk: string) {
 
 if (import.meta.main) {
   const { values } = parseArgs({
-    options: { apk: { type: "string" }, previous: { type: "string" }, tools: { type: "string" }, out: { type: "string" } },
+    options: { apk: { type: "string" }, previous: { type: "string" }, notes: { type: "string" }, tools: { type: "string" }, out: { type: "string" } },
   });
   const { apk, previous, tools, out } = values;
   const pem = process.env.OVIS_UPDATE_KEY_FILE;
@@ -40,6 +40,8 @@ if (import.meta.main) {
   if (!apk || !previous || !tools || !out || !pem || !publicKey) {
     throw new Error("Set OVIS_UPDATE_KEY_FILE and OVIS_UPDATE_PUBLIC_KEY. Pass --apk, --previous, --tools, --out.");
   }
+  const notes = values.notes ? readFileSync(values.notes, "utf8").trim() : "";
+  if (notes.length > 1200 || (values.notes && !notes)) throw new Error("Expected 1–1200 characters of public release notes");
   const dest = resolve(out);
   if (existsSync(dest)) throw new Error("Choose a new output directory");
   const key = createPrivateKey(readFileSync(pem));
@@ -58,7 +60,7 @@ if (import.meta.main) {
     requireUpgrade(inspect(tools, resolve(previous)), next);
     const sha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
     const name = `Ovis-${next.versionCode}-${sha256.slice(0, 16)}.apk`;
-    const json = Buffer.from(JSON.stringify({ format: "ovis-beta-apk-v1", ...next, apk: name, bytes, sha256 }) + "\n");
+    const json = Buffer.from(JSON.stringify({ format: "ovis-beta-apk-v1", ...next, apk: name, bytes, sha256, ...(notes && { notes }) }) + "\n");
     const signature = sign("sha256", json, key);
     if (!verify("sha256", json, createPublicKey(key), signature)) throw new Error("Signature verification failed");
     renameSync(file, join(staging, name));

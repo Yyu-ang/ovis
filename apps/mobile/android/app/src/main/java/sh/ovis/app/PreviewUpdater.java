@@ -13,6 +13,7 @@ import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -155,6 +156,10 @@ final class PreviewUpdater {
     private static boolean running;
     private static long checkedAt;
     private static String offered;
+    private static String notes;
+    private static String latest;
+    private static volatile int percent;
+    private static boolean verifying;
     private static final List<Consumer<JSObject>> waiting = new ArrayList<>();
 
     /**
@@ -178,6 +183,14 @@ final class PreviewUpdater {
         if ("ready".equals(phase) && id == null) failed("Update file missing. Check for updates again.");
         JSObject state = new JSObject();
         if (id != null) state.put("candidate", id);
+        if (UpdateTrust.enabled()) {
+            state.put("webUpdates", BuildConfig.SHELL_BUNDLED);
+            state.put("code", BuildConfig.VERSION_CODE);
+            if (notes != null) state.put("notes", notes);
+            if (latest != null) state.put("latest", latest);
+            if ("downloading".equals(phase)) state.put("percent", percent);
+            if (verifying) state.put("verifying", true);
+        }
         state.put("version", BuildConfig.VERSION_NAME);
         state.put("phase", enabled() ? phase : "off");
         state.put("name", context.getString(R.string.app_name));
@@ -202,6 +215,8 @@ final class PreviewUpdater {
             }
             running = true;
             phase = "checking";
+            latest = notes = update = null;
+            percent = 0;
             error = null;
             checkedAt = System.currentTimeMillis();
         }
@@ -220,6 +235,10 @@ final class PreviewUpdater {
                     signed = BetaApk.parse(new String(data, StandardCharsets.UTF_8), feed);
                 }
                 Release release = signed == null ? parse(fetch(feed + "version.json"), feed) : signed.version;
+                synchronized (PreviewUpdater.class) {
+                    latest = release.name + " (" + release.code + ")";
+                    if (signed != null) notes = signed.notes;
+                }
                 if (!newer(release, BuildConfig.VERSION_CODE)) {
                     next = "latest";
                 } else {
@@ -306,13 +325,67 @@ final class PreviewUpdater {
                 activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName())));
                 return;
             }
-            Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", downloaded);
+            if (!UpdateTrust.enabled()) {
+                openInstaller(activity, downloaded);
+                return;
+            }
+            if (verifying) return;
+            verifying = true;
+            File archive = downloaded;
+            new Thread(() -> {
+                boolean valid;
+                try { verifyCache(archive, id); valid = true; }
+                catch (IOException | RuntimeException unreadable) { valid = false; }
+                boolean verified = valid;
+                activity.runOnUiThread(() -> {
+                    synchronized (PreviewUpdater.class) {
+                        verifying = false;
+                        if (archive != downloaded || !"ready".equals(phase)) return;
+                        if (!verified) {
+                            failed("Update file changed or missing. Check for updates again.");
+                            android.widget.Toast.makeText(activity, error, android.widget.Toast.LENGTH_LONG).show();
+                        } else if (!activity.isFinishing() && !activity.isDestroyed() && activity.hasWindowFocus()) {
+                            openInstaller(activity, archive);
+                        }
+                    }
+                });
+            }, "ovis-verify-apk").start();
+        } catch (android.content.ActivityNotFoundException | IllegalArgumentException | SecurityException unavailable) {
+            failed("Cannot open Android installation settings. Check for updates again.");
+            android.widget.Toast.makeText(activity, error, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static void openInstaller(Activity activity, File archive) {
+        try {
+            Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", archive);
             activity.startActivity(new Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
         } catch (android.content.ActivityNotFoundException | IllegalArgumentException | SecurityException unavailable) {
             failed("Cannot open the Android installer. Check for updates again.");
             android.widget.Toast.makeText(activity, error, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // Reserve 100 for a verified package. Signed sizes are bounded by BetaApk.MAX_BYTES.
+    static int progress(long bytes, long total) {
+        return total <= 0 ? 0 : (int) Math.min(99, 100 * bytes / total);
+    }
+
+    static void verifyCache(File archive, String expected) throws IOException {
+        try (InputStream input = new FileInputStream(archive)) {
+            MessageDigest hash = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[64 * 1024];
+            long size = 0;
+            for (int n; (n = input.read(buffer)) != -1;) {
+                if ((size += n) > BetaApk.MAX_BYTES) throw new IOException("Invalid cached APK size");
+                hash.update(buffer, 0, n);
+            }
+            if (!("ovis-preview-" + BetaApk.hex(hash.digest()) + ".apk").equals(expected))
+                throw new IOException("Cached APK changed");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException(e);
         }
     }
 
@@ -378,6 +451,7 @@ final class PreviewUpdater {
                 if (signed != null && size > signed.bytes) throw new IOException("APK exceeds signed size");
                 digest.update(buffer, 0, read);
                 out.write(buffer, 0, read);
+                if (signed != null) percent = progress(size, signed.bytes);
             }
         } finally {
             connection.disconnect();
@@ -385,7 +459,10 @@ final class PreviewUpdater {
         if (!BetaApk.hex(digest.digest()).equals(release.sha256)) {
             throw new IOException("the downloaded APK does not match its sha256");
         }
-        if (signed != null) BetaApk.verify(context, part, signed);
+        if (signed != null) {
+            BetaApk.verify(context, part, signed);
+            percent = 100;
+        }
         if (!part.renameTo(file)) throw new IOException("cannot keep " + file);
         File[] old = folder.listFiles();
         if (old != null) for (File each : old) if (!each.equals(file)) each.delete();

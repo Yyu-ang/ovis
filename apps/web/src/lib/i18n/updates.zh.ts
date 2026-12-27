@@ -4,6 +4,8 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const UPDATES_ZH: Record<string, string> = {
+  "Published version {version}": "发布版本 {version}",
+  "Manage web updates": "管理网页更新",
   "Updates": "更新",
   "Running {version}": "正在运行 {version}",
   "Installing dependencies and building…": "正在安装依赖并构建…",

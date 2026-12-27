@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.ScrollView;
 import com.getcapacitor.JSObject;
 import java.util.Locale;
 
@@ -13,7 +14,7 @@ public final class BetaUpdateActivity extends Activity {
     private final boolean zh = "zh".equals(Locale.getDefault().getLanguage());
     private TextView message;
     private Button action;
-    private boolean checking;
+    private final Runnable refresh = () -> showState(PreviewUpdater.state(this));
 
     @Override
     public void onCreate(Bundle saved) {
@@ -35,33 +36,45 @@ public final class BetaUpdateActivity extends Activity {
         close.setText(zh ? "关闭" : "Close");
         close.setOnClickListener(view -> finish());
         content.addView(close);
-        setContentView(content);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        setContentView(scroll);
     }
 
     @Override
     public void onResume() {
         super.onResume();
-        if (message != null && !checking) showState(PreviewUpdater.state(this));
+        if (message != null) refresh.run();
+    }
+
+    @Override
+    public void onPause() {
+        if (message != null) message.removeCallbacks(refresh);
+        super.onPause();
     }
 
     private void check() {
-        checking = true;
-        action.setEnabled(false);
-        message.setText(zh ? "正在检查并验证更新…" : "Checking and verifying updates…");
-        PreviewUpdater.check(this, state -> {
-            checking = false;
-            if (!isFinishing() && !isDestroyed()) showState(state);
-        });
+        PreviewUpdater.check(this, ignored -> {});
+        refresh.run();
     }
 
     private void showState(JSObject state) {
+        message.removeCallbacks(refresh);
         String phase = state.optString("phase");
-        if ("checking".equals(phase) || "downloading".equals(phase)) {
-            check();
-            return;
-        }
         boolean ready = "ready".equals(phase);
         String info = BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")";
+        if (state.has("latest")) info += (zh ? "\n发布版本 " : "\nLatest release ") + state.optString("latest");
+        if (!state.optString("notes").isEmpty()) info += "\n" + state.optString("notes");
+        if ("checking".equals(phase) || "downloading".equals(phase) || state.optBoolean("verifying")) {
+            String progress = state.optBoolean("verifying") ? (zh ? "正在复验安装包…" : "Verifying package…")
+                : state.has("percent") ? (zh ? "正在下载 " : "Downloading ") + state.optInt("percent") + "%"
+                : (zh ? "正在检查更新…" : "Checking for updates…");
+            message.setText(info);
+            action.setText(progress);
+            action.setEnabled(false);
+            message.postDelayed(refresh, 350);
+            return;
+        }
         if (ready) {
             info += "\n" + (zh ? "已验证新版本 " : "Verified update ") + state.optString("update");
             if (!getPackageManager().canRequestPackageInstalls()) {

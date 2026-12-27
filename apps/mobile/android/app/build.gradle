@@ -84,6 +84,8 @@ if (localCertificate) {
     if (!updateKey || new URI(previewFeed).host != 'localhost') throw new GradleException("OVIS_UPDATE_TEST_CA is only for a signed localhost test feed")
     java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(Base64.decoder.decode(localCertificate)))
 }
+def bundledWebVersion = (System.getenv("OVIS_BUNDLED_WEB_VERSION") ?: "0") as int
+if (bundledWebVersion < 0) throw new GradleException("Negative OVIS_BUNDLED_WEB_VERSION")
 def previewNumber = (System.getenv("OVIS_PREVIEW_NUMBER") ?: "0") as int
 // CI supplies the published Nightly's version and signs the APK in a separate job.
 def nightlyVersionCodeText = System.getenv("OVIS_NIGHTLY_VERSION_CODE") ?: ""
@@ -111,6 +113,7 @@ android {
         versionCode 22
         versionName "1.0.14"
         buildConfigField "String", "PREVIEW_FEED", '""'
+        buildConfigField "int", "BUNDLED_WEB_VERSION", bundledWebVersion.toString()
         buildConfigField "String", "OVIS_UPDATE_PUBLIC_KEY", '""'
         buildConfigField "String", "OVIS_UPDATE_TEST_CA", '""'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
