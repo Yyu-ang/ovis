@@ -175,10 +175,9 @@ export function ClusterOverviewPage({
 
   // the live overview (GET /api/overview) wins over the fixture; a host without the route leaves the fixture up
   useEffect(() => {
-    const fetchOverview = writeApi.fetchOverview;
-    if (!persists || fetchOverview === undefined) return;
+    if (!persists || writeApi.fetchOverview === undefined) return;
     let live = true;
-    void fetchOverview.call(writeApi).then((remote) => {
+    void writeApi.fetchOverview().then((remote) => {
       if (!live) return;
       setOverview(remote);
       setSource("live");
@@ -235,9 +234,8 @@ export function ClusterOverviewPage({
     const clusters = writes.flatMap((write) => write.kind === "cluster" ? [write.cluster] : []);
     const jobs: Promise<SaveOutcome>[] = [];
     if (assignments.length > 0) {
-      const batch = writeApi.saveAssignments;
-      if (assignments.length > 1 && batch !== undefined) {
-        jobs.push(batch.call(writeApi, assignments).then((saved) => ({ assignments: saved })));
+      if (assignments.length > 1 && writeApi.saveAssignments !== undefined) {
+        jobs.push(writeApi.saveAssignments(assignments).then((saved) => ({ assignments: saved })));
       } else {
         jobs.push(Promise.all(assignments.map((assignment) => writeApi.saveAssignment(assignment))).then((saved) => ({ assignments: saved })));
       }
