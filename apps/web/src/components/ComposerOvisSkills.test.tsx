@@ -53,3 +53,28 @@ it("selecting a global skill only previews it and sending reaches only the selec
   await enter(local!);
   expect(calls[1]).toEqual(["local", "plain message", undefined, false]);
 });
+
+it.each(["replace", "edit", "offline", "switch", "reset"] as const)("keeps a previewed draft when verification cannot confirm its original target and content (%s)", async (reason) => {
+  const list = spyOn(api, "fetchOvisSkills").mockResolvedValue({ skills: [skill], revision: 1 });
+  const sent: string[] = [];
+  const render = (active: boolean) => page.render(<Composer paneId={`workspace-1:${reason}`} agent="codex" active={active}
+    agentStatus="idle" connected autoFocus={false} onSend={(text) => { sent.push(text); return true; }}
+    onAbort={() => {}} onUploadImage={async () => ""} />);
+  await render(true);
+  const field = page.one<HTMLTextAreaElement>("textarea.composer-text");
+  await page.type(field, "@review now");
+  expect(page.container.querySelector("[data-skill-ref-body]")?.textContent).toBe(skill.body);
+  const check = Promise.withResolvers<{ skills: typeof skill[]; revision: number }>();
+  list.mockReturnValueOnce(check.promise);
+  await enter(field);
+  expect(sent).toEqual([]);
+  if (reason === "switch") await render(false);
+  if (reason === "reset") await act(async () => { resetOvisSkillLibrary(); });
+  await act(async () => {
+    if (reason === "offline") check.reject(new Error("offline"));
+    else check.resolve({ skills: [reason === "replace" ? { ...skill, id: "replacement" }
+      : reason === "edit" ? { ...skill, body: "New text." } : skill], revision: 2 });
+  });
+  expect(sent).toEqual([]);
+  expect(field.value).toBe("@review now");
+});

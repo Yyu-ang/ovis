@@ -78,3 +78,34 @@ describe("handleSkillsRequest", () => {
     expect(idPut?.status).toBe(405);
   });
 });
+
+it("rechecks a paired PC after preview, propagates replacement/deletion and marks an offline copy stale", async () => {
+  const peer = new SkillLibraryStore(dir());
+  const paths: string[] = [];
+  let online = true;
+  const store = new SkillLibraryStore(dir(), {
+    peers: () => [{ id: "peer", name: "Peer", url: "https://peer.example", token: "fixture" }],
+    fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      paths.push(request.method + " " + url.pathname);
+      expect(request.headers.get("authorization")).toBe("Bearer fixture");
+      expect(request.redirect).toBe("error");
+      if (!online) throw new Error("offline");
+      return (await handleSkillsRequest(request, url, url.pathname, peer))!;
+    }) as typeof fetch,
+  });
+  const list = async () => (await (await call(store, "/api/skills"))!.json()) as { skills: { id: string; body: string }[]; stale?: true };
+  const first = peer.create({ name: "audit", body: "One." });
+  if (!first.ok) throw new Error("fixture");
+  expect((await list()).skills[0]?.id).toBe(first.skill.id);
+  peer.remove(first.skill.id);
+  const second = peer.create({ name: "audit", body: "Two." });
+  if (!second.ok) throw new Error("fixture");
+  expect((await list()).skills.map((item) => item.id)).toEqual([second.skill.id]);
+  peer.remove(second.skill.id);
+  expect((await list()).skills).toEqual([]);
+  online = false;
+  expect((await list()).stale).toBe(true);
+  expect(paths).toEqual(Array(4).fill("GET /api/skills/sync"));
+});

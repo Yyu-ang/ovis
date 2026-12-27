@@ -109,7 +109,8 @@ export class SkillLibraryStore {
       || skill.name.toLocaleLowerCase().includes(q)
       || skill.description.toLocaleLowerCase().includes(q)
       || skill.body.toLocaleLowerCase().includes(q));
-    return { skills, revision: this.doc.revision };
+    const stale = this.peers().some((peer) => this.failedPeers.has(peer.id));
+    return { skills, revision: this.doc.revision, ...(stale ? { stale: true } : {}) };
   }
 
   get(id: string): OvisSkill | null {
@@ -226,6 +227,9 @@ export class SkillLibraryStore {
    * answers. A peer that fails is skipped for a short while and retried on a later read.
    */
   async syncPeers(): Promise<void> {
+    // A click that follows a preview must not reuse a read started before that
+    // click. Other callers waiting on that same read can share its successor.
+    if (this.inFlight !== null) await this.inFlight;
     if (this.inFlight !== null) return this.inFlight;
     const peers = this.peers().filter((peer) => peer.id !== "local");
     if (peers.length === 0) return;

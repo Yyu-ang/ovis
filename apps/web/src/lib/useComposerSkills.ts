@@ -3,7 +3,7 @@ import type { SlashCommand } from "../../../../packages/protocol/slash-commands.
 import {
   expandOvisSkillReferences, findOvisSkillMentions, ovisSkillNameKey, type OvisSkill, type OvisSkillExpansion,
 } from "../../../../packages/protocol/skill-library.ts";
-import { loadOvisSkills, readOvisSkillLibrary, subscribeOvisSkillLibrary, type OvisSkillLibraryState } from "./ovisSkills.ts";
+import { loadOvisSkills, readOvisSkillLibrary, skillScope, subscribeOvisSkillLibrary, type OvisSkillLibraryState } from "./ovisSkills.ts";
 
 function commandFor(skill: OvisSkill): SlashCommand {
   const firstLine = skill.body.split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
@@ -35,6 +35,7 @@ const unavailable: OvisSkillLibraryState = { skills: [], loaded: false, error: n
 export function useComposerSkills(text: string, enabled = true): ComposerSkills {
   const [loaded, setLibrary] = useState<OvisSkillLibraryState>(() => readOvisSkillLibrary());
   const library = enabled ? loaded : unavailable;
+  const scope = skillScope();
   useEffect(() => {
     if (!enabled) return;
     const update = () => setLibrary(readOvisSkillLibrary());
@@ -42,7 +43,7 @@ export function useComposerSkills(text: string, enabled = true): ComposerSkills 
     update();
     void loadOvisSkills();
     return off;
-  }, [enabled]);
+  }, [enabled, scope]);
 
   const byKey = useMemo(() => {
     const unique = new Map<string, OvisSkill | null>();

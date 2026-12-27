@@ -36,6 +36,8 @@ export interface OvisSkillPatch {
 }
 
 export interface OvisSkillLibraryResponse {
+  /** A configured peer could not confirm its copy. Cached rows are for preview only. */
+  readonly stale?: true;
   readonly skills: readonly OvisSkill[];
   readonly revision: number;
 }

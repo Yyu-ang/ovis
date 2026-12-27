@@ -109,6 +109,8 @@ describe("the Ovis skill library store", () => {
       load.mockResolvedValue({ skills: rows, revision: 2 });
       expect(await confirmOvisSkills([preview])).toBe(false);
     }
+    load.mockResolvedValue({ skills: [preview], revision: 2, stale: true });
+    expect(await confirmOvisSkills([preview])).toBe(false);
     load.mockRejectedValue(new Error("offline"));
     expect(await confirmOvisSkills([preview])).toBe(false);
   });
@@ -122,4 +124,33 @@ describe("the Ovis skill library store", () => {
     off();
     expect(seen.length).toBeGreaterThan(0);
   });
+});
+
+it("does not reuse a pending read to confirm a skill after a peer deletes it", async () => {
+  const preview = skill("old", "review", "First.");
+  const load = mockList([preview], 1);
+  await loadOvisSkills();
+  const earlier = Promise.withResolvers<{ skills: OvisSkill[]; revision: number }>();
+  load.mockReturnValueOnce(earlier.promise).mockResolvedValueOnce({ skills: [], revision: 2 });
+  const refresh = loadOvisSkills(true);
+  const confirmed = confirmOvisSkills([preview]);
+  earlier.resolve({ skills: [preview], revision: 1 });
+  await refresh;
+  expect(await confirmed).toBe(false);
+  expect(readOvisSkillLibrary().skills).toEqual([]);
+});
+
+it("drops in-flight reads and mutations when switching identity", async () => {
+  const preview = skill("old", "review", "First.");
+  const earlier = Promise.withResolvers<{ skills: OvisSkill[]; revision: number }>();
+  const created = Promise.withResolvers<OvisSkill>();
+  spyOn(api, "fetchOvisSkills").mockReturnValue(earlier.promise);
+  spyOn(api, "createOvisSkill").mockReturnValue(created.promise);
+  const pending = [loadOvisSkills(), addOvisSkill(preview)];
+  resetOvisSkillLibrary();
+  earlier.resolve({ skills: [preview], revision: 1 });
+  created.resolve(preview);
+  await Promise.all(pending);
+  expect(readOvisSkillLibrary().skills).toEqual([]);
+  expect(readOvisSkillLibrary().knownNames.size).toBe(0);
 });

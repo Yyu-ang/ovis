@@ -72,7 +72,7 @@ import { paneStatus } from "../lib/status.ts";
 import { offersPart } from "../lib/paneModel.ts";
 import { usePaneModel } from "../lib/usePaneModel.ts";
 import { activeTrigger, applyCompletion, type ActiveTrigger } from "../lib/mentions.ts";
-import { confirmOvisSkills } from "../lib/ovisSkills.ts";
+import { confirmOvisSkills, skillScope } from "../lib/ovisSkills.ts";
 import { useComposerSkills } from "../lib/useComposerSkills.ts";
 import { resolveComposerMenuActiveItemId } from "../lib/composerMenuHighlight.ts";
 import { enterSendsOn, quickReplyButtons } from "../lib/settings.ts";
@@ -245,6 +245,10 @@ export function Composer({
   );
   const { text: saved, sending, codexThread: origin } = useSyncExternalStore(subscribeDraft, () => composerDrafts.read(draftKey));
   const thread = currentCodexThread(paneId, machineId);
+  const skillTarget = useRef(0);
+  useLayoutEffect(() => {
+    skillTarget.current++;
+  }, [active, agent, draftKey, inert, role, thread]);
   const draftKeyRef = useRef(draftKey);
   draftKeyRef.current = draftKey;
   /** the draft's images as `[Image #n]` labels (lib/imageLabels.ts): the box shows the label, the saved draft and the send hold the path */
@@ -801,8 +805,11 @@ export function Composer({
         const deliver = () => now ? onSend(message, clearDraft, sendAnyway, agentOnly, true)
           : hold ? onSend(message, clearDraft, sendAnyway, agentOnly, false, true)
           : agentOnly ? onSend(message, clearDraft, sendAnyway, true) : onSend(message, clearDraft, sendAnyway);
+        const selected = skillTarget.current;
+        const scope = skillScope();
         const result = expansion.names.length === 0 ? deliver() : confirmOvisSkills(composerSkills.referenced).then((valid) => {
           if (!mounted.current || draftKeyRef.current !== draftKey || !connectedRef.current || drops.current !== pressedOn
+            || !activeRef.current || skillTarget.current !== selected || skillScope() !== scope
             || currentCodexThread(paneId, machineId) !== thread) return false;
           if (!valid || expansion.names.length !== composerSkills.referenced.length || textRef.current !== sent) {
             return t("Skills or draft changed or unavailable. Review before sending again.");
