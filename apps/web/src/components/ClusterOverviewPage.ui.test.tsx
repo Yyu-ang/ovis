@@ -204,3 +204,23 @@ it("ignores a delayed roster response when a manual move was already saved", asy
   expect(page.one('[data-cluster-id="c-ovis"] [data-session-id="s-64-data"]')).toBeTruthy();
   expect(savedAssignments).toEqual([{ sessionId: "s-64-data", clusterId: "c-ovis" }]);
 });
+
+for (const destination of ["c-tools", "unassigned"]) {
+  it(`shows a suggestion for ${destination} without moving a locked session until confirmed`, async () => {
+    const initial = clusterOverviewFixture();
+    const locked = {
+      ...initial, assignments: initial.assignments.map(item => item.sessionId === "s-63"
+        ? { ...item, suggestion: { clusterId: destination, reason: "review this" } } : item),
+    };
+    await livePage(async () => locked);
+    await click(page.one('[data-session-id="s-63"]'));
+    expect(savedAssignments).toEqual([]);
+    const accept = page.one('[data-testid="ov-accept-suggestion"]');
+    const target = initial.clusters.find(cluster => cluster.id === destination)?.name ?? "Unassigned";
+    expect(accept.textContent).toContain(target);
+    await click(accept);
+    expect(savedAssignments).toEqual([{ sessionId: "s-63", clusterId: destination === "unassigned" ? null : destination }]);
+    expect(page.container.querySelector('[data-testid="ov-accept-suggestion"]')).toBeNull();
+    expect(page.one('[data-testid="ov-detail-assignment"]').textContent).toContain("Locked by hand");
+  });
+}

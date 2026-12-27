@@ -386,6 +386,8 @@ export function ClusterOverviewPage({
     </div>
   );
 
+  const proposed = detail?.suggestion?.clusterId;
+  const target = proposed === UNASSIGNED_ID ? t("Unassigned") : overview.clusters.find(cluster => cluster.id === proposed)?.name;
   const menuSession = menu === null ? null : sessionIndex(overview).get(menu.sessionId)?.session ?? null;
   const menuLeft = menu === null ? 0 : Math.min(menu.x, Math.max(8, (typeof window === "undefined" ? 800 : window.innerWidth) - 232));
   const menuTop = menu === null ? 0 : Math.min(menu.y, Math.max(8, (typeof window === "undefined" ? 600 : window.innerHeight) - 168));
@@ -490,6 +492,12 @@ export function ClusterOverviewPage({
               <button type="button" className="ov-action" onClick={() => setInstruction({ sessionId: selection.sessionId, text: "" })}>
                 <Send size={13} aria-hidden="true" />{t("Send instruction")}
               </button>
+              {target && proposed && proposed !== (effectiveClusterId(overview, selection.sessionId) ?? UNASSIGNED_ID) && (
+                <button type="button" className="ov-action" data-testid="ov-accept-suggestion"
+                  disabled={saveState === "saving"} onClick={() => moveSessionToColumn(selection.sessionId, proposed)}>
+                  {t("Accept suggestion and move to {cluster}", { cluster: target })}
+                </button>
+              )}
               <label className="ov-move-field">
                 <span>{t("Move to")}</span>
                 <select

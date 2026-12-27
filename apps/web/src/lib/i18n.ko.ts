@@ -817,6 +817,7 @@ const BASE: Record<string, string> = {
   "Latest report": "최신 보고",
   "Could not load the cluster overview.": "클러스터 개요를 불러올 수 없습니다.",
   "Discard unsaved changes and reload the overview?": "저장하지 않은 변경 사항을 버리고 개요를 다시 불러올까요?",
+  "Accept suggestion and move to {cluster}": "제안을 수락하고 {cluster}(으)로 이동",
   "Live overview": "실시간 개요",
   "Locked by hand": "수동으로 잠금",
   "More actions…": "추가 작업…",

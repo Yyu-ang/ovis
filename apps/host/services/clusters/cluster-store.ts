@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   clusterDocumentBody,
   EMPTY_CLUSTER_DOCUMENT,
+  UNASSIGNED_ID,
   type Assignment,
   type AssignmentSource,
   type Cluster,
@@ -198,7 +199,8 @@ export class ClusterStore {
       return { ok: true, assignment: cloneAssignment(existing), applied: false };
     }
     const locked = input.locked ?? existing?.locked ?? false;
-    const suggestion: ClusterSuggestion | null = existing?.suggestion ?? null;
+    const accepted = source === "user" && existing?.suggestion?.clusterId === (input.clusterId ?? UNASSIGNED_ID);
+    const suggestion = accepted ? null : existing?.suggestion ?? null;
     const assignment: Assignment = {
       sessionId,
       clusterId: input.clusterId,

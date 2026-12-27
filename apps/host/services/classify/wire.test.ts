@@ -65,7 +65,7 @@ function fakeAcp(reply: (prompt: string) => AcpPromptOutcome | Promise<AcpPrompt
   } as unknown as AcpCoordinatorRunner & { calls: { teamId: string; prompt: string; command: string }[] };
 }
 
-const decideAll = (clusterId: string, confidence = 0.95): ClassificationExecutor => ({
+const decideAll = (clusterId: string | null, confidence = 0.95): ClassificationExecutor => ({
   kind: "agent",
   evaluate: async (context) => context.candidates.map((candidate) => ({
     sessionId: candidate.session.id,
@@ -135,6 +135,18 @@ describe("ClusterOverviewBridge 接线（真实 ClusterStore + 多机 source）"
     expect(diskLocal?.locked).toBe(true);
     expect(diskLocal?.source).toBe("user");
     expect(diskLocal?.suggestion?.clusterId).toBe(clusterB.cluster.id);
+
+    // A removal proposal must reach the sidebar without undoing the user's lock.
+    const pending = new ClassificationService({ executor: decideAll(null), adapter });
+    await pending.runPatrol(now + MINUTE / 2);
+    const restored = new ClusterStore(dir);
+    expect(restored.assignment(localSession)).toMatchObject({
+      clusterId: clusterA.cluster.id, locked: true, source: "user", suggestion: { clusterId: "unassigned" },
+    });
+    store.assign({ sessionId: localSession, clusterId: null, locked: true, source: "user" });
+    expect(store.assignment(localSession)).toMatchObject({ clusterId: null, locked: true, source: "user", suggestion: null });
+    store.assign({ sessionId: localSession, clusterId: clusterA.cluster.id, locked: true, source: "user" });
+    store.suggest({ sessionId: localSession, clusterId: clusterB.cluster.id, reason: "other" });
 
     // Same cluster proposed again: the old suggestion is cleared through the suggestion channel only.
     const again = new ClassificationService({ executor: decideAll(clusterA.cluster.id), adapter });

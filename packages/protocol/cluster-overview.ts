@@ -18,6 +18,10 @@ export interface Cluster {
 /** 归类的来源：用户拖动/锁定、agent 建议、脚本自动归类。 */
 export type AssignmentSource = "user" | "agent" | "script";
 
+/** The existing canvas drop target. In a suggestion it proposes moving back to pending.
+ * Keep a string here so older readers preserve the user's assignment and lock. */
+export const UNASSIGNED_ID = "unassigned";
+
 /** 自动归类给出的建议，不会覆盖用户锁定。 */
 export interface ClusterSuggestion {
   readonly clusterId: string;
@@ -137,7 +141,7 @@ export function clusterDocumentBody(value: unknown): ClusterDocument | null {
     assignments.push({
       ...assignment,
       clusterId: assignment.clusterId !== null && known.has(assignment.clusterId) ? assignment.clusterId : null,
-      suggestion: assignment.suggestion !== null && known.has(assignment.suggestion.clusterId) ? assignment.suggestion : null,
+      suggestion: assignment.suggestion !== null && (assignment.suggestion.clusterId === UNASSIGNED_ID || known.has(assignment.suggestion.clusterId)) ? assignment.suggestion : null,
     });
   }
   clusters.sort((a, b) => a.order - b.order);
