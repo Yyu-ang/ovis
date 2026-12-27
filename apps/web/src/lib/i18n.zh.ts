@@ -27,6 +27,7 @@ import { BROWSER_ZH } from "./i18n/browser.zh.ts";
 import { APP_NAMES_ZH } from "./i18n/app-names.ts";
 import { INBOX_ZH } from "./i18n/inbox.zh.ts";
 import { TEAM_ZH } from "./i18n/team.zh.ts";
+import { SKILLS_ZH } from "./i18n/skills.zh.ts";
 
 /**
  * Simplified Chinese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than
@@ -875,6 +876,7 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_ZH,
   inbox: INBOX_ZH,
   team: TEAM_ZH,
+  skills: SKILLS_ZH,
 };
 
 export const ZH: Record<string, string> = Object.assign({}, ...Object.values(ZH_PARTS));

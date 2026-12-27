@@ -27,6 +27,7 @@ import { BROWSER_KO } from "./i18n/browser.ko.ts";
 import { APP_NAMES_KO } from "./i18n/app-names.ts";
 import { INBOX_KO } from "./i18n/inbox.ko.ts";
 import { TEAM_KO } from "./i18n/team.ko.ts";
+import { SKILLS_KO } from "./i18n/skills.ko.ts";
 
 /**
  * Korean for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -868,6 +869,7 @@ export const KO_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_KO,
   inbox: INBOX_KO,
   team: TEAM_KO,
+  skills: SKILLS_KO,
 };
 
 export const KO: Record<string, string> = Object.assign({}, ...Object.values(KO_PARTS));

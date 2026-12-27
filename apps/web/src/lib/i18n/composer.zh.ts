@@ -338,4 +338,9 @@ export const COMPOSER_ZH: Record<string, string> = {
   "Attached 1 line ({chars} chars) as {name}.": "已将 1 行（{chars} 个字符）作为 {name} 附加。",
   "Approve": "批准",
   "Reasoning": "推理",
+  "Ovis skill": "Ovis 技能",
+  "Ovis skills": "Ovis 技能",
+  "No Ovis skill matches. Keep typing, or pick a file.": "没有匹配的 Ovis 技能。继续输入，或选择文件。",
+  "Skills or draft changed or unavailable. Review before sending again.": "技能或草稿已更改或不可用，请检查后重新发送。",
+  "Some referenced skills are no longer available: {names}. Remove them or choose another skill.": "引用的技能中部分已不可用：{names}。请移除它们或另选一个技能。",
 };

@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Bell, Bot, Cpu, FlaskConical, Gauge, GitPullRequest, Info, Keyboard, Layers, MessageSquare, Palette, Server, ShieldCheck, SquareTerminal, type LucideIcon } from "lucide-react";
+import { Bell, BookOpen, Bot, Cpu, FlaskConical, Gauge, GitPullRequest, Info, Keyboard, Layers, MessageSquare, Palette, Server, ShieldCheck, SquareTerminal, type LucideIcon } from "lucide-react";
 
 import type { SettingsPageId } from "./paletteSettings.ts";
 import { useTouchPhone } from "../components/SettingsControls.tsx";
@@ -16,6 +16,7 @@ export const SETTINGS_PAGES: readonly { id: SettingsPage; icon: LucideIcon; grou
   { id: "alerts", icon: Bell, group: "general" },
   { id: "shortcuts", icon: Keyboard, group: "general" },
   { id: "agents", icon: Bot, group: "agents" },
+  { id: "skills", icon: BookOpen, group: "agents" },
   { id: "permissions", icon: ShieldCheck, group: "agents" },
   { id: "models", icon: Cpu, group: "agents" },
   { id: "usage", icon: Gauge, group: "agents" },

@@ -18,6 +18,7 @@ import type { SeenStore } from "../services/notify/seen.ts";
 import type { InboxStore } from "../services/inbox/inbox.ts";
 import type { TeamStore } from "../services/team/team.ts";
 import type { ClusterStore } from "../services/clusters/cluster-store.ts";
+import type { SkillLibraryStore } from "../services/skills/skill-library.ts";
 import type { TailnetIdentity, TailnetNode } from "../services/access/tailscale.ts";
 import { jsonResponse, requestIdContext, setRequestRoute } from "../platform/http.ts";
 import { errorResponse, wordHerdrFailures } from "../herdr/worded-errors.ts";
@@ -128,6 +129,8 @@ export interface RequestServices {
   readonly team: TeamStore;
   /** #64 work clusters: clusters, session assignments and user locks kept in the state folder */
   readonly clusters: ClusterStore;
+  /** reusable Ovis skills sent on demand by `@name` (issue #45) */
+  readonly skills: SkillLibraryStore;
   readonly piReader: PiSessionReader;
   readonly orderSequence: OrderSequence;
   readonly clientConnectionLog: ClientConnectionLog;

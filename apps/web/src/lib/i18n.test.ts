@@ -152,6 +152,7 @@ const PART_FILES: Record<string, string[]> = {
   "stopped-sessions": ["components/StoppedSessionsNotice.tsx"],
   inbox: ["components/InboxPanel.tsx"],
   team: ["components/TeamDeskPanel.tsx"],
+  skills: ["components/ComposerSkillRefs.tsx", "lib/useComposerSkills.ts", "components/SkillsSettings.tsx"],
 };
 
 const PARTS = { Korean: [KO, KO_PARTS], Japanese: [JA, JA_PARTS], Chinese: [ZH, ZH_PARTS] } as const;
