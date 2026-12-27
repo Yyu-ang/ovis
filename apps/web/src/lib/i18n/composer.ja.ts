@@ -81,6 +81,7 @@ export const COMPOSER_JA: Record<string, string> = {
   "Waiting for omp to start…": "omp の起動を待っています…",
   "Next turn": "次のターン",
   "Waits for Send now": "「今すぐ送信」で送信します",
+  "Waiting for Agy. Check the terminal before using Send now.": "Agy の応答待ちです。「今すぐ送信」を使う前に端末を確認してください。",
   "Waits for Agy to be ready · background: {task} · Send now delivers it at once": "Agy の準備ができたら送信します · バックグラウンド: {task} · 「今すぐ送信」ですぐに届けます",
   "Not confirmed as sent now · if Agy queued it, it sends when Agy is ready": "すぐに送信されたか確認できません · Agy がキューに入れた場合は準備ができたら送信します",
   "Discard saved copy": "保存したコピーを破棄",

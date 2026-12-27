@@ -1,5 +1,5 @@
 import type { AgentStatus } from "../../../../packages/protocol/protocol.ts";
-import { agyStatusRowAtRest } from "../common/start-screen.ts";
+import { agyFailedPrompt, agyStatusRowAtRest } from "../common/start-screen.ts";
 
 const LOOK_MS = 2_000;
 
@@ -7,6 +7,11 @@ interface Watch {
   timer: ReturnType<typeof setInterval>;
   issued: number;
   applied: number;
+  /** An appended error must be confirmed twice. After a paste the old error
+   * cannot confirm another turn until the live busy footer returns. */
+  failedPrompt?: string | undefined;
+  awaitBusy?: boolean;
+  lastReport?: number;
   pending: number;
   /** Undefined between a submission and the first legible post-submit sample. */
   resting: boolean | undefined;
@@ -29,7 +34,17 @@ export class AgyStatus {
 
   observe(id: string, agent: string | null | undefined, status: AgentStatus): void {
     if (agent !== "agy" || status !== "working") { this.forget(id); return; }
-    if (this.watches.has(id)) return;
+    const watch = this.watches.get(id);
+    if (watch) {
+      // Never reuse an executor failure to override a newer working report.
+      // A later raw snapshot might already describe a different turn (#29).
+      watch.lastReport = watch.issued;
+      if (watch.failedPrompt !== undefined && watch.resting) {
+        watch.resting = false;
+        watch.awaitBusy = true;
+      }
+      return;
+    }
     const timer = setInterval(() => this.sample(id), LOOK_MS);
     timer.unref?.();
     this.watches.set(id, { timer, issued: 0, applied: 0, pending: 0, resting: false });
@@ -47,6 +62,8 @@ export class AgyStatus {
     if (!watch) return;
     watch.applied = watch.issued;
     watch.resting = undefined;
+    watch.failedPrompt = undefined;
+    watch.awaitBusy = true;
   }
 
   forget(id: string): void {
@@ -77,9 +94,18 @@ export class AgyStatus {
   private async read(id: string, watch: Watch, seq: number): Promise<void> {
     const askedAt = Date.now();
     let footer: boolean | null = null;
-    try { footer = agyStatusRowAtRest(await this.screen(id)); } catch { /* no reliable footer */ }
+    let failure: string | undefined;
+    try {
+      const screen = await this.screen(id);
+      footer = agyStatusRowAtRest(screen);
+      if (footer === null && agyFailedPrompt(screen)) failure = screen;
+    } catch { /* no reliable footer */ }
     if (this.watches.get(id) !== watch || seq <= watch.applied || !this.current(id)) return;
     watch.applied = seq;
+    if (seq <= (watch.lastReport ?? 0)) failure = undefined;
+    else if (footer === false) watch.awaitBusy = false;
+    if (failure !== undefined && !watch.awaitBusy && seq === watch.issued && failure === watch.failedPrompt) footer = true;
+    watch.failedPrompt = failure;
     if (watch.resting === undefined && footer === null) return;
     const resting = footer === true;
     if (resting === watch.resting) return;

@@ -81,6 +81,7 @@ export const COMPOSER_KO: Record<string, string> = {
   "Waiting for omp to start…": "omp가 시작되기를 기다리는 중…",
   "Next turn": "다음 차례",
   "Waits for Send now": "지금 보내기를 누르면 보냅니다",
+  "Waiting for Agy. Check the terminal before using Send now.": "Agy를 기다리는 중입니다. 지금 보내기를 사용하기 전에 터미널을 확인하세요.",
   "Waits for Agy to be ready · background: {task} · Send now delivers it at once": "Agy가 준비되면 보냅니다 · 백그라운드: {task} · 지금 보내기를 누르면 바로 전달합니다",
   "Not confirmed as sent now · if Agy queued it, it sends when Agy is ready": "바로 보냈는지 확인되지 않았습니다 · Agy가 대기열에 넣었다면 준비될 때 보냅니다",
   "Discard saved copy": "저장된 사본 버리기",

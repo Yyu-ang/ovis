@@ -120,7 +120,7 @@ describe("a pending row's refusal note", () => {
       const html = queued("apk-builder");
       expect(html).toContain(renderToStaticMarkup(createElement("span", null, note)).slice("<span>".length, -"</span>".length));
       expect(html).toContain("pending-message-send");
-      expect(queued(null)).toContain(translate(language, "Next turn"));
+      expect(queued(null)).toContain(translate(language, "Waiting for Agy. Check the terminal before using Send now."));
     } finally {
       if (saved) Object.defineProperty(navigator, "languages", saved);
       else Reflect.deleteProperty(navigator, "languages");
