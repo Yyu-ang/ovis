@@ -8,7 +8,7 @@
  *   Overview   { clusters[], assignments[], machines[{ id, name, workspaces[{ id, name, sessions[...] }] }] }
  */
 import { linkSearch, slugOf } from "./deepLink.ts";
-import { getJson, postJson } from "./api.ts";
+import { getJson, postJson, sendJson } from "./api.ts";
 import { t } from "./i18n.ts";
 import {
   SESSION_STATUS_PRIORITY, UNASSIGNED_ID, assignmentBody, clusterBody, validSessionStatus,
@@ -437,6 +437,7 @@ export function jumpLinkForSession(overview: Overview, sessionId: string): strin
  *   POST /api/clusters/assign     -> { assignment, applied }
  *   POST /api/clusters/assignments-> { assignments, applied } (one workspace drag, one call)
  *   POST /api/clusters            -> { cluster } (the store hands out the cluster id)
+ *   DELETE /api/clusters/:id      -> saved cluster state
  * Tests can provide a stub which answers with the assignment it was given.
  */
 export interface ClusterWriteApi {
@@ -444,6 +445,7 @@ export interface ClusterWriteApi {
   saveAssignment(assignment: Assignment): Promise<Assignment>;
   saveAssignments?(assignments: readonly Assignment[]): Promise<Assignment[]>;
   saveCluster(cluster: Cluster): Promise<Cluster>;
+  deleteCluster?(clusterId: string): Promise<void>;
 }
 
 export const clusterApiStub: ClusterWriteApi = {
@@ -495,6 +497,7 @@ export function parseOverviewResponse(value: unknown): Overview | null {
 
 /** The live routes: the host's cluster routes (#64, merged in beta). */
 export const clusterApiHttp: ClusterWriteApi = {
+  deleteCluster: async clusterId => { await sendJson(`/api/clusters/${encodeURIComponent(clusterId)}`, "DELETE", {}); },
   fetchOverview: async () => {
     const overview = parseOverviewResponse(await getJson<unknown>("/api/overview"));
     if (overview === null) throw new Error("the overview response is not shaped like the cluster overview contract");

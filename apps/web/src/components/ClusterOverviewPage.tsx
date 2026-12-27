@@ -26,6 +26,7 @@ import {
   sessionIndex,
   type Assignment,
   type BoardStats,
+  type BoardWorkspaceGroup,
   type Cluster,
   type ClusterCommandApi,
   type ClusterWriteApi,
@@ -159,7 +160,7 @@ export function ClusterOverviewPage({
   const unsaved = useRef(false);
   const commands: ClusterCommandApi | null = commandApi ?? (source === "live" ? clusterCommandHttp : null);
   const [selection, setSelection] = useState<OverviewSelection>(null);
-  const [menu, setMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<({ x: number; y: number } & ({ sessionId: string } | { group: BoardWorkspaceGroup })) | null>(null);
   const [instruction, setInstruction] = useState<{ sessionId: string; text: string } | null>(null);
   const [creating, setCreating] = useState(false);
   const [clusterName, setClusterName] = useState("");
@@ -189,7 +190,7 @@ export function ClusterOverviewPage({
         setOverview(remote);
         setSource("live");
         setSelection(current => current && describeSelection(remote, current) === null ? null : current);
-        setMenu(current => current && !sessions.has(current.sessionId) ? null : current);
+        setMenu(current => current && ("group" in current || !sessions.has(current.sessionId)) ? null : current);
         setInstruction(current => current && !sessions.has(current.sessionId) ? null : current);
       } catch {
         if (live && before === revision.current) setSource("failed");
@@ -326,6 +327,25 @@ export function ClusterOverviewPage({
     setSelection({ kind: "cluster", clusterId: cluster.id });
   };
 
+  const deleteCluster = async (cluster: Cluster) => {
+    if (!writeApi.deleteCluster || pendingWrites.current || unsaved.current || typeof window.confirm !== "function") return;
+    if (!window.confirm(t("Delete cluster “{cluster}”? Its sessions will move to Unassigned and stay open.", { cluster: cluster.name }))) return;
+    revision.current++;
+    pendingWrites.current++;
+    setSource("loading");
+    try {
+      await writeApi.deleteCluster(cluster.id);
+      setNotice(null);
+      setSelection(null);
+      setSaveState("saved");
+    } catch {
+      setNotice(t("Could not delete the cluster."));
+    } finally {
+      pendingWrites.current--;
+      setReload(n => n + 1);
+    }
+  };
+
   const jumpToSession = (sessionId: string): void => {
     const link = jumpLinkForSession(overview, sessionId);
     if (link === null) { setNotice(t("That session is no longer on the canvas.")); return; }
@@ -386,11 +406,12 @@ export function ClusterOverviewPage({
     </div>
   );
 
+  const chosenCluster = selection?.kind === "cluster" ? overview.clusters.find(cluster => cluster.id === selection.clusterId) : undefined;
   const proposed = detail?.suggestion?.clusterId;
   const target = proposed === UNASSIGNED_ID ? t("Unassigned") : overview.clusters.find(cluster => cluster.id === proposed)?.name;
-  const menuSession = menu === null ? null : sessionIndex(overview).get(menu.sessionId)?.session ?? null;
+  const menuSession = menu === null || "group" in menu ? null : sessionIndex(overview).get(menu.sessionId)?.session ?? null;
   const menuLeft = menu === null ? 0 : Math.min(menu.x, Math.max(8, (typeof window === "undefined" ? 800 : window.innerWidth) - 232));
-  const menuTop = menu === null ? 0 : Math.min(menu.y, Math.max(8, (typeof window === "undefined" ? 600 : window.innerHeight) - 168));
+  const menuTop = menu === null ? 0 : Math.min(menu.y, Math.max(8, (typeof window === "undefined" ? 600 : window.innerHeight) - ("group" in menu ? 328 : 168)));
 
   return (
     <div className="ov-page" data-testid="cluster-page">
@@ -407,7 +428,7 @@ export function ClusterOverviewPage({
           <span className={`ov-save ov-save-${saveState}`} data-testid="ov-save-state" data-state={saveState}>{saveLabel(saveState)}</span>
           {saveState === "failed" && persists && (
             <button type="button" className="ov-new" onClick={() => {
-              if (pendingWrites.current || !window.confirm(t("Discard unsaved changes and reload the overview?"))) return;
+              if (pendingWrites.current || typeof window.confirm !== "function" || !window.confirm(t("Discard unsaved changes and reload the overview?"))) return;
               unsaved.current = false;
               setNotice(null);
               setSaveState("idle");
@@ -453,6 +474,7 @@ export function ClusterOverviewPage({
             onSelect={setSelection}
             onMoveSession={moveSessionToColumn}
             onMoveWorkspace={moveWorkspaceToColumn}
+            onWorkspaceMenu={(group, at) => setMenu({ group, ...at })}
             onSessionMenu={(sessionId, at) => setMenu({ sessionId, x: at.x, y: at.y })}
           />
         </main>
@@ -484,6 +506,14 @@ export function ClusterOverviewPage({
 
           {detail === null ? <Legend overview={overview} /> : <DetailPanel detail={detail} status={detail.status} />}
 
+          {chosenCluster && source === "live" && writeApi.deleteCluster && (
+            <div className="ov-actions">
+              <button type="button" className="ov-action" data-testid="ov-delete-cluster"
+                disabled={saveState === "saving" || saveState === "failed"} onClick={() => { void deleteCluster(chosenCluster); }}>
+                {t("Delete cluster")}
+              </button>
+            </div>
+          )}
           {selection?.kind === "session" && (
             <div className="ov-actions">
               <button type="button" className="ov-action" onClick={() => jumpToSession(selection.sessionId)}>
@@ -522,17 +552,29 @@ export function ClusterOverviewPage({
           style={{ left: `${menuLeft}px`, top: `${menuTop}px` }}
           onPointerDown={(event) => event.stopPropagation()}
         >
-          <div className="ov-menu-head">{menuSession?.title ?? t("Session")}</div>
-          <button type="button" className="ov-menu-item" data-testid="ov-menu-jump" onClick={() => { const id = menu.sessionId; setMenu(null); jumpToSession(id); }}>
-            <ArrowUpRight size={13} aria-hidden="true" />{t("Jump to session|cluster overview")}
-          </button>
-          <button type="button" className="ov-menu-item" data-testid="ov-menu-send" onClick={() => { const id = menu.sessionId; setMenu(null); setInstruction({ sessionId: id, text: "" }); }}>
-            <Send size={13} aria-hidden="true" />{t("Send instruction")}
-          </button>
-          <div className="ov-menu-sep" aria-hidden="true" />
-          <button type="button" className="ov-menu-item ov-menu-more" disabled title={t("Reserved: more actions can be added here")}>
-            <Folder size={13} aria-hidden="true" />{t("More actions…")}
-          </button>
+          {"group" in menu ? (
+            <>
+              <div className="ov-menu-head">{t("Choose a session")}</div>
+              {menu.group.sessions.map(({ session }) => (
+                <button key={session.id} type="button" className="ov-menu-item" data-testid="ov-menu-session"
+                  onClick={() => setMenu({ sessionId: session.id, x: menu.x, y: menu.y })}>{session.title}</button>
+              ))}
+            </>
+          ) : (
+            <>
+              <div className="ov-menu-head">{menuSession?.title ?? t("Session")}</div>
+              <button type="button" className="ov-menu-item" data-testid="ov-menu-jump" onClick={() => { const id = menu.sessionId; setMenu(null); jumpToSession(id); }}>
+                <ArrowUpRight size={13} aria-hidden="true" />{t("Jump to session|cluster overview")}
+              </button>
+              <button type="button" className="ov-menu-item" data-testid="ov-menu-send" onClick={() => { const id = menu.sessionId; setMenu(null); setInstruction({ sessionId: id, text: "" }); }}>
+                <Send size={13} aria-hidden="true" />{t("Send instruction")}
+              </button>
+              <div className="ov-menu-sep" aria-hidden="true" />
+              <button type="button" className="ov-menu-item ov-menu-more" disabled title={t("Reserved: more actions can be added here")}>
+                <Folder size={13} aria-hidden="true" />{t("More actions…")}
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

@@ -224,3 +224,46 @@ for (const destination of ["c-tools", "unassigned"]) {
     expect(page.one('[data-testid="ov-detail-assignment"]').textContent).toContain("Locked by hand");
   });
 }
+
+it("limits a workspace menu to its visible sessions and requires an explicit choice", async () => {
+  await contextMenu(page.one('[data-workspace-id="w-ovis"][data-cluster-id="c-ovis"] .ov-workspace-head'));
+  const choices = page.container.querySelectorAll('[data-testid="ov-menu-session"]');
+  expect(choices).toHaveLength(2);
+  expect(page.container.querySelector('[data-testid="ov-menu-send"]')).toBeNull();
+  expect(page.one('[data-testid="ov-context-menu"]').textContent).not.toContain("64-cluster-data");
+  await click(choices[0]!);
+  expect(page.one('[data-testid="ov-menu-jump"]')).toBeTruthy();
+  await click(page.one('[data-testid="ov-menu-send"]'));
+  expect(page.one('[data-testid="ov-instruction-form"]').textContent).toContain(choices[0]!.textContent!);
+  expect(sent).toEqual([]);
+});
+
+it("cancels cluster deletion or confirms it once and reloads the host roster", async () => {
+  await page.close();
+  page = openPage();
+  let remote = clusterOverviewFixture();
+  const removed: string[] = [];
+  const api: ClusterWriteApi = {
+    ...writeApi,
+    fetchOverview: async () => remote,
+    deleteCluster: async id => {
+      removed.push(id);
+      remote = { ...remote, clusters: remote.clusters.filter(cluster => cluster.id !== id),
+        assignments: remote.assignments.map(a => a.clusterId === id ? { ...a, clusterId: null } : a) };
+    },
+  };
+  let consent = false;
+  const prompts: string[] = [];
+  Object.defineProperty(page.window, "confirm", { configurable: true, value: (text: string) => { prompts.push(text); return consent; } });
+  await page.render(<ClusterOverviewPage storage={null} writeApi={api} />);
+  await click(page.one('[data-cluster-id="c-ovis"] .ov-cluster-head'));
+  await click(page.one('[data-testid="ov-delete-cluster"]'));
+  expect(removed).toEqual([]);
+  expect(prompts[0]).toContain("ovis release");
+  consent = true;
+  await click(page.one('[data-testid="ov-delete-cluster"]'));
+  expect(removed).toEqual(["c-ovis"]);
+  expect(page.container.querySelector('[data-testid="ov-cluster"][data-cluster-id="c-ovis"]')).toBeNull();
+  expect(page.one('[data-testid="ov-unassigned"] [data-session-id="s-63"]')).toBeTruthy();
+  expect(sent).toEqual([]);
+});
