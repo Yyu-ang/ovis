@@ -423,6 +423,31 @@ const strList = (row: Record<string, unknown>, key: string, maxItems = 50, maxLe
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** A card shape enough to decide whether the coordinator auto-recover action applies. */
+export interface TeamRecoverCandidate {
+  readonly state: TeamTaskState;
+  readonly plan?: TeamTask["plan"] | undefined;
+  readonly dispatch_records?: readonly { readonly state: TeamDispatchState }[] | undefined;
+}
+
+/** Why the coordinator recover action is rejected, or null when it is available. */
+export type TeamRecoverBlocker = "invalid_state" | "no_plan" | "no_failed_dispatch" | "use_retry" | "coordinator_unavailable";
+
+/**
+ * Shared by the host recover endpoint and the Team Desk buttons so an entry is
+ * never shown for a state the endpoint would reject with 409.
+ */
+export function teamTaskRecoverBlocker(task: TeamRecoverCandidate, coordinatorEnabled: boolean): TeamRecoverBlocker | null {
+  if (task.state !== "dispatch_failed" && task.state !== "needs_action") return "invalid_state";
+  if (task.plan === null) return "no_plan";
+  const records = task.dispatch_records ?? [];
+  const failed = records.filter((record) => record.state !== "succeeded" && record.state !== "pending" && record.state !== "dispatching");
+  if (failed.length === 0) return "no_failed_dispatch";
+  if (records.some((record) => record.state === "succeeded")) return "use_retry";
+  if (!coordinatorEnabled) return "coordinator_unavailable";
+  return null;
+}
+
 /** Environment variable names that must never be overridden via env_refs (hijack/loader or host secrets). */
 const BLOCKED_ENV_REFS = new Set([
   "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",

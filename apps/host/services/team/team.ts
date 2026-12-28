@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   authorizeTeamTarget, computePlanDiff, formatShellCommand, hasControlChars, isSafeEnvRef, redactSensitiveText, REWORK_TAGS,
-  teamConfigFrom, teamMemberFrom, teamMemberFromFleetTemplate, teamPlanFrom,
+  teamConfigFrom, teamMemberFrom, teamMemberFromFleetTemplate, teamPlanFrom, teamTaskRecoverBlocker,
   type CoordinatorProbeResult, type DeliveryStatus, type PlanDispatchOverrides, type ReturnFeedbackInput,
   type ReworkFeedback, type TeamAcpPendingPermission, type TeamAssistResult, type TeamAssistSuggestion,
   type TeamConfig, type TeamDispatchFailure, type TeamFleetTemplate,
@@ -970,23 +970,24 @@ export class TeamStore {
   recoverWithCoordinator(id: string): TeamOutcome<TeamTask> {
     const task = this.task(id);
     if (task === undefined) return fail(404, "task_unknown", `Unknown task ${id}`);
-    if (task.state !== "dispatch_failed" && task.state !== "needs_action") {
-      return fail(409, "invalid_state", `任务当前状态为 ${task.state}，只有派发失败/需人工处理卡片可以请求协调员自动处理。`);
-    }
-    if (task.plan === null) return fail(409, "no_plan", "当前卡片没有可返工的方案，无法自动处理。");
-    const records = task.dispatch_records ?? [];
-    const failed = records.filter((record) => record.state !== "succeeded" && record.state !== "pending" && record.state !== "dispatching");
-    if (failed.length === 0) {
-      return fail(409, "no_failed_dispatch", records.length > 0 ? "当前没有失败的派发目标；已完成的派发不会被自动返工。" : "当前卡片没有派发失败记录；如需修改方案请使用「返回协调员」。");
-    }
-    if (records.some((record) => record.state === "succeeded")) {
-      return fail(409, "use_retry", "已有成功派发的目标，请使用「重试失败目标」保留成功结果，避免重复执行。");
-    }
     const team = this.doc.teams.find((item) => item.id === task.team_id);
     const coordinator = team?.coordinator ?? null;
-    if (team === undefined || coordinator === null || !coordinator.enabled) {
+    const records = task.dispatch_records ?? [];
+    const blocker = teamTaskRecoverBlocker(task, coordinator?.enabled === true);
+    if (blocker === "invalid_state") {
+      return fail(409, "invalid_state", `任务当前状态为 ${task.state}，只有派发失败/需人工处理卡片可以请求协调员自动处理。`);
+    }
+    if (blocker === "no_plan") return fail(409, "no_plan", "当前卡片没有可返工的方案，无法自动处理。");
+    if (blocker === "no_failed_dispatch") {
+      return fail(409, "no_failed_dispatch", records.length > 0 ? "当前没有失败的派发目标；已完成的派发不会被自动返工。" : "当前卡片没有派发失败记录；如需修改方案请使用「返回协调员」。");
+    }
+    if (blocker === "use_retry") {
+      return fail(409, "use_retry", "已有成功派发的目标，请使用「重试失败目标」保留成功结果，避免重复执行。");
+    }
+    if (blocker === "coordinator_unavailable" || team === undefined || coordinator === null || !coordinator.enabled) {
       return fail(409, "coordinator_unavailable", "团队未配置启用的协调员，无法自动处理。请在团队配置中启用协调员，或手动更换舰队/工作区后重试派发。");
     }
+    const failed = records.filter((record) => record.state !== "succeeded" && record.state !== "pending" && record.state !== "dispatching");
     const lines = failed.map((record) => {
       const code = record.failure?.code ?? record.preflight?.code ?? "dispatch_failed";
       const message = record.failure?.message ?? record.preflight?.message ?? "派发失败";
