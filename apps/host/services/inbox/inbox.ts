@@ -301,6 +301,26 @@ export class InboxStore {
     return true;
   }
 
+  /** Bulk delete: removes every report whose id is listed and returns how many were actually removed. */
+  removeMany(ids: Iterable<string>): number {
+    const kill = new Set(ids);
+    if (kill.size === 0) return 0;
+    const before = this.doc.reports.length;
+    this.doc.reports = this.doc.reports.filter((item) => !kill.has(item.id));
+    const removed = before - this.doc.reports.length;
+    if (removed > 0) this.save();
+    return removed;
+  }
+
+  /** Clear read: removes every report already marked read (archived or not); unread reports stay. */
+  removeRead(): number {
+    const before = this.doc.reports.length;
+    this.doc.reports = this.doc.reports.filter((item) => item.read_at === null);
+    const removed = before - this.doc.reports.length;
+    if (removed > 0) this.save();
+    return removed;
+  }
+
   preferences(): InboxNotifyPrefs { return this.prefs; }
 
   setPreferences(prefs: InboxNotifyPrefs): InboxNotifyPrefs {
@@ -410,3 +430,4 @@ export class InboxStore {
     } finally { this.syncing = false; }
   }
 }
+

@@ -251,6 +251,36 @@ describe("inbox HTTP routes and notification preferences", () => {
     expect((await call(store, "/api/inbox/delete", "POST", { id: stored.id })).status).toBe(404);
   });
 
+  it("deletes selected reports in one request and clears every read report while unread ones stay", async () => {
+    const storeDir = dir();
+    const store = new InboxStore(storeDir);
+    for (const id of ["bulk-0001", "bulk-0002", "bulk-0003", "bulk-0004"]) {
+      await call(store, "/api/inbox/reports", "POST", report({ id, body: `report ${id}` }));
+    }
+    await call(store, "/api/inbox/mark", "POST", { id: "bulk-0001", read: true });
+    await call(store, "/api/inbox/mark", "POST", { id: "bulk-0002", read: true, archived: true });
+
+    // Bulk delete one selection: repeated and unknown ids are ignored and the count is what was actually removed.
+    const bulk = await call(store, "/api/inbox/delete-bulk", "POST", { ids: ["bulk-0003", "bulk-0003", "bulk-9999"] });
+    expect(bulk.status).toBe(200);
+    expect(await bulk.json()).toEqual({ deleted: 1 });
+    expect((await call(store, "/api/inbox/delete-bulk", "POST", { ids: [] })).status).toBe(400);
+    expect((await call(store, "/api/inbox/delete-bulk", "POST", { ids: "bulk-0001" })).status).toBe(400);
+    expect((await call(store, "/api/inbox/delete-bulk", "POST", { ids: ["bulk-0001"] }, true)).status).toBe(403);
+
+    // Clear read removes read reports (archived or not) and leaves unread ones alone.
+    const cleared = await call(store, "/api/inbox/delete-read", "POST", {});
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ deleted: 2 });
+    const remaining = await (await call(store, "/api/inbox/reports?archived=1")).json() as { reports: InboxReport[] };
+    expect(remaining.reports.map((item) => item.id)).toEqual(["bulk-0004"]);
+    expect((await call(store, "/api/inbox/delete-read", "POST", {}, true)).status).toBe(403);
+
+    // Both removals are persisted, so a restart cannot bring the deleted reports back.
+    const reopened = new InboxStore(storeDir);
+    expect(reopened.list({ include_archived: true }).reports.map((item) => item.id)).toEqual(["bulk-0004"]);
+  });
+
   it("notifies by default only for decision/blocked/error and follows type/machine/workspace/AI preferences", async () => {
     const store = new InboxStore(dir());
     await call(store, "/api/inbox/reports", "POST", report({ id: "notify-d-1", type: "delivery" }));
@@ -456,3 +486,4 @@ describe("notification center open items, priority and structured fields", () =>
     expect(seen).toEqual(["callback-01"]);
   });
 });
+

@@ -150,6 +150,22 @@ export function isReportType(value: unknown): value is ReportType {
 }
 
 const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** Bulk delete takes at most this many report ids in one request. */
+export const INBOX_DELETE_MAX_IDS = 500;
+
+/** Report ids for a bulk delete: a non-empty list of valid report ids (<= INBOX_DELETE_MAX_IDS), de-duplicated; null when invalid. */
+export function inboxDeleteIdsFrom(value: unknown): string[] | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const ids = (value as Record<string, unknown>).ids;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > INBOX_DELETE_MAX_IDS) return null;
+  const out: string[] = [];
+  for (const id of ids) {
+    if (typeof id !== "string" || !ID_RE.test(id)) return null;
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
 const TEXT_MAX = 200;
 
 export function reportInputFrom(value: unknown): InboxReportInput | null {
@@ -260,3 +276,4 @@ export function inboxNotifyAllowed(prefs: InboxNotifyPrefs, report: Pick<InboxRe
     && !muted(prefs.workspaces, [report.workspace, report.workspace_id])
     && !muted(prefs.ais, [report.ai]);
 }
+

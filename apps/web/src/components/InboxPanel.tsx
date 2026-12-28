@@ -65,6 +65,12 @@ const INBOX_SORT_OPTIONS: readonly InboxSort[] = ["priority", "newest", "oldest"
 export const INBOX_DEFAULT_SORT: InboxSort = "priority";
 const inboxPriority = (report: InboxReportView): number => reportPriority(report);
 
+/** The in-panel confirmation dialog guards every delete: one report, the selected reports, or all read reports. */
+export type InboxDeleteConfirm =
+  | { readonly kind: "single"; readonly ids: readonly [string] }
+  | { readonly kind: "selected"; readonly ids: readonly string[] }
+  | { readonly kind: "read" };
+
 /** Orders the loaded reports by the chosen sort key; priority (the default) mirrors the server pending order. */
 export function sortInboxReports(reports: readonly InboxReportView[], sort: InboxSort, typeOf: (type: ReportType) => string): InboxReportView[] {
   const time = (report: InboxReportView): number => { const value = Date.parse(report.created_at); return Number.isNaN(value) ? 0 : value; };
@@ -341,6 +347,8 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
   const [notice, setNotice] = useState<string | null>(null);
   const [known, setKnown] = useState<InboxKnown>({ machines: [], workspaces: [], ais: [] });
   const [prefs, setPrefs] = useState<InboxNotifyPrefs | null>(null);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [confirm, setConfirm] = useState<InboxDeleteConfirm | null>(null);
   const [reqTitles, setReqTitles] = useState<Record<string, string>>({});
   const [permission, setPermission] = useState<NotificationPermission | "unsupported">(
     () => typeof Notification === "undefined" ? "unsupported" : Notification.permission,
@@ -363,6 +371,13 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
     try {
       const answer = await getJson<{ reports: InboxReportView[] }>(`/api/inbox/reports${queryString.length > 0 ? `?${queryString}` : ""}`);
       setReports(answer.reports);
+      // Keep the selection inside what is on screen: a report deleted elsewhere or hidden by a filter is dropped from it.
+      setSelected((prev) => {
+        if (prev.size === 0) return prev;
+        const ids = new Set(answer.reports.map((report) => report.id));
+        const next = new Set([...prev].filter((id) => ids.has(id)));
+        return next.size === prev.size ? prev : next;
+      });
       setKnown((prev) => mergeKnown(prev, answer.reports));
       setLoadError(false);
     } catch {
@@ -390,11 +405,15 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
   }, []);
 
   useEffect(() => {
-    if (standalone) return;
-    const onKey = (event: KeyboardEvent): void => { if (event.key === "Escape") onClose?.(); };
+    if (standalone && confirm === null) return;
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape") return;
+      if (confirm !== null) { setConfirm(null); return; }
+      if (!standalone) onClose?.();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [standalone, onClose]);
+  }, [standalone, onClose, confirm]);
 
   const mutate = async (work: () => Promise<unknown>): Promise<void> => {
     setNotice(null);
@@ -412,9 +431,33 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
 
   const markAllRead = (): Promise<void> => mutate(() => postJson("/api/inbox/mark-all-read", {}));
 
-  const remove = (report: InboxReportView): Promise<void> => {
-    if (typeof window.confirm === "function" && !window.confirm(t("Delete"))) return Promise.resolve();
-    return mutate(() => postJson("/api/inbox/delete", { id: report.id }));
+  const remove = (report: InboxReportView): void => {
+    setConfirm({ kind: "single", ids: [report.id] });
+  };
+
+  const toggleSelected = (id: string): void => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  /** Runs the confirmed delete: one report, the selected reports, or every read report. */
+  const runConfirm = async (): Promise<void> => {
+    if (confirm === null) return;
+    const pending = confirm;
+    setConfirm(null);
+    if (pending.kind === "single") {
+      await mutate(() => postJson("/api/inbox/delete", { id: pending.ids[0] }));
+      return;
+    }
+    if (pending.kind === "selected") {
+      await mutate(() => postJson("/api/inbox/delete-bulk", { ids: pending.ids }));
+      setSelected(new Set<string>());
+      return;
+    }
+    await mutate(() => postJson("/api/inbox/delete-read", {}));
   };
 
   const savePrefs = async (next: InboxNotifyPrefs): Promise<void> => {
@@ -493,6 +536,17 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
     report.workspace, report.machine, report.ai, typeLabel(report.type), report.body, report.requirement_id ?? "",
   ].some((text) => text.toLowerCase().includes(query)));
   const visibleReports = sortInboxReports(matched, sort, typeLabel);
+  const selectedVisible = visibleReports.filter((report) => selected.has(report.id)).length;
+  const allSelected = visibleReports.length > 0 && selectedVisible === visibleReports.length;
+  const toggleSelectAll = (): void => {
+    setSelected(allSelected ? new Set<string>() : new Set(visibleReports.map((report) => report.id)));
+  };
+  const clearSelection = (): void => setSelected(new Set<string>());
+  const confirmCopy = confirm === null ? null : confirm.kind === "single"
+    ? { title: t("Delete this report?"), text: t("This cannot be undone."), action: t("Delete") }
+    : confirm.kind === "selected"
+      ? { title: t("Delete {count} selected reports?", { count: confirm.ids.length }), text: t("This cannot be undone."), action: t("Delete") }
+      : { title: t("Clear all read reports?"), text: t("Unread reports stay. This cannot be undone."), action: t("Clear read") };
   const clearFilters = (): void => {
     setFilterMachine(""); setFilterWorkspace(""); setFilterAi(""); setFilterType(""); setShowArchived(false); setSearch("");
   };
@@ -556,7 +610,13 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
             </button>
           ))}
         </div>
-        <button type="button" className="inbox-link-btn" onClick={() => void markAllRead()}>{t("Mark all read")}</button>
+        <span className="inbox-toolbar-actions">
+          {visibleReports.length > 0 && (
+            <button type="button" className="inbox-link-btn" onClick={toggleSelectAll}>{allSelected ? t("Deselect all") : t("Select all")}</button>
+          )}
+          <button type="button" className="inbox-link-btn" onClick={() => void markAllRead()}>{t("Mark all read")}</button>
+          <button type="button" className="inbox-link-btn is-danger" onClick={() => setConfirm({ kind: "read" })}>{t("Clear read")}</button>
+        </span>
       </div>
 
       <div className="inbox-controls">
@@ -662,6 +722,14 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
       {notice !== null && <p className="inbox-notice">{notice}</p>}
       {loadError && <div className="inbox-error"><span>{t("Could not load reports.")} {t("Check you are signed in, then retry.")}</span><button type="button" className="inbox-ghost ml-auto" onClick={() => void load()}>{t("Retry")}</button></div>}
 
+      {selected.size > 0 && (
+        <div className="inbox-selection-bar" role="status">
+          <span className="inbox-selection-count">{t("{count} selected", { count: selected.size })}</span>
+          <button type="button" className="inbox-link-btn is-danger" onClick={() => setConfirm({ kind: "selected", ids: [...selected] })}>{t("Delete selected")}</button>
+          <button type="button" className="inbox-link-btn" onClick={clearSelection}>{t("Deselect all")}</button>
+        </div>
+      )}
+
       <div className="inbox-list">
         {!loaded && <p className="inbox-loading">{t("Loading reports…")}</p>}
         {loaded && visibleReports.length === 0 && (
@@ -678,6 +746,8 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
           <article key={report.id}
             className={cn("inbox-card", !report.state.read && "is-unread", priority === 2 && "is-action", priority === 1 && "is-important")}>
             <div className="inbox-card-top">
+              <input type="checkbox" className="inbox-card-select" checked={selected.has(report.id)}
+                aria-label={t("Select report")} onChange={() => toggleSelected(report.id)} />
               <span className="inbox-card-title">{report.workspace}</span>
               <span className={cn("inbox-type", TYPE_CLASS[report.type])}>{typeLabel(report.type)}</span>
               {priority === 2 && <span className="inbox-priority is-urgent">{t("Needs action")}</span>}
@@ -735,7 +805,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
               <button type="button" className="inbox-ghost" onClick={() => void mark(report, { archived: !report.state.archived })}>
                 {report.state.archived ? <><ArchiveRestore aria-hidden="true" />{t("Unarchive")}</> : <><Archive aria-hidden="true" />{t("Archive")}</>}
               </button>
-              <button type="button" className="inbox-ghost is-danger" aria-label={t("Delete")} title={t("Delete")} onClick={() => void remove(report)}>
+              <button type="button" className="inbox-ghost is-danger" aria-label={t("Delete")} title={t("Delete")} onClick={() => remove(report)}>
                 <Trash2 aria-hidden="true" />
               </button>
             </div>
@@ -743,6 +813,20 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
           );
         })}
       </div>
+
+      {confirm !== null && confirmCopy !== null && (
+        <div className="inbox-confirm-backdrop" onClick={() => setConfirm(null)}>
+          <div className="inbox-confirm" role="alertdialog" aria-modal="true" aria-labelledby="inbox-confirm-title"
+            onClick={(event) => event.stopPropagation()}>
+            <div id="inbox-confirm-title" className="inbox-confirm-title">{confirmCopy.title}</div>
+            <p className="inbox-confirm-text">{confirmCopy.text}</p>
+            <div className="inbox-confirm-actions">
+              <button type="button" className="inbox-ghost" autoFocus onClick={() => setConfirm(null)}>{t("Cancel")}</button>
+              <button type="button" className="inbox-danger" onClick={() => void runConfirm()}>{confirmCopy.action}</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -790,4 +874,5 @@ export function InboxPage() {
     </div>
   );
 }
+
 

@@ -1745,6 +1745,8 @@ describe("demo transport", () => {
     "/api/devices/tailnet-nodes/answer": "approving a Tailnet node: this PC's own window only, and the demo never joins a tailnet",
     "/api/devices/tailnet-nodes/block": "blocking a Tailnet node: this PC's own window only, and the demo never joins a tailnet",
     "/api/inbox/delete": "AI reports inbox is a host API/SDK/CLI surface; the demo has no inbox data",
+    "/api/inbox/delete-bulk": "AI reports inbox is a host API/SDK/CLI surface; the demo has no inbox data",
+    "/api/inbox/delete-read": "AI reports inbox is a host API/SDK/CLI surface; the demo has no inbox data",
     "/api/inbox/mark": "AI reports inbox is a host API/SDK/CLI surface; the demo has no inbox data",
     "/api/inbox/mark-all-read": "AI reports inbox is a host API/SDK/CLI surface; the demo has no inbox data",
     "/api/inbox/notifications": "AI reports inbox is a host API/SDK/CLI surface; the demo has no inbox data",
@@ -1955,3 +1957,4 @@ describe("the top-level folders", () => {
     expect(namingFolders("planted.ts", code, FOLDERS).map((found) => found.split(":")[1]), "a role's name not bound from HOME is not the role").toContain("11");
   });
 });
+

@@ -117,6 +117,8 @@ export const ROUTES = {
   "herdr-ui": { pc: null, local: false, watcher: "passes" },
   "herdr/update": { pc: null, local: false, watcher: "passes" },
   "inbox/delete": { pc: "api", wait: "short", local: true, watcher: "passes" },
+  "inbox/delete-bulk": { pc: "api", wait: "short", local: true, watcher: "passes" },
+  "inbox/delete-read": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "inbox/mark": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "inbox/mark-all-read": { pc: "api", wait: "short", local: true, watcher: "passes" },
   "inbox/notifications": { pc: "api", wait: "short", local: true, watcher: "passes" },
@@ -314,3 +316,4 @@ export function routesWhere(these: (row: RouteRow) => boolean): RegExp {
  */
 export const LOCAL_STARTS = /^(?:session|agents|integrations|pane\/|workspace\/|worktree\/|tab\/)/;
 export const DRIVE_STARTS = /^(?:fs|workspace\/(?:diff|git|github|pr))\//;
+

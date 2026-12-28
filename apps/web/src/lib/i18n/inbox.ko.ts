@@ -42,4 +42,16 @@ export const INBOX_KO: Record<string, string> = {
   "Could not open the link.": "링크를 열지 못했습니다. 확인 후 다시 시도하세요.",
   "Search reports…": "리포트 검색…",
   "Priority": "우선순위",
+  "Select all": "모두 선택",
+  "Deselect all": "선택 모두 해제",
+  "Select report": "보고서 선택",
+  "{count} selected": "{count}개 선택됨",
+  "Delete selected": "선택 항목 삭제",
+  "Clear read": "읽은 항목 지우기",
+  "Delete this report?": "이 보고서를 삭제할까요?",
+  "Delete {count} selected reports?": "선택한 보고서 {count}개를 삭제할까요?",
+  "Clear all read reports?": "읽은 보고서를 모두 삭제할까요?",
+  "This cannot be undone.": "이 작업은 되돌릴 수 없습니다.",
+  "Unread reports stay. This cannot be undone.": "읽지 않은 보고서는 남습니다. 이 작업은 되돌릴 수 없습니다.",
 };
+

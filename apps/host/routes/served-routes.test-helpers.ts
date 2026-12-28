@@ -81,6 +81,8 @@ export const SERVED: Readonly<Record<RoutePath, string>> = {
   "herdr-ui": "GET",
   "herdr/update": "GET POST",
   "inbox/delete": "POST",
+  "inbox/delete-bulk": "POST",
+  "inbox/delete-read": "POST",
   "inbox/mark": "POST",
   "inbox/mark-all-read": "POST",
   "inbox/notifications": "GET",
@@ -249,3 +251,4 @@ export const SERVED: Readonly<Record<RoutePath, string>> = {
   "worktree/remove": "POST",
   "worktree/remove-checked": "POST",
 };
+

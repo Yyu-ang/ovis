@@ -125,7 +125,9 @@ empty or over-long detail files fail before posting (`detail_file_unreadable`,
 - Inbox: `GET /api/inbox/summary`, `GET|POST /api/inbox/reports`,
   `GET /api/inbox/sync?after=`, `GET /api/inbox/notifications?after=`,
   `GET|POST /api/inbox/preferences`, `POST /api/inbox/mark`,
-  `POST /api/inbox/mark-all-read`, `POST /api/inbox/delete`.
+  `POST /api/inbox/mark-all-read`, `POST /api/inbox/delete`,
+  `POST /api/inbox/delete-bulk` (`{ ids: string[] }`, returns `{ deleted }`),
+  `POST /api/inbox/delete-read` (removes every read report, returns `{ deleted }`).
   `GET /api/inbox/reports` returns summaries without `detail` by default; pass
   `include_detail=1` to include it, and combine `id=<report-id>` (with
   `archived=1` to include archived reports) to read one report.
@@ -174,3 +176,4 @@ Open items (intentionally outside this interface-layer change): inline long-deta
 rendering in the Web UI, per-agent scoped credentials, and true push/webhook
 subscriptions. The change reuses the existing token/device auth, machine proxy and
 cursor polling endpoints instead of adding parallel scope or communication layers.
+
