@@ -71,11 +71,10 @@ describe("resolveReportContext source detection", () => {
     expect(result.ok && result.context).toMatchObject({ workspace: "docs", workspace_id: "w2", ai: "Codex", ai_id: "codex", pane_id: "w2:p2" });
   });
 
-  it("refuses to guess the workspace without a pane or --workspace", () => {
+  it("labels workspace unknown without a pane or --workspace (#53)", () => {
     const result = resolveReportContext({ env: {}, machines: MACHINES, explicit: { ai: "claude" }, host: "xyp", now });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.code).toBe("workspace_unknown");
+    expect(result.ok && result.context.workspace).toBe("unknown");
+    expect(result.ok && result.context.sources.workspace).toBe("unknown");
   });
 
   it("refuses to guess the AI when neither pane nor env nor flag names it", () => {
@@ -90,8 +89,8 @@ describe("resolveReportContext source detection", () => {
     const byEnv = resolveReportContext({ env, machines: MACHINES, explicit: { workspace: "w2" }, host: "xyp", now });
     expect(byEnv.ok && byEnv.context).toMatchObject({ workspace: "docs", workspace_id: "w2", ai: "Hermes", ai_id: "hermes", sources: { workspace: "flag", ai: "env" } });
 
-    const badPane = resolveReportContext({ env: { HERDR_PANE_ID: "w9:p9" }, machines: MACHINES, explicit: {}, host: "xyp", now });
-    expect(badPane.ok === false && badPane.code).toBe("pane_unknown");
+    const badPane = resolveReportContext({ env: { HERDR_PANE_ID: "w9:p9", HERDR_AGENT: "claude" }, machines: MACHINES, explicit: {}, host: "xyp", now });
+    expect(badPane.ok && badPane.context.workspace).toBe("unknown");
 
     const badWorkspace = resolveReportContext({ env: {}, machines: MACHINES, explicit: { workspace: "missing", ai: "claude" }, host: "xyp", now });
     expect(badWorkspace.ok === false && badWorkspace.code).toBe("workspace_unknown");
@@ -262,7 +261,7 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
       stateDir: mkdtempSync(join(tmpdir(), "ovis-report-")), stdout: bad.stdout, stderr: bad.stderr,
     });
     expect(badCode).toBe(1);
-    expect(bad.last()).toMatchObject({ outcome: "failed", error: { code: "workspace_unknown" } });
+    expect(bad.last()).toMatchObject({ outcome: "failed", error: { code: "ai_unknown" } });
   });
 
   it("exits 2 on bad arguments before touching the host", async () => {

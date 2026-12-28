@@ -254,12 +254,7 @@ export function resolveReportContext(input: {
   let pane: PaneLike | null = null;
   if (askedPane !== undefined && snapshot !== null) {
     pane = snapshot.panes?.find((candidate) => candidate.pane_id === askedPane) ?? null;
-    if (pane === null && explicit.workspace === undefined) {
-      const message = explicitPane !== undefined
-        ? `Pane ${askedPane} is not in this PC's Ovis snapshot. Pass --workspace and --ai to report without it, or check Ovis is connected to this herdr session.`
-        : `HERDR_PANE_ID=${askedPane} is not in this PC's Ovis snapshot. Pass --workspace and --ai to report without it, or check Ovis is connected to this herdr session.`;
-      return { ok: false, code: "pane_unknown", message };
-    }
+    // Pane outside snapshot: workspace falls back to unknown below (#53).
   }
 
   let workspace: string;
@@ -285,10 +280,7 @@ export function resolveReportContext(input: {
     workspace = snapshot?.workspaces?.find((candidate) => candidate.workspace_id === pane.workspace_id)?.label?.trim() || pane.workspace_id;
     workspaceSource = paneSource;
   } else {
-    return {
-      ok: false, code: "workspace_unknown",
-      message: "Cannot tell the workspace. Run inside a herdr pane (HERDR_PANE_ID), or pass --workspace <id|name>.",
-    };
+    workspace = "unknown"; workspaceId = undefined; workspaceSource = "unknown";
   }
 
   let ai: string | undefined;
