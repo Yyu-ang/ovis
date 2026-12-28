@@ -25,4 +25,10 @@ describe("inbox default sort", () => {
     expect(sortInboxReports([older, newer], "newest", (type) => type).map((item) => item.id))
       .toEqual(["newer", "older"]);
   });
+  it("orders an updated notice by its update time, not its first creation time", () => {
+    const stale = report({ id: "stale", seq: 1, created_at: "2026-12-23T01:00:00.000Z" });
+    const edited = report({ id: "edited", seq: 2, created_at: "2026-12-23T00:00:00.000Z", updated_at: "2026-12-23T04:00:00.000Z" });
+    expect(sortInboxReports([stale, edited], "newest", (type) => type).map((item) => item.id))
+      .toEqual(["edited", "stale"]);
+  });
 });

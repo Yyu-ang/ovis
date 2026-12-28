@@ -1,5 +1,6 @@
 export const INBOX_JA: Record<string, string> = {
   "Unread": "未読",
+  "Updated": "更新済み",
   "AI": "AI",
   "Type": "種類",
   "All AIs": "すべての AI",

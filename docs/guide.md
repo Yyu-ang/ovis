@@ -321,7 +321,9 @@ that remembers its place and can stay on top. The default Pending view shows unh
 items (read-but-unhandled stays, handled leaves to All), prioritizes action items and
 important deliveries with real links, and offers quick links plus jumps to the executor
 session or linked Team Desk card — if the pane has closed, the jump lands on its
-workspace and says so. Decision, blocked, error and explicit `--action` reports notify
+workspace and says so. A Team Desk requirement keeps one active report notice: a later
+report for the same requirement updates that notice in place (and syncs the update to
+connected PCs) instead of adding another, and old duplicates fold into the newest one. Decision, blocked, error and explicit `--action` reports notify
 by default; notification preferences can be set per type, PC, workspace and AI, and
 turning notifications off never stops reports arriving.
 

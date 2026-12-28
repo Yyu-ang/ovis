@@ -108,14 +108,14 @@ const SPECS: Readonly<Record<string, Spec>> = {
     flags: [
       ["--type <type>", "delivery (default), progress, finding, decision, blocked or error"],
       ["--action", "Mark the report as needing a person's action"],
-      ["--next <text>", "Optional concrete next step (<= 80 chars), shown separately from the summary"],
+      ["--next <text>", "Optional concrete next step (<= 80 chars), shown separately from the summary; omit when there is no real next step"],
       ["--link <label>=<url>", "Optional real PR/issue/artifact link (http/https), repeatable up to 5"],
       ["--detail <text>", "Optional long report body (not counted toward the 100-character summary limit)"],
       ["--detail-file <path>", "Read the optional long report body from a UTF-8 file (alias: --body-file)"],
       ["--requirement <REQ-id>", "Link the report to a Team Desk requirement card"],
       ["--context", "Print the detected machine, workspace, AI, pane and session"],
     ],
-    more: "The visible summary is at most 100 characters (machine + workspace + AI + body + jump label).\n--next, --link and optional detail (up to 20000 characters) are structured fields outside that limit. Prints one JSON line: delivered, queued, duplicate or failed.",
+    more: "The visible summary is at most 100 characters (machine + workspace + AI + body + jump label).\n--next, --link and optional detail (up to 20000 characters) are structured fields outside that limit. Prints one JSON line: delivered, updated, queued, duplicate or failed.",
   },
   task: {
     command: "task", passThrough: true,

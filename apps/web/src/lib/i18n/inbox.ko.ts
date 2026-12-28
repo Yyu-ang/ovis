@@ -1,5 +1,6 @@
 export const INBOX_KO: Record<string, string> = {
   "Unread": "읽지 않음",
+  "Updated": "업데이트됨",
   "AI": "AI",
   "Type": "유형",
   "All AIs": "모든 AI",

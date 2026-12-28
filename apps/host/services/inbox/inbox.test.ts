@@ -209,6 +209,28 @@ describe("cross-PC incremental sync", () => {
     const saved = JSON.parse(readFileSync(join(officeDir, "inbox.json"), "utf8")) as { cursors: Record<string, { seq: number }> };
     expect(Object.values(saved.cursors)[0]?.seq).toBe(1);
   });
+
+  it("syncs an in-place requirement update to a connected PC without adding a second notice", async () => {
+    const remote = new InboxStore(dir());
+    const first = remote.post(report({ id: "sync-first-1", machine: "xyp", workspace: "ovis", ai: "claude", type: "progress", body: "正在修复", requirement_id: "REQ-abcd1234" }));
+    if (!first.ok) throw new Error("expected delivery");
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? new URL(input) : input instanceof URL ? input : new URL(input.url);
+      return handleInboxRequest(new Request(url), url, url.pathname, remote, false);
+    }) as typeof fetch;
+    const office = new InboxStore(dir(), { peers: () => [{ id: "xyp", name: "xyp", url: "http://peer.test", token: "t" }], fetch: fakeFetch });
+    await office.syncPeers();
+    expect(office.list().reports.map((item) => [item.id, item.body])).toEqual([["sync-first-1", "正在修复"]]);
+    office.mark("sync-first-1", { read: true, handled: true });
+
+    const second = remote.post(report({ id: "sync-second-1", machine: "xyp", workspace: "ovis", ai: "claude", type: "delivery", body: "已解决，PR #52 待审核", requirement_id: "REQ-abcd1234", next_step: "审核 PR #52" }));
+    expect(second.ok && second.outcome).toBe("updated");
+    await office.syncPeers();
+    const synced = office.list().reports;
+    expect(synced).toHaveLength(1);
+    expect(synced[0]).toMatchObject({ id: "sync-first-1", body: "已解决，PR #52 待审核", next_step: "审核 PR #52", read_at: null, handled_at: null });
+    expect(synced[0]?.updated_at).toBeDefined();
+  });
 });
 
 describe("inbox HTTP routes and notification preferences", () => {
@@ -296,8 +318,9 @@ describe("inbox HTTP routes and notification preferences", () => {
     expect(second.ok && second.outcome).toBe("updated");
     if (!second.ok) return;
     expect(second.report.id).toBe("req-first");
-    expect(second.report.seq).toBe(1);
+    expect(second.report.seq).toBe(2);
     expect(second.report.created_at).toBe(first.report.created_at);
+    expect(second.report.updated_at).toBeDefined();
     expect(second.report.body).toBe("问题已解决，PR #52 待审核。");
     expect(second.report.next_step).toBe("审核 PR #52");
     expect(second.report.read_at).toBeNull();
@@ -314,7 +337,30 @@ describe("inbox HTTP routes and notification preferences", () => {
     if (!cleared.ok) return;
     expect(cleared.report.next_step).toBeUndefined();
     expect(cleared.report.links).toBeUndefined();
+    expect(cleared.report.seq).toBe(3);
     expect(store.list().reports).toHaveLength(1);
+  });
+
+  it("collapses duplicate active notices for one requirement on load and keeps the newest", () => {
+    const stateDir = dir();
+    const seed = new InboxStore(stateDir);
+    const first = seed.post(report({ id: "legacy-0001", body: "旧进展", type: "progress", requirement_id: "REQ-abcd1234" }), new Date("2026-12-28T09:00:00.000Z"));
+    if (!first.ok) throw new Error("expected delivery");
+    const raw = JSON.parse(readFileSync(join(stateDir, "inbox.json"), "utf8")) as { seq: number; reports: InboxReport[] };
+    const base = raw.reports[0]!;
+    raw.reports.push({ ...base, id: "legacy-0002", seq: 2, body: "最新进展", created_at: "2026-12-28T10:00:00.000Z" });
+    raw.reports.push({ ...base, id: "legacy-0003", seq: 3, body: "已归档", archived_at: "2026-12-28T09:00:00.000Z" });
+    raw.seq = 3;
+    writeFileSync(join(stateDir, "inbox.json"), JSON.stringify(raw), "utf8");
+
+    const store = new InboxStore(stateDir);
+    expect(store.list().reports.map((item) => item.id)).toEqual(["legacy-0002"]);
+    const all = store.list({ include_archived: true }).reports.filter((item) => item.requirement_id === "REQ-abcd1234");
+    expect(all.map((item) => item.id).sort()).toEqual(["legacy-0001", "legacy-0002", "legacy-0003"]);
+    expect(all.find((item) => item.id === "legacy-0001")?.archived_at).not.toBeNull();
+    const next = store.post(report({ id: "legacy-0004", body: "问题已解决，PR #52 待审核", type: "delivery", requirement_id: "REQ-abcd1234" }));
+    expect(next.ok && next.outcome).toBe("updated");
+    expect(store.list().reports.map((item) => [item.id, item.body])).toEqual([["legacy-0002", "问题已解决，PR #52 待审核"]]);
   });
 
   it("rejects malformed filters and reports", async () => {
@@ -454,5 +500,21 @@ describe("notification center open items, priority and structured fields", () =>
     const store = new InboxStore(dir(), { onReport: (item) => seen.push(item.id) });
     store.post(report({ id: "callback-01", requirement_id: "REQ-abcd1234" }));
     expect(seen).toEqual(["callback-01"]);
+  });
+  it("keeps one active notice when a report for the same requirement arrives from a peer", () => {
+    const office = new InboxStore(dir());
+    const localFirst = office.post(report({ id: "office-notice", body: "本地进展", type: "progress", requirement_id: "REQ-abcd1234" }), new Date("2026-12-28T10:00:00.000Z"));
+    if (!localFirst.ok) throw new Error("expected delivery");
+    const younger = new InboxStore(dir());
+    const remoteLater = younger.post(report({ id: "remote-notice", body: "问题已解决，PR #52 待审核", type: "decision", action: true, requirement_id: "REQ-abcd1234" }), new Date("2026-12-28T10:05:00.000Z"));
+    if (!remoteLater.ok) throw new Error("expected delivery");
+    const stale = new InboxStore(dir());
+    stale.post(report({ id: "stale-notice", body: "更早的进展", type: "progress", requirement_id: "REQ-abcd1234" }), new Date("2026-12-28T09:00:00.000Z"));
+
+    expect(office.importReports(younger.syncSince(0).reports)).toMatchObject({ added: 1, duplicate: 0, updated: 0 });
+    expect(office.list().reports.map((item) => item.id)).toEqual(["remote-notice"]);
+    expect(office.list({ include_archived: true }).reports.find((item) => item.id === "office-notice")?.archived_at).not.toBeNull();
+    expect(office.importReports(stale.syncSince(0).reports)).toMatchObject({ added: 0, duplicate: 1, updated: 0 });
+    expect(office.list().reports.map((item) => item.id)).toEqual(["remote-notice"]);
   });
 });

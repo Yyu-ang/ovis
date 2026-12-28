@@ -67,7 +67,7 @@ const inboxPriority = (report: InboxReportView): number => reportPriority(report
 
 /** Orders the loaded reports by the chosen sort key; priority (the default) mirrors the server pending order. */
 export function sortInboxReports(reports: readonly InboxReportView[], sort: InboxSort, typeOf: (type: ReportType) => string): InboxReportView[] {
-  const time = (report: InboxReportView): number => { const value = Date.parse(report.created_at); return Number.isNaN(value) ? 0 : value; };
+  const time = (report: InboxReportView): number => { const value = Date.parse(report.updated_at ?? report.created_at); return Number.isNaN(value) ? 0 : value; };
   const newest = (a: InboxReportView, b: InboxReportView): number => time(b) - time(a);
   const copy = [...reports];
   switch (sort) {
@@ -682,7 +682,8 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
               <span className={cn("inbox-type", TYPE_CLASS[report.type])}>{typeLabel(report.type)}</span>
               {priority === 2 && <span className="inbox-priority is-urgent">{t("Needs action")}</span>}
               {priority === 1 && <span className="inbox-priority is-important">{t("Important delivery")}</span>}
-              <span className="inbox-time">{formatTime(report.created_at)}</span>
+              {report.updated_at !== undefined && <span className="inbox-state">{t("Updated")}</span>}
+              <span className="inbox-time">{formatTime(report.updated_at ?? report.created_at)}</span>
             </div>
             <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.ai}</span></div>
             <div className="inbox-body">{report.body.replace(/^["\u201c](.*)["\u201d]$/s, "$1")}</div>

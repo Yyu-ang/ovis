@@ -1,5 +1,6 @@
 export const INBOX_ZH: Record<string, string> = {
   "Unread": "未读",
+  "Updated": "已更新",
   "AI": "AI",
   "Type": "类型",
   "All AIs": "全部 AI",
