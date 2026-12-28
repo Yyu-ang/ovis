@@ -1507,6 +1507,28 @@ describe("team AI assist, fleet templates and coordinator auto-recover (#30/#31/
     teamStore.close();
   });
 
+  it("regenerates a fleet executor from the current template values when the list changed", () => {
+    const { teamStore } = store();
+    const applied = applyFleetTemplates(teamConfigFrom({ ...team, coordinator: null, fleet_templates: fleet })!, fleet);
+    const updatedFleet: readonly TeamFleetTemplate[] = [
+      { ...fleet[0]!, model: "pi-model-next", thinking_level: "max", purpose: "审计" },
+      fleet[1]!,
+    ];
+    expect(teamStore.saveTeam({ ...applied.team, fleet_templates: updatedFleet }).ok).toBe(true);
+    const created = teamStore.createTask("main", "pick the updated fleet template", []);
+    if (!created.ok) throw new Error("create failed");
+    const id = created.value.id;
+    const submitted = teamStore.submitPlan(id, {
+      ...plan, executor_id: "fleet-tpl-1", title: "Updated fleet plan", requirement_id: id, requirement_version: 1,
+    });
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok) return;
+    expect(submitted.value.plan).toMatchObject({ executor_id: "fleet-tpl-1", model: "pi-model-next", thinking_level: "max", purpose: "审计" });
+    const saved = teamStore.state().teams.find((item) => item.id === "main");
+    expect(saved?.executors.find((member) => member.id === "fleet-tpl-1")).toMatchObject({ model: "pi-model-next", thinking_level: "max", purpose: "审计" });
+    teamStore.close();
+  });
+
   it("AI assist suggests session and ACP coordinators with workspaces without saving", () => {
     const teamStore = new TeamStore(mkdtempSync(join(tmpdir(), "ovis-team-assist-")), senderWithDiscovery());
     const result = teamStore.suggestTeamConfig();
