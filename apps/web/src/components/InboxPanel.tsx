@@ -748,14 +748,14 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
             <div className="inbox-card-top">
               <input type="checkbox" className="inbox-card-select" checked={selected.has(report.id)}
                 aria-label={t("Select report")} onChange={() => toggleSelected(report.id)} />
-              <span className="inbox-card-title">{report.workspace}</span>
+              <span className="inbox-card-title">{report.workspace.trim() || "unknown"}</span>
               <span className={cn("inbox-type", TYPE_CLASS[report.type])}>{typeLabel(report.type)}</span>
               {priority === 2 && <span className="inbox-priority is-urgent">{t("Needs action")}</span>}
               {priority === 1 && <span className="inbox-priority is-important">{t("Important delivery")}</span>}
               {report.updated_at !== undefined && <span className="inbox-state">{t("Updated")}</span>}
               <span className="inbox-time">{formatTime(report.updated_at ?? report.created_at)}</span>
             </div>
-            <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.ai}</span></div>
+            <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.workspace.trim() || "unknown"} · {report.ai}</span></div>
             <div className="inbox-body">{report.body.replace(/^["\u201c](.*)["\u201d]$/s, "$1")}</div>
             {report.next_step !== undefined && (
               <div className="inbox-next" data-testid="inbox-next">

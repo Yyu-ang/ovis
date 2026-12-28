@@ -176,11 +176,12 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
   const text = (key: string, max = TEXT_MAX): string | null => typeof row[key] === "string" && row[key].length > 0 && row[key].length <= max ? row[key] : null;
   const optionalText = (key: string, max = TEXT_MAX): string | undefined | null => row[key] === undefined ? undefined : text(key, max);
   const machine = text("machine");
-  const workspace = text("workspace");
+  const wsText = text("workspace");
+  const workspace = wsText === null || wsText.trim() === "" ? "unknown" : wsText.trim();
   const ai = text("ai");
   const body = text("body", 400);
   const type = row.type;
-  if (machine === null || workspace === null || ai === null || body === null || !isReportType(type)) return null;
+  if (machine === null || ai === null || body === null || !isReportType(type)) return null;
   const detail = optionalText("detail", REPORT_DETAIL_MAX_CHARS); if (detail === null) return null;
   const id = optionalText("id", 64);
   if (id === null) return null;
