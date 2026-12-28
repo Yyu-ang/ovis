@@ -43,4 +43,16 @@ export const INBOX_ZH: Record<string, string> = {
   "Could not open the link.": "无法打开链接，请检查后重试。",
   "Search reports…": "搜索汇报…",
   "Priority": "优先级",
+  "Select all": "全选",
+  "Deselect all": "取消全选",
+  "Select report": "选择这条汇报",
+  "{count} selected": "已选 {count} 条",
+  "Delete selected": "删除所选",
+  "Clear read": "清空已读",
+  "Delete this report?": "删除这条汇报？",
+  "Delete {count} selected reports?": "删除所选的 {count} 条汇报？",
+  "Clear all read reports?": "清空全部已读汇报？",
+  "This cannot be undone.": "此操作无法撤销。",
+  "Unread reports stay. This cannot be undone.": "未读汇报会保留，此操作无法撤销。",
 };
+

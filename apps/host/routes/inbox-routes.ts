@@ -1,5 +1,5 @@
 import { badRequest, isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
-import { inboxNotifyPrefsFrom, isReportType, reportInputFrom, type InboxFilter, type InboxReport } from "../../../packages/protocol/inbox.ts";
+import { inboxDeleteIdsFrom, inboxNotifyPrefsFrom, isReportType, reportInputFrom, type InboxFilter, type InboxReport } from "../../../packages/protocol/inbox.ts";
 import type { InboxStore } from "../services/inbox/inbox.ts";
 
 /** The AI report center: local post, filters, read/handled/archive/delete, preferences, notifications and incremental sync. */
@@ -103,6 +103,17 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
     return jsonResponse({ deleted: true });
   }
 
+  if (pathname === "/api/inbox/delete-bulk" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    const ids = inboxDeleteIdsFrom(body);
+    if (ids === null) return badRequest("invalid_body", "Expected { ids: string[] } with 1 to 500 report ids");
+    return jsonResponse({ deleted: store.removeMany(ids) });
+  }
+
+  if (pathname === "/api/inbox/delete-read" && request.method === "POST") {
+    return jsonResponse({ deleted: store.removeRead() });
+  }
+
   return jsonResponse({ error: { code: "not_found", message: "unknown inbox endpoint" } }, 404);
 }
 
@@ -126,3 +137,4 @@ function withoutDetail(report: InboxReport): InboxReport {
   delete copy.detail;
   return copy;
 }
+

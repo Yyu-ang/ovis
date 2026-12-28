@@ -394,6 +394,20 @@ inbox/delete  POST
   wrong  404 not_found "unknown inbox endpoint"
   beside 1 56 56 2 2 2 1 1 1 56 56 2 57 57 56
 
+inbox/delete-bulk  POST
+  lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
+  hub    owner guest: sent 75s
+  hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
+  wrong  404 not_found "unknown inbox endpoint"
+  beside 1 56 56 2 2 2 1 1 1 56 56 2 57 57 56
+
+inbox/delete-read  POST
+  lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
+  hub    owner guest: sent 75s
+  hub    watch: GET HEAD OPTIONS: sent 75s | POST PUT PATCH DELETE: 403 read_only
+  wrong  404 not_found "unknown inbox endpoint"
+  beside 1 56 56 2 2 2 1 1 1 56 56 2 57 57 56
+
 inbox/mark  POST
   lists  pc=api local=yes held=80 slow=no watch=read/read/read hub=read panel=no
   hub    owner guest: sent 75s

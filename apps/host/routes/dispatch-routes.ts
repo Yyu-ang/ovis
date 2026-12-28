@@ -35,7 +35,7 @@ export const DISPATCH_MUTATIONS = {
     "/api/runtime/move", "/api/runtime/move/install", "/api/runtime/move-suggestion", "/api/runtime/move/stop", "/api/runtime/move/stop-all", "/api/runtime/move/end-previous", "/api/runtime/move/reopen",
     "/api/updates/install", "/api/updates/check", "/api/updates/cancel", "/api/herdr/update",
     "/api/usage/peer",
-    "/api/inbox/reports", "/api/inbox/mark", "/api/inbox/mark-all-read", "/api/inbox/delete", "/api/inbox/preferences",
+    "/api/inbox/reports", "/api/inbox/mark", "/api/inbox/mark-all-read", "/api/inbox/delete", "/api/inbox/delete-bulk", "/api/inbox/delete-read", "/api/inbox/preferences",
     "/api/team/remote-send", "/api/team/teams", "/api/team/tasks",
     "/api/team/tasks/:id/plan", "/api/team/tasks/:id/confirm", "/api/team/tasks/:id/dispatch", "/api/team/tasks/:id/return",
     "/api/team/tasks/:id/archive", "/api/team/tasks/:id/prepare", "/api/team/tasks/:id/queue-cancel", "/api/team/tasks/:id/queue-up", "/api/team/tasks/:id/delete",
@@ -69,3 +69,4 @@ export const DISPATCH_READS: ReadonlySet<string> = new Set([
   "workspace/git/log", "workspace/git/branches", "workspace/git/show", "workspace/pr", "workspace/pr/log",
   "worktree/list", "worktree/inventory", "fs/stat", "fs/file", "fs/favicon", "fs/text",
 ].map(path => `/api/${path}`));
+

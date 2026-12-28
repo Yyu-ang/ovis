@@ -43,4 +43,16 @@ export const INBOX_JA: Record<string, string> = {
   "Could not open the link.": "リンクを開けませんでした。確認して再試行してください。",
   "Search reports…": "レポートを検索…",
   "Priority": "優先度",
+  "Select all": "すべて選択",
+  "Deselect all": "選択をすべて解除",
+  "Select report": "このレポートを選択",
+  "{count} selected": "{count} 件選択中",
+  "Delete selected": "選択項目を削除",
+  "Clear read": "既読を削除",
+  "Delete this report?": "このレポートを削除しますか？",
+  "Delete {count} selected reports?": "選択した {count} 件のレポートを削除しますか？",
+  "Clear all read reports?": "既読のレポートをすべて削除しますか？",
+  "This cannot be undone.": "この操作は取り消せません。",
+  "Unread reports stay. This cannot be undone.": "未読のレポートは残ります。この操作は取り消せません。",
 };
+
