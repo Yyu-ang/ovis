@@ -32,7 +32,7 @@ Flags:
   --session <id>         override the session
   --id <report_id>       reuse one report id when retrying
   --jump <label>         jump button text (default ${REPORT_JUMP_LABEL})
-  --next <text>          optional next-step suggestion (<= ${REPORT_MAX_NEXT_STEP_CHARS} chars), shown separately from the summary
+  --next <text>          optional real next step (<= ${REPORT_MAX_NEXT_STEP_CHARS} chars), shown separately; omit when there is none
   --link <label>=<url>   optional real PR/issue/artifact link (http/https), repeatable up to ${REPORT_MAX_LINKS}
   --dedupe-key <key>     explicit repeat-suppression key
   --requirement <REQ-id> link this report to a Team Desk requirement (optional; standalone otherwise)
@@ -42,8 +42,8 @@ Flags:
 The visible summary (machine + workspace + AI + body + jump label) must be at most ${REPORT_MAX_CHARS} characters.
 The optional --next suggestion and --link entries are structured fields outside that 100-character summary.
 The optional long body may be up to ${REPORT_DETAIL_MAX_CHARS} characters; lists and notifications show the short summary.
-Prints one JSON line whose outcome is delivered, queued, duplicate, failed or context.
-Exit codes: 0 delivered/duplicate/queued/context, 1 failed, 2 bad arguments.
+Prints one JSON line whose outcome is delivered, updated, queued, duplicate, failed or context.
+Exit codes: 0 delivered/updated/duplicate/queued/context, 1 failed, 2 bad arguments.
 delivered means this PC stored the report; other PCs receive it on the next sync (poll every ${6} s by default).
 `;
 
@@ -378,6 +378,7 @@ export type ReportTransport = (path: string, init?: RequestInit) => Promise<Resp
 
 type PostResult =
   | { readonly kind: "delivered"; readonly report?: unknown }
+  | { readonly kind: "updated"; readonly report?: unknown }
   | { readonly kind: "duplicate"; readonly report?: unknown }
   | { readonly kind: "failed"; readonly error: { readonly code: string; readonly message: string; readonly length?: number; readonly max?: number } }
   | { readonly kind: "offline"; readonly error: { readonly code: string; readonly message: string } };
@@ -408,6 +409,7 @@ async function postOne(transport: ReportTransport, input: InboxReportInput, toke
   try { body = await response.json() as InboxPostBody; } catch { /* keep null */ }
   if (response.status === 201 || response.status === 200) {
     if (body?.outcome === "duplicate") return { kind: "duplicate", ...(body.report === undefined ? {} : { report: body.report }) };
+    if (body?.outcome === "updated") return { kind: "updated", ...(body.report === undefined ? {} : { report: body.report }) };
     return { kind: "delivered", ...(body?.report === undefined ? {} : { report: body.report }) };
   }
   const code = typeof body?.error?.code === "string" ? body.error.code : `http_${response.status}`;
@@ -514,7 +516,7 @@ export async function flushQueue(transport: ReportTransport, stateDir: string, t
     if (offline) break;
     const result = await postOne(transport, item, token);
     if (result.kind === "offline") { offline = true; break; }
-    // delivered, duplicate, and reports the host will never accept (too long/invalid) leave the queue
+    // delivered, updated, duplicate, and reports the host will never accept (too long/invalid) leave the queue
     if (item.id !== undefined) settled.add(item.id);
   }
   if (settled.size > 0) {
@@ -613,7 +615,7 @@ export async function runReportCommand(args: readonly string[], deps: Partial<Re
   // flush anything queued while the host was down before sending this new report
   const flushed = await flushQueue(transport, stateDir, token);
   const result = await postOne(transport, input, token);
-  if (result.kind === "delivered" || result.kind === "duplicate") {
+  if (result.kind === "delivered" || result.kind === "updated" || result.kind === "duplicate") {
     stdout(`${JSON.stringify({
       outcome: result.kind, delivery: "local", center_sync: result.kind === "duplicate" ? "already_stored" : "pending",
       ...(flushed.delivered > 0 ? { queued_delivered: flushed.delivered } : {}),

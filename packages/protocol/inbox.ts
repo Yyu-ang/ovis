@@ -63,6 +63,8 @@ export interface InboxReport extends InboxReportInput {
   readonly origin_host: string;
   readonly seq: number;
   readonly created_at: string;
+  /** Set when a later report for the same requirement updated this notice in place (ISO time). */
+  readonly updated_at?: string;
   readonly read_at: string | null;
   readonly handled_at: string | null;
   readonly archived_at: string | null;
@@ -204,6 +206,7 @@ export function isInboxReport(value: unknown): value is InboxReport {
     && typeof row.origin_host === "string" && row.origin_host.length > 0 && row.origin_host.length <= 128
     && Number.isSafeInteger(row.seq) && (row.seq as number) >= 0
     && typeof row.created_at === "string"
+    && (row.updated_at === undefined || (typeof row.updated_at === "string" && row.updated_at.length > 0 && row.updated_at.length <= 40))
     && (row.read_at === null || typeof row.read_at === "string")
     && (row.handled_at === null || typeof row.handled_at === "string")
     && (row.archived_at === null || typeof row.archived_at === "string");

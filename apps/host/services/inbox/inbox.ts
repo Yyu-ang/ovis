@@ -29,6 +29,11 @@ const DEDUPE_WINDOW_MS = 60 * 60_000;
 const QUEUE_FILE = "inbox-queue.json";
 const PREFS_FILE = "inbox-prefs.json";
 
+/** Recency key of one report version: a later in-place update beats the original report. */
+function reportVersion(report: Pick<InboxReport, "updated_at" | "created_at">): string {
+  return report.updated_at ?? report.created_at;
+}
+
 /**
  * Durable inbox shared by local CLI reports, reports synced from other PCs, and notification preferences.
  * Mutations are synchronous and atomic (temp file + rename), so one process cannot interleave a write.
@@ -70,7 +75,26 @@ export class InboxStore {
       backfilled = true;
       return { ...item, requirement_id: found[0] };
     });
-    if (backfilled) this.save();
+    // One requirement keeps one active notice: collapse duplicates left by an older build by keeping
+    // the newest active report and archiving the rest (they stay in history, nothing is deleted).
+    const activeIndex = new Map<string, number>();
+    let collapsed = false;
+    const collapsedAt = new Date().toISOString();
+    for (let index = 0; index < this.doc.reports.length; index++) {
+      const item = this.doc.reports[index]!;
+      if (item.requirement_id === undefined || item.archived_at !== null) continue;
+      const seen = activeIndex.get(item.requirement_id);
+      if (seen === undefined) { activeIndex.set(item.requirement_id, index); continue; }
+      const kept = this.doc.reports[seen]!;
+      if (reportVersion(item) > reportVersion(kept)) {
+        this.doc.reports[seen] = { ...kept, archived_at: collapsedAt };
+        activeIndex.set(item.requirement_id, index);
+      } else {
+        this.doc.reports[index] = { ...item, archived_at: collapsedAt };
+      }
+      collapsed = true;
+    }
+    if (backfilled || collapsed) this.save();
     this.hostId = this.doc.host_id;
     this.prefs = this.readPrefs();
   }
@@ -160,32 +184,7 @@ export class InboxStore {
     if (input.requirement_id !== undefined) {
       const existing = this.doc.reports.find((item) => item.requirement_id === input.requirement_id && item.archived_at === null);
       if (existing !== undefined) {
-        const updated: InboxReport = {
-          ...(input.dedupe_key === undefined ? {} : { dedupe_key: input.dedupe_key }),
-          id: existing.id,
-          machine: input.machine,
-          ...(input.machine_id === undefined ? {} : { machine_id: input.machine_id }),
-          workspace: input.workspace,
-          ...(input.workspace_id === undefined ? {} : { workspace_id: input.workspace_id }),
-          ai: input.ai,
-          ...(input.ai_id === undefined ? {} : { ai_id: input.ai_id }),
-          ...(input.session_id === undefined ? {} : { session_id: input.session_id }),
-          ...(input.pane_id === undefined ? {} : { pane_id: input.pane_id }),
-          type: input.type,
-          body: input.body,
-          ...(input.detail === undefined ? {} : { detail: input.detail }),
-          action: input.action,
-          ...(input.next_step === undefined ? {} : { next_step: input.next_step }),
-          ...(input.links === undefined ? {} : { links: input.links }),
-          ...(input.requirement_id === undefined ? {} : { requirement_id: input.requirement_id }),
-          jump_label: jumpLabel,
-          origin_host: existing.origin_host,
-          seq: existing.seq,
-          created_at: existing.created_at,
-          read_at: null,
-          handled_at: null,
-          archived_at: null,
-        };
+        const updated = this.updateNotice(existing, input, jumpLabel, now);
         this.replace(updated);
         this.onReport?.(updated);
         this.notifyDelivered(updated);
@@ -212,6 +211,40 @@ export class InboxStore {
     this.onReport?.(report);
     this.notifyDelivered(report);
     return { ok: true, outcome: "delivered", report };
+  }
+
+  /**
+   * Fold a later report into the requirement's one active notice: new content and structured fields,
+   * fresh unread/pending state, a new seq so peers sync the update, and origin_host moved to this PC.
+   */
+  private updateNotice(existing: InboxReport, input: InboxReportInput, jumpLabel: string, now: Date): InboxReport {
+    return {
+      ...(input.dedupe_key === undefined ? {} : { dedupe_key: input.dedupe_key }),
+      id: existing.id,
+      machine: input.machine,
+      ...(input.machine_id === undefined ? {} : { machine_id: input.machine_id }),
+      workspace: input.workspace,
+      ...(input.workspace_id === undefined ? {} : { workspace_id: input.workspace_id }),
+      ai: input.ai,
+      ...(input.ai_id === undefined ? {} : { ai_id: input.ai_id }),
+      ...(input.session_id === undefined ? {} : { session_id: input.session_id }),
+      ...(input.pane_id === undefined ? {} : { pane_id: input.pane_id }),
+      type: input.type,
+      body: input.body,
+      ...(input.detail === undefined ? {} : { detail: input.detail }),
+      action: input.action,
+      ...(input.next_step === undefined ? {} : { next_step: input.next_step }),
+      ...(input.links === undefined ? {} : { links: input.links }),
+      ...(input.requirement_id === undefined ? {} : { requirement_id: input.requirement_id }),
+      jump_label: jumpLabel,
+      origin_host: this.hostId,
+      seq: ++this.doc.seq,
+      created_at: existing.created_at,
+      updated_at: now.toISOString(),
+      read_at: null,
+      handled_at: null,
+      archived_at: null,
+    };
   }
 
   private notifyDelivered(report: InboxReport): void {
@@ -315,23 +348,44 @@ export class InboxStore {
     return { reports, cursor: this.doc.seq, host_id: this.hostId };
   }
 
-  importReports(reports: readonly InboxReport[]): { added: number; duplicate: number } {
-    const existing = new Set(this.doc.reports.map((item) => item.id));
+  importReports(reports: readonly InboxReport[]): { added: number; duplicate: number; updated: number } {
     const imported: InboxReport[] = [];
     let added = 0;
     let duplicate = 0;
+    let updated = 0;
+    const archivedAt = new Date().toISOString();
     for (const report of reports) {
-      if (!isInboxReport(report) || existing.has(report.id)) { duplicate++; continue; }
-      existing.add(report.id);
+      if (!isInboxReport(report)) { duplicate++; continue; }
+      const existingIndex = this.doc.reports.findIndex((item) => item.id === report.id);
+      if (existingIndex >= 0) {
+        const existing = this.doc.reports[existingIndex]!;
+        // A notice updated in place on its origin PC arrives again with the same id and a newer updated_at.
+        if (reportVersion(report) <= reportVersion(existing)) { duplicate++; continue; }
+        const local: InboxReport = { ...report, seq: ++this.doc.seq, read_at: null, handled_at: null, archived_at: null };
+        this.doc.reports[existingIndex] = local;
+        this.onReport?.(local);
+        imported.push(local);
+        updated++;
+        continue;
+      }
+      // Importing never creates a second active notice for one requirement: the newer report wins.
+      if (report.requirement_id !== undefined && report.archived_at === null) {
+        const active = this.doc.reports.filter((item) => item.requirement_id === report.requirement_id && item.archived_at === null);
+        if (active.some((item) => reportVersion(item) >= reportVersion(report))) { duplicate++; continue; }
+        if (active.length > 0) {
+          const stale = new Set(active.map((item) => item.id));
+          this.doc.reports = this.doc.reports.map((item) => stale.has(item.id) ? { ...item, archived_at: archivedAt } : item);
+        }
+      }
       const local: InboxReport = { ...report, seq: ++this.doc.seq };
       this.doc.reports.push(local);
       this.onReport?.(local);
       imported.push(local);
       added++;
     }
-    if (added > 0) this.save();
+    if (added > 0 || updated > 0) this.save();
     for (const report of imported) this.notifyDelivered(report);
-    return { added, duplicate };
+    return { added, duplicate, updated };
   }
 
   /** Reports newer than `after` in local seq order that should raise a desktop notification under the stored preferences. */
@@ -402,7 +456,7 @@ export class InboxStore {
             for (const [oldKey] of known) delete this.doc.cursors[oldKey];
             this.doc.cursors[key] = { host_id: body.host_id, seq: next };
             this.save();
-          } else if (added.added > 0) {
+          } else if (added.added + added.updated > 0) {
             this.save();
           }
         } catch { /* next poll retries from the last durable cursor */ }

@@ -1,6 +1,6 @@
 ---
 name: ovis-report
-version: 4
+version: 5
 description: Send a short, result-first proactive report (with optional long detail) to the Ovis notification center (Agent Inbox) when a task is delivered, blocked, needs a decision or PR review, hits an error, or finds something the user must know. Use from any agent session running under Ovis/herdr on any connected PC.
 ---
 
@@ -93,16 +93,17 @@ identical reports are deduplicated; use `--dedupe-key` for a stable identity acr
 - Source (machine / workspace / AI / pane) is detected from the herdr session. Run
   `ovis report --context` to see what will be attached. If detection fails, pass
   `--machine/--workspace/--ai/--pane` explicitly; the command refuses to guess rather than misattribute.
-- The result is JSON: `delivered`, `queued` (host unreachable; stored locally and sent when the host
-  returns), `duplicate`, or `failed`, with exit codes 0/1/2. `queued` is not delivered - do not claim
-  the user has seen it.
+- The result is JSON: `delivered`, `updated` (the requirement's one notice was updated in place),
+  `queued` (host unreachable; stored locally and sent when the host returns), `duplicate`, or
+  `failed`, with exit codes 0/1/2. `queued` is not delivered - do not claim the user has seen it.
 - Standalone reports carry no requirement id. When executing a Team Desk requirement, add
   `--requirement <REQ-id>` so the report links to that card. An action report on a dispatched
   requirement returns the card to needs_action for the user; it never auto-approves or dispatches.
   Queued reports and reports synced from another PC still link once delivered.
 - A Team Desk requirement keeps one active notification: later `--requirement` reports update that
-  linked notification in place and reset it to unread/pending instead of adding duplicates. Archive
-  the old report first if a separate new notice is really needed.
+  linked notification in place and reset it to unread/pending instead of adding duplicates; the
+  update also reaches connected PCs when it syncs. Archive the old report first if a separate new
+  notice is really needed.
 - The notification center keeps unhandled items in its default Pending view. Marking a report read
   does not resolve an action item; it leaves Pending only after the user marks it handled or archived.
 

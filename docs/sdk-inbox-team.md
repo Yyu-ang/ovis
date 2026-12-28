@@ -33,7 +33,11 @@ artifact). CLI flags: `ovis report ... --next "Check test results" --link "View 
 unhandled, non-archived items (read-but-unhandled stays; handled leaves), ordered with action items
 and linked deliveries first. `inbox.summary` counts `pending` (unhandled) and `needs_action`
 separately. An action report linked to a dispatched Team Desk card returns the card to
-`needs_action`; other reports never change card state. Team Desk UI defaults to active cards
+`needs_action`; other reports never change card state. A report with `requirement_id` (or
+`ovis task report`) keeps one active notice per requirement on every PC: a later report updates
+that notice in place (`outcome: "updated"`, new `seq`, `updated_at`, unread/pending again),
+peers upsert the same notice id when it syncs, and older duplicate active notices fold into the
+newest one. Team Desk UI defaults to active cards
 (refining / awaiting_confirm / awaiting_dispatch / needs_action), with dispatched and archived cards
 available under All.
 

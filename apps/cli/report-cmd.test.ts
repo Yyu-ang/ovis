@@ -177,6 +177,19 @@ describe("runReportCommand delivery, queueing and exit codes", () => {
     expect(refused.last()).toMatchObject({ outcome: "failed", error: { code: "report_too_long" } });
   });
 
+  it("prints the updated outcome when the host updated a requirement's existing notice", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "ovis-report-"));
+    const stream = io();
+    const code = await runReportCommand(["问题已解决，PR #52 待审核。", "--requirement", "REQ-abcd1234", "--next", "审核 PR #52"], {
+      env, stateDir, hostname: "xyp", stdout: stream.stdout, stderr: stream.stderr, machines: MACHINES,
+      transport: async (path) => path === "/api/inbox/reports"
+        ? Response.json({ outcome: "updated", report: { id: "r-1" } }, { status: 200 })
+        : Response.json({ machines: MACHINES }),
+    });
+    expect(code).toBe(0);
+    expect(stream.last()).toMatchObject({ outcome: "updated", delivery: "local", center_sync: "pending" });
+  });
+
   it("refuses a report over 100 visible characters before any post", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "ovis-report-"));
     let posts = 0;
