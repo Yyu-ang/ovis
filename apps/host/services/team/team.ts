@@ -1119,10 +1119,15 @@ export class TeamStore {
     if (entry === undefined) return null;
     const canonicalId = entry.id.startsWith("fleet-") ? entry.id : `fleet-${entry.id}`;
     const existing = team.executors.find((member) => member.id === canonicalId);
-    if (existing !== undefined) return existing.enabled ? { team, executor: existing, canonicalId } : null;
+    if (existing !== undefined && !existing.enabled) return null;
     const member = teamMemberFromFleetTemplate(entry, canonicalId);
     if (!isAllowedAgent(member)) return null;
-    return { team: { ...team, executors: [...team.executors, member] }, executor: member, canonicalId };
+    // Regenerate from the saved template so a coordinator picking its id follows the
+    // current machine/model/agent/thinking level/purpose, not a stale generated member.
+    const executors = existing === undefined
+      ? [...team.executors, member]
+      : team.executors.map((item) => item.id === canonicalId ? member : item);
+    return { team: { ...team, executors }, executor: member, canonicalId };
   }
 
   /** Coordinator submits the completed plan. Validated against the team's enabled executors/workspaces/machines. */
@@ -1148,7 +1153,7 @@ export class TeamStore {
     const baseTeam = this.doc.teams.find((item) => item.id === task.team_id);
     let team = baseTeam;
     const resolveExecutorId = (executorId: string): string => {
-      if (team === undefined || team.executors.some((member) => member.id === executorId)) return executorId;
+      if (team === undefined) return executorId;
       const generated = this.materializeFleetExecutor(team, executorId);
       if (generated === null) return executorId;
       team = generated.team;
