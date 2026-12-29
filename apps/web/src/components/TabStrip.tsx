@@ -1094,8 +1094,8 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
             </div>
           );
         }}</RosterPanes>)}
-        {webTabs && closable && machineId === "local" && !phoneRow && <WebTabItems workspace={workspace.workspace_id} />}
-        {!phoneRow && webTabs && closable && machineId === "local" ? (
+        {webTabs && closable && !phoneRow && <WebTabItems workspace={workspace.workspace_id} />}
+        {!phoneRow && webTabs && closable ? (
           <NewTabButtons onTerminal={newTerminal} prefetch={() => prefetchAgentKinds(machineId, fetchAgentKinds)} />
         ) : !phoneRow && (
           <button
