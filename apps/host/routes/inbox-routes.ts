@@ -104,7 +104,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
           !ids.every((id: unknown) => typeof id === "string" && id.length > 0 && id.length <= 256)) {
         return badRequest("invalid_body", "Expected read report revisions");
       }
-      return jsonResponse({ deleted: store.removeRead(new Set<string>(ids)) });
+      return jsonResponse({ deleted: store.removeReadRefs(new Set<string>(ids)) });
     }
     if (!isJsonObject(body) || typeof body.id !== "string") return badRequest("invalid_body", "Expected { id }");
     if ("delete_ref" in body) {

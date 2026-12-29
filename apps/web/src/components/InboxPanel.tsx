@@ -68,7 +68,7 @@ const inboxPriority = (report: InboxReportView): number => reportPriority(report
 
 /** The in-panel confirmation dialog guards every delete: one report, the selected reports, or all read reports. */
 export type InboxDeleteConfirm =
-  | { readonly kind: "single"; readonly ids: readonly [string]; readonly deleteRef?: string }
+  | { readonly kind: "single"; readonly ids: readonly [string]; readonly deleteRef?: string | undefined }
   | { readonly kind: "selected"; readonly ids: readonly string[] }
   | { readonly kind: "read" };
 

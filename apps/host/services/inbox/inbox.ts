@@ -335,7 +335,7 @@ export class InboxStore {
     return revision;
   }
 
-  removeRead(refs: ReadonlySet<string>): number {
+  removeReadRefs(refs: ReadonlySet<string>): number {
     const previous = this.doc.reports;
     const kept = previous.filter(item => item.read_at === null || !refs.has(this.revisions.get(item) ?? ""));
     if (kept.length === previous.length) return 0;

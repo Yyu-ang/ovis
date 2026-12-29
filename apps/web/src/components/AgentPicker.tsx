@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
-import { ChevronDown, Plus, Terminal } from "lucide-react";
+import { ChevronDown, Globe, Plus, Terminal } from "lucide-react";
 
 import type { AgentKind } from "../../../../packages/protocol/protocol.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
@@ -36,6 +36,8 @@ export interface AgentPickerProps {
   labelledBy: string;
   hints?: Readonly<Record<string, string>>;
   addAgent?: { label: string; onSelect: () => void } | undefined;
+  /** Web AI sessions (Web Muse, Web ChatGPT): rows that open a web tab instead of a terminal agent (#80). */
+  webAgents?: readonly { label: string; hint?: string; onSelect: () => void }[] | undefined;
   onChange: (kind: string) => void;
 }
 
@@ -46,7 +48,7 @@ function OptionMark({ kind }: { kind: string }) {
 /**
  * A select whose rows carry each agent's mark: a native <option> cannot hold an icon.
  */
-export const AgentPicker = forwardRef<HTMLButtonElement, AgentPickerProps>(function AgentPicker({ agents, value, shell = true, disabled, labelledBy, hints = {}, addAgent, onChange }, ref) {
+export const AgentPicker = forwardRef<HTMLButtonElement, AgentPickerProps>(function AgentPicker({ agents, value, shell = true, disabled, labelledBy, hints = {}, addAgent, webAgents = [], onChange }, ref) {
   const listId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -58,7 +60,8 @@ export const AgentPicker = forwardRef<HTMLButtonElement, AgentPickerProps>(funct
   const options: AgentKind[] = shell ? [{ kind: "", label: SHELL_LABEL }, ...agents] : agents;
   const selectedIndex = Math.max(0, options.findIndex((option) => option.kind === value));
   const selected = options[selectedIndex]!;
-  const addIndex = addAgent ? options.length : null;
+  const webStart = options.length;
+  const addIndex = addAgent ? options.length + webAgents.length : null;
 
   useEffect(() => {
     if (!open) return;
@@ -138,12 +141,13 @@ export const AgentPicker = forwardRef<HTMLButtonElement, AgentPickerProps>(funct
   const choose = (index: number): void => {
     setOpen(false);
     if (index === addIndex) addAgent!.onSelect();
+    else if (index >= webStart && webAgents[index - webStart] !== undefined) webAgents[index - webStart]!.onSelect();
     // the Add row can go while the list is open (the device turned into a watching one): its index is then no row
     else if (options[index] !== undefined) onChange(options[index].kind);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
-    const last = addIndex ?? options.length - 1;
+    const last = addIndex ?? options.length + webAgents.length - 1;
     if (!open) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === " ") {
         event.preventDefault();
@@ -154,7 +158,7 @@ export const AgentPicker = forwardRef<HTMLButtonElement, AgentPickerProps>(funct
     if (event.key === "Tab") {
       // a select-only combobox takes the row it is on as focus moves on, as a native select does;
       // leaving the Add row opens nothing
-      if (active === addIndex) setOpen(false);
+      if (active >= webStart) setOpen(false);
       else choose(active);
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -217,7 +221,32 @@ export const AgentPicker = forwardRef<HTMLButtonElement, AgentPickerProps>(funct
               {option.kind !== "" && hints[option.kind] !== undefined && <span className="menu-item-hint">{hints[option.kind]}</span>}
             </div>
           ))}
-          {addAgent && addIndex !== null && (
+          {webAgents.map((web, offset) => {
+            const index = webStart + offset;
+            return (
+              <div
+                id={`${listId}-${index}`}
+                key={web.label}
+                className={menuItemClasses(
+                  cn(
+                    "agent-picker-web shrink-0 [@media(pointer:coarse)]:min-h-[var(--touch-target)]",
+                    index === active ? "bg-hover text-text-strong" : "bg-transparent text-text",
+                  ),
+                  { bg: "custom", color: "custom", selected: false },
+                )}
+                role="option"
+                aria-selected={false}
+                data-active={index === active || undefined}
+                onPointerEnter={() => setActive(index)}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => choose(index)}
+              >
+                <span className="agent-picker-shell inline-flex flex-none"><Globe className="h-[var(--icon-size-md)] w-[var(--icon-size-md)] text-text-dim" aria-hidden="true" /></span>
+                <span className="menu-item-main">{web.label}</span>
+                {web.hint !== undefined && <span className="menu-item-hint">{web.hint}</span>}
+              </div>
+            );
+          })}          {addAgent && addIndex !== null && (
             <>
               <div role="separator" className="mx-[var(--space-2)] my-[var(--space-1)] h-[var(--hairline)] shrink-0 border-t border-border-hairline" />
               <div
