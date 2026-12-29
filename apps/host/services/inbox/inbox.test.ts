@@ -24,7 +24,7 @@ describe("InboxStore delivery and limits", () => {
     expect(result.report.seq).toBe(1);
     expect(result.report.read_at).toBeNull();
     expect(result.report.handled_at).toBeNull();
-    expect(store.summary()).toEqual({ unread: 1, pending: 1, needs_action: 0, last_seq: 1 });
+    expect(store.summary()).toEqual({ unread: 1, pending: 1, needs_action: 0, last_seq: 1, sync: [] });
   });
 
   it("accepts exactly 100 visible characters and refuses 101 without truncating", () => {
@@ -230,6 +230,65 @@ describe("cross-PC incremental sync", () => {
     expect(synced).toHaveLength(1);
     expect(synced[0]).toMatchObject({ id: "sync-first-1", body: "已解决，PR #52 待审核", next_step: "审核 PR #52", read_at: null, handled_at: null });
     expect(synced[0]?.updated_at).toBeDefined();
+  });
+
+  it("re-pulls from the start when the peer's store was reset, instead of skipping its reports forever", async () => {
+    const officeDir = dir();
+    let remote = new InboxStore(dir());
+    remote.post(report({ id: "before-reset-1", machine: "xyp", body: "one" }));
+    remote.post(report({ id: "before-reset-2", machine: "xyp", body: "two" }));
+    const calls: string[] = [];
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? new URL(input) : input instanceof URL ? input : new URL(input.url);
+      calls.push(`${url.pathname}${url.search}`);
+      return handleInboxRequest(new Request(url), url, url.pathname, remote, false);
+    }) as typeof fetch;
+    const office = new InboxStore(officeDir, {
+      peers: () => [{ id: "xyp", name: "xyp", url: "http://peer.test", token: "t" }],
+      fetch: fakeFetch,
+    });
+    await office.syncPeers();
+    expect(office.list().reports).toHaveLength(2);
+
+    // the peer's inbox.json is replaced (new host id, seq restarts): its new report sits below the old cursor
+    remote = new InboxStore(dir());
+    remote.post(report({ id: "after-reset-1", machine: "xyp", body: "three" }));
+    await office.syncPeers();
+    expect(calls.slice(-2)).toEqual(["/api/inbox/sync?after=2", "/api/inbox/sync?after=0"]);
+    expect(office.list().reports.map((item) => item.id).sort()).toEqual(["after-reset-1", "before-reset-1", "before-reset-2"]);
+
+    // and the cursor now tracks the new store, so the next poll is incremental again
+    await office.syncPeers();
+    expect(calls.at(-1)).toBe("/api/inbox/sync?after=1");
+    expect(office.list().reports).toHaveLength(3);
+  });
+
+  it("keeps a refused sync visible in the summary until the peer answers again", async () => {
+    const remote = new InboxStore(dir());
+    remote.post(report({ id: "status-report-1", machine: "xyp", body: "hello" }));
+    let refuse = true;
+    const fakeFetch = (async (input: string | URL | Request) => {
+      if (refuse) return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
+      const url = typeof input === "string" ? new URL(input) : input instanceof URL ? input : new URL(input.url);
+      return handleInboxRequest(new Request(url), url, url.pathname, remote, false);
+    }) as typeof fetch;
+    const office = new InboxStore(dir(), {
+      peers: () => [{ id: "xyp", name: "XYP", url: "http://peer.test", token: "t" }],
+      fetch: fakeFetch,
+    });
+    await office.syncPeers();
+    expect(office.list().reports).toHaveLength(0);
+    expect(office.summary().sync).toEqual([
+      expect.objectContaining({ peer_id: "xyp", peer_name: "XYP", state: "failed", cursor: 0, error: "http_401" }),
+    ]);
+
+    refuse = false;
+    await office.syncPeers();
+    expect(office.list().reports.map((item) => item.id)).toEqual(["status-report-1"]);
+    const [status] = office.summary().sync;
+    expect(status).toMatchObject({ peer_id: "xyp", state: "ok", cursor: 1 });
+    expect(status?.error).toBeUndefined();
+    expect(status?.last_success_at).toBeDefined();
   });
 });
 
