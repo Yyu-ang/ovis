@@ -1,4 +1,4 @@
-/** One independently authorized Web AI tab per socket. No general CDP transport. */
+/** One independently authorized Web AI tab per socket. The tab streams rrweb DOM events; no screencast, no CDP. */
 import type { ServerWebSocket } from "bun";
 import { randomBytes, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
@@ -90,7 +90,7 @@ export class ExtensionBridge {
         return new Response(null, { status: 403 });
       },
       websocket: {
-        perMessageDeflate: false, idleTimeout: 45, maxPayloadLength: 6 * 1024 * 1024,
+        perMessageDeflate: false, idleTimeout: 45, maxPayloadLength: 32 * 1024 * 1024,
         backpressureLimit: 1024 * 1024, closeOnBackpressureLimit: true,
         open: socket => { socket.data.timer = setTimeout(() => socket.close(4001), 5_000); },
         message: (socket, raw) => {
@@ -135,16 +135,25 @@ export class ExtensionBridge {
 
   private receive(link: Link, value: Record<string, unknown>): void {
     if (value["kind"] === "ping") { link.socket.send('{"kind":"pong"}'); return; }
-    const { address, kind, data, width, height, seq } = value;
+    const { address, kind, events, seq } = value;
     if (typeof address !== "string" || webAiProvider(address) !== webAiProvider(link.target.url)) throw refused();
     const parsed = new URL(address);
     link.address = parsed.origin + parsed.pathname;
-    if (kind === "frame") {
-      if (!positive(width) || !positive(height) || width > 32768 || height > 32768
-        || typeof data !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) throw refused();
-      link.events?.onFrame({ data: "data:image/jpeg;base64," + data, width, height });
+    if (kind === "rrweb") {
+      // rrweb events are opaque to the host; admit only the recorded shape (numeric type and
+      // timestamp, object data) in bounded batches. The replay validates the rest.
+      if (!Array.isArray(events) || events.length === 0 || events.length > 2000) throw refused();
+      for (const event of events) {
+        if (typeof event !== "object" || event === null) throw refused();
+        const { type, timestamp, data } = event as Record<string, unknown>;
+        if (!Number.isSafeInteger(type) || (type as number) < 0 || (type as number) > 16
+          || typeof timestamp !== "number" || !Number.isFinite(timestamp)
+          || typeof data !== "object" || data === null) throw refused();
+      }
+      if (link.events) for (const event of events) link.events.onRrweb?.(event);
       return;
     }
+    if (kind === "address") return;
     if (kind !== "result" || !positive(seq)) throw refused();
     const waiting = link.requests.get(seq);
     if (!waiting) return;
@@ -198,6 +207,7 @@ export class ExtensionBridge {
       },
       evaluate: async () => { throw refused(); },
       screenshot: async () => { throw refused(); },
+      requestSnapshot: async () => { await ask({ kind: "snapshot" }); },
       webAiOperation: async (provider, op) => {
         if (provider !== webAiProvider(link.target.url)) throw refused();
         return ask({ kind: "chat", operation: op });

@@ -7,6 +7,7 @@ import { useT, type Translate } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import type { BrowserControlView as Driven } from "../lib/useBrowserControl.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
+import { RrwebView } from "./RrwebView.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { CHAT_BUBBLE_CLS, CHAT_TURN_CLS, CHAT_TURN_USER_CLS } from "./chatClasses.ts";
 import { serverIdOfPath } from "../lib/shellMode.ts";
@@ -222,7 +223,9 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
       </div>
       {view === "web" ? (
         <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
-          {driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} {...(agent && { onHandBack: handBack })} external={external} touchInput />}
+          {external
+            ? <RrwebView id={id} active={active} onInput={driven.input} />
+            : driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} {...(agent && { onHandBack: handBack })} touchInput />}
         </div>
       ) : <>
         <div ref={log} className="chat-transcript min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {

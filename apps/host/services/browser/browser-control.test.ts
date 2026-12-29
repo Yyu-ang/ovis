@@ -963,7 +963,7 @@ describe("Web AI tasks", () => {
     let unreadable = false;
     page.evaluate = async script => {
       if (unreadable) throw new Error("Execution context unavailable");
-      if (script.includes("execCommand") || script.includes("submit.click")) return true;
+      if (script.includes('"op":"type"') || script.includes('"op":"submit"')) return true;
       return { url, messages: [], userId: "", ready: true, busy: false };
     };
     const task = await controls.webAi(id, key!, { op: "send", text: "test" });
@@ -985,8 +985,8 @@ describe("Web AI tasks", () => {
     let userId = "";
     let stops = 0;
     fake.opened[0]!.evaluate = async script => {
-      if (script.includes("execCommand") || script.includes("submit.click")) return true;
-      if (script.includes("stop.click")) { stops++; return true; }
+      if (script.includes('"op":"type"') || script.includes('"op":"submit"')) return true;
+      if (script.includes('"op":"stop"')) { stops++; return true; }
       return { url, ready: true, userId, busy: !!userId, messages: userId ? [{ role: "user", text: userId === "history" ? "old" : "repeat" }] : [] };
     };
     const task = await controls.webAi(id, key!, { op: "send", text: "repeat" });
@@ -1023,10 +1023,10 @@ describe("Web AI tasks", () => {
       let sent = false;
       let changeOnClick = false;
       fake.opened[0]!.evaluate = async script => {
-        if (script.includes("execCommand")) return true;
-        if (script.includes("submit.click")) { sent = true; button.dataset.testid = "stop-button"; return true; }
+        if (script.includes('"op":"type"')) return true;
+        if (script.includes('"op":"submit"')) { sent = true; button.dataset.testid = "stop-button"; return true; }
         if (!sent) return { url, ready: true, messages: [], userId: "", busy: false };
-        if (script.includes("stop.click") && changeOnClick) message.dataset.messageId = "two";
+        if (script.includes('"op":"stop"') && changeOnClick) message.dataset.messageId = "two";
         return runInNewContext(script, { document: win.document, location: win.location, getComputedStyle: win.getComputedStyle.bind(win) }) as unknown;
       };
       await controls.webAi(id, key!, { op: "send", text: "test" });
@@ -1049,7 +1049,7 @@ describe("Web AI tasks", () => {
     const messages: { role: string; text: string }[] = [];
     let userId = "";
     fake.opened[0]!.evaluate = async script => {
-      if (script.includes("execCommand") || script.includes("submit.click")) return true;
+      if (script.includes('"op":"type"') || script.includes('"op":"submit"')) return true;
       return { url, messages, userId, ready: true, busy: false };
     };
     const task = await controls.webAi(id, key!, { op: "send", text: "test" });
@@ -1077,9 +1077,9 @@ describe("Web AI tasks", () => {
     let busy = false;
     const messages = [{ role: "user", text: "old" }, { role: "assistant", text: "old answer" }];
     page.evaluate = async (script) => {
-      if (script.includes("execCommand")) return true;
-      if (script.includes("submit.click")) { sent++; return true; }
-      if (script.includes("stop.click")) { busy = false; return true; }
+      if (script.includes('"op":"type"')) return true;
+      if (script.includes('"op":"submit"')) { sent++; return true; }
+      if (script.includes('"op":"stop"')) { busy = false; return true; }
       return { messages, ready: true, url, userId: "", busy };
     };
     const first = await controls.webAi(id, key!, { op: "send", text: "one" });

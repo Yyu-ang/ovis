@@ -68,12 +68,16 @@ export interface ControlledPage {
   scroll(dx: number, dy: number): Promise<void>;
   /** the viewport as a PNG, base64 */
   screenshot(): Promise<string>;
+  /** an authorized tab: restart its rrweb recording so a fresh Meta + FullSnapshot is emitted */
+  requestSnapshot?: (() => Promise<void>) | undefined;
   close(): void;
 }
 
 export interface PageEvents {
   /** each frame the browser draws of the page */
   readonly onFrame: (frame: ControlFrame) => void;
+  /** one rrweb event recorded in an authorized existing tab; absent for the agent browser, which sends frames */
+  readonly onRrweb?: ((event: unknown) => void) | undefined;
   /** the page or its browser ended without being closed */
   readonly onExit: () => void;
 }

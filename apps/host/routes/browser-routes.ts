@@ -8,8 +8,8 @@ import {
   type BrowserPanel, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type BrowserTabUpdate,
 } from "../../../packages/protocol/browser-panel.ts";
 import {
-  ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, MAX_TYPED_TEXT, agentAction, personInput,
-  type ActionResult, type BrowserControl, type ControlStarted, type ControlState,
+  ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, MAX_TYPED_TEXT, RRWEB_SEGMENT, agentAction, personInput,
+  type ActionResult, type BrowserControl, type ControlStarted, type ControlState, type RrwebBatch,
 } from "../../../packages/protocol/browser-control.ts";
 import { isWebAiUrl } from "../../../packages/protocol/web-ai.ts";
 import { fromSdkCaller } from "../../../packages/protocol/delegation.ts";
@@ -115,6 +115,19 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
     agentHere();
     controls.endByAgent(id, key);
     return jsonResponse({ ended: true }, 200, NO_STORE);
+  }
+  if (rest.length === 1 && rest[0] === RRWEB_SEGMENT) {
+    setRequestRoute(`${BROWSER_PANELS_PATH}/:id/${CONTROL_SEGMENT}/${RRWEB_SEGMENT}`);
+    if (method !== "GET") return fail("method_not_allowed", "Use GET", 405);
+    // The recorded page is the person's to see, as its frame is: never an agent, an SDK caller or a watcher.
+    const windowRead = personCaller(route) || (!request.headers.has(KEY_HEADER) && request.headers.get("sec-fetch-site") === "same-origin");
+    if (!windowRead || permissions.readOnly || fromSdkCaller(request.headers)) {
+      throw new BrowserPanelRefused("browser_control_person_only");
+    }
+    const after = url.searchParams.get("after");
+    const seq = after === null ? undefined : Number(after);
+    if (seq !== undefined && !Number.isSafeInteger(seq)) return fail("invalid_query", "after is a whole number", 400);
+    return jsonResponse(await controls.rrweb(id, seq, request.signal) satisfies RrwebBatch, 200, NO_STORE);
   }
   if (rest.length === 1 && rest[0] === "web-ai") {
     setRequestRoute(`${BROWSER_PANELS_PATH}/:id/${CONTROL_SEGMENT}/web-ai`);
