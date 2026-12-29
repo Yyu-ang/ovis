@@ -53,6 +53,7 @@ import { AgentNews, MachineManager } from "../services/machines/machines.ts";
 import { omoPanes } from "../agents/omo/omo.ts";
 import { createOmoStatus, OMO_ALIASES, type OmoRest, type OmoStatus } from "../agents/omo/omo-status.ts";
 import { createHermesStatus, type HermesStatus } from "../agents/hermes/hermes-status.ts";
+import { createCodexStatus, type CodexStatus } from "../agents/codex/codex-live-status.ts";
 import { ownStatuses } from "../panes/own-status.ts";
 import type { OrderSequence } from "../platform/order-sequence.ts";
 import type { PendingInputs } from "../panes/pending-input.ts";
@@ -223,7 +224,21 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     onChange: (paneId, status) => { if (current()) broadcastAll(paneStatus(paneId, status)); },
     onContext: (paneId, context) => { if (current()) { contextChanged(paneId, context); options.onScreenContext?.(paneId, context); } },
   }), next => { hermes = next; if (!remoteHc) next.start(); }, old => old.stop());
-  let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }, { agent: "hermes", status: hermes, wraps: false }]), next => { ownStatus = next; });
+  // herdr reads a Codex turn from the Working line the TUI paints, and Codex 0.180 paints it in a shape that
+  // reading no longer matches: the pane reports idle for the whole turn, here and on every machine watching it
+  // (#110). The rollout transcript says the turn plainly (task_started/task_complete), so it is read here and
+  // told as herdr's own report would be: completions, the queue, alerts and the machine bridge all follow.
+  let codexLive: CodexStatus = lifetime.store((current) => createCodexStatus({
+    panes: () => roster.all(),
+    transcript: (pane) => paneTranscript(pane.pane_id, options.codexHome),
+    onChange: (paneId, status) => {
+      if (!current() || ownStatus.wraps(paneId)) return;
+      // a question herdr read on the screen stands over the rollout's work until it is answered
+      if (status === "working" && completions.current(paneId) === "blocked") return;
+      reportStatus(paneId, status, "codex");
+    },
+  }), next => { codexLive = next; if (!remoteHc) next.start(); }, old => old.stop());
+  let ownStatus: ReturnType<typeof ownStatuses> = lifetime.store(() => ownStatuses([{ agent: "codex", status: codexLive, wraps: false }, { agent: "omo", status: omo, wraps: true }, { agent: "gjc", status: gjc, wraps: true }, { agent: "letta", status: letta, wraps: false }, { agent: "hermes", status: hermes, wraps: false }]), next => { ownStatus = next; });
   let waits: BackgroundWait = lifetime.store(() => new BackgroundWait(options.statusNow ?? Date.now, options.backgroundWait), next => { waits = next; });
   /**
    * GJC's waits on the jobs its turns left running (trackedChanged), kept apart from `waits`, which the other agents'
@@ -756,7 +771,12 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
       waits.forget(paneId);
       return;
     }
-    reportStatus(paneId, raw, agent, { askedAt: replay?.askedAt, time });
+    // What the rollout read of a Codex turn stands over herdr's idle or unknown for it (#110): a
+    // question herdr read (blocked) stays, and work herdr did see is not taken back for a finish
+    // the rollout read first, which the rest after that work still tells.
+    const rollout = agent === "codex" && read !== "blocked" ? codexLive.statusOf(paneId) : undefined;
+    const shown = rollout === "working" || (rollout === "done" && raw !== "working") ? rollout : raw;
+    reportStatus(paneId, shown, agent, { askedAt: replay?.askedAt, time });
   }
 
   /**
@@ -1159,7 +1179,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     cardFollowUp.clear();
     for (const timer of codexLookTimers) clearTimeout(timer);
     codexLookTimers.clear();
-    for (const tracker of [agy, codex, omo, gjc, letta, claudeAgents, opencodeAgents, taskAgents, copilotActivity, plans]) tracker.stop();
+    for (const tracker of [agy, codex, codexLive, omo, gjc, letta, claudeAgents, opencodeAgents, taskAgents, copilotActivity, plans]) tracker.stop();
     desktopActivity?.stop();
     untrackOpenCode();
     stopMutes();
@@ -1191,6 +1211,7 @@ export function createStatusHub<Owner, Lease>({ options, sessions, devices, pref
     get taskAgents() { return taskAgents; },
     get plans() { return plans; },
     get hermes() { return hermes; },
+    get codexLive() { return codexLive; },
     get cards() { return cards; },
     cardTick, clientSnapshot, passiveSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, hookTurn, contextChanged, codexLooks: () => codex.looks(),
     agyLooks: () => agy.settled() };
