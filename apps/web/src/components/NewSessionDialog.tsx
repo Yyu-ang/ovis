@@ -663,7 +663,7 @@ export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPend
       </UiDialogBody> : <><UiDialogBody className="pb-2">
         <div className="field">
           <span className="field-label" id="new-session-agent">{t("Agent")}</span>
-          <AgentPicker ref={firstFieldRef} agents={agents} value={agentKind} disabled={fieldsDisabled} labelledBy="new-session-agent" hints={pickerHints} addAgent={watching ? undefined : { label: t("Add another agent…"), onSelect: () => setAdding(true) }} webAgents={watching || !onOpenWebAi ? undefined : [{ label: "Web Muse", hint: "muse.ai", onSelect: () => onOpenWebAi("muse") }, { label: "Web ChatGPT", hint: "chatgpt.com", onSelect: () => onOpenWebAi("chatgpt") }]} onChange={pickAgent} />
+          <AgentPicker ref={firstFieldRef} agents={agents} value={agentKind} disabled={fieldsDisabled} labelledBy="new-session-agent" hints={pickerHints} addAgent={watching ? undefined : { label: t("Add another agent…"), onSelect: () => setAdding(true) }} webAgents={!onOpenWebAi ? undefined : [{ label: "Web Muse", hint: "muse.ai", onSelect: () => onOpenWebAi("muse") }, { label: "Web ChatGPT", hint: "chatgpt.com", onSelect: () => onOpenWebAi("chatgpt") }]} onChange={pickAgent} />
         </div>
         {tab ? (
           <div className="field">

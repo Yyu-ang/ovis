@@ -528,14 +528,14 @@ export function App() {
   useEffect(() => {
     syncAgentStep(selectedPaneId === null ? null : { machineId: selectedMachineId, paneId: selectedPaneId });
   }, [selectedMachineId, selectedPaneId]);
-  const webAllowed = locked === false && selectedMachineId === LOCAL_MACHINE && !viewOnly(LOCAL_MACHINE) && (shellMode() !== "relay" || auth?.role === "drive");
+  const webAllowed = locked === false && !viewOnly(LOCAL_MACHINE) && (shellMode() !== "relay" || auth?.role === "drive");
   const webTabs = useWebTabs(webAllowed, setLayoutNotice, {
-    id: selectedWorkspace?.workspace_id, host: selectedMachine?.name, list: localSnapshot?.workspaces,
+    id: selectedMachineId === LOCAL_MACHINE ? selectedWorkspace?.workspace_id : undefined, host: machines.find((machine) => machine.id === LOCAL_MACHINE)?.name, list: localSnapshot?.workspaces,
     drive: auth?.role === "drive", panes: localSnapshot?.panes,
-    alerts: alertsOn ? alerts : null, machine: selectedMachine, pushOn,
+    alerts: alertsOn ? alerts : null, machine: machines.find((machine) => machine.id === LOCAL_MACHINE), pushOn,
     show: (workspace) => {
       setDrawerOpen(false);
-      if (!workspace || selectedWorkspace?.workspace_id === workspace) return;
+      if (!workspace || (selectedMachineId === LOCAL_MACHINE && selectedWorkspace?.workspace_id === workspace)) return;
       const pane = localSnapshot?.panes.find(item => item.workspace_id === workspace);
       if (pane) selectTarget(LOCAL_MACHINE, pane.pane_id, undefined, false, false);
     },

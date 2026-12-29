@@ -353,7 +353,7 @@ export function useAppActions({
       reopenPanel: canReopenPanel ? () => { setDrawerOpen(false); reopenClosedPanel(); } : null,
       // the page is this PC's whichever PC is selected: the browser reaches it under the app's own host,
       // which in the hosted shell is not the PC (and its frame-src frames no other port)
-      openWebAi: selectedMachineId === LOCAL_MACHINE && !guideShown && auth?.role !== "watch" && (shellMode() !== "relay" || auth?.role === "drive") ? (provider) => {
+      openWebAi: !guideShown && auth?.role !== "watch" && (shellMode() !== "relay" || auth?.role === "drive") ? (provider) => {
         setDrawerOpen(false);
         void openWebAi(provider).catch((err: unknown) => setLayoutNotice(err instanceof ApiError ? err.detail : String(err)));
       } : null,
