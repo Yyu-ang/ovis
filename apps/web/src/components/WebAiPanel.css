@@ -34,3 +34,12 @@
     overflow: auto;
   }
 }
+
+/* The rrweb replay of an authorized tab: the recorded page, scaled to the panel. */
+.rrweb-stage .replayer-wrapper {
+  margin: 0;
+}
+.rrweb-stage iframe {
+  border: 0;
+  background: #fff;
+}

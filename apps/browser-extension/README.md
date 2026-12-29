@@ -2,8 +2,7 @@
 
 This desktop Manifest V3 extension shares **one explicitly selected tab** with Ovis on
 the same computer. A phone connects through its authorized Ovis Host. It needs no
-Android extension. Use a regular window on Edge or Chrome with the debugger API
-enabled. An organization can disable extensions or debugging by policy.
+Android extension. Use a regular window on Edge or Chrome. An organization can disable extensions by policy.
 
 ## Install and connect
 
@@ -12,34 +11,38 @@ enabled. An organization can disable extensions or debugging by policy.
    unpacked copy can be used directly. Keep the folder in place after installation.
 2. On the **Host computer**, open `edge://extensions` or `chrome://extensions`,
    enable developer mode and load that folder using **Load unpacked**. Review the
-   debugger permission. Pin Ovis Web AI to the toolbar.
+   scripting permission and the two site permissions. Pin Ovis Web AI to the toolbar.
 3. Open Muse at https://muse.ai/ or ChatGPT at https://chatgpt.com/. Finish sign-in
    in the browser **before** sharing. In Ovis, use the new-tab menu to connect an
    existing browser and request a one-time code. Use only a code from your own Host.
 4. Focus the exact browser tab to share. Click the extension, check the site, window
    and tab number, paste the code and click **Connect this tab**. A code expires
    after two minutes. In Ovis, select that authorized target. Use a new code per tab.
-5. Use **Stop sharing** in the extension, cancel the browser debugger banner, or
-   disconnect in Ovis. The original tab stays open. Reauthorize after browser or Host
+5. Use **Stop sharing** in the extension or disconnect in Ovis. The original tab stays open. Reauthorize after browser or Host
    restart and explicitly select the desired tab again. IDs change on each grant.
 
 ## Privacy and capabilities
 
-The debugger permission is powerful. Install only reviewed code. Authorized Ovis users
+The scripting permission is powerful. Install only reviewed code. Authorized Ovis users
 and agents can see and interact with the selected page, including after changing to
 another conversation in the same tab. Do not share a private chat or enter passwords
 while connected. Stop sharing before signing in or making any sensitive change.
 
-The extension has no cookie/storage permission, content script, external message
-entry point or general-purpose command channel. The Host opens a temporary, random
+The extension has no cookie/storage permission, no static content script, no external message
+entry point and no general-purpose command channel. On connect it injects one bundled content
+script into the authorized tab only; that script records the page with
+[rrweb](https://github.com/rrweb-io/rrweb) (DOM mutations and inline styles) and executes the
+fixed chat/input operations. The Host opens a temporary, random
 IPv4 loopback WebSocket listener for extension-origin requests with one-time grants.
 There is no browser debugging TCP port. Actions address the granted tab ID. Moving to
 another origin or encountering protected sign-in fields ends the grant. Normal reload
-and same-site history changes retain the connection. Captures use the actual tab's
-viewport, so its size and background throttling can affect responsiveness.
+and same-site history changes retain the connection. Recording uses the actual tab's viewport, so its size and background throttling can affect
+responsiveness. Password and one-time-code fields are blocked from the recording, and a
+protected field appearing while sharing ends the grant.
 
-Web view renders successive frames and sends real clicks, text, keys and wheel input
-to that tab. Browser chrome, native dialogs, file picking, embedded cross-origin
+Web view replays the rrweb stream live in Ovis — close to the original page, with selectable
+DOM structure rather than video pixels — and sends clicks, text, keys and wheel input back to
+that tab, where they run as DOM events. There is no embedded browser and no screencast. Browser chrome, native dialogs, file picking, embedded cross-origin
 frames, drag gestures and protected fields need the original window. Chat view uses
 the same fixed site operations as an Ovis-owned page. Site redesigns, verification
 and virtualized history can restrict what it can read. ChatGPT is experimental.
@@ -50,7 +53,7 @@ chat support.
 
 Build to `<out>/unpacked`, then run `bun apps/browser-extension/acceptance.ts <out>`.
 The default test launches a fresh isolated Chromium profile and exercises the real
-popup, debugger and bridge against intercepted test pages. It uses no user profile
+popup, content script and bridge against intercepted test pages. It uses no user profile
 or service account. Set `OVIS_CHROME_PATH` for a browser supporting unpacked
 extension automation. Run `bun test apps/host/services/browser/extension-bridge.test.ts`
 for admission and replay checks.

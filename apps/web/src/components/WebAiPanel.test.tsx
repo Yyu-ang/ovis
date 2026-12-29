@@ -22,6 +22,7 @@ const initial: WebAiState = {
 let page: Page;
 let select: ReturnType<typeof spyOn<typeof host.browser, "webAiSelect">>;
 let request: ReturnType<typeof spyOn<typeof host.browser, "webAi">>;
+let rrweb: ReturnType<typeof spyOn<typeof host.browser, "rrweb">>;
 
 beforeEach(() => {
   page = openPage("http://127.0.0.1:7317/");
@@ -29,12 +30,14 @@ beforeEach(() => {
   page.window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
   select = spyOn(host.browser, "webAiSelect").mockResolvedValue({ control });
   request = spyOn(host.browser, "webAi").mockResolvedValue(initial);
+  rrweb = spyOn(host.browser, "rrweb").mockResolvedValue({ seq: 0, reset: true, events: [] });
 });
 
 afterEach(async () => {
   await page.close();
   select.mockRestore();
   request.mockRestore();
+  rrweb.mockRestore();
 });
 
 const show = (active = true) => page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active={active} driven={driven} /></SettingsProvider>);
@@ -253,13 +256,16 @@ it("binds draft and send to the current website visit without relabeling the sta
   expect(document.querySelector(".browser-control-page")).toBeNull();
 });
 
-it("sizes an attached viewport to the real frame while keeping coordinates in the logical viewport", async () => {
+it("replays an attached tab with rrweb and keeps click coordinates in the logical viewport", async () => {
   const input: PersonInput[] = [];
-  const attached = { ...driven, input: (event: PersonInput) => input.push(event),
-    state: { ...driven.state, frame: { width: 720, height: 960, data: "data:image/png;base64," } } };
+  const attached = { ...driven, input: (event: PersonInput) => input.push(event) };
+  rrweb.mockResolvedValue({ seq: 1, reset: true, events: [
+    { type: 4, timestamp: 1, data: { href: "https://muse.ai/", width: 720, height: 960 } },
+  ] });
   await page.render(<SettingsProvider><WebAiPanel provider="muse" id="a" pane="a" standalone external active driven={attached} /></SettingsProvider>);
-  const frame = page.one<HTMLDivElement>(".browser-control-page");
-  expect(frame.style.aspectRatio).toBe("720 / 960");
+  await act(async () => { await settle(); });
+  expect(document.querySelector(".browser-control-page")).toBeNull();
+  const frame = page.one<HTMLDivElement>(".rrweb-view");
   frame.getBoundingClientRect = () => new DOMRect(0, 0, 360, 480);
   frame.dispatchEvent(new page.window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 180, clientY: 240 }) as unknown as Event);
   expect(input).toEqual([{ kind: "click", x: 640, y: 400 }]);

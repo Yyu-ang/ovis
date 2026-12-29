@@ -58,6 +58,8 @@ export const ACT_SEGMENT = "act";
 export const INPUT_SEGMENT = "input";
 /** `<panel>/control/hand-back`: the person gives the page back to the agent. */
 export const HAND_BACK_SEGMENT = "hand-back";
+/** `<panel>/control/rrweb`: the rrweb event stream of an authorized existing tab (`RrwebBatch`), long-polled with `?after=`. */
+export const RRWEB_SEGMENT = "rrweb";
 export const KEY_HEADER = "x-ovis-browser-key";
 
 /** How long a page the person only used stays theirs after their last input, unless they hand it back sooner. */
@@ -116,6 +118,20 @@ export interface ControlFrame {
   data: string;
   width: number;
   height: number;
+}
+
+/**
+ * GET `<panel>/control/rrweb?after=<seq>`: rrweb events (https://github.com/rrweb-io/rrweb) recorded in an
+ * authorized existing browser tab by the Ovis extension, for live replay in the Web view instead of a
+ * screencast. `seq` counts every event the host accepted for this panel; a read answers the events after
+ * `after`, waiting up to CONTROL_WAIT_MS for more. `reset` means the events start again from a Meta and
+ * FullSnapshot pair (a new recording, a reload, or a cursor the host no longer holds): discard the old
+ * replay before applying them. Events are opaque here; only the replay validates their shape.
+ */
+export interface RrwebBatch {
+  seq: number;
+  reset: boolean;
+  events: unknown[];
 }
 
 /** GET `<panel>/control`: `seq` grows with every change of the control, its frame included. */

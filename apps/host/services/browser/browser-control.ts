@@ -22,7 +22,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   CONTROL_WAIT_MS, KEY_HEADER, MAX_READ_ELEMENTS, MAX_READ_TEXT, PERSON_HOLD_MS, controlUrl,
   type ActionResult, type AgentAction, type BrowserControl, type ControlAction, type ControlAgent, type ControlFrame,
-  type ControlStarted, type ControlState, type PageRead, type PersonInput,
+  type ControlStarted, type ControlState, type PageRead, type PersonInput, type RrwebBatch,
 } from "../../../../packages/protocol/browser-control.ts";
 import { isWebAiUrl, webAiProvider, type WebAiCommand, type WebAiSelected, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { WebAiFailure, WebAiPage, webAiAddress, webAiDiagnostics } from "./web-ai.ts";
@@ -81,7 +81,11 @@ interface Control {
   readonly cdp: Map<CdpSocket, AgentCdp>;
 }
 
-interface Watched { seq: number; frame: ControlFrame | null; waiters: Set<() => void> }
+interface Watched {
+  seq: number; frame: ControlFrame | null; waiters: Set<() => void>;
+  /** rrweb events of an authorized tab since its last Meta + FullSnapshot; `rrBase` is the seq of the first */
+  rrEvents: unknown[]; rrSeq: number; rrBase: number; rrBytes: number; rrMeta: unknown; rrWaiters: Set<() => void>;
+}
 
 const hash = (key: string): Buffer => createHash("sha256").update(key).digest();
 const sameAgent = (a: ControlAgent, b: ControlAgent): boolean =>
@@ -121,7 +125,7 @@ export class BrowserControls {
   private watch(panelId: string): Watched {
     let watched = this.watched.get(panelId);
     if (watched === undefined) {
-      watched = { seq: this.changes, frame: null, waiters: new Set() };
+      watched = { seq: this.changes, frame: null, waiters: new Set(), rrEvents: [], rrSeq: 0, rrBase: 1, rrBytes: 0, rrMeta: null, rrWaiters: new Set() };
       this.watched.set(panelId, watched);
     }
     return watched;
@@ -213,6 +217,10 @@ export class BrowserControls {
           if (this.controls.get(panelId) !== control) return;
           this.watch(panelId).frame = frame;
           this.changed(panelId);
+        },
+        onRrweb: (event) => {
+          if (this.controls.get(panelId) !== control) return;
+          this.recordRrweb(panelId, control, event);
         },
         // the page or its browser crashed or was killed: there is no page left to drive
         onExit: () => this.end(control),
@@ -687,7 +695,57 @@ export class BrowserControls {
     control.page?.close();
     const watched = this.watch(control.panelId);
     watched.frame = null;
+    watched.rrEvents = []; watched.rrBytes = 0; watched.rrMeta = null; watched.rrBase = watched.rrSeq + 1;
+    for (const wake of [...watched.rrWaiters]) wake();
     this.changed(control.panelId);
+  }
+
+  /**
+   * One rrweb event from the authorized tab. A Meta (type 4) + FullSnapshot (type 2) pair restarts the
+   * buffer, so a window that joins late replays from the newest full page, not from the tab's history.
+   * A buffer that outgrows its cap asks the tab for a fresh recording instead of dropping incrementals
+   * a replay would need.
+   */
+  private recordRrweb(panelId: string, control: Control, event: unknown): void {
+    const watched = this.watch(panelId);
+    const type = (event as { type?: unknown }).type;
+    if (type === 4) watched.rrMeta = event;
+    if (type === 2) {
+      watched.rrEvents = watched.rrMeta === null ? [] : [watched.rrMeta];
+      watched.rrBytes = 0;
+      watched.rrBase = watched.rrSeq + 1 - watched.rrEvents.length;
+    }
+    watched.rrEvents.push(event);
+    watched.rrSeq += 1;
+    watched.rrBytes += JSON.stringify(event).length;
+    if (watched.rrBytes > 24 * 1024 * 1024 && type !== 2) {
+      watched.rrEvents = []; watched.rrBytes = 0; watched.rrBase = watched.rrSeq + 1;
+      void control.page?.requestSnapshot?.().catch(() => undefined);
+    }
+    for (const wake of [...watched.rrWaiters]) wake();
+  }
+
+  /**
+   * The rrweb events of the panel's authorized tab after `after`, waiting up to CONTROL_WAIT_MS for more.
+   * A cursor the buffer no longer holds (or none) answers from the last Meta + FullSnapshot with `reset`.
+   * Only a window may ask (the route checks); an agent is never told the page this way.
+   */
+  async rrweb(panelId: string, after?: number, signal?: AbortSignal): Promise<RrwebBatch> {
+    this.options.panels.get(panelId);
+    const watched = this.watch(panelId);
+    const ready = (): boolean => after === undefined || watched.rrSeq > after || after >= watched.rrSeq && watched.rrEvents.length === 0 && this.controls.get(panelId) === undefined;
+    if (!ready() && signal?.aborted !== true) {
+      await new Promise<void>((resolve) => {
+        const wake = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", wake); watched.rrWaiters.delete(wake); resolve(); };
+        const timer = setTimeout(wake, CONTROL_WAIT_MS);
+        watched.rrWaiters.add(wake);
+        signal?.addEventListener("abort", wake, { once: true });
+      });
+    }
+    if (after === undefined || after < watched.rrBase - 1 || after > watched.rrSeq) {
+      return { seq: watched.rrSeq, reset: true, events: [...watched.rrEvents] };
+    }
+    return { seq: watched.rrSeq, reset: false, events: watched.rrEvents.slice(after - watched.rrBase + 1) };
   }
 
   /**
@@ -728,6 +786,6 @@ export class BrowserControls {
     this.unsubscribe();
     for (const control of [...this.controls.values()]) this.end(control);
     this.cdp?.stop();
-    for (const watched of this.watched.values()) for (const wake of [...watched.waiters]) wake();
+    for (const watched of this.watched.values()) for (const wake of [...watched.waiters, ...watched.rrWaiters]) wake();
   }
 }

@@ -39,7 +39,7 @@ async function init() {
     code.value = "";
     const ok = await connection.catch(() => false);
     show(ok);
-    if (!ok) status.textContent = label("Check this tab, close DevTools and request a new code.", "请检查当前页面，关闭开发者工具并重新获取配对码。");
+    if (!ok) status.textContent = label("Check this tab and request a new code.", "请检查当前页面并重新获取配对码。");
     button.disabled = false;
   };
   end.onclick = async () => { await send("stop"); show(false); };

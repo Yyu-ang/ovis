@@ -24,6 +24,7 @@ async function main() {
     context.setDefaultTimeout(6_000);
     const worker = context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
     console.log("Loaded MV3 worker", new URL(worker.url()).pathname);
+    worker.on("console", message => console.log("worker:", message.text()));
     const wait = async (fn: () => unknown) => {
       for (let i = 0; i < 120; i++) { if (fn()) return; await Bun.sleep(50); }
       throw Error("Timed out");
@@ -74,10 +75,10 @@ async function main() {
       const start = performance.now();
       assert(await authorize(a, bridge.pair().code));
       const target = bridge.list()[0]!;
-      let image = "";
-      const page = await bridge.open(target.id, { onExit: () => {}, onFrame: frame => { image = frame.data; } });
-      await wait(() => !!image);
-      console.log("Existing tab grant to first live frame ms", Math.round(performance.now()-start));
+      let snapshot = false;
+      const page = await bridge.open(target.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) snapshot = true; } });
+      await wait(() => snapshot);
+      console.log("Existing tab grant to first rrweb full snapshot ms", Math.round(performance.now()-start));
       const chat = new WebAiPage(target.url);
       const current = await chat.run(page, { op: "state" }, () => {});
       console.log("Read-only adapter status", current.status);
@@ -109,9 +110,14 @@ async function main() {
     const target = bridge.list()[0]!;
     let width = 0;
     let exited = 0;
-    const page = await bridge.open(target.id, { onExit: () => { exited++; }, onFrame: frame => { width = frame.width; } });
-    await wait(() => width > 0);
-    console.log("Edge first live frame", width, "ms including popup", Math.round(performance.now() - started));
+    const recorded: number[] = [];
+    const page = await bridge.open(target.id, { onExit: () => { exited++; }, onFrame: () => {}, onRrweb: event => {
+      const e = event as { type: number; data: { width?: number } };
+      recorded.push(e.type);
+      if (e.type === 4) width = e.data.width ?? 0;
+    } });
+    await wait(() => recorded.includes(2));
+    console.log("Edge first rrweb full snapshot, meta width", width, "ms including popup", Math.round(performance.now() - started));
     assert.equal(page.url(), "https://muse.ai/c/a");
     assert.equal(width, 970);
     const chat = new WebAiPage(target.url);
@@ -158,7 +164,7 @@ async function main() {
     assert.notEqual(target.id, other.id);
     assert.notEqual(target.tabId, other.tabId);
     let frames = 0;
-    const otherPage = await bridge.open(other.id, { onExit: () => {}, onFrame: () => { frames++; } });
+    const otherPage = await bridge.open(other.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) frames++; } });
     await wait(() => frames > 0);
     assert.equal(otherPage.url(), "https://muse.ai/c/b");
     assert.equal(await b.locator("textarea").inputValue(), "");
@@ -198,58 +204,21 @@ async function main() {
     await wait(() => !bridge.list().length);
     console.log("Cross-provider revoke, focus, detach without closing, reconnect with new ID, close passed");
 
-    // Deterministically hold two real browser completions, without adding test hooks to the extension.
-    // No secrets are entered. This check is limited to the intercepted fixture profile.
-    const pause = async (method: "attach" | "capture") => worker.evaluate(kind => {
-      const scope = globalThis as typeof globalThis & {
-        chrome: { debugger: Record<"attach" | "sendCommand", (...args: unknown[]) => Promise<unknown>> };
-        resume?: () => void;
-      };
-      const api = scope.chrome.debugger;
-      const key = kind === "attach" ? "attach" : "sendCommand";
-      const original = api[key];
-      api[key] = async (...args: unknown[]) => {
-        const result = await original.apply(api, args);
-        if (kind === "attach" || args[1] === "Page.captureScreenshot") {
-          api[key] = original;
-          await new Promise<void>(resolve => { scope.resume = resolve; });
-          delete scope.resume;
-        }
-        return result;
-      };
-    }, method);
-    const paused = async () => {
-      for (let i = 0; i < 120; i++) {
-        if (await worker.evaluate(() => "resume" in globalThis)) return;
-        await Bun.sleep(50);
-      }
-      throw Error("No browser completion to release");
-    };
-    const resume = async () => worker.evaluate(() => (globalThis as typeof globalThis & { resume: () => void }).resume());
-    await pause("attach");
-    const attaching = authorize(b, bridge.pair().code);
-    await paused();
-    await b.goto("https://muse.ai/");
-    assert.equal(await attaching, false);
-    await resume();
-    await Bun.sleep(200);
-    assert.equal(bridge.list().length, 0);
-    assert(await authorize(b, bridge.pair().code));
-    console.log("Cancelled pending attach and reattached the original tab");
-    await pause("capture");
-    let protectedFrames = 0;
-    await bridge.open(bridge.list()[0]!.id, { onExit: () => {}, onFrame: () => { protectedFrames++; } });
-    await paused();
-    await b.evaluate(() => {
+    // A protected field appearing while rrweb records revokes the grant; the tab stays usable.
+    // (The reconnect above left one tab authorized; reauthorize the other fixture tab.)
+    if (!bridge.list().length) assert(await authorize(b, bridge.pair().code));
+    let snapshots = 0;
+    await bridge.open(bridge.list()[0]!.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) snapshots++; } });
+    await wait(() => snapshots > 0);
+    const host = b.url().includes("chatgpt") ? b : a;
+    await host.evaluate(() => {
       const field = document.createElement("input");
       field.type = "password";
       document.body.prepend(field);
     });
-    await resume();
     await wait(() => !bridge.list().length);
-    assert.equal(protectedFrames, 0);
-    assert.equal(b.isClosed(), false);
-    console.log("Sensitive field during capture revoked the grant before frame delivery");
+    assert.equal(host.isClosed(), false);
+    console.log("Sensitive field during rrweb recording revoked the grant");
   } finally {
     bridge.stop();
     await context.close();

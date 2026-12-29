@@ -3,8 +3,8 @@ import {
   type BrowserPanel, type BrowserTarget, type BrowserTabUpdate, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type OpenBrowserPanelRequest,
 } from "../protocol/browser-panel.ts";
 import {
-  ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER,
-  type ActionResult, type AgentAction, type BrowserControl, type ControlStarted, type ControlState, type PersonInput,
+  ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, RRWEB_SEGMENT,
+  type ActionResult, type AgentAction, type BrowserControl, type ControlStarted, type ControlState, type PersonInput, type RrwebBatch,
 } from "../protocol/browser-control.ts";
 import type { WebAiCommand, WebAiSelected, WebAiState } from "../protocol/web-ai.ts";
 
@@ -71,6 +71,11 @@ export function browserRequests(ask: Ask, base: string = BROWSER_PANELS_PATH) {
     controlState(id: string, after?: number, signal?: AbortSignal, frame = true): Promise<ControlState> {
       const query = [...(after === undefined ? [] : [`after=${after}`]), ...(frame ? [] : ["frame=0"])].join("&");
       return ask<ControlState>(one(id, `/${CONTROL_SEGMENT}${query === "" ? "" : `?${query}`}`), read(signal));
+    },
+    /** The authorized tab's rrweb events after `after` (or from its last full snapshot), waiting ~25 s for more. */
+    rrweb(id: string, after?: number, signal?: AbortSignal): Promise<RrwebBatch> {
+      const query = after === undefined ? "" : `?after=${after}`;
+      return ask<RrwebBatch>(one(id, `/${CONTROL_SEGMENT}/${RRWEB_SEGMENT}${query}`), read(signal));
     },
     async viewStandalone(id: string, signal?: AbortSignal): Promise<BrowserControl> {
       return (await ask<{ control: BrowserControl }>(one(id, `/${CONTROL_SEGMENT}`), post({ op: "view" }, {}, signal))).control;
