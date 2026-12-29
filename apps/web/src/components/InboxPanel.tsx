@@ -30,6 +30,16 @@ export interface InboxSummary {
   readonly pending: number;
   readonly needs_action: number;
   readonly last_seq: number;
+  /** per-peer cross-PC report sync outcome; a failed peer is named here instead of failing silently */
+  readonly sync?: readonly {
+    readonly peer_id: string;
+    readonly peer_name: string;
+    readonly state: "ok" | "failed";
+    readonly cursor: number;
+    readonly last_attempt_at: string;
+    readonly last_success_at?: string;
+    readonly error?: string;
+  }[];
 }
 
 export interface OvisInboxBridge {

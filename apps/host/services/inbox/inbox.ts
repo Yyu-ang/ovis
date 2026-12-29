@@ -14,6 +14,17 @@ export type PostOutcome =
 
 export interface InboxPeer { readonly id: string; readonly name: string; readonly url: string; readonly token: string }
 
+/** Last cross-PC sync outcome for one peer, as /api/inbox/summary reports it: a refused or unreachable peer is visible, never silent. */
+export interface InboxPeerSyncStatus {
+  readonly peer_id: string;
+  readonly peer_name: string;
+  readonly state: "ok" | "failed";
+  readonly cursor: number;
+  readonly last_attempt_at: string;
+  readonly last_success_at?: string;
+  readonly error?: string;
+}
+
 interface InboxCursor { readonly host_id: string; readonly seq: number }
 
 interface InboxDocument {
@@ -48,6 +59,7 @@ export class InboxStore {
   private prefs: InboxNotifyPrefs = defaultInboxNotifyPrefs();
   private timer: ReturnType<typeof setInterval> | null = null;
   private syncing = false;
+  private readonly syncState = new Map<string, InboxPeerSyncStatus>();
   private readonly hostId: string;
   private readonly peers: () => readonly InboxPeer[];
   private readonly pollMs: number;
@@ -286,7 +298,7 @@ export class InboxStore {
     };
   }
 
-  summary(): { unread: number; pending: number; needs_action: number; last_seq: number } {
+  summary(): { unread: number; pending: number; needs_action: number; last_seq: number; sync: InboxPeerSyncStatus[] } {
     const visible = this.doc.reports.filter((item) => item.archived_at === null);
     const pending = visible.filter(reportIsPending).length;
     return {
@@ -294,6 +306,7 @@ export class InboxStore {
       pending,
       needs_action: visible.filter((item) => InboxStore.needsAction(item)).length,
       last_seq: this.doc.seq,
+      sync: [...this.syncState.values()],
     };
   }
 
@@ -469,25 +482,58 @@ export class InboxStore {
     this.timer = null;
   }
 
+  private async fetchSync(peer: InboxPeer, after: number): Promise<{ reports: InboxReport[]; cursor: number; host_id: string }> {
+    const response = await this.fetchImpl(`${peer.url}/api/inbox/sync?after=${after}`, {
+      headers: { authorization: `Bearer ${peer.token}` }, signal: AbortSignal.timeout(4_000),
+    });
+    if (!response.ok) throw new Error(`http_${response.status}`);
+    const body = await response.json() as { reports?: unknown; cursor?: unknown; host_id?: unknown };
+    if (!Array.isArray(body.reports) || typeof body.cursor !== "number" || !Number.isSafeInteger(body.cursor) || typeof body.host_id !== "string") {
+      throw new Error("invalid_sync_response");
+    }
+    return body as { reports: InboxReport[]; cursor: number; host_id: string };
+  }
+
+  private recordSync(peer: InboxPeer, state: "ok" | "failed", cursor: number, error?: string): void {
+    const previous = this.syncState.get(peer.id);
+    const now = new Date().toISOString();
+    this.syncState.set(peer.id, {
+      peer_id: peer.id, peer_name: peer.name, state, cursor, last_attempt_at: now,
+      ...(state === "ok" ? { last_success_at: now } : previous?.last_success_at === undefined ? {} : { last_success_at: previous.last_success_at }),
+      ...(error === undefined ? {} : { error }),
+    });
+    // one log line per transition, never one per poll: a peer refusing sync (401) must be diagnosable without spamming
+    if (state === "failed" && (previous?.state !== "failed" || previous.error !== error)) {
+      console.warn(`inbox_sync_failed peer=${peer.id} error=${error ?? "unknown"}`);
+    } else if (state === "ok" && previous?.state === "failed") {
+      console.warn(`inbox_sync_recovered peer=${peer.id} cursor=${cursor}`);
+    }
+  }
+
   /** Pull each connected peer's reports after its durable cursor; failure backs off until the next poll without losing the cursor. */
   async syncPeers(): Promise<void> {
     if (this.syncing) return;
     this.syncing = true;
     try {
-      for (const peer of this.peers()) {
+      const peers = this.peers();
+      for (const id of this.syncState.keys()) if (!peers.some((peer) => peer.id === id)) this.syncState.delete(id);
+      for (const peer of peers) {
+        const known = Object.entries(this.doc.cursors).filter(([key]) => key.startsWith(`${peer.id}:`));
+        const current = known.length === 1 ? known[0]![1] : undefined;
+        let after = current?.seq ?? 0;
         try {
-          const known = Object.entries(this.doc.cursors).filter(([key]) => key.startsWith(`${peer.id}:`));
-          const current = known.length === 1 ? known[0]![1] : undefined;
-          const after = current?.seq ?? 0;
-          const response = await this.fetchImpl(`${peer.url}/api/inbox/sync?after=${after}`, {
-            headers: { authorization: `Bearer ${peer.token}` }, signal: AbortSignal.timeout(4_000),
-          });
-          if (!response.ok) continue;
-          const body = await response.json() as { reports?: unknown; cursor?: unknown; host_id?: unknown };
-          if (!Array.isArray(body.reports) || typeof body.cursor !== "number" || !Number.isSafeInteger(body.cursor) || typeof body.host_id !== "string") continue;
+          let body = await this.fetchSync(peer, after);
+          let reset = false;
+          if (after > 0 && (body.host_id !== current?.host_id || body.cursor < after)) {
+            // The peer's store was reset or replaced: its reports at or below the old cursor were filtered out of
+            // that answer, so pull from the start once; import dedupes by report id, so nothing doubles.
+            body = await this.fetchSync(peer, 0);
+            after = 0;
+            reset = true;
+          }
           const key = `${peer.id}:${body.host_id}`;
-          const baseline = current?.host_id === body.host_id ? after : 0;
-          const added = this.importReports(body.reports as InboxReport[]);
+          const baseline = !reset && current?.host_id === body.host_id ? after : 0;
+          const added = this.importReports(body.reports);
           const next = Math.max(baseline, body.cursor);
           const changed = current?.host_id !== body.host_id || current?.seq !== next || known.length !== 1;
           if (changed) {
@@ -497,7 +543,12 @@ export class InboxStore {
           } else if (added.added + added.updated > 0) {
             this.save();
           }
-        } catch { /* next poll retries from the last durable cursor */ }
+          this.recordSync(peer, "ok", next);
+        } catch (error) {
+          // next poll retries from the last durable cursor; the failure stays visible in summary().sync
+          const message = error instanceof Error ? error.message : String(error);
+          this.recordSync(peer, "failed", after, message.slice(0, 200));
+        }
       }
     } finally { this.syncing = false; }
   }

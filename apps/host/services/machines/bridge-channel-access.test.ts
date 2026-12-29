@@ -76,6 +76,17 @@ describe("who the bridge's protected channel lets in", () => {
     expect(await throughChannel(descriptor, `GET /api/system HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer ${BRIDGE_TOKEN}\r\nconnection: close\r\n\r\n`)).toBe("HTTP/1.1 200 OK");
   });
 
+  it("lets the bridge's token pull inbox sync for cross-PC reports, and nothing else of the inbox", async () => {
+    // a server with an access token of its own: the bridge token is not the owner's, so only bridgePath routes open
+    const { descriptor } = standalone("127.0.0.1", "owner-token");
+    const sync = await throughChannel(descriptor, `GET /api/inbox/sync?after=0 HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer ${BRIDGE_TOKEN}\r\nconnection: close\r\n\r\n`);
+    expect(sync).toBe("HTTP/1.1 200 OK");
+    const list = await throughChannel(descriptor, `GET /api/inbox/reports HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer ${BRIDGE_TOKEN}\r\nconnection: close\r\n\r\n`);
+    expect(list).toBe("HTTP/1.1 401 Unauthorized");
+    const post = await throughChannel(descriptor, `POST /api/inbox/reports HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer ${BRIDGE_TOKEN}\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}`);
+    expect(post).toBe("HTTP/1.1 401 Unauthorized");
+  });
+
   it("puts the channel's own mark on a request that brought a forged one", async () => {
     const { descriptor } = standalone();
     expect(await throughChannel(descriptor, `GET /api/system HTTP/1.1\r\nhost: 127.0.0.1\r\nx-ovis-bridge-channel: forged\r\nauthorization: Bearer ${BRIDGE_TOKEN}\r\nconnection: close\r\n\r\n`)).toBe("HTTP/1.1 200 OK");

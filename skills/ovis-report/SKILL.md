@@ -93,6 +93,9 @@ identical reports are deduplicated; use `--dedupe-key` for a stable identity acr
 - Source (machine / workspace / AI / pane) is detected from the herdr session. Run
   `ovis report --context` to see what will be attached. If detection fails, pass
   `--machine/--workspace/--ai/--pane` explicitly; the command refuses to guess rather than misattribute.
+- Cross-PC sync is pull-based: each connected PC's Ovis polls the others' reports every few seconds. If a report
+  does not appear on another PC, `ovis inbox summary` there names each peer's last sync outcome (`sync`: `ok`, or
+  `failed` with the error, e.g. `http_401`); `center_sync: "pending"` alone never proves the center received it.
 - The result is JSON: `delivered`, `updated` (the requirement's one notice was updated in place),
   `queued` (host unreachable; stored locally and sent when the host returns), `duplicate`, or
   `failed`, with exit codes 0/1/2. `queued` is not delivered - do not claim the user has seen it.
