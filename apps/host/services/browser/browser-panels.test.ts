@@ -423,7 +423,7 @@ describe("browser-panels.json", () => {
   it("never writes over a file a newer Ovis wrote", () => withTempDir("ovis-panels-", async (dir) => {
     silenced = spyOn(console, "error").mockImplementation(() => {});
     const path = join(dir, BROWSER_PANELS_FILE);
-    const newer = JSON.stringify({ v: 3, panels: [{ id: "panel-9999", runs_in: "pc" }] });
+    const newer = JSON.stringify({ v: 5, panels: [{ id: "panel-9999", runs_in: "pc" }] });
     writeFileSync(path, newer);
     const { panels } = registry(dir, here());
     expect(panels.list()).toEqual([]);
@@ -563,3 +563,20 @@ describe("an SSH PC's forward, through the machine manager", () => {
     expect(f.listening.size).toBe(0);
   }));
 });
+
+it("uses v3 only while independent tabs exist and preserves linked v2 owners", () => withTempDir("ovis-panels-", async dir => {
+  const machines = here();
+  const { panels } = registry(dir, machines);
+  const version = () => (JSON.parse(readFileSync(join(dir, BROWSER_PANELS_FILE), "utf8")) as { v: number }).v;
+  const linked = await panels.open({ machineId: "local", paneId: "w1:p1", url: "https://example.org/" });
+  expect(version()).toBe(2);
+  const solo = await panels.open({ machineId: "local", paneId: "", url: linked.url, placement: "standalone" });
+  expect(version()).toBe(3);
+  panels.stop();
+  const reopened = registry(dir, machines).panels;
+  expect(reopened.list()).toEqual([linked, solo]);
+  await reopened.close(solo.id);
+  expect(version()).toBe(2);
+  expect(reopened.list()).toEqual([linked]);
+  reopened.stop();
+}));

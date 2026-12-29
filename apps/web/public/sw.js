@@ -400,7 +400,7 @@ self.addEventListener("push", (event) => {
   } catch (err) {
     payload = { body: event.data ? event.data.text() : "" };
   }
-  const tag = payload.tag || "herdr";
+  const tag = payload.web_panel_id ? "ovis-web:" + payload.web_panel_id : payload.tag || "herdr";
   const alertId = crypto.randomUUID();
   latestAlerts.set(tag, alertId);
   event.waitUntil(
@@ -417,6 +417,7 @@ self.addEventListener("push", (event) => {
         ...(answers ? { actions: answers.map((answer, index) => ({ action: `answer-${index}`, title: answer.label })) } : {}),
         data: {
           pane_id: payload.pane_id || null, machine_id: payload.machine_id || "local", workspace_id: payload.workspace_id || null, alert_id: alertId,
+          ...(payload.web_panel_id ? { web_panel_id: payload.web_panel_id } : {}),
           ...(payload.kind ? { kind: payload.kind } : {}),
           ...(answers ? { prompt_id: payload.prompt_id, actions: answers, title: payload.title || "Ovis", tag } : {}),
         },
@@ -453,7 +454,8 @@ self.addEventListener("notificationclick", (event) => {
   const paneId = event.notification.data ? event.notification.data.pane_id : null;
   const machineId = event.notification.data?.machine_id || "local";
   const workspaceId = event.notification.data?.workspace_id || null;
-  const selection = paneId ? { type: "select-pane", pane_id: paneId, machine_id: machineId, view: "chat", ...(workspaceId ? { workspace_id: workspaceId } : {}) } : null;
+  const webTabId = event.notification.data?.web_panel_id;
+  const selection = webTabId ? { type: "select-web-tab", id: webTabId } : paneId ? { type: "select-pane", pane_id: paneId, machine_id: machineId, view: "chat", ...(workspaceId ? { workspace_id: workspaceId } : {}) } : null;
   latestNotificationSelection = selection;
   // a tapped pane alert, for the daily anonymous usage counts (apps/host/services/telemetry.ts): posted only when
   // the server says the counts are on and their notice was shown, so nothing tells it of a tap while
@@ -480,7 +482,7 @@ self.addEventListener("notificationclick", (event) => {
       // the app's own path: the PC's scope in the hosted shell, whose host never hears which pane:
       // there the pane rides in the fragment (src/lib/pageQuery.ts)
       const home = shellServerId() === null ? "/" : `/s/${shellServerId()}/`;
-      const url = paneId ? `${home}${shellServerId() === null ? "?" : "#"}machine=${encodeURIComponent(machineId)}${workspaceId ? `&ws=${encodeURIComponent(workspaceId)}` : ""}&pane=${encodeURIComponent(paneId)}&view=chat` : home;
+      const url = webTabId ? `${home}${shellServerId() === null ? "?" : "#"}web_panel_id=${encodeURIComponent(webTabId)}` : paneId ? `${home}${shellServerId() === null ? "?" : "#"}machine=${encodeURIComponent(machineId)}${workspaceId ? `&ws=${encodeURIComponent(workspaceId)}` : ""}&pane=${encodeURIComponent(paneId)}&view=chat` : home;
       const selectLatest = (client) => { if (client && latestNotificationSelection) client.postMessage(latestNotificationSelection); };
       const open = async () => {
         selectLatest(await self.clients.openWindow(url));

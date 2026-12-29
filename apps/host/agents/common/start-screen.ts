@@ -181,6 +181,14 @@ export function agyStatusRowAtRest(screen: string): boolean | null {
   return null;
 }
 
+/** Agy 1.6.3 may append an executor failure below its own footer. An error in
+ * output, a hidden status row or even a partially filled prompt proves no rest. */
+export function agyFailedPrompt(screen: string): boolean {
+  const rows = screen.trimEnd().split("\n").slice(-5).map((line) => line.trim());
+  return rows.length === 5 && AGY_RULE.test(rows[0]!) && rows[1] === ">" && rows[2] === rows[0]
+    && /^\? for shortcuts(?:\s|$)/u.test(rows[3]!) && /^✗ agent executor error:\s+\S/u.test(rows[4]!);
+}
+
 /**
  * Whether Agy shows a turn the person stopped, at rest. From the bottom: the composer's status row at rest
  * (`? for shortcuts`), its box (a rule, the prompt `>` and anything typed in it, a rule), and right above the box

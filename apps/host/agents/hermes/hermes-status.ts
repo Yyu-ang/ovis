@@ -7,7 +7,7 @@
 import type { HerdrPane, PaneContext, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
 import type { AgentStatus } from "../../../../packages/protocol/protocol.ts";
 import { hermesComposerBusy } from "./hermes-input.ts";
-import { ANSI_RE } from "../../dialogs/shared.ts";
+import { stripVTControlCharacters } from "node:util";
 
 export interface HermesStatusDeps {
   /** The panes of the newest snapshot, so a poll reads only the panes Hermes runs in. */
@@ -51,7 +51,7 @@ const tokenScale = (unit: string): number => unit.toLowerCase() === "m" ? 1_000_
 export function hermesStatusContext(screen: string): PaneContext | null {
   let found: PaneContext | null = null;
   for (const row of screen.split(/\r?\n/)) {
-    const line = row.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "").replace(ANSI_RE, "").trim();
+    const line = stripVTControlCharacters(row).trim();
     if (!line.startsWith("☤ ") || line.startsWith("☤ ❯")) continue;
     const match = STATUS_CONTEXT.exec(line);
     if (match === null) continue;

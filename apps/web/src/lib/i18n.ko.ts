@@ -27,6 +27,7 @@ import { BROWSER_KO } from "./i18n/browser.ko.ts";
 import { APP_NAMES_KO } from "./i18n/app-names.ts";
 import { INBOX_KO } from "./i18n/inbox.ko.ts";
 import { TEAM_KO } from "./i18n/team.ko.ts";
+import { SKILLS_KO } from "./i18n/skills.ko.ts";
 
 /**
  * Korean for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -814,6 +815,13 @@ const BASE: Record<string, string> = {
   "Jump to session|cluster overview": "세션으로 이동",
   "Last activity": "마지막 활동",
   "Latest report": "최신 보고",
+  "Could not load the cluster overview.": "클러스터 개요를 불러올 수 없습니다.",
+  "Discard unsaved changes and reload the overview?": "저장하지 않은 변경 사항을 버리고 개요를 다시 불러올까요?",
+  "Accept suggestion and move to {cluster}": "제안을 수락하고 {cluster}(으)로 이동",
+  "Choose a session": "세션 선택",
+  "Delete cluster": "클러스터 삭제",
+  "Could not delete the cluster.": "클러스터를 삭제하지 못했습니다.",
+  "Delete cluster “{cluster}”? Its sessions will move to Unassigned and stay open.": "“{cluster}” 클러스터를 삭제할까요? 세션은 열린 상태로 미분류로 이동합니다.",
   "Live overview": "실시간 개요",
   "Locked by hand": "수동으로 잠금",
   "More actions…": "추가 작업…",
@@ -843,6 +851,11 @@ const BASE: Record<string, string> = {
   "{count} session": "세션 {count}개",
   "{count} sessions": "세션 {count}개",
   "{machines} machines · {clusters} clusters": "PC {machines}대 · 클러스터 {clusters}개",
+  "Experimental": "실험 기능",
+  "Checking for updates…": "업데이트 확인 중…",
+  "Up to date.": "최신 상태입니다.",
+  "Ovis v{version} is available.": "Ovis v{version}이 나왔습니다.",
+  "Restarting the app": "앱 다시 시작하는 중",
 };
 
 export const KO_PARTS: Record<string, Record<string, string>> = {
@@ -868,6 +881,7 @@ export const KO_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_KO,
   inbox: INBOX_KO,
   team: TEAM_KO,
+  skills: SKILLS_KO,
 };
 
 export const KO: Record<string, string> = Object.assign({}, ...Object.values(KO_PARTS));

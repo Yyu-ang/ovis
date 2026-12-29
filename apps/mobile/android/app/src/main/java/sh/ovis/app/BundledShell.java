@@ -376,9 +376,13 @@ final class BundledShell {
     private final String pagePolicy;
     private final String renderPolicy;
     private Set<String> files;
+    private final WebBundleStore updates;
+    private volatile WebBundleStore.Bundle bundle;
+    private boolean closed;
 
     private BundledShell(Context context, String appOrigin, String pagePolicy, String renderPolicy) {
         this.context = context.getApplicationContext();
+        this.updates = WebShellUpdates.store(context);
         this.appOrigin = appOrigin;
         this.pagePolicy = pagePolicy;
         this.renderPolicy = renderPolicy;
@@ -410,10 +414,37 @@ final class BundledShell {
     /** The shell's files, listed once from the assets (`DIR`), as paths under it. */
     private synchronized Set<String> files() {
         if (files != null) return files;
+        // Pin one complete release for this WebView. Verification runs off the UI thread.
+        if (!closed && updates != null) {
+            bundle = updates.select();
+            if (bundle != null) {
+                android.util.Log.i("OvisWeb", "Serving web release " + bundle.release.version + (bundle.trial ? " (trial)" : ""));
+                return files = bundle.files;
+            }
+        }
         Set<String> found = new HashSet<>();
         list(DIR, "", found);
         files = found;
         return found;
+    }
+
+    boolean trial() { return bundle != null && bundle.trial; }
+
+    void confirm() {
+        if (!trial()) return;
+        try {
+            updates.confirm(bundle);
+            if (!trial()) android.util.Log.i("OvisWeb", "Confirmed web release " + bundle.release.version);
+        } catch (IOException failed) {
+            android.util.Log.w("OvisWeb", "Could not confirm trial. Next launch will use the previous shell.");
+        }
+    }
+
+    synchronized void close() {
+        closed = true;
+        if (bundle != null) {
+            try { bundle.close(); } catch (IOException ignored) {}
+        }
     }
 
     private void list(String dir, String prefix, Set<String> found) {
@@ -453,8 +484,8 @@ final class BundledShell {
         InputStream body = new ByteArrayInputStream(answer.body);
         if (answer.asset != null) {
             try {
-                body = context.getAssets().open(DIR + "/" + answer.asset);
-            } catch (IOException gone) {
+                body = bundle == null ? context.getAssets().open(DIR + "/" + answer.asset) : bundle.stream(answer.asset);
+            } catch (IOException | IllegalStateException gone) {
                 answer = plan(Route.status(404), head, pagePolicy, renderPolicy, files()::contains);
                 body = new ByteArrayInputStream(answer.body);
             }

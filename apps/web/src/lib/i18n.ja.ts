@@ -27,6 +27,7 @@ import { BROWSER_JA } from "./i18n/browser.ja.ts";
 import { APP_NAMES_JA } from "./i18n/app-names.ts";
 import { INBOX_JA } from "./i18n/inbox.ja.ts";
 import { TEAM_JA } from "./i18n/team.ja.ts";
+import { SKILLS_JA } from "./i18n/skills.ja.ts";
 
 /**
  * Japanese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than one feature
@@ -816,6 +817,13 @@ const BASE: Record<string, string> = {
   "Jump to session|cluster overview": "セッションへ移動",
   "Last activity": "最終アクティビティ",
   "Latest report": "最新のレポート",
+  "Could not load the cluster overview.": "クラスタの概要を読み込めませんでした。",
+  "Discard unsaved changes and reload the overview?": "未保存の変更を破棄して概要を再読み込みしますか？",
+  "Accept suggestion and move to {cluster}": "提案を承認して「{cluster}」に移動",
+  "Choose a session": "セッションを選択",
+  "Delete cluster": "クラスタを削除",
+  "Could not delete the cluster.": "クラスタを削除できませんでした。",
+  "Delete cluster “{cluster}”? Its sessions will move to Unassigned and stay open.": "クラスタ「{cluster}」を削除しますか？セッションは開いたまま未分類に移動します。",
   "Live overview": "ライブ概要",
   "Locked by hand": "手動でロック済み",
   "More actions…": "その他の操作…",
@@ -845,6 +853,11 @@ const BASE: Record<string, string> = {
   "{count} session": "{count} セッション",
   "{count} sessions": "{count} セッション",
   "{machines} machines · {clusters} clusters": "{machines} 台のマシン · {clusters} 個のクラスター",
+  "Experimental": "試験的な機能",
+  "Checking for updates…": "更新を確認しています…",
+  "Up to date.": "最新の状態です。",
+  "Ovis v{version} is available.": "Ovis v{version} が利用可能です。",
+  "Restarting the app": "アプリを再起動中",
 };
 
 export const JA_PARTS: Record<string, Record<string, string>> = {
@@ -870,6 +883,7 @@ export const JA_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_JA,
   inbox: INBOX_JA,
   team: TEAM_JA,
+  skills: SKILLS_JA,
 };
 
 export const JA: Record<string, string> = Object.assign({}, ...Object.values(JA_PARTS));

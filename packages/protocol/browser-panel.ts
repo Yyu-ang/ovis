@@ -49,7 +49,7 @@ export const VIEWER_PROFILE = "viewer" satisfies BrowserPanelProfile;
 export const AGENT_PROFILE = "agent" satisfies BrowserPanelProfile;
 
 /** Where a tab shows a page: `pane`, in the own panel of the pane it stands beside, as an agent placed it. */
-export type BrowserPanelPlacement = "pane";
+export type BrowserPanelPlacement = "pane" | "standalone";
 
 /** A tab that holds a panel open, by the pane the page stands beside; `terminal_id` tells that pane from a later one of the same ID. */
 export interface BrowserPanelOwner {
@@ -59,7 +59,29 @@ export interface BrowserPanelOwner {
   placement?: BrowserPanelPlacement;
 }
 
+/** A single live tab grant. Neither its id nor the public panel id is an agent credential. */
+export interface BrowserTarget {
+  id: string;
+  url: string;
+  browser: string;
+  title: string;
+  host: string;
+  windowId: number;
+  tabId: number;
+  attached: boolean;
+}
+
+export interface BrowserTabUpdate {
+  label?: string;
+  workspace_id?: string | null;
+  connection_id?: string;
+}
+
 export interface BrowserPanel {
+  label?: string;
+  workspace_id?: string;
+  /** A stable Ovis tab survives loss of the specific, ephemeral extension grant. */
+  connection?: { id: string; browser: string; state: "connected" | "disconnected" };
   id: string;
   machine_id: string;
   /** the page as its PC names it, such as `http://localhost:5173/`, or a site's address */
@@ -77,13 +99,12 @@ export interface BrowserPanelList { panels: BrowserPanel[] }
  * POST /api/browser-panels: `url` opened for the tab of `pane_id`, a pane of the PC `machine_id` (this PC when left
  * out), standing beside that pane; `placement: "pane"` puts it in that pane's own panel whatever the window's settings.
  */
-export interface OpenBrowserPanelRequest {
+export type OpenBrowserPanelRequest = {
+  /** Standalone tabs are local and use their own panel ID for both owner IDs. No PTY is allocated. */
   machine_id?: string;
-  pane_id: string;
   url: string;
   profile?: string;
-  placement?: BrowserPanelPlacement;
-}
+} & ({ placement: "standalone"; pane_id?: never; workspace_id?: string; connection_id?: string } | { placement?: "pane"; pane_id: string });
 export interface BrowserPanelOpened { panel: BrowserPanel }
 
 /**
@@ -113,6 +134,7 @@ export const BROWSER_REFUSALS = {
   browser_control_person_only: { status: 403, message: "Only the person, in the panel of an Ovis window, can use the page or hand it back." },
   browser_control_held: { status: 409, message: "Another agent drives this page. It is free once that agent ends its control or its pane closes." },
   browser_control_paused: { status: 409, message: "The person is using this page. Wait until they hand it back, then read the page again." },
+  web_ai_timeout: { status: 408, message: "The task is still pending. Wait again with the same task ID." },
   browser_control_ended: { status: 404, message: "This control has ended: its pane, its tab's hold on the panel or the panel is gone. Start a new one." },
   browser_action_failed: { status: 422, message: "The page did not do it." },
 } as const satisfies Record<string, { status: number; message: string }>;
@@ -167,10 +189,11 @@ export interface BrowserPanelRoster {
  * tab of the same ID may be a new one.
  */
 export function ownersLeft(owners: readonly BrowserPanelOwner[], lifetime: string | undefined, roster: BrowserPanelRoster): BrowserPanelOwner[] {
-  if (lifetime !== undefined && roster.lifetime !== undefined && lifetime !== roster.lifetime) return [];
+  if (lifetime !== undefined && roster.lifetime !== undefined && lifetime !== roster.lifetime) return owners.filter(owner => owner.placement === "standalone");
   const sameHerdr = lifetime !== undefined && roster.lifetime === lifetime;
   const left: BrowserPanelOwner[] = [];
   for (const owner of owners) {
+    if (owner.placement === "standalone") { left.push(owner); continue; }
     const known = owner.terminal_id !== undefined && owner.terminal_id !== "";
     const own = known ? roster.panes.find((pane) => pane.terminal_id === owner.terminal_id) : roster.panes.find((pane) => pane.pane_id === owner.pane_id && pane.tab_id === owner.tab_id);
     const heir = own ?? (known && !sameHerdr ? undefined : roster.panes.find((pane) => pane.tab_id === owner.tab_id));

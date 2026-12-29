@@ -27,6 +27,7 @@ import { BROWSER_ZH } from "./i18n/browser.zh.ts";
 import { APP_NAMES_ZH } from "./i18n/app-names.ts";
 import { INBOX_ZH } from "./i18n/inbox.zh.ts";
 import { TEAM_ZH } from "./i18n/team.zh.ts";
+import { SKILLS_ZH } from "./i18n/skills.zh.ts";
 
 /**
  * Simplified Chinese for every `t("…")` in apps/web/src/ that no part in lib/i18n/ holds: keys more than
@@ -821,6 +822,13 @@ const BASE: Record<string, string> = {
   "Jump to session|cluster overview": "跳转到会话",
   "Last activity": "近期活动",
   "Latest report": "最新报告",
+  "Could not load the cluster overview.": "无法加载工作聚类总览。",
+  "Discard unsaved changes and reload the overview?": "放弃尚未保存的调整并重新加载总览？",
+  "Accept suggestion and move to {cluster}": "接受建议并移至「{cluster}」",
+  "Choose a session": "选择会话",
+  "Delete cluster": "删除聚类",
+  "Could not delete the cluster.": "未能删除聚类。",
+  "Delete cluster “{cluster}”? Its sessions will move to Unassigned and stay open.": "删除聚类「{cluster}」？其中的会话将移至待归类，并保持打开。",
   "Live overview": "实时总览",
   "Locked by hand": "手动锁定",
   "More actions…": "更多操作…",
@@ -850,6 +858,11 @@ const BASE: Record<string, string> = {
   "{count} session": "{count} 个会话",
   "{count} sessions": "{count} 个会话",
   "{machines} machines · {clusters} clusters": "{machines} 台机器 · {clusters} 个集群",
+  "Experimental": "实验功能",
+  "Checking for updates…": "正在检查更新…",
+  "Up to date.": "已是最新版本。",
+  "Ovis v{version} is available.": "Ovis v{version} 已发布。",
+  "Restarting the app": "正在重启应用",
 };
 
 export const ZH_PARTS: Record<string, Record<string, string>> = {
@@ -875,6 +888,7 @@ export const ZH_PARTS: Record<string, Record<string, string>> = {
   browser: BROWSER_ZH,
   inbox: INBOX_ZH,
   team: TEAM_ZH,
+  skills: SKILLS_ZH,
 };
 
 export const ZH: Record<string, string> = Object.assign({}, ...Object.values(ZH_PARTS));

@@ -28,7 +28,6 @@ export const SETTINGS_LAYOUT_ZH: Record<string, string> = {
   "Imported themes": "已导入的主题",
   "Remove theme {name}": "删除主题 {name}",
   "More settings": "更多设置",
-  "Experimental": "实验功能",
   "Start a replaced server again": "重新启动被替换的服务器",
   "{count} changed": "已更改 {count} 项",
   "Hidden": "隐藏",

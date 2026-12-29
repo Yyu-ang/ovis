@@ -374,6 +374,10 @@ clients (Claude Code, Codex, Pi, Hermes, generic agents folders) with
 idempotent, keep a single marked trigger line in the client's instruction file, and
 never touch other configuration.
 
+For a remote terminal, run `ovis skill show ovis-terminal` to read the bundled Team Desk workflow.
+Install it on that PC with `ovis skill install ovis-terminal --client codex`.
+Check with `ovis skill status ovis-terminal --client codex`. This opt-in skill leaves global instructions alone.
+
 ### Send a follow-up
 
 While an agent works, type a message and press **Send**. By default, Ovis sends ordinary

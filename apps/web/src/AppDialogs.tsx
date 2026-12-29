@@ -176,6 +176,7 @@ export function AppDialogs({
         onPending={(pending) => { newSessionPending.current = pending; }}
         onOpenPane={(paneId) => { closeNewSession(); selectTarget(newSessionMachineId, paneId, "terminal"); void load(); }}
         watching={viewOnly(newSessionMachineId)}
+        onOpenWebAi={actions.openWebAi ? (provider) => { closeNewSession(); actions.openWebAi!(provider); } : undefined}
         groupKept={(groupOf) => liveGroupKeys(groupOf, machines, hiddenMachines)}
         onCreated={(paneId, agentStarted, messageWaits = false) => {
           closeNewSession();

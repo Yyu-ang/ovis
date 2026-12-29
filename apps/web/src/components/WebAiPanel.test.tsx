@@ -1,0 +1,332 @@
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
+import { act } from "react";
+import { ApiError } from "@ovis/sdk/host";
+import type { BrowserControl, PersonInput } from "../../../../packages/protocol/browser-control.ts";
+import type { WebAiState } from "../../../../packages/protocol/web-ai.ts";
+import { host } from "../lib/host.ts";
+import { openPage, type Page } from "../lib/page.fixture.ts";
+import { SettingsProvider } from "../lib/settings.ts";
+import { WebAiPanel } from "./WebAiPanel.tsx";
+import { androidApp, indexedDBFixture, settle } from "../lib/indexedDBFixture.ts";
+import { keptSelectionEnv } from "../lib/keptWebSelection.ts";
+
+const control: BrowserControl = {
+  panel_id: "a", machine_id: "local", runs_in: "pc", profile: "agent", agent: { tab_id: "t", pane_id: "p" },
+  target_id: "x", holder: "agent", url: "https://chatgpt.com/", title: "", last_action: null, started_at: 1,
+};
+const driven = { state: { seq: 1, frame: null, control }, input() {}, handBack() {} };
+const initial: WebAiState = {
+  control, task_id: null, url: control.url, detail: "", status: "ready", messages: [],
+  diagnostics: { host: "Desk", browser: "Edge", proxy: "system" },
+};
+let page: Page;
+let select: ReturnType<typeof spyOn<typeof host.browser, "webAiSelect">>;
+let request: ReturnType<typeof spyOn<typeof host.browser, "webAi">>;
+
+beforeEach(() => {
+  page = openPage("http://127.0.0.1:7317/");
+  Object.defineProperty(page.window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  page.window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
+  select = spyOn(host.browser, "webAiSelect").mockResolvedValue({ control });
+  request = spyOn(host.browser, "webAi").mockResolvedValue(initial);
+});
+
+afterEach(async () => {
+  await page.close();
+  select.mockRestore();
+  request.mockRestore();
+});
+
+const show = (active = true) => page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active={active} driven={driven} /></SettingsProvider>);
+const click = (name: string) => act(async () => {
+  [...document.querySelectorAll("button")].find(b => b.textContent === name)!.click();
+});
+
+it("maps touches within the fitted frame and keeps a drag stable as takeover resizes it", async () => {
+  const inputs: PersonInput[] = [];
+  const touch = { ...driven, input: (input: PersonInput) => { inputs.push(input); } };
+  await page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active driven={touch} /></SettingsProvider>);
+  const frame = page.one<HTMLDivElement>(".browser-control-page");
+  const gutter = page.one<HTMLDivElement>(".web-ai-viewport");
+  let box = new DOMRect(260, 120, 320, 200);
+  frame.getBoundingClientRect = () => box;
+  frame.setPointerCapture = () => {};
+  const send = (kind: string, x: number, y: number, target = frame) => {
+    target.dispatchEvent(new page.window.PointerEvent(kind, {
+      bubbles: true, pointerType: "touch", pointerId: 1, isPrimary: true, button: 0, clientX: x, clientY: y,
+    }) as unknown as Event);
+  };
+  send("pointerdown", 240, 150, gutter);
+  send("pointerup", 240, 150, gutter);
+  send("pointerdown", 420, 220);
+  send("pointerup", 420, 220);
+  send("pointerdown", 420, 220);
+  send("pointermove", 420, 200);
+  box = new DOMRect(280, 140, 288, 180);
+  send("pointermove", 420, 180);
+  send("pointerup", 420, 180);
+  send("pointerdown", 420, 180);
+  send("pointercancel", 420, 180);
+  send("pointerup", 420, 180);
+  expect(inputs).toEqual([
+    { kind: "click", x: 640, y: 400 },
+    { kind: "scroll", dx: 0, dy: 80 },
+    { kind: "scroll", dx: 0, dy: 80 },
+  ]);
+});
+
+it("reports a refused hand-back in both views and retries only that request", async () => {
+  let attempts = 0;
+  const held = {
+    ...driven,
+    state: { ...driven.state, control: { ...control, holder: "person" as const } },
+    handBack: (onError?: (error: unknown) => void) => {
+      if (++attempts === 1) onError?.(new ApiError("/hand-back", 409, "Control lost", "browser_control_ended"));
+    },
+  };
+  await page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active driven={held} /></SettingsProvider>);
+  await click("Let the agent continue");
+  expect(page.one("[role=alert]").textContent).toContain("Control lost");
+  await click("Chat");
+  expect(page.one("[role=alert]").textContent).toContain("Control lost");
+  await click("Retry");
+  expect(attempts).toBe(2);
+  expect(document.querySelector("[role=alert]")).toBeNull();
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read"]);
+});
+
+it("names Muse in both views and only submits to the selected panel", async () => {
+  const muse = { ...control, panel_id: "b", url: "https://muse.ai/" };
+  select.mockResolvedValue({ control: muse });
+  request.mockResolvedValue({ ...initial, control: muse, url: muse.url, messages: [{ role: "assistant", text: "Muse reply" }] });
+  const other = { ...driven, state: { ...driven.state, control: muse } };
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" id="b" pane="p" active driven={other} /></SettingsProvider>);
+  expect(document.body.textContent).toContain("Reload Muse");
+  await click("Chat");
+  expect(page.one("article").textContent).toContain("Muse reply");
+  expect(page.one("textarea").getAttribute("aria-label")).toBe("Message Muse");
+  await page.type(page.one("textarea"), "hello");
+  await click("Send");
+  await click("Web page");
+  expect(document.body.textContent).not.toContain("ChatGPT");
+  expect(select.mock.calls.map(([id]) => id)).toEqual(["b"]);
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toEqual([["b", { op: "send", text: "hello" }]]);
+});
+
+it("keeps the same page while switching, follows a live reply and never resends", async () => {
+  await show();
+  expect(document.body.textContent).toContain("Desk");
+  await click("Chat");
+  await page.type(page.one("textarea"), "hello");
+  request.mockResolvedValue({ ...initial, task_id: "task", status: "generating", messages: [{ role: "assistant", text: "partial" }] });
+  await click("Send");
+  expect(page.one("article").textContent).toContain("partial");
+  await click("Web page");
+  await click("Chat");
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(1);
+  await click("Stop reply");
+  expect(request.mock.calls.some(([id, cmd]) => id === "a" && cmd.op === "interrupt")).toBe(true);
+  await click("Take over page");
+  expect(document.querySelector(".browser-control-page")).not.toBeNull();
+  expect(request.mock.calls.some(([, cmd]) => cmd.op === "takeOver")).toBe(true);
+});
+
+it("selects the same panel after loss of the target, without replaying a task", async () => {
+  request.mockRejectedValueOnce(new ApiError("/control/web-ai", 409, "ended", "browser_control_ended"));
+  await show();
+  expect(document.body.textContent).toContain("ended");
+  await show(false);
+  await show();
+  expect(select.mock.calls.map(([id, pane]) => [id, pane])).toEqual([["a", "p"], ["a", "p"]]);
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "read"]);
+});
+
+it("does not start a hidden panel and preserves a failed draft across reconnect", async () => {
+  await show(false);
+  expect(select).not.toHaveBeenCalled();
+  await show();
+  await click("Chat");
+  await page.type(page.one("textarea"), "draft");
+  request.mockRejectedValueOnce(new Error("offline"));
+  await click("Send");
+  expect(document.body.textContent).toContain("offline");
+  await click("Retry");
+  expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("draft");
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(1);
+});
+
+it("keeps verification paused across tab changes and takeover until Retry", async () => {
+  request.mockResolvedValueOnce({ ...initial, status: "blocked", detail: "Verification" });
+  await show();
+  await show(false);
+  await show();
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read"]);
+  await click("Take over page");
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "takeOver"]);
+  expect(document.body.textContent).toContain("Keep this page open");
+  await click("Retry");
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "takeOver", "read"]);
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(document.body.textContent).toContain("Ready");
+});
+
+it("pauses on verification and checks the existing page without reselecting or reloading", async () => {
+  request.mockResolvedValueOnce({ ...initial, status: "blocked", detail: "Verification" });
+  await show();
+  expect(document.body.textContent).toContain("Keep this page open");
+  expect(document.querySelector(".browser-control-page")).not.toBeNull();
+  await Bun.sleep(1650);
+  expect(request).toHaveBeenCalledTimes(1);
+  await click("Retry");
+  expect(select).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls.map(([, cmd]) => cmd.op)).toEqual(["read", "read"]);
+  expect(document.body.textContent).toContain("Ready");
+});
+
+it("reselects a standalone page once when a restored tab outlives its host, with no task replay or hand-back", async () => {
+  const personal = { ...driven, state: { ...driven.state, control: { ...control, agent: { tab_id: "a", pane_id: "a" } } } };
+  const standalone = (active: boolean) => page.render(<SettingsProvider>
+    <WebAiPanel provider="muse" standalone id="a" pane="a" active={active} driven={personal} />
+  </SettingsProvider>);
+  await standalone(true);
+  await click("Chat");
+  await page.type(page.one("textarea"), "unsent draft");
+  await standalone(false);
+  request.mockRejectedValueOnce(new ApiError("/control/web-ai", 409, "ended", "browser_control_ended"));
+  await standalone(true);
+  expect(select.mock.calls.map(([id, pane]) => [id, pane])).toEqual([["a", "a"], ["a", "a"]]);
+  expect(request.mock.calls.map(([, command]) => command.op)).toEqual(["read", "read", "read"]);
+  expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("unsent draft");
+  expect(document.body.textContent).not.toContain("ended");
+  await click("Web page");
+  expect(document.body.textContent).not.toContain("agent");
+  expect(document.querySelector(".browser-control-status")).toBeNull();
+});
+
+it("does not resume a blocked standalone page until Retry and bounds failed reselect attempts", async () => {
+  request.mockResolvedValueOnce({ ...initial, status: "blocked", detail: "Verification" });
+  const standalone = (active: boolean) => page.render(<SettingsProvider>
+    <WebAiPanel provider="muse" standalone id="a" pane="a" active={active} driven={driven} />
+  </SettingsProvider>);
+  await standalone(true);
+  await standalone(false);
+  await standalone(true);
+  expect(request).toHaveBeenCalledTimes(1);
+  const ended = new ApiError("/control/web-ai", 409, "ended", "browser_control_ended");
+  request.mockRejectedValueOnce(ended).mockRejectedValueOnce(ended);
+  await click("Retry");
+  expect(select).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls.map(([, command]) => command.op)).toEqual(["read", "read", "read"]);
+  await click("Retry");
+  expect(document.body.textContent).toContain("Ready");
+});
+
+it("binds draft and send to the current website visit without relabeling the stable tab", async () => {
+  const states: string[] = [];
+  const open = (active: boolean) => page.render(<SettingsProvider>
+    <WebAiPanel provider="muse" standalone external id="a" pane="a" active={active} driven={driven}
+      onStatus={s => states.push(s.status)} />
+  </SettingsProvider>);
+  const first = { ...initial, conversation: { id: "first", title: "At home", url: "https://muse.ai/" } };
+  request.mockResolvedValue(first);
+  await open(true);
+  await click("Chat");
+  expect(page.one("header").textContent).toContain("At home");
+  await page.type(page.one("textarea"), "local draft");
+  await open(false);
+  request.mockResolvedValue({ ...first, conversation: { ...first.conversation, id: "second", title: "Elsewhere" },
+    messages: [{ role: "assistant", text: "another thread" }], status: "complete" });
+  await open(true);
+  expect(page.one("header").textContent).toContain("Elsewhere");
+  expect(page.one(".web-ai-panel").getAttribute("data-session")).toBe("a");
+  expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("");
+  expect(page.one("article").textContent).toContain("another thread");
+  expect(states).toEqual(["ready", "complete"]);
+  await page.type(page.one("textarea"), "second draft");
+  await click("Send");
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toEqual([["a", { op: "send", text: "second draft", conversation_id: "second" }]]);
+  await page.render(<div />);
+  await open(true);
+  expect(page.one("textarea").getAttribute("aria-label")).toBe("Message Muse");
+  expect(document.querySelector(".browser-control-page")).toBeNull();
+});
+
+it("sizes an attached viewport to the real frame while keeping coordinates in the logical viewport", async () => {
+  const input: PersonInput[] = [];
+  const attached = { ...driven, input: (event: PersonInput) => input.push(event),
+    state: { ...driven.state, frame: { width: 720, height: 960, data: "data:image/png;base64," } } };
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" id="a" pane="a" standalone external active driven={attached} /></SettingsProvider>);
+  const frame = page.one<HTMLDivElement>(".browser-control-page");
+  expect(frame.style.aspectRatio).toBe("720 / 960");
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 360, 480);
+  frame.dispatchEvent(new page.window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 180, clientY: 240 }) as unknown as Event);
+  expect(input).toEqual([{ kind: "click", x: 640, y: 400 }]);
+  await click("Chat");
+  await page.type(page.one("textarea"), "unsent");
+  await click("Send");
+  expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(0);
+});
+
+const realKept = keptSelectionEnv.indexedDB;
+afterEach(() => { keptSelectionEnv.indexedDB = realKept; });
+
+it("shows the view this PC kept when the app lost its own localStorage write", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("chat");
+});
+
+it("shows nothing kept where the browser has no IndexedDB, as it then reads its mirror alone", async () => {
+  keptSelectionEnv.indexedDB = null;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
+});
+
+it("keeps one PC's view out of another's", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ ["b".repeat(32)]: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
+});
+
+it("uses the kept view over a stale one this device left behind", async () => {
+  page.window.localStorage.setItem("ovis:web-ai-view:local:a", "web");
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("chat");
+});
+
+it("never gives one tab the view another tab kept", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="b" pane="b" active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:b")).toBeNull();
+});
+
+it("never stands over the view this person chose before the kept read returned", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }, { delay: 40 }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await click("Web page");
+  await act(async () => { await settle(90); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("web");
+});
+
+it("reads nothing after the page is gone", async () => {
+  keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }, { delay: 40 }).indexedDB;
+  androidApp(page);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await page.render(<></>);
+  await act(async () => { await settle(90); });
+  expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBeNull();
+});

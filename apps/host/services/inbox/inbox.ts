@@ -326,6 +326,24 @@ export class InboxStore {
     return changed;
   }
 
+  // Marks and same-requirement updates replace the object, even when id, seq and timestamps match.
+  // Restarting the Host invalidates outstanding confirmation dialogs as well.
+  private readonly revisions = new WeakMap<InboxReport, string>();
+  deletionRef(report: InboxReport): string {
+    const revision = this.revisions.get(report) ?? randomUUID();
+    this.revisions.set(report, revision);
+    return revision;
+  }
+
+  removeReadRefs(refs: ReadonlySet<string>): number {
+    const previous = this.doc.reports;
+    const kept = previous.filter(item => item.read_at === null || !refs.has(this.revisions.get(item) ?? ""));
+    if (kept.length === previous.length) return 0;
+    this.doc.reports = kept;
+    try { this.save(); } catch (error) { this.doc.reports = previous; throw error; }
+    return previous.length - kept.length;
+  }
+
   remove(id: string): boolean {
     const before = this.doc.reports.length;
     this.doc.reports = this.doc.reports.filter((item) => item.id !== id);

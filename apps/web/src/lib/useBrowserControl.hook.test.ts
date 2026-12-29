@@ -88,3 +88,15 @@ it("keeps reading while the window is hidden where not asked to pause", async ()
   await mounted.hide(true);
   expect(reads[1]!.signal?.aborted).toBe(false);
 });
+
+it("drops the previous host's frame cursor on reconnect", async () => {
+  const { reads, requests } = server();
+  const mounted = await mount(requests);
+  await act(async () => reads[0]!.answer.resolve(driven(500)));
+  expect(reads[1]!.after).toBe(500);
+  await act(async () => reads[1]!.answer.reject(new Error("host restarted")));
+  await Bun.sleep(3100);
+  expect(reads[2]!.after).toBeUndefined();
+  await act(async () => reads[2]!.answer.resolve(driven(1)));
+  expect(mounted.state?.seq).toBe(1);
+});

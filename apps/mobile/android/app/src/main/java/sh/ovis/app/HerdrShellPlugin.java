@@ -299,7 +299,17 @@ public class HerdrShellPlugin extends Plugin {
             PreviewUpdater.check(getActivity(), call::resolve);
             return;
         }
-        if ("install".equals(action)) getActivity().runOnUiThread(() -> PreviewUpdater.install(getActivity()));
+        if ("install".equals(action)) {
+            getActivity().runOnUiThread(() -> {
+                PreviewUpdater.install(getActivity(), call.getString("candidate"));
+                call.resolve(PreviewUpdater.state(getContext()));
+            });
+            return;
+        }
+        if ("web".equals(action) && UpdateTrust.enabled() && BuildConfig.SHELL_BUNDLED) {
+            MainActivity activity = (MainActivity) getActivity();
+            activity.runOnUiThread(activity::manageWebUpdates);
+        }
         if ("channel".equals(action)) PreviewUpdater.setChecksByItself(getContext(), "beta".equals(call.getString("channel")));
         call.resolve(PreviewUpdater.state(getContext()));
     }

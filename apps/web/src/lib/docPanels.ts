@@ -13,6 +13,7 @@
  * (`unsaved`): where every tab has some, the row grows. `seen`, the order of looking, is a help alone: an Ovis that
  * does not know it leaves it out of what it writes, and the row's own order then stands for it.
  */
+import { isWebAiUrl } from "../../../../packages/protocol/web-ai.ts";
 import { browserPanelUrl } from "../../../../packages/protocol/browser-panel.ts";
 import { paneStorageId, type Machine } from "../../../../packages/protocol/machines.ts";
 import type { HerdrPane, RepoBranchComparison, RepoDiffScope } from "../../../../packages/protocol/protocol.ts";
@@ -173,10 +174,14 @@ const lineOf = (path: string): string => path.slice(stem(path).length);
 const sameChange = (open: PanelDocument, asked: PanelDocument): boolean =>
   open.kind === "diff" && asked.kind === "diff" && open.scope === asked.scope && open.base === asked.base && open.head === asked.head && open.directory === asked.directory && open.path === asked.path;
 
-/** Whether two tabs would show the same document: one file whatever line it is asked at, one comparison of one path with the notes of one pane, one page whichever panel the server keeps it as. */
+/** Whether two tabs would show the same document: one file whatever line it is asked at, one comparison of one path with the notes of one pane, one page per URL except for independent Web AI sessions. */
 export function sameDocument(open: PanelDocument, asked: PanelDocument): boolean {
   if (open.kind === "file") return asked.kind === "file" && (stem(open.path) === stem(asked.path) || (open.from !== undefined && stem(open.from) === stem(asked.path)));
-  if (open.kind === "web") return asked.kind === "web" && open.url === asked.url;
+  if (open.kind === "web") {
+    if (asked.kind !== "web") return false;
+    if (isWebAiUrl(open.url) && isWebAiUrl(asked.url) && open.panelId !== undefined && asked.panelId !== undefined) return open.panelId === asked.panelId;
+    return open.url === asked.url;
+  }
   return asked.kind === "diff" && open.origin === asked.origin && sameChange(open, asked);
 }
 
@@ -511,6 +516,7 @@ export class DocPanels {
       if (parsed.state !== "ok" || (beside !== paneId && parsed.panel.tabId !== tabId)) continue;
       const tabs = parsed.panel.tabs.map((tab): DocTab => {
         if (tab.doc.kind !== "web" || tab.doc.url !== url) return tab;
+        if (isWebAiUrl(url) && tab.doc.panelId !== undefined && tab.doc.panelId !== panelId) return tab;
         this.wanted.delete(tab.id);
         return tab.doc.panelId === panelId ? tab : { ...tab, doc: { ...tab.doc, panelId } };
       });

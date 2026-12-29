@@ -378,13 +378,8 @@ function rpcHandler(provider: Provider): McpHandler {
   };
 
   const handleRawJson = async (text: string, signal?: AbortSignal): Promise<JsonRpcResponse | null> => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return rpcError(null, -32700, "Parse error: invalid JSON.");
-    }
-    return handleMessage(parsed, signal);
+    const parsed = parseFrame(text);
+    return parsed === undefined ? parseError() : handleMessage(parsed, signal);
   };
 
   return {
@@ -394,6 +389,14 @@ function rpcHandler(provider: Provider): McpHandler {
     handleRawJson,
   };
 }
+
+function parseFrame(line: string): unknown {
+  try { return JSON.parse(line); }
+  catch { return undefined; }
+}
+
+const parseError = (): JsonRpcErrorResponse => rpcError(null, -32700, "Parse error: invalid JSON.");
+const MAX_WEB_AI_WAITS = 16;
 
 function concatByteChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
   const combined = new Uint8Array(totalBytes);
@@ -442,16 +445,40 @@ export function serveMcpStdio(handler: McpHandler, options: McpStdioOptions = {}
     let overflowed = false;
     iterator = input[Symbol.asyncIterator]();
 
+    // Only web_ai.wait may outlive its input frame. Keep writes ordered and the pipe available
+    // for interrupt/take_over. Cancellation ends a wait, never the site's generation.
+    const waits = new Map<JsonRpcId, { cancel: AbortController; done: Promise<void> }>();
+    const reply = (response: JsonRpcResponse | null): void => {
+      if (response !== null && !closed) output(`${JSON.stringify(response)}\n`);
+    };
     const processLineBytes = async (rawBytes: Uint8Array): Promise<void> => {
       const trimmedLen = rawBytes.byteLength > 0 && rawBytes[rawBytes.byteLength - 1] === 0x0d
         ? rawBytes.byteLength - 1
         : rawBytes.byteLength;
       const line = decoder.decode(trimmedLen === rawBytes.byteLength ? rawBytes : rawBytes.subarray(0, trimmedLen));
       if (line.trim().length === 0) return;
-      const response = await handler.handleRawJson(line, signal);
-      if (response !== null && !closed) {
-        output(`${JSON.stringify(response)}\n`);
+      const message = parseFrame(line);
+      if (message === undefined) return reply(parseError());
+      if (isPlainObject(message) && message["jsonrpc"] === "2.0") {
+        const id = message["id"];
+        if (isValidRpcId(id) && waits.has(id)) return reply(rpcError(id, -32600, "Duplicate pending wait id."));
+        const params = isPlainObject(message["params"]) ? message["params"] : {};
+        if (message["method"] === "notifications/cancelled" && id === undefined && isValidRpcId(params["requestId"])) {
+          waits.get(params["requestId"])?.cancel.abort();
+        }
+        if (message["method"] === "tools/call" && params["name"] === "web_ai.wait" && isValidRpcId(id)) {
+          if (waits.size >= MAX_WEB_AI_WAITS) return reply(rpcError(id, -32000, "Too many concurrent Web AI waits."));
+          const cancel = new AbortController();
+          const pending = AbortSignal.any([signal, cancel.signal]);
+          const done = handler.handleMessage(message, pending)
+            .then(response => { if (!pending.aborted) reply(response); })
+            .catch(() => { if (!pending.aborted) reply(rpcError(id, -32603, "Web AI wait failed.")); })
+            .finally(() => { waits.delete(id); });
+          waits.set(id, { cancel, done });
+          return;
+        }
       }
+      reply(await handler.handleMessage(message, signal));
     };
 
     const failOverflow = (): void => {
@@ -506,6 +533,7 @@ export function serveMcpStdio(handler: McpHandler, options: McpStdioOptions = {}
         lineBytes = 0;
         await processLineBytes(trailing);
       }
+      if (!overflowed && !signal.aborted) await Promise.all(Array.from(waits.values(), wait => wait.done));
     } catch (error) {
       if (!closed || !(error instanceof Error) || !("code" in error) || error.code !== "ERR_STREAM_PREMATURE_CLOSE") throw error;
     } finally {

@@ -5,6 +5,7 @@ import { ArrowLeft, ArrowRight, ArrowRightToLine, Bot, ChevronDown, CopyX, Ellip
 
 import { flushSync } from "react-dom";
 import "./TabStrip.css";
+import { NewTabButtons, WebTabsContext, WebTabItems } from "./WebTabs.tsx";
 
 import type { HerdrPane, HerdrTab, PaneInfo, SessionSnapshot, TabMoved, WorkspaceInfo } from "../../../../packages/protocol/protocol.ts";
 import { MAX_LABEL_CHARS } from "../../../../packages/protocol/labels.ts";
@@ -133,6 +134,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
     shallowEqual,
   );
   const machineId = useMachineId();
+  const webTabs = useContext(WebTabsContext);
   const roster = useRosterStore();
   const sidebarStatus = useSidebarStatus();
   // a tab holding a locked pinned agent (lib/paneLocks.ts) is closed from no button, key or click here
@@ -412,7 +414,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
     if (!open) return;
     const view = row.getBoundingClientRect();
     const item = open.getBoundingClientRect();
-    const end = row.querySelector<HTMLElement>(".tab-strip-add")?.getBoundingClientRect().left ?? view.right;
+    const end = row.querySelector<HTMLElement>(".web-tab-new, .tab-strip-add")?.getBoundingClientRect().left ?? view.right;
     const before = row.scrollLeft;
     if (item.left < view.left) row.scrollLeft -= view.left - item.left;
     else if (item.right > end) row.scrollLeft += item.right - end;
@@ -452,7 +454,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
     const row = strip.current;
     if (!browserTabs || !row) { setRoom(null); return; }
     const measure = (): void => {
-      const add = row.querySelector<HTMLElement>(".tab-strip-add");
+      const add = row.querySelector<HTMLElement>(".web-tab-new, .tab-strip-add");
       const addWidth = add ? add.getBoundingClientRect().width + (Number.parseFloat(getComputedStyle(add).marginLeft) || 0) : 0;
       const openTab = row.querySelector<HTMLElement>(".tab-strip-item.is-active");
       // a pinned tab does not shrink: its drawn width, with the menu button beside it, is what it needs
@@ -847,11 +849,12 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
                 ),
         )}
         role="tablist"
+        onClickCapture={event => { if ((event.target as Element).closest('[role="tab"][data-tab-id]')) webTabs?.terminal(); }}
         onPointerDownCapture={(event) => { if (event.currentTarget.contains(event.target as Node)) typingAtPress.current = typingInPane(); }} aria-label={t("Tabs of {workspace}", { workspace: workspace.label })} aria-busy={reorder.moving} onKeyDown={onKeyDown} onScroll={onScroll}
         onFocus={(event) => { if (event.target.getAttribute("role") === "tab") focusedTab.current = event.target; }}
         onBlur={(event) => { if (event.relatedTarget !== null) focusedTab.current = null; }}>
         {tabs.map((tab, index) => inRow !== null && !inRow.has(index) ? null : <RosterPanes key={tab.tab_id} machineId={machineId} panes={panesOf(tab)}>{(own) => {
-          const active = tab.tab_id === selectedPane.tab_id;
+          const active = tab.tab_id === selectedPane.tab_id && !(machineId === "local" && webTabs?.current && !webTabs.partner);
           const status = statusOf(own);
           // A split tab showing one pane takes that pane's name and mark. The sheet keeps the tab's own.
           const open = soloPanes && active && own.length > 1 ? own.find((pane) => pane.pane_id === selectedPane.pane_id) ?? selectedPane : undefined;
@@ -1091,7 +1094,10 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
             </div>
           );
         }}</RosterPanes>)}
-        {!phoneRow && (
+        {webTabs && closable && machineId === "local" && !phoneRow && <WebTabItems workspace={workspace.workspace_id} />}
+        {!phoneRow && webTabs && closable && machineId === "local" ? (
+          <NewTabButtons onTerminal={newTerminal} prefetch={() => prefetchAgentKinds(machineId, fetchAgentKinds)} />
+        ) : !phoneRow && (
           <button
             type="button"
             className={cn(

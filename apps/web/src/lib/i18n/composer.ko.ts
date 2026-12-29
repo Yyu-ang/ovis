@@ -81,6 +81,7 @@ export const COMPOSER_KO: Record<string, string> = {
   "Waiting for omp to start…": "omp가 시작되기를 기다리는 중…",
   "Next turn": "다음 차례",
   "Waits for Send now": "지금 보내기를 누르면 보냅니다",
+  "Waiting for Agy. Check the terminal before using Send now.": "Agy를 기다리는 중입니다. 지금 보내기를 사용하기 전에 터미널을 확인하세요.",
   "Waits for Agy to be ready · background: {task} · Send now delivers it at once": "Agy가 준비되면 보냅니다 · 백그라운드: {task} · 지금 보내기를 누르면 바로 전달합니다",
   "Not confirmed as sent now · if Agy queued it, it sends when Agy is ready": "바로 보냈는지 확인되지 않았습니다 · Agy가 대기열에 넣었다면 준비될 때 보냅니다",
   "Discard saved copy": "저장된 사본 버리기",
@@ -337,4 +338,9 @@ export const COMPOSER_KO: Record<string, string> = {
   "Paste as text": "텍스트로 붙여넣기",
   "Approve": "승인",
   "Reasoning": "추론 강도",
+  "Ovis skill": "Ovis 스킬",
+  "Ovis skills": "Ovis 스킬",
+  "No Ovis skill matches. Keep typing, or pick a file.": "일치하는 Ovis 스킬이 없습니다. 계속 입력하거나 파일을 선택하세요.",
+  "Skills or draft changed or unavailable. Review before sending again.": "스킬 또는 초안이 변경되었거나 사용할 수 없습니다. 확인 후 다시 보내세요.",
+  "Some referenced skills are no longer available: {names}. Remove them or choose another skill.": "참조된 스킬 중 일부가 사용 불가능합니다：{names}. 제거하거나 다른 스킬을 선택하세요.",
 };

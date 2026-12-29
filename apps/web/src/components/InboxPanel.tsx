@@ -21,6 +21,7 @@ import { cn } from "./ui/cn.ts";
 import { AgentMark } from "./AgentMark.tsx";
 
 export interface InboxReportView extends InboxReport {
+  readonly delete_ref?: string;
   readonly state: InboxReportState;
 }
 
@@ -67,7 +68,7 @@ const inboxPriority = (report: InboxReportView): number => reportPriority(report
 
 /** The in-panel confirmation dialog guards every delete: one report, the selected reports, or all read reports. */
 export type InboxDeleteConfirm =
-  | { readonly kind: "single"; readonly ids: readonly [string] }
+  | { readonly kind: "single"; readonly ids: readonly [string]; readonly deleteRef?: string | undefined }
   | { readonly kind: "selected"; readonly ids: readonly string[] }
   | { readonly kind: "read" };
 
@@ -323,6 +324,11 @@ export function useInbox(options: {
   return { summary, refresh };
 }
 
+const VIEW_KEY = "ovis:inbox-view";
+export function inboxView(value: string | null): "all" | "unread" | "pending" {
+  return value === "pending" || value === "all" ? value : "unread";
+}
+
 export function InboxBoard({ standalone, machines, summary, onChanged, onClose, onJump, onOpenRequirement }: {
   readonly standalone: boolean;
   readonly machines?: readonly Machine[] | undefined;
@@ -333,7 +339,10 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
   readonly onOpenRequirement?: ((id: string) => void) | undefined;
 }) {
   const t = useT();
-  const [view, setView] = useState<"all" | "unread" | "pending">("pending");
+  const [view, setView] = useState(() => {
+    try { return inboxView(window.localStorage.getItem(VIEW_KEY)); } catch { return inboxView(null); }
+  });
+  const latestLoad = useRef(0);
   const [filterMachine, setFilterMachine] = useState("");
   const [filterWorkspace, setFilterWorkspace] = useState("");
   const [filterAi, setFilterAi] = useState("");
@@ -368,8 +377,10 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
   }, [view, filterMachine, filterWorkspace, filterAi, filterType, showArchived]);
 
   const load = useCallback(async (): Promise<void> => {
+    const request = ++latestLoad.current;
     try {
       const answer = await getJson<{ reports: InboxReportView[] }>(`/api/inbox/reports${queryString.length > 0 ? `?${queryString}` : ""}`);
+      if (request !== latestLoad.current) return;
       setReports(answer.reports);
       // Keep the selection inside what is on screen: a report deleted elsewhere or hidden by a filter is dropped from it.
       setSelected((prev) => {
@@ -381,9 +392,9 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
       setKnown((prev) => mergeKnown(prev, answer.reports));
       setLoadError(false);
     } catch {
-      setLoadError(true);
+      if (request === latestLoad.current) setLoadError(true);
     } finally {
-      setLoaded(true);
+      if (request === latestLoad.current) setLoaded(true);
     }
   }, [queryString]);
 
@@ -432,7 +443,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
   const markAllRead = (): Promise<void> => mutate(() => postJson("/api/inbox/mark-all-read", {}));
 
   const remove = (report: InboxReportView): void => {
-    setConfirm({ kind: "single", ids: [report.id] });
+    setConfirm({ kind: "single", ids: [report.id], deleteRef: report.delete_ref });
   };
 
   const toggleSelected = (id: string): void => {
@@ -449,7 +460,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
     const pending = confirm;
     setConfirm(null);
     if (pending.kind === "single") {
-      await mutate(() => postJson("/api/inbox/delete", { id: pending.ids[0] }));
+      await mutate(() => postJson("/api/inbox/delete", { id: pending.ids[0], ...(pending.deleteRef ? { delete_ref: pending.deleteRef } : {}) }));
       return;
     }
     if (pending.kind === "selected") {
@@ -601,9 +612,12 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
 
       <div className="inbox-toolbar">
         <div className="inbox-segmented">
-          {(["pending", "unread", "all"] as const).map((option) => (
+          {(["unread", "pending", "all"] as const).map((option) => (
             <button key={option} type="button" aria-pressed={view === option}
-              className={cn("inbox-seg", view === option && "is-active")} onClick={() => setView(option)}>
+              className={cn("inbox-seg", view === option && "is-active")} onClick={() => {
+                setView(option);
+                try { window.localStorage.setItem(VIEW_KEY, option); } catch { /* Session only. */ }
+              }}>
               {option === "all" ? t("All") : option === "unread" ? t("Unread") : t("Pending")}
               {option === "unread" && <span className={cn("inbox-seg-count", (summary?.unread ?? 0) === 0 && "is-quiet")}>{summary?.unread ?? 0}</span>}
               {option === "pending" && <span className={cn("inbox-seg-count", (summary?.pending ?? 0) === 0 && "is-quiet", (summary?.needs_action ?? 0) > 0 && "is-urgent")}>{summary?.pending ?? 0}</span>}
@@ -748,7 +762,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
             <div className="inbox-card-top">
               <input type="checkbox" className="inbox-card-select" checked={selected.has(report.id)}
                 aria-label={t("Select report")} onChange={() => toggleSelected(report.id)} />
-              <span className="inbox-card-title">{report.workspace.trim() || "unknown"}</span>
+              <span className="inbox-card-title" title={report.workspace.trim() || "unknown"}>{report.workspace.trim() || "unknown"}</span>
               <span className={cn("inbox-type", TYPE_CLASS[report.type])}>{typeLabel(report.type)}</span>
               {priority === 2 && <span className="inbox-priority is-urgent">{t("Needs action")}</span>}
               {priority === 1 && <span className="inbox-priority is-important">{t("Important delivery")}</span>}
@@ -782,7 +796,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
                   window.dispatchEvent(new CustomEvent("ovis:open-main"));
                   window.dispatchEvent(new CustomEvent("ovis:open-team", { detail: id }));
                 }}>
-                需求 {report.requirement_id}{reqTitles[report.requirement_id] ? ` · ${reqTitles[report.requirement_id]}` : ""}
+                {reqTitles[report.requirement_id]?.trim() || report.body} · {report.requirement_id}
               </button>
             )}
             {(!report.state.read || report.state.handled || report.state.archived) && (

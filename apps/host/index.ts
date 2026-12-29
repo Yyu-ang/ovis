@@ -1,4 +1,5 @@
 import "./platform/adopt-legacy-env.ts";
+import { ExtensionBridge } from "./services/browser/extension-bridge.ts";
 import { BrowserPanels } from "./services/browser/browser-panels.ts";
 import { BrowserControls } from "./services/browser/browser-control.ts";
 import { AGENT_BROWSER_DIR, AgentBrowser } from "./services/browser/headless-page.ts";
@@ -46,6 +47,7 @@ import { AcpCoordinatorClient } from "./services/team/acp-coordinator.ts";
 import { createClusterClassificationAdapter } from "./services/classify/cluster-bridge.ts";
 import { classifyHostConfigFromEnv, createHostClassificationRuntime } from "./services/classify/runner.ts";
 import { startClassificationTicker } from "./services/classify/ticker.ts";
+import { SkillLibraryStore } from "./services/skills/skill-library.ts";
 import { resolveReportAgent } from "../../packages/protocol/report-agent.ts";
 import { canonicalAgentId, paneMatchesAgent, paneReadiness, paneReadyStatus, resolveMachineRoute, resolveWorkspaceTarget } from "./services/team/targets.ts";
 import type { TeamDispatchTarget } from "../../packages/protocol/team-desk.ts";
@@ -1144,6 +1146,7 @@ export function createServer(
   });
   // a panel goes with its tab: each roster this server reads says which tabs are left (BrowserPanels.observe)
   const browserPanels = machines ? new BrowserPanels({
+    extensions: new ExtensionBridge(),
     stateDir, machines: () => machines.list(), localSnapshot: core.passiveSnapshot,
     forward: (id, remotePort, bind, signal) => machines.forwardWebPort(id, remotePort, bind, server.port ?? DEFAULT_PORT, signal, "panel"),
     release: (id, remotePort, bind) => machines.releaseWebPort(id, remotePort, bind),
@@ -1151,8 +1154,10 @@ export function createServer(
   // an agent's control of a panel's page goes with its pane and the panel (BrowserControls.observe); its page is a tab
   // of the agent's browser, on the agent profile kept in this server's state folder, which the agent may also reach by
   // the DevTools Protocol on a loopback port of its own (agent-cdp-server.ts)
+  // Keep the visible browser warm across panel changes. Closed targets and fresh contexts are still disposed.
+  const agentBrowser = new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR), process.env["OVIS_BROWSER_HEADED"] === "1" ? 300_000 : 0);
   const browserControls = browserPanels && machines
-    ? new BrowserControls({ panels: browserPanels, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR)).openPage, cdp: true }) : null;
+    ? new BrowserControls({ panels: browserPanels, onWebAi: push.onWebAi, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: agentBrowser.openPage, cdp: true }) : null;
   if (browserPanels) machines?.subscribe((event) => {
     if (event.type !== "machines") return;
     browserPanels.observe(event.machines);
@@ -1164,8 +1169,10 @@ export function createServer(
   // what a restart of the runtime stops is recorded from the first roster on, so it can be offered after the next one
   const stoppedSessions = new StoppedSessions(serverPorts(stateDir, core));
   stoppedSessions.start();
+  const skills = new SkillLibraryStore(stateDir, { peers: peerList });
   const services: RequestServices = {
     stoppedSessions,
+    skills,
     runtimeMove: options.runtimeService ? moveService({
       stateDir, port: server.port ?? DEFAULT_PORT, serving: runtime, facts: () => options.runtimeService?.facts(),
       lock: { path: moveLockPath(herdrSocketPath()) },
@@ -1303,6 +1310,7 @@ export function createServer(
       // here, not in stopHost: a failed listen stops the host before the panels exist
       browserPanels?.stop();
       browserControls?.stop();
+      agentBrowser.stop();
       const stopped = stopHost(() => {
         void options.portal?.shutdown();
         registration?.close();

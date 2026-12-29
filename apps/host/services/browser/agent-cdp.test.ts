@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import type { BrowserRefusal } from "../../../../packages/protocol/browser-panel.ts";
 import { AgentCdp } from "./agent-cdp.ts";
 import { fakeWire } from "./page-wire.test-helpers.ts";
 
@@ -19,9 +18,7 @@ function connection() {
   const closes: string[] = [];
   const did: Record<string, unknown>[] = [];
   const waiting = new Map<number, (message: Message) => void>();
-  const gate = { refusal: null as BrowserRefusal | null };
   const agent = new AgentCdp(fake.wire, {
-    refusal: () => gate.refusal,
     did: (kind, extra) => { did.push({ kind, ...extra }); },
   }, {
     send: (text) => {
@@ -47,7 +44,7 @@ function connection() {
     return attached?.params?.["sessionId"] as string;
   };
   const events = (): Message[] => sent.filter((message) => message.id === undefined);
-  return { fake, agent, sent, closes, did, gate, call, attach, events };
+  return { fake, agent, sent, closes, did, call, attach, events };
 }
 
 describe("what an agent's connection sees: one browser that holds one page", () => {
@@ -274,35 +271,109 @@ describe("what an agent's connection sends on", () => {
 });
 
 describe("the person comes first", () => {
-  it("refuses what acts on the page while the person holds it, naming browser_control_paused, and still answers reads", async () => {
-    const { fake, gate, call, attach } = connection();
+  const REFUSED = { error: { code: -32000, data: "browser_control_paused", message: expect.stringMatching(/^browser_control_paused: /) } };
+  // a script is answered as one that threw the refusal: a tool says it as the script's error, and does not try again
+  const THROWN = { result: { result: { subtype: "error" }, exceptionDetails: { exception: { className: "Error", description: expect.stringMatching(/^Error: browser_control_paused: /) } } } };
+
+  it("once they took the page, refuses every command, reads too, naming browser_control_paused, and sends none of them on", async () => {
+    const { fake, agent, closes, call, attach } = connection();
     const session = await attach();
-    gate.refusal = "browser_control_paused";
-    const acts: [string, Record<string, unknown>][] = [
-      ["Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1 }], ["Input.dispatchKeyEvent", { type: "keyDown", key: "a" }], ["Input.insertText", { text: "hi" }],
-      ["Page.navigate", { url: "https://example.com/" }], ["Page.reload", {}], ["DOM.setOuterHTML", { nodeId: 1, outerHTML: "<p>" }],
-      ["DOM.scrollIntoViewIfNeeded", { nodeId: 1 }], ["Page.handleJavaScriptDialog", { accept: true }],
+    agent.pause();
+    const commands = [
+      "Input.dispatchMouseEvent", "Page.navigate", "Page.handleJavaScriptDialog", "Page.addScriptToEvaluateOnNewDocument", "Page.enable",
+      "Page.captureScreenshot", "DOM.getDocument", "Accessibility.getFullAXTree", "Runtime.getProperties", "Network.getResponseBody",
     ];
-    for (const [method, params] of acts) {
-      const { error } = await call(method, params, session);
-      expect(error).toMatchObject({ code: -32000, data: "browser_control_paused" });
-      expect(error?.message).toStartWith("browser_control_paused: ");
-    }
-    // a script is answered as one that threw the refusal: a tool says it as the script's error, and does not try again
-    for (const [method, params] of [["Runtime.evaluate", { expression: "1" }], ["Runtime.callFunctionOn", { functionDeclaration: "() => 1", objectId: "1" }]] as const) {
-      const { result, error } = await call(method, params, session);
-      expect(error).toBeUndefined();
-      expect(result).toMatchObject({
-        result: { subtype: "error" },
-        exceptionDetails: { exception: { className: "Error", description: expect.stringMatching(/^Error: browser_control_paused: /) } },
-      });
-    }
+    for (const method of commands) expect(await call(method, {}, session)).toMatchObject(REFUSED);
+    for (const method of ["Runtime.evaluate", "Runtime.callFunctionOn"]) expect(await call(method, {}, session)).toMatchObject(THROWN);
+    // the browser's own commands too, which this connection answers itself: some of them say where the page is
+    for (const method of ["Browser.getVersion", "Target.getTargets", "Target.attachToTarget"]) expect(await call(method)).toMatchObject(REFUSED);
     expect(fake.forwarded).toEqual([]);
-    const reads = ["Page.captureScreenshot", "DOM.getDocument", "Accessibility.getFullAXTree", "Page.getLayoutMetrics", "Runtime.getProperties", "Network.getResponseBody", "Page.enable"];
-    for (const method of reads) expect((await call(method, {}, session)).result).toEqual({ method });
-    gate.refusal = null;
-    expect((await call("Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1 }, session)).result).toEqual({ method: "Input.dispatchMouseEvent" });
-    expect(fake.forwarded.map((one) => one.method)).toEqual([...reads, "Input.dispatchMouseEvent"]);
+    // it stays open, as a closed connection tells a tool no reason
+    expect(closes).toEqual([]);
+  });
+
+  it("refuses at once what was under way as they took it, and tells nothing that comes of it", async () => {
+    const { fake, agent, sent, call, attach } = connection();
+    const session = await attach();
+    fake.hold("Runtime.evaluate");
+    fake.hold("Page.captureScreenshot");
+    const script = call("Runtime.evaluate", { expression: "document.body.innerText" }, session);
+    const picture = call("Page.captureScreenshot", {}, session);
+    const targets = call("Target.getTargets");
+    agent.pause();
+    expect(await script).toMatchObject(THROWN);
+    expect(await picture).toMatchObject(REFUSED);
+    expect(await targets).toMatchObject(REFUSED);
+    expect(fake.cancelled).toEqual(["Runtime.evaluate", "Page.captureScreenshot"]);
+    // each command is answered once, though the page's address came for the last one after that, as it has by the time
+    // another tool that asks for it now is told it
+    await connection().call("Target.getTargets");
+    const answered = sent.flatMap(({ id }) => id ?? []);
+    expect(answered).toEqual([...new Set(answered)]);
+  });
+
+  it("stops a page the tool still waited for as they took the one they are on, and leaves alone one that has come", async () => {
+    const waiting = connection();
+    const session = await waiting.attach();
+    waiting.fake.hold("Page.navigate");
+    const going = waiting.call("Page.navigate", { url: "https://example.com/slow" }, session);
+    waiting.agent.pause();
+    expect(await going).toMatchObject(REFUSED);
+    expect(waiting.fake.stops()).toBe(1);
+
+    const come = connection();
+    await come.call("Page.navigate", { url: "https://example.com/" }, await come.attach());
+    come.agent.pause();
+    expect(come.fake.stops()).toBe(0);
+  });
+
+  it("tells the tool that a page on its way failed as they took the one they are on: Playwright begins no action before it has come", async () => {
+    const { fake, agent, events, attach } = connection();
+    const session = await attach();
+    const network = (event: string, requestId: string, type: string): void =>
+      fake.event({ method: `Network.${event}`, params: { requestId, type, timestamp: 12.5 }, sessionId: session });
+    network("requestWillBeSent", "come", "Document");
+    network("loadingFinished", "come", "Document");
+    network("requestWillBeSent", "failed", "Document");
+    network("loadingFailed", "failed", "Document");
+    network("requestWillBeSent", "image", "Image");
+    network("requestWillBeSent", "coming", "Document");
+    const before = events().length;
+    agent.pause();
+    expect(events().slice(before)).toEqual([
+      { method: "Network.loadingFailed", params: { requestId: "coming", timestamp: 12.5, type: "Document", errorText: "net::ERR_ABORTED", canceled: true }, sessionId: session },
+    ]);
+  });
+
+  it("ends the tool's sessions as they take the page, and tells no event of it after", async () => {
+    const { fake, agent, events, call, attach } = connection();
+    const session = await attach();
+    const before = events().length;
+    // the page is announced to a tool that discovers it once Chrome has said what it is, as it has by the time another
+    // tool that asks after this one hears of it
+    const discover = { discover: true };
+    const discovering = call("Target.setDiscoverTargets", discover);
+    agent.pause();
+    await discovering;
+    fake.event({ method: "Network.requestWillBeSent", params: { request: { url: "https://example.com/?code=123456" } }, sessionId: session });
+    await connection().call("Target.setDiscoverTargets", discover);
+    expect(events()).toHaveLength(before);
+    expect(fake.detached).toEqual([session]);
+    expect(fake.listening()).toBe(0);
+  });
+
+  it("keeps no session that was being opened as they took the page", async () => {
+    const { fake, agent, events, call } = connection();
+    const { asked, open } = fake.holdAttach();
+    const attaching = call("Target.attachToTarget", { targetId: "page-1", flatten: true });
+    await asked;
+    agent.pause();
+    expect(await attaching).toMatchObject(REFUSED);
+    open();
+    for (let tries = 0; tries < 100 && fake.detached.length === 0; tries++) await Bun.sleep(5);
+    expect(fake.attached).toEqual(["agent-session-1"]);
+    expect(fake.detached).toEqual(["agent-session-1"]);
+    expect(events()).toEqual([]);
   });
 
   it("tells the panel what the agent did, never the text it typed", async () => {
@@ -407,10 +478,10 @@ describe("review round 1", () => {
   it("drops a session on the page whose browser session ended while it was being opened", async () => {
     const { fake, call } = connection();
     const browser = (await call("Target.attachToBrowserTarget")).result?.["sessionId"] as string;
-    const release = fake.holdAttach();
+    const { open } = fake.holdAttach();
     const opening = call("Target.attachToTarget", { targetId: "page-1", flatten: true }, browser);
     expect((await call("Target.detachFromTarget", { sessionId: browser })).result).toEqual({});
-    release();
+    open();
     expect((await opening).error?.code).toBe(-32001);
     expect(fake.detached).toEqual(["agent-session-1"]);
     expect((await call("Page.enable", {}, "agent-session-1")).error?.code).toBe(-32001);
@@ -464,19 +535,6 @@ describe("review round 1", () => {
     expect(did).toEqual([]);
     await call("Page.navigate", { url: "https://example.com/" }, session);
     expect(did).toEqual([{ kind: "navigate", target: "https://example.com/" }]);
-  });
-
-  it("registers no script for the page while the person holds it, which would run on their own navigation or at once; an empty one, as Playwright marks its world with, still goes", async () => {
-    const { fake, gate, call, attach } = connection();
-    const session = await attach();
-    gate.refusal = "browser_control_paused";
-    for (const params of [{ source: "document.body.remove()" }, { source: "document.body.remove()", runImmediately: true }]) {
-      expect((await call("Page.addScriptToEvaluateOnNewDocument", params, session)).error?.data).toBe("browser_control_paused");
-    }
-    await call("Page.addScriptToEvaluateOnNewDocument", { source: "", worldName: "__playwright_utility_world__" }, session);
-    gate.refusal = null;
-    await call("Page.addScriptToEvaluateOnNewDocument", { source: "window.seen = 1" }, session);
-    expect(fake.forwarded.map((one) => one.params["source"])).toEqual(["", "window.seen = 1"]);
   });
 
   it("lets a discovery turned off while an earlier one waited stay off, and announces the page once for one that stands", async () => {

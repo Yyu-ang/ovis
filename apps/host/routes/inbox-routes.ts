@@ -39,7 +39,7 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
       ...(offset === undefined ? {} : { offset }),
     };
     const answer = store.list(filter);
-    return jsonResponse({ ...answer, reports: answer.reports.map((item) => present(item, includeDetail)) });
+    return jsonResponse({ ...answer, reports: answer.reports.map(item => ({ ...present(item, includeDetail), delete_ref: store.deletionRef(item) })) });
   }
 
   if (pathname === "/api/inbox/summary" && request.method === "GET") return jsonResponse(store.summary());
@@ -98,7 +98,19 @@ export async function handleInboxRequest(request: Request, url: URL, pathname: s
 
   if (pathname === "/api/inbox/delete" && request.method === "POST") {
     const body = await request.json().catch(() => null);
+    if (isJsonObject(body) && "read_refs" in body) {
+      const ids = body["read_refs"];
+      if (Object.keys(body).length !== 1 || !Array.isArray(ids) || ids.length === 0 || ids.length > 2000 ||
+          !ids.every((id: unknown) => typeof id === "string" && id.length > 0 && id.length <= 256)) {
+        return badRequest("invalid_body", "Expected read report revisions");
+      }
+      return jsonResponse({ deleted: store.removeReadRefs(new Set<string>(ids)) });
+    }
     if (!isJsonObject(body) || typeof body.id !== "string") return badRequest("invalid_body", "Expected { id }");
+    if ("delete_ref" in body) {
+      const report = store.find(body.id);
+      if (!report || body["delete_ref"] !== store.deletionRef(report)) return jsonResponse({ error: { code: "report_changed", message: "Refresh the report first" } }, 409);
+    }
     if (!store.remove(body.id)) return jsonResponse({ error: { code: "not_found", message: "report not found" } }, 404);
     return jsonResponse({ deleted: true });
   }

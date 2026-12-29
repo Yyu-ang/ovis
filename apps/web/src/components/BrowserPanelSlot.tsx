@@ -8,6 +8,7 @@
  */
 import { useState, type ReactNode } from "react";
 
+import { webAiProvider } from "../../../../packages/protocol/web-ai.ts";
 import { isLocalhostPage } from "../../../../packages/protocol/browser-panel.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
@@ -18,6 +19,7 @@ import { useBrowserControl } from "../lib/useBrowserControl.ts";
 import { useBrowserPanel, type BrowserPanelOptions } from "../lib/useBrowserPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { BrowserPanelDetails, BrowserPanelNotice, BrowserSiteNotice, type PanelFacts } from "./BrowserPanelFacts.tsx";
+import { WebAiPanel } from "./WebAiPanel.tsx";
 import { WebPanel } from "./WebPanel.tsx";
 
 export interface BrowserPanelSlotProps extends Omit<BrowserPanelOptions, "machines" | "panels" | "drawn"> {
@@ -63,6 +65,13 @@ export function BrowserPanelSlot({ covered, panelStart, inView = true, ...option
   };
   const details = (className: string, modal: boolean): ReactNode => <BrowserPanelDetails facts={facts} className={className} modal={modal} />;
   const named = pcPage ? { source: facts.pc } : {};
+  const provider = webAiProvider(panel.address);
+  if (!pcPage && !options.watching && remote === null && held && provider) {
+    const owner = browserPanels.list().find(entry => entry.id === held.panelId)?.owners.find(entry => entry.tab_id === held.tabId);
+    const pane = owner?.pane_id ?? options.pane?.pane_id;
+    if (pane) return <WebPanel key={held.panelId} url={panel.address} details={details} docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} frame={null}
+      notice={<WebAiPanel provider={provider} id={held.panelId} pane={pane} active={inView && options.live} driven={driven} />} />;
+  }
   if (remote === null && driven.state?.control) {
     const agentDetails = (className: string, modal: boolean): ReactNode => <BrowserPanelDetails facts={{ ...facts, agent: true }} className={className} modal={modal} />;
     return <WebPanel key={page} url={site || pcPage ? panel.address : page} {...named} details={agentDetails} docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} frame={null}
