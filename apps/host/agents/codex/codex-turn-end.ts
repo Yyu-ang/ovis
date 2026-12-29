@@ -4,14 +4,23 @@ import { record, string } from "./codex-transcript-parser.ts";
 
 export type CodexTurnEnd = "failed" | "answered" | "running" | null;
 
+/** A rollout's last turn: how it stands, and the turn it is (`null` where its records name none). */
+export interface CodexTurnReading {
+  end: CodexTurnEnd;
+  turn: string | null;
+}
+
 /**
  * How a rollout's last turn stands: `failed` when Codex recorded an error on its end (task_complete), `running` when a
  * turn began after the last end (task_started: a retry whose end is not written yet). An end that names another turn
  * than the one begun last (a sub-agent's) is not this turn's, as the chat reads it (createCodexTranscriptParser).
+ * The turn named is the one begun last, or the one whose end was read where no beginning is in the read: a reader
+ * polling the tail tells a turn that began and ended between two reads from the rest it already knew by it.
  */
-export function codexTurnEnd(rollout: string): CodexTurnEnd {
+export function codexTurnReading(rollout: string): CodexTurnReading {
   let end: CodexTurnEnd = null;
   let active: string | undefined;
+  let named: string | null = null;
   for (const line of rollout.split("\n")) {
     if (!line.includes('"task_started"') && !line.includes('"task_complete"') && !line.includes('"turn_complete"') && !line.includes('"turn_aborted"')) continue;
     try {
@@ -19,25 +28,34 @@ export function codexTurnEnd(rollout: string): CodexTurnEnd {
       const type = entry.payload?.["type"];
       if (entry.type !== "event_msg") continue;
       const turn = string(entry.payload?.["turn_id"]) || undefined;
-      if (type === "task_started") { active = turn; end = "running"; continue; }
+      if (type === "task_started") { active = turn; named = turn ?? null; end = "running"; continue; }
       if (type !== "task_complete" && type !== "turn_complete" && type !== "turn_aborted") continue;
       const root = string(entry.payload?.["root_turn_id"]) || undefined;
       if (active !== undefined ? turn !== undefined && turn !== active : turn !== undefined && root !== undefined && turn !== root) continue;
       end = type === "task_complete" && string(record(entry.payload?.["error"]).message) !== "" ? "failed" : "answered";
+      if (active === undefined) named = turn ?? root ?? null;
     } catch {}
   }
-  return end;
+  return { end, turn: named };
 }
 
-export async function codexLastTurnEnd(path: string, tailBytes = 256 * 1024): Promise<CodexTurnEnd> {
+export function codexTurnEnd(rollout: string): CodexTurnEnd {
+  return codexTurnReading(rollout).end;
+}
+
+export async function codexLastTurnReading(path: string, tailBytes = 256 * 1024): Promise<CodexTurnReading> {
   const handle = await open(path, "r");
   try {
     const { size } = await handle.stat();
     const start = Math.max(0, size - tailBytes);
     const buffer = Buffer.alloc(size - start);
     await handle.read(buffer, 0, buffer.length, start);
-    return codexTurnEnd(buffer.toString("utf8"));
+    return codexTurnReading(buffer.toString("utf8"));
   } finally {
     await handle.close();
   }
+}
+
+export async function codexLastTurnEnd(path: string, tailBytes = 256 * 1024): Promise<CodexTurnEnd> {
+  return (await codexLastTurnReading(path, tailBytes)).end;
 }
