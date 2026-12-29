@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { InboxReport } from "../../../../packages/protocol/inbox.ts";
-import type { Overview as ContractOverview, ClusterSuggestion } from "../../../../packages/protocol/cluster-overview.ts";
+import { UNASSIGNED_ID, type Overview as ContractOverview, type ClusterSuggestion } from "../../../../packages/protocol/cluster-overview.ts";
 import { readStateDocument, writeStateDocument } from "../../platform/state-document.ts";
 import type { ClusterStore } from "../clusters/cluster-store.ts";
 import { syncOverview, type OverviewMachineSource } from "../clusters/overview.ts";
@@ -29,7 +29,7 @@ function sameSuggestion(
   next: AssignmentSuggestion | null,
 ): boolean {
   if (current === null || next === null) return current === null && next === null;
-  return current.clusterId === next.clusterId && current.reason === next.reason;
+  return current.clusterId === (next.clusterId ?? UNASSIGNED_ID) && current.reason === next.reason;
 }
 
 /** Validates the saved fingerprint document; bad entries are dropped so one bad line never blocks a tick. */
@@ -142,11 +142,8 @@ export class ClusterOverviewBridge implements OverviewBridge {
     current: ClusterSuggestion | null,
     wanted: AssignmentSuggestion | null,
   ): void {
-    // The contract suggestion needs a real cluster id; a "remove to pending" suggestion is kept in
-    // the classifier state only and is not written into clusters.json.
-    if (wanted !== null && wanted.clusterId === null) return;
     if (sameSuggestion(current, wanted)) return;
-    this.store.setSuggestion(sessionId, wanted === null ? null : { clusterId: wanted.clusterId as string, reason: wanted.reason });
+    this.store.setSuggestion(sessionId, wanted === null ? null : { clusterId: wanted.clusterId ?? UNASSIGNED_ID, reason: wanted.reason });
   }
 }
 

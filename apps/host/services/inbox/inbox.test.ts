@@ -252,6 +252,36 @@ describe("inbox HTTP routes and notification preferences", () => {
     expect((await call(store, "/api/inbox/reports", "GET", undefined, true)).status).toBe(200);
   });
 
+  it("cleans only confirmed read IDs, protecting refreshed, hidden and unread reports", async () => {
+    const folder = dir();
+    const store = new InboxStore(folder);
+    const add = (body: string) => {
+      const result = store.post(report({ body, ...(body.startsWith("three") && { requirement_id: "REQ-abcd1234" }) }));
+      if (!result.ok) throw new Error(body);
+      return result.report.id;
+    };
+    const ids = ["one", "two", "three", "hidden"].map(add);
+    store.markAllRead();
+    const snapshot = await (await call(store, "/api/inbox/reports")).json() as { reports: { id: string; delete_ref: string }[] };
+    const refs = ids.map(id => snapshot.reports.find(r => r.id === id)!.delete_ref);
+    const fresh = add("three updated");
+    expect(fresh).toBe(ids[2]!);
+    const unread = add("unread");
+    const path = "/api/inbox/delete";
+    store.mark(fresh, { read: true });
+    const body = { read_refs: [...refs.slice(0, 3), store.deletionRef(store.find(unread)!), refs[0]] };
+    expect((await call(store, path, "POST", body, true)).status).toBe(403);
+    expect((await call(store, path, "POST", { id: fresh, delete_ref: refs[2] })).status).toBe(409);
+    for (const invalid of [{ ...body, id: fresh }, { read_refs: [] }, { read_refs: [null] }]) {
+      expect((await call(store, path, "POST", invalid)).status).toBe(400);
+    }
+    expect(await (await call(store, path, "POST", body)).json()).toEqual({ deleted: 2 });
+    expect(await (await call(store, path, "POST", body)).json()).toEqual({ deleted: 0 });
+    const after = new InboxStore(folder);
+    expect(after.summary().unread).toBe(1);
+    expect(after.list({}).reports.map(r => r.id).sort()).toEqual([fresh, unread, ids[3]!].sort());
+  });
+
   it("lists, marks, archives, marks all read and deletes through the routes", async () => {
     const store = new InboxStore(dir());
     const created = await call(store, "/api/inbox/reports", "POST", report({ type: "decision", action: true }));

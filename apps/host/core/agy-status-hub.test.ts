@@ -1,4 +1,5 @@
 import { expect, it, jest, spyOn } from "bun:test";
+import { PendingInputs } from "../panes/pending-input.ts";
 import * as herdr from "../herdr/client.ts";
 import { noteSubmitted } from "../panes/command-sends.ts";
 import { useStatusFixtures, handlers } from "./status.fake.ts";
@@ -260,5 +261,58 @@ it("bounds overlapping samples and ignores the old conversation's footer after a
     waiting[1]!.answer(atRest);
     await h.status.agyLooks();
     expect((await h.snapshot()).panes[0]?.agent_status).toBe("working");
+  } finally { reads.mockRestore(); jest.useRealTimers(); }
+});
+
+const failureRow = "✗ agent executor error: expected tool step at index 3, got CORTEX_STEP_TYPE_ERROR_MESSAGE";
+const failedPrompt = [rule, ">", rule, "? for shortcuts    auto · Gemini 4 Neon", failureRow].join("\n");
+
+it("releases the queue only on a fresh, confirmed Agy prompt behind a final executor error (#29)", async () => {
+  jest.useFakeTimers();
+  const pending = new PendingInputs(() => {});
+  const released: string[] = [];
+  const h = hub(undefined, pending, (paneId) => {
+    const next = pending.next(paneId);
+    if (next && pending.claim(next, true)) {
+      released.push(next.message.text);
+      pending.settle(next);
+    }
+  });
+  const { waiting, reads } = heldReads();
+  const id = "w1:p1";
+  const tick = async (screen: string) => {
+    jest.advanceTimersByTime(2_000);
+    waiting.at(-1)!.answer(screen);
+    await h.status.agyLooks();
+  };
+  try {
+    h.herdrSays(pane("working"));
+    handlers.onStatus(id, "working", "agy");
+    pending.enqueue({}, id, 1, "follow-up", null, { agent: "agy", terminalId: id, session: null });
+    waiting[0]!.answer(failureRow);
+    await h.status.agyLooks();
+    for (const screen of [failureRow, atWork + failureRow, failedPrompt.replace(">", "> draft"), failedPrompt]) {
+      await tick(screen);
+      expect(h.pending.current(id)).toBe("working");
+    }
+    expect(released).toEqual([]);
+    await tick(failedPrompt);
+    expect(h.pending.current(id)).toBe("done");
+    expect(released).toEqual(["follow-up"]);
+    expect((await h.snapshot()).panes[0]?.agent_status).toBe("working");
+    noteSubmitted(id, "next");
+    handlers.onStatus(id, "working", "agy");
+    await tick(failedPrompt);
+    await tick(failedPrompt);
+    expect(h.pending.current(id)).toBe("working");
+    await tick(atWork);
+    await tick(failedPrompt);
+    jest.advanceTimersByTime(2_000);
+    const stale = waiting.at(-1)!;
+    jest.advanceTimersByTime(2_000);
+    waiting.at(-1)!.answer(atWork);
+    stale.answer(failedPrompt);
+    await h.status.agyLooks();
+    expect(h.pending.current(id)).toBe("working");
   } finally { reads.mockRestore(); jest.useRealTimers(); }
 });

@@ -161,6 +161,9 @@ export function PreviewAppUpdate() {
     <div className="settings-card">
       <SettingsRow label={preview.name} description={t("This app on this phone. A check downloads a newer build, and Restart to Update installs it.")} icon={Info}>
         <AppUpdateRow app={preview} />
+        {preview.state.latest && <span className="settings-hint">{t("Published version {version}", { version: preview.state.latest })}</span>}
+        {preview.state.notes && <span className="settings-hint whitespace-pre-wrap break-words">{preview.state.notes}</span>}
+        {preview.state.webUpdates && <button type="button" className="btn" onClick={preview.manageWeb}>{t("Manage web updates")}</button>}
       </SettingsRow>
       {preview.setChannel && preview.state.channel !== null && <BetaUpdatesRow channel={preview.state.channel} setChannel={preview.setChannel} phone />}
     </div>

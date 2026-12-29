@@ -81,6 +81,7 @@ export const COMPOSER_ZH: Record<string, string> = {
   "Waiting for omp to start…": "正在等待 omp 启动…",
   "Next turn": "下一轮",
   "Waits for Send now": "按“立即发送”后发送",
+  "Waiting for Agy. Check the terminal before using Send now.": "正在等待 Agy。使用“立即发送”前，请先检查终端是否需要操作。",
   "Waits for Agy to be ready · background: {task} · Send now delivers it at once": "Agy 就绪后发送 · 后台：{task} · 按“立即发送”可马上送达",
   "Not confirmed as sent now · if Agy queued it, it sends when Agy is ready": "未确认已立即发送 · 如果 Agy 已将其排入队列，会在就绪后发送",
   "Discard saved copy": "丢弃已保存的副本",
@@ -337,4 +338,9 @@ export const COMPOSER_ZH: Record<string, string> = {
   "Attached 1 line ({chars} chars) as {name}.": "已将 1 行（{chars} 个字符）作为 {name} 附加。",
   "Approve": "批准",
   "Reasoning": "推理",
+  "Ovis skill": "Ovis 技能",
+  "Ovis skills": "Ovis 技能",
+  "No Ovis skill matches. Keep typing, or pick a file.": "没有匹配的 Ovis 技能。继续输入，或选择文件。",
+  "Skills or draft changed or unavailable. Review before sending again.": "技能或草稿已更改或不可用，请检查后重新发送。",
+  "Some referenced skills are no longer available: {names}. Remove them or choose another skill.": "引用的技能中部分已不可用：{names}。请移除它们或另选一个技能。",
 };

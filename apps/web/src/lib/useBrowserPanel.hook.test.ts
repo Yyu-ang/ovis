@@ -33,6 +33,7 @@ function server(kept: BrowserPanel[] = [], pcs: Record<string, BrowserPanel[]> =
     list: () => asked("list", () => { if (refuses.list) throw refuses.list; return structuredClone(kept); }),
     open: ({ machine_id = "local", pane_id, url }: OpenBrowserPanelRequest) => asked(`open ${machine_id} ${pane_id} ${url}`, () => {
       if (refuses.open) throw refuses.open;
+      if (pane_id === undefined) throw new Error("This fixture requires a pane");
       let panel = kept.find((candidate) => candidate.machine_id === machine_id && candidate.url === url);
       if (panel === undefined) kept.push(panel = { id: `panel-${kept.length + 1}`, machine_id, url, runs_in: "viewer", profile: "viewer", owners: [], opened_at: kept.length + 1 });
       panel.owners = [...panel.owners.filter((owner) => owner.tab_id !== tabOf(pane_id)), { tab_id: tabOf(pane_id), pane_id }];

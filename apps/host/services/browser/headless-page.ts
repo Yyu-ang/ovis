@@ -1,5 +1,5 @@
 /**
- * The page an agent's control drives (browser-control.ts): a tab of the agent's browser, a headless Chrome this server
+ * The page an agent's control drives (browser-control.ts): a tab of the agent's browser, a Chrome (headless by default) this server
  * runs on this PC (AgentBrowser). The server speaks the Chrome DevTools Protocol to it over the pipe Chrome opens on its
  * file descriptors 3 and 4 (`--remote-debugging-pipe`), so no port is opened that another program on this PC could
  * reach. The page may be any web page, and goes wherever its links, redirects and windows take it.
@@ -16,6 +16,7 @@
  * Chrome's sandbox stays on. Where it cannot start (a container, a distribution that restricts user namespaces), the
  * control is refused unless the person running Ovis set OVIS_BROWSER_NO_SANDBOX=1.
  */
+import { FrameRecovery } from "./frame-recovery.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readlinkSync, rmdirSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
@@ -42,6 +43,8 @@ export interface PageWire {
    * function returned cancels it: no answer is heard for it after that.
    */
   forward(method: string, params: Record<string, unknown>, sessionId: string, answer: (reply: CdpReply) => void): () => void;
+  /** stops the page that is on its way, whichever session asked for it */
+  stopLoading(): void;
   /** hears every event of the browser, those of this server's own session included: the listener keeps its own */
   listen(listener: (event: CdpEvent) => void): () => void;
   /** the browser's `Browser.getVersion` */
@@ -86,11 +89,14 @@ export type OpenPage = (events: PageEvents, options?: PageOptions) => Promise<Co
 export const AGENT_BROWSER_DIR = "agent-browser";
 const LOAD_WAIT_MS = 30_000;
 /**
- * The least time between two frames of the page. Chrome sends no frame before the last one is acknowledged, so a page
- * that scrolls or animates is shown at about 10 frames a second: at its own rate (up to 60) the frames' decoding, here
- * and in the window that shows them, took turns with the terminal and doubled its slowest key echoes.
+ * How long the acknowledgement of a frame is held back. Chrome sends FRAMES_AHEAD frames that wait for theirs and drops
+ * what it draws meanwhile, so a page that scrolls or animates is shown at about 22 frames a second: at its own rate (up
+ * to 60) the frames' decoding, here and in the window that shows them, took turns with the terminal and doubled its
+ * slowest key echoes.
  */
 const FRAME_GAP_MS = 100;
+const FRAMES_AHEAD = 3;
+const FRAME = { format: "jpeg", quality: 60 };
 const CALL_WAIT_MS = 30_000;
 /** How long an agent's own call waits (agent-cdp.ts): its tool sets its own waits, which may be longer than this server's. */
 const AGENT_CALL_WAIT_MS = 10 * 60_000;
@@ -304,14 +310,27 @@ function clearLock(profile: string, pid: number): void {
   try { rmdirSync(folder); } catch { /* it stays */ }
 }
 
+/** A process-local override. Never pass credentials, paths or arbitrary flags through to Chrome. */
+export function browserProxy(value = process.env["OVIS_BROWSER_PROXY"]): string | null {
+  if (!value) return null;
+  const url = URL.parse(value);
+  if (!url || !["http:", "https:", "socks5:"].includes(url.protocol) || !url.hostname || url.username || url.password
+    || url.search || url.hash || (url.pathname && url.pathname !== "/")) throw new Error("Invalid OVIS_BROWSER_PROXY.");
+  return `${url.protocol}//${url.host}`;
+}
+
 async function startBrowser(profile: string): Promise<Running> {
   const chrome = findChrome();
   if (chrome === null) throw new Error("no Chrome, Chromium, Edge or Brave found (set OVIS_CHROME_PATH)");
   // the profile holds the agent's sign-ins: this user's alone, a folder made by an earlier release or by hand included
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") chmodSync(profile, 0o700);
+  const proxy = browserProxy();
   const args = [
-    "--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
+    ...(proxy ? [`--proxy-server=${proxy}`] : []),
+    // An interactive host may opt in to the visible browser for normal sign-in and verification.
+    ...(process.env["OVIS_BROWSER_HEADED"] === "1" ? [] : ["--headless=new"]),
+    "--remote-debugging-pipe", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
     "--disable-extensions", "--disable-background-networking", "--disable-sync", "--disable-component-update", "--mute-audio",
     // every agent's page stays a page in front, whatever windows it opens: none of its input or drawing is held back
     "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",
@@ -422,7 +441,8 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     const call = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> => pipe.call(method, params, sessionId);
     await call("Page.enable");
     await call("Emulation.setFocusEmulationEnabled", { enabled: true });
-    await call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: 1, mobile: false });
+    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: 1, mobile: false });
+    await setView();
     let url = "about:blank";
     let title = "";
     const look = async (): Promise<void> => {
@@ -437,12 +457,50 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
       if (typeof info.url === "string") url = info.url;
       if (typeof info.title === "string") title = info.title;
     }));
+    let last = "";
+    const show = (data: string, width: number, height: number): void => {
+      if (data === last) return;
+      last = data;
+      onFrame({ data: `data:image/jpeg;base64,${data}`, width, height });
+    };
+    /** the frames that wait for their acknowledgement, and whether Chrome may have dropped what it drew after them */
+    let waiting = 0;
+    let crowded = false;
+    const recovery = new FrameRecovery(2 * FRAME_GAP_MS, async () => {
+      crowded = false;
+      return (await call("Page.captureScreenshot", FRAME))["data"] as string;
+    }, data => show(data, CONTROL_VIEWPORT.width, CONTROL_VIEWPORT.height));
+    let mainPainted = false;
+    offs.push(
+      () => recovery.close(),
+      pipe.on("Page.frameNavigated", ({ frame, type }) => {
+        if ((frame as { id: string }).id !== targetId) return;
+        mainPainted = false;
+        crowded = false;
+        recovery.navigate(type === "BackForwardCacheRestore");
+      }, sessionId),
+      pipe.on("Page.lifecycleEvent", ({ name, frameId }) => {
+        if (name !== "firstPaint" || (mainPainted && frameId !== targetId)) return;
+        mainPainted = true;
+        recovery.paint();
+      }, sessionId),
+      pipe.on("Page.loadEventFired", () => recovery.loaded(), sessionId),
+    );
+    void call("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => undefined);
     offs.push(pipe.on("Page.screencastFrame", (params) => {
+      const data = params["data"] as string;
       const metadata = params["metadata"] as { deviceWidth: number; deviceHeight: number };
-      onFrame({ data: `data:image/jpeg;base64,${params["data"] as string}`, width: metadata.deviceWidth, height: metadata.deviceHeight });
-      setTimeout(() => void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined), FRAME_GAP_MS);
+      waiting += 1;
+      // frames that show nothing new take their places too; a busy server may never see three wait at once
+      crowded ||= waiting === FRAMES_AHEAD || (waiting > 1 && data !== last);
+      recovery.frame(data !== last, crowded);
+      show(data, metadata.deviceWidth, metadata.deviceHeight);
+      setTimeout(() => {
+        waiting -= 1;
+        void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined);
+      }, FRAME_GAP_MS);
     }, sessionId));
-    await call("Page.startScreencast", { format: "jpeg", quality: 60, maxWidth: CONTROL_VIEWPORT.width, maxHeight: CONTROL_VIEWPORT.height });
+    await call("Page.startScreencast", { ...FRAME, maxWidth: CONTROL_VIEWPORT.width, maxHeight: CONTROL_VIEWPORT.height });
     running.exits.add(exit);
     const mouse = (type: string, x: number, y: number, extra: Record<string, unknown> = {}) => call("Input.dispatchMouseEvent", { type, x, y, ...extra });
     const key = async (pressed: string): Promise<void> => {
@@ -456,8 +514,13 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     const wire: PageWire = {
       targetId,
       attach: async () => (await pipe.call("Target.attachToTarget", { targetId, flatten: true }))["sessionId"] as string,
-      detach: (session) => void pipe.call("Target.detachFromTarget", { sessionId: session }).catch(() => undefined),
+      detach: (session) => {
+        void pipe.call("Target.detachFromTarget", { sessionId: session }).catch(() => undefined);
+        // a session that had set the view's size takes this server's with it as it ends
+        void setView().catch(() => undefined);
+      },
       forward: (method, params, session, answer) => pipe.forward(method, params, session, answer),
+      stopLoading: () => void call("Page.stopLoading").catch(() => undefined),
       listen: (listener) => pipe.tap(listener),
       version: () => pipe.call("Browser.getVersion"),
       info: async () => (await pipe.call("Target.getTargetInfo", { targetId }))["targetInfo"] as Record<string, unknown>,
@@ -528,7 +591,7 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
 
 /**
  * The agent's browser on this PC, on the agent profile in `profile`: started for the first page asked of it and closed
- * once no page is left in it. A browser being closed is waited for before the next one starts, as both would take
+ * after an optional grace period with no pages. A browser being closed is waited for before the next one starts, as both would take
  * the same profile.
  */
 export class AgentBrowser {
@@ -537,7 +600,9 @@ export class AgentBrowser {
   /** the pages open or being opened, in whichever browser */
   private pages = 0;
 
-  constructor(private readonly profile: string) {}
+  private idle: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private readonly profile: string, private readonly idleMs = 0) {}
 
   private running(): Promise<Running> {
     if (this.current === null) {
@@ -552,12 +617,23 @@ export class AgentBrowser {
   private release(): void {
     this.pages -= 1;
     if (this.pages > 0 || this.current === null) return;
+    if (this.idleMs > 0) {
+      this.idle = setTimeout(() => this.stop(), this.idleMs);
+      this.idle.unref();
+    } else this.stop();
+  }
+
+  /** Host shutdown must flush the profile even when the last tab just closed. */
+  stop(): void {
+    clearTimeout(this.idle);
+    if (!this.current) return;
     const closing = this.current;
     this.current = null;
     this.previous = closing.then((running) => { running.close(); return running.gone; }, () => undefined);
   }
 
   readonly openPage: OpenPage = async (events, options) => {
+    clearTimeout(this.idle);
     this.pages += 1;
     try {
       return await openTab(await this.running(), events, options?.fresh === true, () => this.release());

@@ -33,11 +33,12 @@ interface Props {
  * restored from storage (another tab's live hold, or one from before a reload) is reviewed first,
  * since the tab that held it may still send it.
  */
-export function pendingStatus(message: Pick<PendingMessageView, "state" | "error" | "serverOwned" | "waiting">, busy: boolean, t: (text: string, vars?: Vars) => string, agyBackground: string | null = null): string {
+export function pendingStatus(message: Pick<PendingMessageView, "state" | "error" | "serverOwned" | "waiting">, busy: boolean, t: (text: string, vars?: Vars) => string, agyBackground: string | null = null, agent?: string | null): string {
   // Only of a row the bridge still has: a copy kept after the connection dropped keeps the field it was last
   // told, and the bridge sends nothing of it by itself
   if (message.waiting === "omp_starting" && message.serverOwned && (message.state === "queued" || message.state === "sending")) return t("Waiting for omp to start…");
   if (busy) return t("Sending…");
+  if (message.state === "queued" && message.serverOwned && agent === "agy" && agyBackground === null) return t("Waiting for Agy. Check the terminal before using Send now.");
   if (message.state === "queued") return agyBackground === null ? t("Next turn") : t("Waits for Agy to be ready · background: {task} · Send now delivers it at once", { task: agyBackground });
   if (message.error?.code === "pi_transcript_pending") return t("Sent to Pi · waiting for transcript");
   if (message.error?.code === "transcript_unconfirmed" || message.error?.code === "pi_transcript_target_changed") return t("Sent to Pi · transcript confirmation unavailable");
@@ -71,7 +72,7 @@ export function PendingMessages({ messages, active = true, connected, agent, agy
       const busy = isBusy(message.id) || message.state === "sending";
       const uncertain = message.state === "uncertain";
       const sent = message.error?.code === "pi_transcript_pending" || message.error?.code === "transcript_unconfirmed" || message.error?.code === "pi_transcript_target_changed";
-      const status = pendingStatus(message, busy, t, agyBackground);
+      const status = pendingStatus(message, busy, t, agyBackground, agent);
       return <li key={message.id} className="pending-message flex flex-col items-end mt-[var(--space-2)] first:mt-0" data-state={message.state}>
         <div className={`pending-message-bubble ${CHAT_BUBBLE_BASE_CLS} block min-h-[var(--control-h)] text-text-strong whitespace-pre-wrap text-start cursor-text select-text`} aria-busy={busy || undefined}>{message.text}</div>
         <div className="pending-message-meta flex items-center justify-end gap-[var(--space-1)] max-w-full">

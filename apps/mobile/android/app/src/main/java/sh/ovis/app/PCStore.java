@@ -179,6 +179,10 @@ final class PCStore {
         String query = "machine=" + encoded(machine == null || machine.isEmpty() ? "local" : machine)
             + (workspace == null || workspace.isEmpty() ? "" : "&ws=" + encoded(workspace))
             + "&pane=" + encoded(pane) + "&view=chat";
+        return alertDestination(saved, origin, serverId, query, appOrigin);
+    }
+
+    private static String[] alertDestination(List<String> saved, String origin, String serverId, String query, String appOrigin) {
         String key = origin(origin);
         // the hosted shell's own origin is every relay PC's, and "Your PCs" when that is saved: never the PC itself
         if (key != null && saved.contains(key) && !scoped(key) && !sameOrigin(key, appOrigin)) return new String[] { key, key + "/?" + query };
@@ -202,10 +206,18 @@ final class PCStore {
     }
 
     static AlertTap alertTap(List<String> saved, String current, String shown, String origin, String serverId, String machine, String workspace, String pane, String appOrigin) {
-        String[] link = alertLink(saved, origin, serverId, machine, workspace, pane, appOrigin);
+        return alertTap(saved, current, shown, origin, serverId, machine, workspace, pane, null, appOrigin);
+    }
+
+    static AlertTap alertTap(List<String> saved, String current, String shown, String origin, String serverId, String machine, String workspace, String pane, String webPanel, String appOrigin) {
+        if (webPanel != null && (pane != null || !webPanel.matches("[A-Za-z0-9_-]{8,64}"))) return null;
+        String[] link = webPanel == null ? alertLink(saved, origin, serverId, machine, workspace, pane, appOrigin)
+            : alertDestination(saved, origin, serverId, "web_panel_id=" + webPanel, appOrigin);
         if (link == null) return null;
         if (!link[0].equals(current) || shown == null || !belongs(shown, current) || !appPage(shown, current)) return new AlertTap(link[0], link[1], null);
         try {
+            if (webPanel != null) return new AlertTap(link[0], null,
+                new JSONObject().put("type", "select-web-tab").put("id", webPanel).toString());
             JSONObject selection = new JSONObject()
                 .put("type", "select-pane")
                 .put("pane_id", pane)
@@ -254,13 +266,14 @@ final class PCStore {
 
     /**
      * The script MainActivity runs in the open page with an AlertTap's `selection`, which goes in as a
-     * JSON value, never as code. It is dispatched on the page's window as "ovis-select-pane"
+     * JSON value, never as code. It is dispatched on the page's window as "ovis-select-web-tab" or "ovis-select-pane"
      * (SELECT_PANE_EVENT in apps/web/src/lib/notificationTarget.ts), which a page on plain http, with no
      * navigator.serviceWorker, hears too; that page cancels it.
      */
     static String selectionScript(String selection) {
         return "(() => { const data = " + selection + "; "
-            + "if (window.dispatchEvent(new MessageEvent('ovis-select-pane', { data, cancelable: true }))) { "
+            + "const event = data.type === 'select-web-tab' ? new CustomEvent('ovis-select-web-tab', { detail: data, cancelable: true }) "
+            + ": new MessageEvent('ovis-select-pane', { data, cancelable: true }); if (window.dispatchEvent(event)) { "
             + "const worker = navigator.serviceWorker; if (worker) worker.dispatchEvent(new MessageEvent('message', { data })); } })()";
     }
 

@@ -266,8 +266,8 @@ describe("TeamStore session provisioning", () => {
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-        if (String(input).endsWith("/api/team/remote-send")) {
-          bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        if ((input instanceof Request ? input.url : input.toString()).endsWith("/api/team/remote-send")) {
+          bodies.push(JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>);
           return new Response(JSON.stringify({
             ok: true, pane_id: "r9:p1", reused: false,
             session: { pane_id: "r9:p1", session_id: "r9:p1", machine: "PC2", workspace: "ovis", workspace_id: "w1", agent_id: "pi", action: "created" },
@@ -407,9 +407,9 @@ describe("TeamStore session provisioning", () => {
     try {
       let calls = 0;
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-        if (!String(input).endsWith("/api/team/remote-send")) return new Response("not found", { status: 404 });
+        if (!(input instanceof Request ? input.url : input.toString()).endsWith("/api/team/remote-send")) return new Response("not found", { status: 404 });
         calls += 1;
-        bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        bodies.push(JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>);
         const session = { pane_id: "r9:p1", session_id: "r9:p1", machine: "PC2", workspace: "ovis", workspace_id: "w1", agent_id: "pi", action: "created" };
         if (calls === 1) {
           return new Response(JSON.stringify({ ok: false, code: "session_not_ready", retryable: true, reason: "agent still starting", pane_id: "r9:p1", session }), { status: 200, headers: { "content-type": "application/json" } });

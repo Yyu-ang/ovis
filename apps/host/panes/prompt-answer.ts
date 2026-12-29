@@ -749,7 +749,7 @@ export async function answerPrompt(request: Pick<Request, "signal">, body: Promp
             case "omo-pending": case "omo-question": case "omo-review": case "omo-typing": case "omp-approval":
             case "omp-form": case "omp-handoff": case "omp-model":
             case "omp-question": case "omp-submit": case "opencode-permission": case "opencode-question":
-            case "opencode-v1-question": case "pi-ask-submit": case "pi-ask-user": case "pi-confirm": case "pi-input":
+            case "opencode-v1-question": case "pi-ask-submit": case "pi-ask-user": case "pi-confirm": case "pi-guardrails": case "pi-input":
             case "pi-model": case "pi-question": case "pi-questionnaire-submit": case "pi-thinking":
             default:
               return false;

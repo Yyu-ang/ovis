@@ -20,6 +20,7 @@ export const EXPECTED_PASSIVE_READ_ONLY_TOOLS = [
   "team.teams_list",
   "terminals.list",
   "terminals.read",
+  "web_ai.list",
   "workspaces.list",
   "workspaces.worktrees_list",
 ];

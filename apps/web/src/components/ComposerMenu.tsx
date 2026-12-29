@@ -6,6 +6,7 @@ import { briefDescription, COMMAND_GROUPS, commandGroup } from "../lib/compose.t
 import type { ActiveTrigger } from "../lib/mentions.ts";
 import { useT } from "../lib/i18n.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
+import { ComposerSkillPreview } from "./ComposerSkillRefs.tsx";
 import {
   COMPOSER_MENU_CLOSE_CLS,
   COMPOSER_MENU_CLS,
@@ -45,6 +46,8 @@ export interface ComposerMenusProps {
   selectedIndex: number;
   atChoices: readonly SlashCommand[];
   hasAtSkills: boolean;
+  skillBodies: Readonly<Record<string, string>>;
+  ovisSkillNoMatch: boolean;
   files: readonly string[];
   filesFailed: boolean;
   orderedCommands: readonly SlashCommand[];
@@ -64,7 +67,7 @@ function markUnderClose(menu: HTMLElement | null): void {
 
 /** The composer's suggestion menus above the box: the slash or `@` list, a file list that could not be read, a slash word that matches nothing. */
 export function ComposerMenus({
-  menuId, trigger, menuOpen, filesFailedShown, slashUnmatched, selectedIndex, atChoices, hasAtSkills, files, filesFailed,
+  menuId, trigger, menuOpen, filesFailedShown, slashUnmatched, selectedIndex, atChoices, hasAtSkills, skillBodies, ovisSkillNoMatch, files, filesFailed,
   orderedCommands, groupedBySource, skillTriggers, onPick, onClose,
 }: ComposerMenusProps) {
   const t = useT();
@@ -104,15 +107,17 @@ export function ComposerMenus({
             };
             const row = (command: SlashCommand, index: number, prefix: string, withSource: boolean) => {
               const description = briefDescription(command.description);
-              const skill = command.source === "skill";
-              const source = withSource ? sourceWords(command) : null;
-              const from = skill && command.origin !== undefined ? ownerLabel(command.origin) : withSource ? t(SOURCE_LABEL[command.source]) : null;
+              const custom = command.ovisLibraryId !== undefined;
+              const skill = command.source === "skill" || custom;
+              const sourceKey = withSource ? sourceWords(command) : null;
+              const source = sourceKey === null ? null : custom ? t("Ovis skill") : t(sourceKey);
+              const from = custom ? t("Ovis skill") : skill && command.origin !== undefined ? ownerLabel(command.origin) : withSource ? t(SOURCE_LABEL[command.source]) : null;
               // a screen reader hears what the eye reads, in its order: a phone draws the source beside the name, over the description
               const heard = phone ? [from, description] : [description, from];
               return (
                 <button
                   id={`${menuId}-${index}`}
-                  key={`${command.source}:${command.name}`}
+                  key={`${command.source}:${command.ovisLibraryId ?? command.name}`}
                   type="button"
                   className={COMPOSER_MENU_ITEM_CLS}
                   role="option"
@@ -125,16 +130,28 @@ export function ComposerMenus({
                   {skill && <BookOpen aria-hidden="true" />}
                   <span className={description === "" ? COMPOSER_MENU_MAIN_CLS : `${COMPOSER_MENU_MAIN_CLS} ${COMPOSER_MENU_NAMED_CLS}`}>{prefix}{command.name}</span>
                   {description !== "" && <span className={`${COMPOSER_MENU_HINT_CLS}${skill ? " [@media(max-width:480px)]:ps-[calc(var(--icon-size-md)+var(--space-2))]" : ""}`}>{description}</span>}
-                  {source !== null && <span className={COMPOSER_MENU_SOURCE_CLS}>{t(source)}</span>}
+                  {source !== null && <span className={COMPOSER_MENU_SOURCE_CLS}>{source}</span>}
                 </button>
               );
             };
             if (trigger.kind === "file") {
+              const indexed = atChoices.map((command, index) => ({ command, index }));
+              const ovisChoices = indexed.filter(({ command }) => command.ovisLibraryId !== undefined);
+              const otherChoices = indexed.filter(({ command }) => command.ovisLibraryId === undefined);
               return <>
-                {atChoices.length > 0 && (
+                {(ovisChoices.length > 0 || ovisSkillNoMatch) && (
+                  <div className="composer-menu-group contents">
+                    <div className={COMPOSER_MENU_HEADING_CLS}>{t("Ovis skills")}</div>
+                    {ovisChoices.map(({ command, index }) => row(command, index, "@", true))}
+                    {ovisSkillNoMatch && ovisChoices.length === 0 && (
+                      <p className={COMPOSER_MENU_NOTE_CLS} role="status">{t("No Ovis skill matches. Keep typing, or pick a file.")}</p>
+                    )}
+                  </div>
+                )}
+                {otherChoices.length > 0 && (
                   <div className="composer-menu-group contents">
                     <div className={COMPOSER_MENU_HEADING_CLS}>{t("Skills")}</div>
-                    {atChoices.map((command, index) => row(command, index, "@", command.origin !== undefined))}
+                    {otherChoices.map(({ command, index }) => row(command, index, "@", command.origin !== undefined))}
                   </div>
                 )}
                 {(files.length > 0 || filesFailed) && (
@@ -173,6 +190,10 @@ export function ComposerMenus({
             });
           })()}
         </div>
+        {trigger.kind === "file" && atChoices[selectedIndex]?.ovisLibraryId !== undefined
+          && skillBodies[atChoices[selectedIndex]!.name] !== undefined && (
+          <ComposerSkillPreview name={atChoices[selectedIndex]!.name} body={skillBodies[atChoices[selectedIndex]!.name]!} />
+        )}
       </div>
     )}
 

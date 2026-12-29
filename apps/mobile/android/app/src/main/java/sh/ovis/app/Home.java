@@ -168,6 +168,12 @@ final class Home {
 
     /** `drawn` from the JSON the page's facts come back as (MainActivity's HOME_SCRIPT); anything unreadable is not home. */
     static boolean drawn(String page) {
+        return drawn(page, false);
+    }
+
+    /** A trial requires the relay boot's positive mount signal. A root-level crash page
+     * has children and no spinner too, including when a render fails after mount. */
+    static boolean drawn(String page, boolean trial) {
         Object facts;
         try {
             facts = PCStore.json(page == null ? "" : page);
@@ -176,6 +182,7 @@ final class Home {
         }
         if (!(facts instanceof java.util.Map)) return false;
         java.util.Map<?, ?> said = (java.util.Map<?, ?>) facts;
+        if (trial && (!Boolean.TRUE.equals(said.get("mounted")) || !Boolean.FALSE.equals(said.get("crashed")))) return false;
         Object shell = said.get("shell"), root = said.get("root"), boot = said.get("boot"), children = said.get("children"), loading = said.get("loading");
         if (!(shell instanceof Boolean && root instanceof Boolean && boot instanceof Boolean && children instanceof java.math.BigInteger && loading instanceof Boolean)) return false;
         java.math.BigInteger count = (java.math.BigInteger) children;

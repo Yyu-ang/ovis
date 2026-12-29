@@ -12,8 +12,6 @@ import "./fonts/fonts.css";
 import "./styles.css";
 import { App } from "./App.tsx";
 import { InboxPage } from "./components/InboxPanel.tsx";
-import { TeamDeskPage } from "./components/TeamDeskPanel.tsx";
-import { ClusterOverviewPage } from "./components/ClusterOverviewPage.tsx";
 import { AppCrash, CrashProbe } from "./components/AppCrash.tsx";
 import { LazySurface } from "./components/LazySurface.tsx";
 import { loadChatView } from "./components/chatViewLoader.ts";
@@ -42,6 +40,8 @@ import "./lib/viewport.ts";
 import { watchSheetExits } from "./lib/sheets.ts";
 import { startFoldRail } from "./lib/foldRail.ts";
 
+const TeamDeskPage = lazyComponent(() => import("./components/TeamDeskPanel.tsx").then((m) => m.TeamDeskPage));
+const ClusterOverviewPage = lazyComponent(() => import("./components/ClusterOverviewPage.tsx").then((m) => m.ClusterOverviewPage));
 const FileReader = lazyComponent(() => import("./components/FileReader.tsx").then((m) => m.FileReader));
 
 watchSheetExits();
@@ -98,8 +98,8 @@ function RootSurface() {
   if (signInReturn !== null) return <SignInReturn params={signInReturn} />;
   if (reader !== null) return <LazySurface mode="page"><FileReader target={reader} /></LazySurface>;
   if (standalone && inboxOnly) return <InboxPage />;
-  if (standalone && teamOnly) return <TeamDeskPage />;
-  if (standalone && overviewOnly) return <ClusterOverviewPage />;
+  if (standalone && teamOnly) return <LazySurface mode="page"><TeamDeskPage /></LazySurface>;
+  if (standalone && overviewOnly) return <LazySurface mode="page"><ClusterOverviewPage /></LazySurface>;
   return <App />;
 }
 

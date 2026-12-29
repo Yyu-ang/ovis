@@ -21,6 +21,7 @@
  */
 import { ApiError, routeMissing } from "@ovis/sdk/host";
 import { isBrowserRefusal, pcPanels, type BrowserPanel, type BrowserRefusal } from "../../../../packages/protocol/browser-panel.ts";
+import { LOCAL_MACHINE } from "../../../../packages/protocol/machines.ts";
 import { host } from "./host.ts";
 
 const OTHER_FAILURES = ["pane_not_found", "machine_not_found", "machine_offline", "owner_only", "read_only"] as const;
@@ -159,7 +160,7 @@ export class BrowserPanelStore {
 
   /** The panels `tabId` holds on that PC, the one opened last at the end. */
   forTab(machineId: string, tabId: string): BrowserPanel[] {
-    return this.keeper(machineId).panels.filter((panel) => panel.machine_id === machineId && panel.owners.some((owner) => owner.tab_id === tabId)).sort((a, b) => a.opened_at - b.opened_at);
+    return this.keeper(machineId).panels.filter((panel) => panel.machine_id === machineId && panel.owners.some((owner) => owner.placement !== "standalone" && owner.tab_id === tabId)).sort((a, b) => a.opened_at - b.opened_at);
   }
 
   /**
@@ -306,6 +307,22 @@ export class BrowserPanelStore {
     this.keeper(machineId).ended.delete(holdKey(panelId, tabId));
   }
 
+  async openStandalone(url: string, workspaceId?: string, connectionId?: string): Promise<BrowserPanel> {
+    const panel = await this.own.requests.open({ machine_id: LOCAL_MACHINE, placement: "standalone", url,
+      ...(workspaceId && { workspace_id: workspaceId }), ...(connectionId && { connection_id: connectionId }) });
+    this.acceptStandalone(panel);
+    return panel;
+  }
+
+  acceptStandalone(panel: BrowserPanel): void {
+    this.own.edits += 1;
+    this.own.offer = true;
+    this.own.panels = this.own.panels.some(kept => kept.id === panel.id)
+      ? this.own.panels.map(kept => kept.id === panel.id ? panel : kept)
+      : [...this.own.panels, panel];
+    this.changed();
+  }
+
   show(shown: ShownPanel): void {
     this.showing = shown;
     this.changed();
@@ -324,12 +341,12 @@ export class BrowserPanelStore {
    * `wanted` is asked once the server answered, with the tab it keeps the page for: a page closed or replaced
    * meanwhile is let go of again. One request for a page and a pane at a time; the server's refusal rejects.
    */
-  keep(page: string, machineId: string, paneId: string, address: string, wanted: (tabId: string) => boolean, placed = false): Promise<ShownPanel | null> {
+  keep(page: string, machineId: string, paneId: string, address: string, wanted: (tabId: string) => boolean, placed = false, placement?: "pane"): Promise<ShownPanel | null> {
     const key = `${machineId}\n${paneId}\n${page}`;
     let asked = this.keeping.get(key);
     if (asked === undefined) {
       const own = this.own;
-      asked = own.requests.open({ machine_id: machineId, pane_id: paneId, url: address }).then((panel) => {
+      asked = own.requests.open({ machine_id: machineId, pane_id: paneId, url: address, ...(placement && { placement }) }).then((panel) => {
         own.edits += 1;
         own.offer = true;
         const tabId = panel.owners.find((owner) => owner.pane_id === paneId)?.tab_id ?? panel.owners.at(-1)?.tab_id;

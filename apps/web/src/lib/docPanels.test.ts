@@ -48,6 +48,13 @@ const front = (panels: DocPanels, of: HerdrPane = pane("p1")): string | undefine
 };
 
 describe("a stored document panel", () => {
+  it.each(["https://chatgpt.com/", "https://muse.ai/"])("keeps Web AI panels separate by id, even at the same address %s", url => {
+    const { panels } = store();
+    for (const panelId of ["a", "b"]) panels.add("local", pane("p1"), { kind: "web", url, panelId });
+    panels.kept("local", "p1", "t1", url, "b");
+    panels.add("local", pane("p1"), { kind: "web", url: url + "c/123", panelId: "a" });
+    expect(panels.pages().map(row => row.doc.panelId)).toEqual(["a", "b"]);
+  });
   it.each([
     ["no record", null],
     ["text that is not JSON", "{"],

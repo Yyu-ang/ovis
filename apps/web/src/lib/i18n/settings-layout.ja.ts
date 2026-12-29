@@ -28,7 +28,6 @@ export const SETTINGS_LAYOUT_JA: Record<string, string> = {
   "Imported themes": "読み込んだテーマ",
   "Remove theme {name}": "テーマ {name} を削除",
   "More settings": "その他の設定",
-  "Experimental": "試験的な機能",
   "Start a replaced server again": "置き換えたサーバーを再起動",
   "{count} changed": "{count} 件変更",
   "Hidden": "非表示",

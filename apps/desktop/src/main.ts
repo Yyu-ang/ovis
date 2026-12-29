@@ -806,7 +806,7 @@ function inboxJumpSearch(search: unknown): string | null {
   for (const name of INBOX_JUMP_NAMES) {
     const value = query.get(name)?.trim();
     if (value === undefined || value.length === 0) continue;
-    if (value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) return null;
+    if (value.length > 512 || /\p{Cc}/u.test(value)) return null;
     out.set(name, value);
   }
   if (!out.has("ws") && !out.has("pane") && !out.has("file") && !out.has("settings")) return null;
@@ -836,7 +836,7 @@ function notifyInbox(title: unknown, body: unknown, search: unknown): void {
   let done = false;
   const drop = (): void => { if (done) return; done = true; inboxNotifications.delete(note); };
   note.on("close", drop);
-  note.on("failed", (_event, error: unknown) => { drop(); updateLog(`An AI report notification could not be shown${error ? `: ${String(error)}` : ""}.`); });
+  note.on("failed", (_event, error: unknown) => { drop(); updateLog(`An AI report notification could not be shown${typeof error === "string" && error ? `: ${error}` : ""}.`); });
   note.on("click", () => { drop(); if (query !== null) openInboxJump(query); else showWindow(); });
   note.show();
 }

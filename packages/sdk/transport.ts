@@ -54,8 +54,8 @@ export type OvisEventSourceConstructor = new (url: string) => OvisEventSourceLik
 
 /**
  * How a program names itself to the host it drives: the host's remote action log (docs/remote-audit.md) records the
- * name, and the tool it was running when there is one. A name is 1-64 letters, digits and `._:/@+-`; the host drops
- * anything else. It changes no permission.
+ * name, and the tool it was running when there is one. A name is 1-64 letters, digits and `._:/@+-`; a missing or invalid
+ * client name is sent as `sdk`. It changes no permission.
  */
 export interface OvisCaller {
   readonly name: string;
@@ -186,25 +186,25 @@ export function createHttpTransport(options: HttpTransportOptions): OvisTranspor
     : options.deviceToken !== undefined
       ? `Device ${options.deviceToken}`
       : undefined;
-  const callerHeaders = (): Record<string, string> => {
+  const callerHeaders = (http = false): Record<string, string> => {
     const caller = typeof options.client === "function" ? options.client() : typeof options.client === "string" ? { name: options.client } : options.client;
     // the host keeps only plain names, and a header refuses anything outside ASCII: neither may fail the request
     const plain = (label: string | undefined): label is string => label !== undefined && /^[A-Za-z0-9._:/@+-]{1,64}$/.test(label);
-    if (caller === undefined || !plain(caller.name)) return {};
-    return { "x-ovis-client": caller.name, ...(plain(caller.tool) ? { "x-ovis-tool": caller.tool } : {}) };
+    if (!http && !plain(caller?.name)) return {};
+    return { [SDK_CLIENT_HEADER]: plain(caller?.name) ? caller.name : "sdk", ...(plain(caller?.tool) ? { "x-ovis-tool": caller.tool } : {}) };
   };
 
   const buildHeaders = (target: URL, sameOrigin: boolean, input?: RequestInit["headers"]): Headers => {
     const headers = new Headers(input);
-    if (sameOrigin) for (const [name, value] of Object.entries(callerHeaders())) if (!headers.has(name)) headers.set(name, value);
+    if (sameOrigin) for (const [name, value] of Object.entries(callerHeaders(true))) if (!headers.has(name)) headers.set(name, value);
     if (sameOrigin && authHeader !== undefined && !headers.has("authorization")) {
       headers.set("authorization", authHeader);
     }
     if (sameOrigin && !headers.has("origin")) {
       headers.set("origin", origin);
     }
-    // a client that names itself nothing still says it is one (a delegated pane's approvals stay with its person)
-    if (sameOrigin && options.client === undefined && !headers.has(SDK_CLIENT_HEADER)) headers.set(SDK_CLIENT_HEADER, "sdk");
+    // An empty override must not make the SDK look like a person's window.
+    if (sameOrigin && !headers.get(SDK_CLIENT_HEADER)?.trim()) headers.set(SDK_CLIENT_HEADER, "sdk");
     if (sameOrigin && isMachinePath(target.pathname) && !headers.has("x-herdr-machine")) {
       headers.set("x-herdr-machine", "1");
     }

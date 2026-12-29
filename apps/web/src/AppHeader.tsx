@@ -1,4 +1,5 @@
-import type { ReactNode, RefObject } from "react";
+import { useContext, type ReactNode, type RefObject } from "react";
+import { WebTabsContext, sessionName } from "./components/WebTabs.tsx";
 import { ChevronDown, ClipboardList, Ellipsis, Eye, FileDiff, FolderOpen, Inbox, GitPullRequest, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
 import { cn } from "./components/ui/cn.ts";
 import { badgeClasses } from "./components/ui/Badge.tsx";
@@ -272,6 +273,8 @@ export function AppHeader({
   onOpenPullRequests, inboxPending = 0, inboxNeedsAction = 0, inboxOpen = false, onToggleInbox, teamOpen = false, onToggleTeam
 }: AppHeaderProps) {
   const t = useT();
+  const web = useContext(WebTabsContext);
+  const webOnly = web?.current && web.partner !== "@terminal" ? web.current : null;
   const moreButton = <SessionSummaryContext.Consumer>{({ waiting }) => {
     const waitingDot = showWaiting && waiting > 0;
     const moreLabel = waitingDot ? `${moreBase} · ${t("{count} waiting for you", { count: waiting })}` : moreBase;
@@ -361,7 +364,7 @@ export function AppHeader({
               <ChevronDown aria-hidden="true" />
             </button>}
           </div>
-        ) : note !== null ? null : selectedPane ? (
+        ) : note !== null ? null : webOnly && !drawerHead ? <span className="min-w-0 truncate text-sm">{sessionName(webOnly)}</span> : selectedPane ? (
           <SessionSummaryContext.Consumer>{({ title, crumb }) => {
             if (!crumb) return null;
             if (drawerHead) return <DrawerHeadTitle machine={crumb.machine} workspace={crumb.workspace} connection={headerConnection} watching={viewOnly(selectedMachineId)} pcSwitch={pcSwitch} />;
@@ -408,11 +411,11 @@ export function AppHeader({
           <><Brand /><span className="machine-context-name">{machineTitle(selectedMachine, selectedMachineId)}</span></>
         )}
         <div className="header-trailing">
-        {selectedPane && isSheetWidth && (
+        {selectedPane && !webOnly && isSheetWidth && (
           <LensToggle view={view} peek={terminalPeek !== null} terminalAttach={terminalAttach}
             title={(label) => shortcutTitle(label, "toggle-view")} onToggle={() => actions.toggleView("header")} />
         )}
-        {selectedPane && !isSheetWidth && (
+        {selectedPane && !webOnly && !isSheetWidth && (
           <div className="view-switch group/vs relative inline-grid grid-cols-2 gap-x-[var(--space-half)] flex-none h-[var(--bar-control-h)] p-[var(--space-half)] bg-[var(--switch-track-bg)] rounded-md shadow-[var(--shadow-inset),inset_0_0_0_var(--hairline)_var(--border-hairline)] [@media(max-width:768px)]:h-[var(--control-h)] [@media(max-width:768px)]:shadow-[inset_0_0_0_var(--hairline)_var(--border-hairline)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:grid-cols-[auto] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:grid-rows-2 [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:gap-y-[var(--space-half)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:h-auto [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:w-[calc(var(--touch-target-header)+2*var(--space-half))]" data-view={view} role="group" aria-label={`${t("Chat")} / ${t("Terminal")}`}>
             <button type="button" className={`${LENS_OPTION_CLS} is-chat`} aria-pressed={view === "chat"} aria-label={t("Chat")} title={shortcutTitle(t("Chat transcript"), "toggle-view")}
               onPointerEnter={loadChatView} onFocus={loadChatView}

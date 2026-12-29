@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { act, createElement } from "react";
 import type { HerdrPane } from "../../../../packages/protocol/protocol.ts";
 import * as api from "./api.ts";
+import * as chatLoader from "../components/chatViewLoader.ts";
 import { openPage, type Page } from "./page.fixture.ts";
 import { DEFAULT_SETTINGS, type Settings } from "./settings-model.ts";
 import { paneLifetimes } from "./paneLifetime.ts";
@@ -90,6 +91,9 @@ describe("usePaneLens pressPane stability", () => {
   });
 
   it("caches ovis:view: reads in memory across pane switches while keeping per-slot lens state", async () => {
+    let cancelled = 0;
+    const warm = spyOn(chatLoader, "warmIdleChat").mockImplementation(() => () => { cancelled++; });
+    const prefetch = spyOn(api, "prefetchPaneConversation").mockImplementation(() => {});
     const getItem = spyOn(paneLifetimes.paneStorage, "getItem");
     let currentView: PaneView = "terminal";
     let selectedPaneId: string | null = "w1:p1";
@@ -129,7 +133,17 @@ describe("usePaneLens pressPane stability", () => {
       selectedPaneId = "w1:p1";
       await page.render(createElement(Probe, { paneId: selectedPaneId }));
       expect(getItem).toHaveBeenCalledTimes(2);
+      // Each pane change cancels the preceding code warm-up. Dropping the
+      // selection schedules none and never fetches a private transcript.
+      expect(warm).toHaveBeenCalledTimes(3);
+      expect(cancelled).toBe(2);
+      await page.render(createElement(Probe, { paneId: null }));
+      expect(cancelled).toBe(3);
+      expect(warm).toHaveBeenCalledTimes(3);
+      expect(prefetch).not.toHaveBeenCalled();
     } finally {
+      warm.mockRestore();
+      prefetch.mockRestore();
       getItem.mockRestore();
     }
   });

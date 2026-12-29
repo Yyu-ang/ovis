@@ -481,6 +481,86 @@ describe("MCP JSON-RPC 2.0 handler & surface filtering", () => {
 });
 
 describe("MCP --stdio transport", () => {
+  it("lets a Web AI interrupt through the same pipe while waiting for its task", async () => {
+    const finish = Promise.withResolvers<void>();
+    const actions: string[] = [];
+    const client = makeFakeClient(async (_url, init) => {
+      const { op } = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { op: string };
+      actions.push(op);
+      if (op === "wait") {
+        await finish.promise;
+        actions.push("returned");
+      } else if (op === "interrupt") finish.resolve();
+      return Response.json({ task_id: "task", status: "interrupted" });
+    });
+    const args = { panelId: "bp_0123456789abcdef", controlKey: "test" };
+    async function* input() {
+      yield JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_ai.wait", arguments: { ...args, taskId: "task" } } }) + "\n";
+      yield JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "web_ai.interrupt", arguments: args } }) + "\n";
+    }
+    const lines: string[] = [];
+    const emergency = setTimeout(() => finish.resolve(), 1000);
+    try {
+      await serveMcpStdio(createMcpHandler({ client }), { input: input(), output: line => { lines.push(line); }, onClose: () => client.close() }).done;
+      expect(actions).toEqual(["wait", "interrupt", "returned"]);
+      expect(lines.map(line => (JSON.parse(line) as JsonRpcSuccessResponse).id)).toEqual(expect.arrayContaining([1, 2]));
+      expect(lines).toHaveLength(2);
+    } finally { clearTimeout(emergency); }
+  });
+
+  it("cancels only the named Web AI wait, without interrupting the generation", async () => {
+    const ops: string[] = [];
+    const client = makeFakeClient(async (_url, init) => {
+      const { op } = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { op: string };
+      ops.push(op);
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const timer = setTimeout(() => resolve(), 500);
+      init?.signal?.addEventListener("abort", () => { ops.push("cancelled"); clearTimeout(timer); resolve(); }, { once: true });
+      await promise;
+      return Response.json({ task_id: "task", status: "complete" });
+    });
+    async function* input() {
+      const args = { panelId: "bp_0123456789abcdef", controlKey: "test", taskId: "task" };
+      yield JSON.stringify({ jsonrpc: "2.0", id: "w", method: "tools/call", params: { name: "web_ai.wait", arguments: args } }) + "\n";
+      yield JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "w" } }) + "\n";
+      yield JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }) + "\n";
+    }
+    const lines: string[] = [];
+    await serveMcpStdio(createMcpHandler({ client }), { input: input(), output: line => { lines.push(line); }, onClose: () => client.close() }).done;
+    expect(ops).toEqual(["wait", "cancelled"]);
+    expect(lines.map(line => (JSON.parse(line) as JsonRpcSuccessResponse).id)).toEqual([2]);
+  });
+
+  it("bounds simultaneous waits and keeps their ids separate from later calls", async () => {
+    const finish = Promise.withResolvers<void>();
+    const actions: string[] = [];
+    const client = makeFakeClient(async (_url, init) => {
+      const { op } = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { op: string };
+      actions.push(op);
+      if (op === "wait") await finish.promise;
+      return Response.json({ task_id: "task", status: "complete" });
+    });
+    const args = { panelId: "bp_0123456789abcdef", controlKey: "test" };
+    const wait = (id: number) => JSON.stringify({
+      jsonrpc: "2.0", id, method: "tools/call", params: { name: "web_ai.wait", arguments: { ...args, taskId: "task" } },
+    }) + "\n";
+    async function* input() {
+      for (let id = 0; id < 17; id++) yield wait(id);
+      yield JSON.stringify({ jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "web_ai.interrupt", arguments: args } }) + "\n";
+      yield "invalid JSON\n";
+      finish.resolve();
+    }
+    const lines: string[] = [];
+    const emergency = setTimeout(() => finish.resolve(), 1500);
+    try {
+      await serveMcpStdio(createMcpHandler({ client }), { input: input(), output: line => { lines.push(line); }, onClose: () => client.close() }).done;
+      expect(actions).toEqual(Array<string>(16).fill("wait"));
+      const replies = lines.map(line => JSON.parse(line) as JsonRpcSuccessResponse | JsonRpcErrorResponse);
+      expect(replies.filter(reply => "error" in reply).map(reply => reply.error.code)).toEqual([-32000, -32600, -32700]);
+      expect(replies.filter(reply => "result" in reply)).toHaveLength(16);
+    } finally { clearTimeout(emergency); }
+  });
+
   it("processes chunked newline-delimited JSON-RPC messages and closes client on EOF", async () => {
     let closed = 0;
     const client = makeFakeClient(

@@ -81,6 +81,7 @@ export const COMPOSER_JA: Record<string, string> = {
   "Waiting for omp to start…": "omp の起動を待っています…",
   "Next turn": "次のターン",
   "Waits for Send now": "「今すぐ送信」で送信します",
+  "Waiting for Agy. Check the terminal before using Send now.": "Agy の応答待ちです。「今すぐ送信」を使う前に端末を確認してください。",
   "Waits for Agy to be ready · background: {task} · Send now delivers it at once": "Agy の準備ができたら送信します · バックグラウンド: {task} · 「今すぐ送信」ですぐに届けます",
   "Not confirmed as sent now · if Agy queued it, it sends when Agy is ready": "すぐに送信されたか確認できません · Agy がキューに入れた場合は準備ができたら送信します",
   "Discard saved copy": "保存したコピーを破棄",
@@ -337,4 +338,9 @@ export const COMPOSER_JA: Record<string, string> = {
   "Attached 1 line ({chars} chars) as {name}.": "1 行（{chars} 文字）を {name} として添付しました。",
   "Approve": "承認",
   "Reasoning": "推論",
+  "Ovis skill": "Ovis スキル",
+  "Ovis skills": "Ovis スキル",
+  "No Ovis skill matches. Keep typing, or pick a file.": "一致する Ovis スキルはありません。続けて入力するか、ファイルを選んでください。",
+  "Skills or draft changed or unavailable. Review before sending again.": "スキルまたは下書きが変更されたか、利用できません。確認してから再送信してください。",
+  "Some referenced skills are no longer available: {names}. Remove them or choose another skill.": "参照中のスキルの一部が利用不可です：{names}。削除するか、別のスキルを選んでください。",
 };

@@ -1,7 +1,7 @@
 import { RosterContext, useRosterMachines, useRosterOptionalPane } from "./lib/rosterStore.ts";
 import { cn } from "./components/ui/cn.ts";
 import { PagePcs } from "./components/PagePcs.tsx";
-import { Activity, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Bell, CircleHelp, FolderOpen, GitPullRequest, Link, PanelsTopLeft, Search, TextSearch } from "lucide-react";
 
 import type { HerdrPane, PaneDirection } from "../../../packages/protocol/protocol.ts";
@@ -11,6 +11,7 @@ import { prefetchAgentKinds } from "./lib/dialogCache.ts";
 import { warmPaneSwitch } from "./lib/hoverPrefetch.ts";
 import { hostedAccountItems, openGroupItems, useGroupClosedWhenEmpty, useMoreMenu } from "./lib/moreMenu.ts";
 import { displayPaneTitle, tabPaneTitle } from "./components/SidebarParts.tsx";
+import { resetOvisSkillLibrary } from "./lib/ovisSkills.ts";
 import { endSignIn } from "./lib/signOut.ts";
 import { type PaneActions } from "./components/PaneCanvas.tsx";
 import { MachineSessionsProvider } from "./lib/machineSessionContext.tsx";
@@ -98,6 +99,8 @@ import { RelayPairingPrompt } from "./components/RelayPairingPrompt.tsx";
 import { useOwnWindowPrompts } from "./lib/useOwnWindowPrompts.ts";
 import { TelemetryNotice } from "./components/TelemetryControls.tsx";
 import { folderQueryFor } from "./lib/paletteFolders.ts";
+import { browserPanels } from "./lib/browserPanels.ts";
+import { WebTabBar, WebTabs, WebTabsContext, useWebTabs } from "./components/WebTabs.tsx";
 import { BrowserPanelSlot } from "./components/BrowserPanelSlot.tsx";
 import { WebPanelContext } from "./lib/webPanel.ts";
 import { directHostOf, useDirectNotice } from "./lib/directNotice.ts";
@@ -147,9 +150,8 @@ import { linkSelects, useLinkLanding, useMachineGone, useNotificationTargets, us
 import { useAddressBar } from "./lib/useAddressBar.ts";
 import { sessionMenuLines, sizeWords, useSessionStats, workedWords } from "./lib/sessionStats.ts";
 import { LazyFilesHost, LazySurface } from "./components/LazySurface.tsx";
-import { FilesDialog, SettingsDialog, SetupGuide } from "./components/lazySurfaces.ts";
+import { FilesDialog, SettingsDialog, SetupGuide, TeamDeskPanel } from "./components/lazySurfaces.ts";
 import { InboxPanel, navigateToInboxReport, useInbox } from "./components/InboxPanel.tsx";
-import { TeamDeskPanel } from "./components/TeamDeskPanel.tsx";
 import { FileViewer } from "./components/lazyViewers.ts";
 
 import { AppHeader, AppStarting } from "./AppHeader.tsx";
@@ -245,6 +247,9 @@ export function App() {
   const exposure = health?.lan_exposure ?? health?.direct_exposure;
   const exposureDirect = !health?.lan_exposure || health.lan_exposure.direct === true;
   const noticeScope = serverIdOfPath(window.location.pathname) ?? "";
+  // Skill bodies belong to the signed-in host. A new access scope must not
+  // reuse previews, known names or asynchronous results from its predecessor.
+  useLayoutEffect(() => resetOvisSkillLibrary, [noticeScope, locked, auth?.authenticated, auth?.role, auth?.via, auth?.portal?.user]);
   const directNotice = useDirectNotice(noticeScope, directHostOf(health));
   const accountSignedIn = useAccountSignedIn();
   const relayNoticeInfo = relayNoticeOf(health, accountSignedIn !== null);
@@ -360,6 +365,7 @@ export function App() {
 
 
   const unlock = useCallback(() => {
+    resetOvisSkillLibrary();
     setLocked(false);
     void loadHealth();
     void load();
@@ -381,6 +387,7 @@ export function App() {
   }, [unlock]);
 
   const lock = useCallback(async () => {
+    resetOvisSkillLibrary();
     setDrawerOpen(false);
     // before signOut: the unsubscribe call needs the cookie, and a locked device must stop
     // receiving pane titles
@@ -521,12 +528,26 @@ export function App() {
   useEffect(() => {
     syncAgentStep(selectedPaneId === null ? null : { machineId: selectedMachineId, paneId: selectedPaneId });
   }, [selectedMachineId, selectedPaneId]);
+  const webAllowed = locked === false && selectedMachineId === LOCAL_MACHINE && !viewOnly(LOCAL_MACHINE) && (shellMode() !== "relay" || auth?.role === "drive");
+  const webTabs = useWebTabs(webAllowed, setLayoutNotice, {
+    id: selectedWorkspace?.workspace_id, host: selectedMachine?.name, list: localSnapshot?.workspaces,
+    drive: auth?.role === "drive", panes: localSnapshot?.panes,
+    alerts: alertsOn ? alerts : null, machine: selectedMachine, pushOn,
+    show: (workspace) => {
+      setDrawerOpen(false);
+      if (!workspace || selectedWorkspace?.workspace_id === workspace) return;
+      const pane = localSnapshot?.panes.find(item => item.workspace_id === workspace);
+      if (pane) selectTarget(LOCAL_MACHINE, pane.pane_id, undefined, false, false);
+    },
+  });
+  useEffect(() => { if (webAllowed && !connected) void browserPanels.refresh(); }, [webAllowed, connected]);
+  const { openWebAi, terminal: returnToTerminal } = webTabs;
   const actions = useAppActions({
     selectPane, snapshotRef, selectedPaneId, selectedMachineId, selectedPane, reorderCoordinator, load, afterTabCreate, settings, updateSettings, resolvedTheme, setView, view,
     terminalPeek, endPeek, setDrawerOpen, setSidebarCollapsed, openSidebarFilter, paneControls, paneActionsRef, setNewSessionMachineId, setNewTab, setNewSessionOpen,
     setSessionHistory, setWorktreeFor, tabStripMounted, appLayout, requestRename, requestCloseTab, selectionRef, movingPanes, selectTarget, selectTargetRef, picks,
     machinesRef, shownMachinesRef, followPaneMove, moveRefused, layoutRefused, openPalette, lenses, setFindRequest, setSettingsSection, setSettingsOpen, setUpdateRemote, addPcFocusReturn,
-    setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, selectedSearchable,
+    setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, openWebAi, setLayoutNotice, selectedSearchable,
     requestSearch, split, soloSlot, guideShown, paneLocked
   });
   // an agent a restart stopped that starts fresh: its last conversation is resumed through Earlier sessions, for its pane
@@ -745,7 +766,7 @@ export function App() {
     setDrawerOpen(false);
   }, [selectTarget]);
   const machineIds = useMemo(() => machines.map((machine) => machine.id), [machines]);
-  const onRosterOpen = useCallback((machineId: string, paneId: string | null, focusInput = true): void => { selectTarget(machineId, paneId, undefined, false, focusInput); }, [selectTarget]);
+  const onRosterOpen = useCallback((machineId: string, paneId: string | null, focusInput = true): void => { returnToTerminal(); selectTarget(machineId, paneId, undefined, false, focusInput); }, [returnToTerminal, selectTarget]);
   const onTeamJump = useCallback((machineId: string, paneId: string, degraded = false): void => {
     selectTarget(machineId, paneId, undefined, false, true);
     setTeamOpen(false);
@@ -772,6 +793,11 @@ export function App() {
   const paneSplit = splitOn;
   useShownCount("view_switch_pane", paneSplit, selectedMachineId);
 
+  const guideFront = guideShown && !webTabs.current && !webTabs.editing && !webTabs.picker && !webTabs.editingTab && !webTabs.grant;
+  const tabBar = <WebTabBar fallback={guideShown || !tabStripMounted || phoneTabRow || (!classicStripInHeader && (!hasTabMenu || (!!webTabs.current && webTabs.partner !== "@terminal")))} onTerminal={() => {
+    if (!selectedPane) { setupGuide.stepAside(); actions.openNewSession(); }
+    else void actions.openTerminalTab().catch((error: unknown) => setLayoutNotice(String(error)));
+  }} />;
   if (locked === null) {
     // the auth state is unknown until /api/health or /api/session answers (ten seconds when
     // herdr is down): show the shell without the terminal, and so without a WebSocket,
@@ -815,6 +841,7 @@ export function App() {
       ...(filePanelWidth === null ? {} : { "--file-panel-user-w": `${filePanelWidth}px` }),
     } as CSSProperties}>
       {selectedPane !== null && !guideShown && <h1 className="visually-hidden"><SessionSummaryContext.Consumer>{({ title }) => title}</SessionSummaryContext.Consumer></h1>}
+      <WebTabsContext.Provider value={webAllowed ? webTabs : null}>
       <AppHeader
         settings={settings} resolvedTheme={resolvedTheme} auth={auth} selectedMachineId={selectedMachineId} selectedMachine={selectedMachine} snapshot={snapshot}
         viewOnly={viewOnly} health={health} localFreshness={localFreshness} terminalPeek={terminalPeek} note={note} drawerOpen={drawerOpen} setDrawerOpen={setDrawerOpen}
@@ -877,7 +904,8 @@ export function App() {
         {/* the hosted app's sign-in again comes back to this page, which goes on with the add */}
         {health !== null && <UnconfirmedPcNotices enabled={machineSessions.peek("local")?.socket?.accountOpensAll() === true}
           onSignInAgain={hostedSignIn?.signInAgain} />}
-        {setupGuide.guide !== null && <MachineContext.Provider value="local"><LazySurface mode="page" hidden={setupGuide.paused} onClose={setupGuide.close} resetKey={setupGuide.guide.step}><SetupGuide auth={auth} security={security} opensAll={machineSessions.peek("local")?.socket?.accountOpensAll() === true} onEnableAlerts={enableNotifications} settingsOpen={settingsOpen} pushOn={pushOn} sharedSettingsKnown={sharedSettingsKnown} notifications={notifications} hidden={setupGuide.paused} state={setupGuide.guide} dispatch={setupGuide.dispatch} onClose={setupGuide.close} onOpenSettings={(page) => { setSettingsLinkPage(page); setSettingsOpen(true); }}
+        {!guideFront && tabBar}
+        {setupGuide.guide !== null && <MachineContext.Provider value="local"><LazySurface mode="page" hidden={!guideFront} onClose={setupGuide.close} resetKey={setupGuide.guide.step}><SetupGuide tabBar={guideFront ? tabBar : null} auth={auth} security={security} opensAll={machineSessions.peek("local")?.socket?.accountOpensAll() === true} onEnableAlerts={enableNotifications} settingsOpen={settingsOpen} pushOn={pushOn} sharedSettingsKnown={sharedSettingsKnown} notifications={notifications} hidden={!guideFront} state={setupGuide.guide} dispatch={setupGuide.dispatch} onClose={setupGuide.close} onOpenSettings={(page) => { setSettingsLinkPage(page); setSettingsOpen(true); }}
           onOpenTelemetry={() => { setSettingsLinkPage("about"); setSettingsLinkSection("telemetry"); setSettingsOpen(true); }}
           // the tab was just made: picked before the roster has it, the pick would be released as a closed pane
           onOpenTerminal={(paneId) => { const at = picks.current; const latest = setupGuide.ticket(); void load().finally(() => { if (latest() && picks.current === at) selectTarget("local", paneId, "terminal"); }); }}
@@ -886,8 +914,8 @@ export function App() {
           onOpened={(paneId, agentStarted) => { if (agentStarted) actions.agentStarted("local", paneId);
             if (agentStarted && setupGuide.guide?.reopened !== true) { try { armHints(window.localStorage); } catch {} } setupGuide.finish(() => selectTarget("local", paneId)); void load(); }} /></LazySurface></MachineContext.Provider>}
         {/* Keep the native pane's local UI state while covered. Activity tears down its terminal effects. */}
-        {!guideShown && <Activity mode="visible">
-        <AppPaneSlots
+        <WebTabs>
+        {!guideShown && <AppPaneSlots
           apple={apple} terminalFontSize={resolvedTerminalFontSize} terminalLineHeight={resolvedTerminalLineHeight} terminalWheelSpeed={settings.terminalWheelSpeed} terminalFontFamily={settings.terminalFontFamily} terminalColors={resolvedEntry.terminal} auth={auth} machines={machines} selectedMachineId={selectedMachineId}
           selectedMachine={selectedMachine} snapshot={snapshot} viewOnly={viewOnly} selectedPaneId={selectedPaneId} terminalPeek={terminalPeek}
           setTerminalPeek={setTerminalPeek} endPeek={endPeek} autoSelected={autoSelected} takesKeyboard={takesKeyboard} noPane={noPane} wideScreen={wideScreen} viewPicks={viewPicks} split={split}
@@ -901,8 +929,8 @@ export function App() {
           activateSlot={activateSlot} closeSlot={closeSlot} selectInSlot={selectInSlot} dockSide={dockSide} splitDragOn={splitDragOn} paneDragOver={paneDragOver}
           paneDragLeave={paneDragLeave} paneDrop={paneDrop} dividers={dividers} resizeDivider={resizeDivider} gridPreview={gridPreview} actions={actions}
           tabsInHeader={tabsInHeader} tabSheet={tabSheet} closeTabSheet={closeTabSheet} classicStripInHeader={classicStripInHeader} paneHeadInMore={paneHeadInMore}
-          paneSplit={paneSplit} />
-        </Activity>}
+          paneSplit={paneSplit} />}
+        </WebTabs>
         <NoticeSlot>
           <SecurityNotice machineId={selectedMachineId} pc={selectedMachine?.name} row={selectedMachine} />
           <RestoreNotice />
@@ -923,7 +951,7 @@ export function App() {
           <DesktopAppHint />
           {setupGuide.guide === null && <FirstStartHints active={locked === false} />}
         </NoticeSlot>
-        {statusBarShown && selectedPane && <SessionSummaryContext.Consumer>{({ waiting, openNext, crumb }) => crumb && <StatusBar machineId={selectedMachineId} workspaceId={selectedPane.workspace_id}
+        {statusBarShown && !webTabs.current && selectedPane && <SessionSummaryContext.Consumer>{({ waiting, openNext, crumb }) => crumb && <StatusBar machineId={selectedMachineId} workspaceId={selectedPane.workspace_id}
            machine={crumb.machine} logoutWarning={singlePcLogoutWarning} place={crumb.folder === null ? crumb.workspace : `${crumb.workspace} › ${crumb.folder}`} path={crumb.path}
           session={sessionShort.length > 0 ? sessionShort.join(" · ") : null}
           pcLoad={pcLoadOn(settings, machines) ? <PcLoadStatus key={selectedMachine?.id ?? ""} machine={selectedMachine ?? null} /> : null}
@@ -945,6 +973,7 @@ export function App() {
       </div>
       </PaneOpenContext.Provider>
       </PanePressContext.Provider>
+      </WebTabsContext.Provider>
 
       <InboxPanel
         open={inboxOpen}
@@ -955,7 +984,9 @@ export function App() {
         onJump={(target) => { if (target.machineId !== null) selectTarget(target.machineId, target.paneId); }}
       />
 
-      <TeamDeskPanel open={teamOpen} onClose={() => setTeamOpen(false)} machines={machines} onJump={onTeamJump} />
+      {teamOpen && <LazySurface mode="sheet" onClose={() => setTeamOpen(false)}>
+        <TeamDeskPanel open onClose={() => setTeamOpen(false)} machines={machines} onJump={onTeamJump} />
+      </LazySurface>}
 
       <AppDialogs
         settings={settings} hiddenMachines={hiddenMachines} auth={auth} security={security} readBridgeHealth={readBridgeHealth} machineSessions={machineSessions}

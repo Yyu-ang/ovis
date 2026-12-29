@@ -4,12 +4,16 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.provider.Settings;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -62,6 +66,27 @@ final class PreviewUpdater {
 
     private PreviewUpdater() {}
 
+    // A disconnected PC may leave Settings unreachable. Give the private Beta a launcher entry too.
+    static void addShortcut(Activity activity) {
+        if (!UpdateTrust.enabled()) return;
+        try {
+            ShortcutManager manager = activity.getSystemService(ShortcutManager.class);
+            if (manager == null) return;
+            for (ShortcutInfo shortcut : manager.getDynamicShortcuts()) {
+                if ("beta-update".equals(shortcut.getId())) return;
+            }
+            String label = "zh".equals(Locale.getDefault().getLanguage()) ? "检查更新" : "Check for updates";
+            ShortcutInfo shortcut = new ShortcutInfo.Builder(activity, "beta-update")
+                .setShortLabel(label)
+                .setIcon(Icon.createWithResource(activity, android.R.drawable.stat_sys_download_done))
+                .setIntent(new Intent(Intent.ACTION_VIEW).setClassName(activity, "sh.ovis.app.BetaUpdateActivity"))
+                .build();
+            manager.addDynamicShortcuts(java.util.Collections.singletonList(shortcut));
+        } catch (RuntimeException ignored) {
+            // A locked user or a launcher without shortcuts must not prevent the normal update check.
+        }
+    }
+
     /** The feed `value` names when it is an https folder (ending in "/"), else null. */
     static String feedOf(String value) {
         if (value == null || value.isEmpty() || !value.endsWith("/")) return null;
@@ -74,7 +99,8 @@ final class PreviewUpdater {
     }
 
     static boolean enabled() {
-        return feedOf(BuildConfig.PREVIEW_FEED) != null;
+        return feedOf(BuildConfig.PREVIEW_FEED) != null
+            && (!BetaApk.PACKAGE.equals(BuildConfig.APPLICATION_ID) || UpdateTrust.enabled());
     }
 
     /** Get beta updates: the Nightly's switch alone, the preview build always checks */
@@ -130,14 +156,41 @@ final class PreviewUpdater {
     private static boolean running;
     private static long checkedAt;
     private static String offered;
+    private static String notes;
+    private static String latest;
+    private static volatile int percent;
+    private static boolean verifying;
     private static final List<Consumer<JSObject>> waiting = new ArrayList<>();
 
     /**
      * The state in Settings → About's shape (apps/web/src/lib/desktopUpdate.ts AppUpdate), with the app's name for the row and,
      * in the Nightly, Get beta updates as the channel: "beta" on, "stable" off.
      */
+    static String candidate(String phase, File file) {
+        return "ready".equals(phase) && file != null && file.isFile() && file.length() > 0 ? file.getName() : null;
+    }
+
+    private static void failed(String reason) {
+        phase = "failed";
+        update = null;
+        error = reason;
+        downloaded = null;
+        offered = null;
+    }
+
     static synchronized JSObject state(Context context) {
+        String id = candidate(phase, downloaded);
+        if ("ready".equals(phase) && id == null) failed("Update file missing. Check for updates again.");
         JSObject state = new JSObject();
+        if (id != null) state.put("candidate", id);
+        if (UpdateTrust.enabled()) {
+            state.put("webUpdates", BuildConfig.SHELL_BUNDLED);
+            state.put("code", BuildConfig.VERSION_CODE);
+            if (notes != null) state.put("notes", notes);
+            if (latest != null) state.put("latest", latest);
+            if ("downloading".equals(phase)) state.put("percent", percent);
+            if (verifying) state.put("verifying", true);
+        }
         state.put("version", BuildConfig.VERSION_NAME);
         state.put("phase", enabled() ? phase : "off");
         state.put("name", context.getString(R.string.app_name));
@@ -156,12 +209,14 @@ final class PreviewUpdater {
         synchronized (PreviewUpdater.class) {
             waiting.add(done);
             if (running) return;
-            if (feed == null) {
+            if (!enabled() || feed == null) {
                 finish(activity);
                 return;
             }
             running = true;
             phase = "checking";
+            latest = notes = update = null;
+            percent = 0;
             error = null;
             checkedAt = System.currentTimeMillis();
         }
@@ -172,7 +227,18 @@ final class PreviewUpdater {
             String nextError = null;
             File file = null;
             try {
-                Release release = parse(fetch(feed + "version.json"), feed);
+                BetaApk.Release signed = null;
+                if (UpdateTrust.enabled()) {
+                    byte[] data = UpdateTrust.fetch("version.json", VERSION_FILE_MAX);
+                    String signature = new String(UpdateTrust.fetch("version.json.sig", 256), StandardCharsets.US_ASCII);
+                    UpdateTrust.verify(data, signature);
+                    signed = BetaApk.parse(new String(data, StandardCharsets.UTF_8), feed);
+                }
+                Release release = signed == null ? parse(fetch(feed + "version.json"), feed) : signed.version;
+                synchronized (PreviewUpdater.class) {
+                    latest = release.name + " (" + release.code + ")";
+                    if (signed != null) notes = signed.notes;
+                }
                 if (!newer(release, BuildConfig.VERSION_CODE)) {
                     next = "latest";
                 } else {
@@ -180,11 +246,11 @@ final class PreviewUpdater {
                         phase = "downloading";
                         update = release.name;
                     }
-                    file = download(release, folder);
+                    file = download(activity.getApplicationContext(), release, signed, folder);
                     next = "ready";
                     nextUpdate = release.name;
                 }
-            } catch (IOException | JSONException | IllegalArgumentException e) {
+            } catch (IOException | JSONException | RuntimeException e) {
                 next = "failed";
                 nextError = String.valueOf(e.getMessage());
             }
@@ -211,19 +277,22 @@ final class PreviewUpdater {
      * downloaded, one offer to install it.
      */
     static void offer(Activity activity, boolean korean) {
+        addShortcut(activity);
         if (!enabled() || !checksByItself(activity)) return;
         synchronized (PreviewUpdater.class) {
             if (System.currentTimeMillis() - checkedAt < CHECK_EVERY_MS) return;
         }
         check(activity, (state) -> {
             String version = state.optString("update", "");
-            if (!"ready".equals(state.optString("phase")) || version.isEmpty() || version.equals(offered) || activity.isFinishing()) return;
-            offered = version;
+            String id = state.optString("candidate");
+            if (!"ready".equals(state.optString("phase")) || version.isEmpty() || id.equals(offered)
+                    || activity.isFinishing() || activity.isDestroyed()) return;
+            offered = id;
             String name = activity.getString(R.string.app_name);
             new AlertDialog.Builder(activity)
                 .setTitle(korean ? name + " " + version + " 준비됨" : name + " " + version + " is ready")
                 .setMessage(korean ? "새 버전을 지금 설치할까요?" : "Install the new version now?")
-                .setPositiveButton(korean ? "업데이트" : "Update", (dialog, which) -> install(activity))
+                .setPositiveButton(korean ? "업데이트" : "Update", (dialog, which) -> install(activity, id))
                 .setNegativeButton(korean ? "나중에" : "Later", null)
                 .show();
         });
@@ -233,20 +302,91 @@ final class PreviewUpdater {
      * Hands the downloaded APK to the system installer; until this app may install apps, opens the setting that
      * allows it instead (the user comes back and installs).
      */
-    static void install(Activity activity) {
-        File file;
-        synchronized (PreviewUpdater.class) {
-            file = downloaded;
-        }
-        if (file == null || !file.isFile()) return;
-        if (!activity.getPackageManager().canRequestPackageInstalls()) {
-            activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName())));
+    static synchronized void install(Activity activity, String expected) {
+        String id = candidate(phase, downloaded);
+        if ("ready".equals(phase) && id == null) failed("Update file missing. Check for updates again.");
+        // An older PC-served Settings page has no candidate field. Ask explicitly for the current
+        // version instead of assuming it is the version that was shown by that page.
+        if (id != null && expected == null) {
+            new AlertDialog.Builder(activity)
+                .setTitle(activity.getString(R.string.app_name))
+                .setMessage("Install " + update + "?")
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> install(activity, id))
+                .show();
             return;
         }
-        Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", file);
-        activity.startActivity(new Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, "application/vnd.android.package-archive")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        if (id == null || !id.equals(expected)) {
+            android.widget.Toast.makeText(activity, "Update changed or missing. Check for updates again.", android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            if (!activity.getPackageManager().canRequestPackageInstalls()) {
+                activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.getPackageName())));
+                return;
+            }
+            if (!UpdateTrust.enabled()) {
+                openInstaller(activity, downloaded);
+                return;
+            }
+            if (verifying) return;
+            verifying = true;
+            File archive = downloaded;
+            new Thread(() -> {
+                boolean valid;
+                try { verifyCache(archive, id); valid = true; }
+                catch (IOException | RuntimeException unreadable) { valid = false; }
+                boolean verified = valid;
+                activity.runOnUiThread(() -> {
+                    synchronized (PreviewUpdater.class) {
+                        verifying = false;
+                        if (archive != downloaded || !"ready".equals(phase)) return;
+                        if (!verified) {
+                            failed("Update file changed or missing. Check for updates again.");
+                            android.widget.Toast.makeText(activity, error, android.widget.Toast.LENGTH_LONG).show();
+                        } else if (!activity.isFinishing() && !activity.isDestroyed() && activity.hasWindowFocus()) {
+                            openInstaller(activity, archive);
+                        }
+                    }
+                });
+            }, "ovis-verify-apk").start();
+        } catch (android.content.ActivityNotFoundException | IllegalArgumentException | SecurityException unavailable) {
+            failed("Cannot open Android installation settings. Check for updates again.");
+            android.widget.Toast.makeText(activity, error, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static void openInstaller(Activity activity, File archive) {
+        try {
+            Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", archive);
+            activity.startActivity(new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (android.content.ActivityNotFoundException | IllegalArgumentException | SecurityException unavailable) {
+            failed("Cannot open the Android installer. Check for updates again.");
+            android.widget.Toast.makeText(activity, error, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // Reserve 100 for a verified package. Signed sizes are bounded by BetaApk.MAX_BYTES.
+    static int progress(long bytes, long total) {
+        return total <= 0 ? 0 : (int) Math.min(99, 100 * bytes / total);
+    }
+
+    static void verifyCache(File archive, String expected) throws IOException {
+        try (InputStream input = new FileInputStream(archive)) {
+            MessageDigest hash = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[64 * 1024];
+            long size = 0;
+            for (int n; (n = input.read(buffer)) != -1;) {
+                if ((size += n) > BetaApk.MAX_BYTES) throw new IOException("Invalid cached APK size");
+                hash.update(buffer, 0, n);
+            }
+            if (!("ovis-preview-" + BetaApk.hex(hash.digest()) + ".apk").equals(expected))
+                throw new IOException("Cached APK changed");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException(e);
+        }
     }
 
     private static HttpURLConnection open(String address) throws IOException {
@@ -282,11 +422,19 @@ final class PreviewUpdater {
         }
     }
 
-    private static File download(Release release, File folder) throws IOException {
+    private static File download(Context context, Release release, BetaApk.Release signed, File folder) throws IOException {
+        File part = new File(folder, "download.part.apk");
+        try {
+            return download(context, release, signed, folder, part);
+        } finally {
+            part.delete();
+        }
+    }
+
+    private static File download(Context context, Release release, BetaApk.Release signed, File folder, File part) throws IOException {
         if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("cannot make " + folder);
         // written to a part file and kept under its digest only once it matches: the installer URI of an earlier
         // download never names bytes still being written or not yet checked
-        File part = new File(folder, "download.part");
         File file = new File(folder, "ovis-preview-" + release.sha256 + ".apk");
         MessageDigest digest;
         try {
@@ -294,21 +442,26 @@ final class PreviewUpdater {
         } catch (NoSuchAlgorithmException e) {
             throw new IOException(e);
         }
-        HttpURLConnection connection = open(release.apk);
+        HttpURLConnection connection = signed == null ? open(release.apk) : UpdateTrust.open(signed.filename);
         try (InputStream in = connection.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+            long size = 0;
             byte[] buffer = new byte[64 * 1024];
             for (int read; (read = in.read(buffer)) != -1; ) {
+                size += read;
+                if (signed != null && size > signed.bytes) throw new IOException("APK exceeds signed size");
                 digest.update(buffer, 0, read);
                 out.write(buffer, 0, read);
+                if (signed != null) percent = progress(size, signed.bytes);
             }
         } finally {
             connection.disconnect();
         }
-        StringBuilder hex = new StringBuilder();
-        for (byte each : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", each));
-        if (!hex.toString().equals(release.sha256)) {
-            part.delete();
+        if (!BetaApk.hex(digest.digest()).equals(release.sha256)) {
             throw new IOException("the downloaded APK does not match its sha256");
+        }
+        if (signed != null) {
+            BetaApk.verify(context, part, signed);
+            percent = 100;
         }
         if (!part.renameTo(file)) throw new IOException("cannot keep " + file);
         File[] old = folder.listFiles();

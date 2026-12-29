@@ -119,12 +119,12 @@ describe("moves and a new cluster", () => {
     expect(column(buildBoard(after), "c-tools").groups.some((group) => group.workspaceId === "w-ovis")).toBe(false);
   });
 
-  it("moves a session back to unassigned with a null cluster, keeping its suggestion", () => {
+  it("clears an accepted suggestion and moves a session back to unassigned with a null cluster", () => {
     const after = moveSession(clusterOverviewFixture(), "s-64-classify", "c-tools", NOW);
     expect(assignmentOf(after, "s-64-classify")?.clusterId).toBe("c-tools");
     const back = moveSession(after, "s-64-classify", null, NOW);
     expect(assignmentOf(back, "s-64-classify")?.clusterId).toBeNull();
-    expect(assignmentOf(back, "s-64-classify")?.suggestion?.reason).toContain("same issue");
+    expect(assignmentOf(back, "s-64-classify")?.suggestion).toBeNull();
     expect(column(buildBoard(back), UNASSIGNED_ID).stats.total).toBe(2);
   });
 

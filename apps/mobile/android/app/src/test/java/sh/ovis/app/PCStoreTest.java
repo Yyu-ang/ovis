@@ -525,6 +525,34 @@ public class PCStoreTest {
     }
 
     @Test
+    public void selectsWebTabsWithinTheSavedPcOnWarmAndColdTaps() throws Exception {
+        String id = "0123456789abcdef0123456789abcdef";
+        String scope = STORE + "/s/" + id + "/";
+        String home = "http://desktop.lan:7317";
+        String panel = "Web_0123-4";
+        java.util.List<String> saved = java.util.Arrays.asList(home, scope);
+        PCStore.AlertTap cold = PCStore.alertTap(saved, home, null, home, id, null, null, null, panel, STORE);
+        assertEquals(home + "/?web_panel_id=" + panel, cold.address);
+        assertNull(cold.selection);
+        PCStore.AlertTap relay = PCStore.alertTap(saved, home, home + "/", STORE, id, null, null, null, panel, STORE);
+        assertEquals(scope, relay.pc);
+        assertEquals(scope + "#web_panel_id=" + panel, relay.address);
+        assertNull(relay.selection);
+        PCStore.AlertTap warm = PCStore.alertTap(saved, scope, scope, STORE, id, null, null, null, panel, STORE);
+        assertNull(warm.address);
+        org.json.JSONObject selection = new org.json.JSONObject(warm.selection);
+        assertEquals("select-web-tab", selection.getString("type"));
+        assertEquals(panel, selection.getString("id"));
+        assertTrue(PCStore.selectionScript(warm.selection).contains("new CustomEvent('ovis-select-web-tab', { detail: data, cancelable: true })"));
+        assertNull(PCStore.alertTap(saved, home, home, "https://other.example.com", id, null, null, null, panel, STORE));
+        assertNull(PCStore.alertTap(saved, scope, scope, STORE, "fedcba9876543210fedcba9876543210", null, null, null, panel, STORE));
+        assertNull(PCStore.alertTap(saved, home, home, home, id, null, null, "w1:p1", panel, STORE));
+        for (String invalid : new String[] { "", "short", "12345678&pane=other", "../otherpanel", "a".repeat(65) }) {
+            assertNull(PCStore.alertTap(saved, home, home, home, id, null, null, null, invalid, STORE));
+        }
+    }
+
+    @Test
     public void handsATappedAlertOnlyToAnAppPageAndOpensItsAddressOverAReaderOrAFile() {
         String scope = "https://app.ovis.sh/s/0123456789abcdef0123456789abcdef/";
         String id = "0123456789abcdef0123456789abcdef";

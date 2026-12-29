@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   clusterDocumentBody,
   EMPTY_CLUSTER_DOCUMENT,
+  UNASSIGNED_ID,
   type Assignment,
   type AssignmentSource,
   type Cluster,
@@ -129,7 +130,7 @@ export class ClusterStore {
 
   createCluster(rawName: string): ClusterOutcome {
     const name = rawName.trim();
-    if (name === "" || [...name].length > MAX_CLUSTER_NAME_CHARS) return { ok: false, error: "invalid_name" };
+    if (name === "" || Array.from(name).length > MAX_CLUSTER_NAME_CHARS) return { ok: false, error: "invalid_name" };
     if (this.clusters.some((cluster) => cluster.name === name)) return { ok: false, error: "duplicate_name" };
     const order = this.clusters.reduce((max, cluster) => Math.max(max, cluster.order), -1) + 1;
     const cluster: Cluster = { id: `c_${randomUUID().replace(/-/g, "").slice(0, 12)}`, name, order };
@@ -140,7 +141,7 @@ export class ClusterStore {
 
   renameCluster(id: string, rawName: string): ClusterOutcome {
     const name = rawName.trim();
-    if (name === "" || [...name].length > MAX_CLUSTER_NAME_CHARS) return { ok: false, error: "invalid_name" };
+    if (name === "" || Array.from(name).length > MAX_CLUSTER_NAME_CHARS) return { ok: false, error: "invalid_name" };
     if (this.clusters.some((cluster) => cluster.name === name && cluster.id !== id)) return { ok: false, error: "duplicate_name" };
     const index = this.clusters.findIndex((cluster) => cluster.id === id);
     if (index === -1) return { ok: false, error: "cluster_unknown" };
@@ -198,7 +199,8 @@ export class ClusterStore {
       return { ok: true, assignment: cloneAssignment(existing), applied: false };
     }
     const locked = input.locked ?? existing?.locked ?? false;
-    const suggestion: ClusterSuggestion | null = existing?.suggestion ?? null;
+    const accepted = source === "user" && existing?.suggestion?.clusterId === (input.clusterId ?? UNASSIGNED_ID);
+    const suggestion = accepted ? null : existing?.suggestion ?? null;
     const assignment: Assignment = {
       sessionId,
       clusterId: input.clusterId,

@@ -68,6 +68,24 @@ def nightlyFeed = System.getenv("OVIS_NIGHTLY_FEED") ?: "https://github.com/ovis
         throw new GradleException("${name} must be an https folder ending in /: ${feed}")
     }
 }
+// The private Beta is separate from the ordinary preview, Nightly and Play channels.
+def updateKey = System.getenv("OVIS_UPDATE_PUBLIC_KEY") ?: ""
+def localCertificate = System.getenv("OVIS_UPDATE_TEST_CA") ?: ""
+if (updateKey) {
+    def base = new URI(previewFeed)
+    if (base.scheme != 'https' || !base.host || base.rawUserInfo || base.rawQuery != null || base.rawFragment != null ||
+        !(base.rawPath ==~ /\/([a-zA-Z0-9_-]+\/)*/) || base.port == 0 || base.port > 65535) {
+        throw new GradleException("Private Beta needs a fixed HTTPS OVIS_PREVIEW_FEED folder without credentials or query")
+    }
+    def key = java.security.KeyFactory.getInstance("EC").generatePublic(new java.security.spec.X509EncodedKeySpec(Base64.decoder.decode(updateKey)))
+    if (key.params.curve.field.fieldSize != 256) throw new GradleException("Expected a P-256 update public key")
+}
+if (localCertificate) {
+    if (!updateKey || new URI(previewFeed).host != 'localhost') throw new GradleException("OVIS_UPDATE_TEST_CA is only for a signed localhost test feed")
+    java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(Base64.decoder.decode(localCertificate)))
+}
+def bundledWebVersion = (System.getenv("OVIS_BUNDLED_WEB_VERSION") ?: "0") as int
+if (bundledWebVersion < 0) throw new GradleException("Negative OVIS_BUNDLED_WEB_VERSION")
 def previewNumber = (System.getenv("OVIS_PREVIEW_NUMBER") ?: "0") as int
 // CI supplies the published Nightly's version and signs the APK in a separate job.
 def nightlyVersionCodeText = System.getenv("OVIS_NIGHTLY_VERSION_CODE") ?: ""
@@ -95,6 +113,9 @@ android {
         versionCode 22
         versionName "1.0.14"
         buildConfigField "String", "PREVIEW_FEED", '""'
+        buildConfigField "int", "BUNDLED_WEB_VERSION", bundledWebVersion.toString()
+        buildConfigField "String", "OVIS_UPDATE_PUBLIC_KEY", '""'
+        buildConfigField "String", "OVIS_UPDATE_TEST_CA", '""'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField "String", "APP_ORIGIN", "\"${appOrigin}\""
         buildConfigField "boolean", "HOME_HOSTED", "${homeHosted}"
@@ -155,7 +176,10 @@ android {
         }
         preview {
             initWith release
-            applicationIdSuffix ".preview"
+            applicationIdSuffix updateKey ? ".webai38" : ".preview"
+            manifestPlaceholders.privateBeta = updateKey ? "true" : "false"
+            buildConfigField "String", "OVIS_UPDATE_PUBLIC_KEY", "\"${updateKey}\""
+            buildConfigField "String", "OVIS_UPDATE_TEST_CA", "\"${localCertificate}\""
             versionNameSuffix "-preview.${previewNumber}"
             matchingFallbacks = ['release']
             buildConfigField "String", "PREVIEW_FEED", "\"${previewFeed}\""
@@ -174,9 +198,28 @@ android {
     }
 }
 
+// Package the same non-secret version used by BuildConfig. The APK signature covers it,
+// and release tooling can compare the OTA floor without decoding DEX or exposing a key.
+abstract class WritePreviewWebVersion extends DefaultTask {
+    @Input abstract Property<Integer> getWebVersion()
+    @OutputDirectory abstract DirectoryProperty getStampDir()
+
+    @TaskAction void writeVersion() {
+        def output = stampDir.file("ovis-bundled-web-version.txt").get().asFile
+        output.parentFile.mkdirs()
+        output.setText(webVersion.get().toString(), "UTF-8")
+    }
+}
+
 androidComponents {
     onVariants(selector().withBuildType("preview")) { variant ->
         variant.outputs.each { it.versionCode.set(1000 + previewNumber) }
+        if (updateKey) {
+            def stamp = tasks.register("writePreviewWebVersion", WritePreviewWebVersion) {
+                webVersion.set(bundledWebVersion)
+            }
+            variant.sources.assets.addGeneratedSourceDirectory(stamp) { it.stampDir }
+        }
     }
     onVariants(selector().withBuildType("nightly")) { variant ->
         if (nightlyVersionCode != null) variant.outputs.each { it.versionCode.set(nightlyVersionCode) }
