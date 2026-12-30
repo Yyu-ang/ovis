@@ -131,7 +131,7 @@ export const AgentPicker = forwardRef<HTMLButtonElement, AgentPickerProps>(funct
     setPlace({
       left: rect.left,
       width: rect.width,
-      maxHeight: Math.min(320, room),
+      maxHeight: Math.min(440, room),
       ...(up ? { bottom: window.innerHeight - rect.top + 4 } : { top: rect.bottom + 4 }),
     });
     setActive(selectedIndex);
