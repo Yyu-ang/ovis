@@ -80,7 +80,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "Name and workspace": "名称和工作区",
   "No authorized tabs available": "暂无已授权的标签页",
   "Open in split": "在分屏中打开",
-  "Open the Ovis extension on the host tab and enter a one-time code. Disconnecting leaves the original tab open.": "在主机浏览器的目标标签页打开 Ovis 扩展并输入一次性配对码。解除关联后，原标签页仍保持打开。",
+  "Open the Ovis extension on the tab to share — on this computer or another computer on the same private network — and paste a one-time code. Disconnecting leaves the original tab open.": "在要共享的标签页打开 Ovis 扩展——可在本机，也可在同一专网的另一台电脑上——并粘贴一次性配对码。解除关联后，原标签页仍保持打开。",
   "Revoke terminal access": "撤销终端授权",
   "Session name": "会话名称",
   "Session options for {name}": "{name} 的会话选项",

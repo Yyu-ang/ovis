@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
-import { ExtensionBridge } from "../host/services/browser/extension-bridge.ts";
+import { ExtensionBridge, extensionPairingAddresses } from "../host/services/browser/extension-bridge.ts";
+import { networkInterfaces } from "node:os";
+import { formatExtensionPairingCode, parseExtensionPairingCode } from "../../packages/protocol/extension-pairing.ts";
 import { WebAiPage } from "../host/services/browser/web-ai.ts";
 import { AgentBrowser, findChrome } from "../host/services/browser/headless-page.ts";
 
@@ -18,7 +20,7 @@ async function main() {
     headless: false, executablePath: browser, chromiumSandbox: true, timeout: 20_000,
     ignoreDefaultArgs: ["--disable-extensions"], viewport: { width: 970, height: 620 },
     args: ["--headless=new", "--disable-extensions-except=" + unpacked, "--load-extension=" + unpacked,
-      "--no-first-run", "--disable-sync", "--disable-background-networking", ...(live ? (process.env.OVIS_BROWSER_PROXY ? ["--proxy-server=" + process.env.OVIS_BROWSER_PROXY] : []) : ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])],
+      "--no-first-run", "--disable-sync", "--disable-background-networking", ...(live ? (process.env.OVIS_BROWSER_PROXY ? ["--proxy-server=" + process.env.OVIS_BROWSER_PROXY] : []) : ["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" + extensionPairingAddresses(networkInterfaces()).map(host => ", EXCLUDE " + host).join("")])],
   });
   try {
     context.setDefaultTimeout(6_000);
@@ -245,6 +247,24 @@ async function main() {
     await a.close();
     await wait(() => !bridge.list().length);
     console.log("Cross-provider revoke, focus, detach without closing, reconnect with new ID, close passed");
+
+    // Cross-computer pairing (#124): a code naming only this machine's private address,
+    // with loopback stripped, must still authorize through the real extension. That is the
+    // path a browser on another computer on the same private network takes; it also proves
+    // the manifest lets the worker dial a private address. Skipped where the machine has
+    // no private address to name.
+    const cross = parseExtensionPairingCode(bridge.pair().code)!;
+    const privateHosts = cross.hosts.filter(host => host !== "127.0.0.1");
+    if (privateHosts.length) {
+      const remoteCode = formatExtensionPairingCode(privateHosts, cross.port, cross.token);
+      assert(await authorize(b, remoteCode), "authorize through private address " + privateHosts.join(","));
+      const remote = bridge.list().at(-1)!;
+      console.log("Cross-computer pairing through private address passed:", privateHosts.join(","), "target host", remote.host);
+      bridge.disconnect(remote.id);
+      await wait(() => !bridge.list().length);
+    } else {
+      console.log("No private address on this machine; cross-computer pairing check skipped");
+    }
 
     // ChatGPT fixture: the same grant, chat operations and node addressing on the other site.
     assert(await authorize(b, bridge.pair().code));

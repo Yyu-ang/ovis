@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Ovis Web AI",
-  "version": "2.0.0",
-  "description": "Share one selected Muse or ChatGPT tab with Ovis on this computer. The page is recorded with rrweb (DOM and styles), not captured as video.",
+  "version": "2.1.0",
+  "description": "Share one selected Muse or ChatGPT tab with your Ovis Host, on this computer or another on the same private network. The page is recorded with rrweb (DOM and styles), not captured as video.",
   "minimum_chrome_version": "118",
   "permissions": [
     "scripting"
@@ -20,6 +20,6 @@
     "default_title": "Ovis Web AI"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; connect-src ws://127.0.0.1:*"
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src ws:"
   }
 }

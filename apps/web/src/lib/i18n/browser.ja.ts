@@ -80,7 +80,7 @@ export const BROWSER_JA: Record<string, string> = {
   "Name and workspace": "名前とワークスペース",
   "No authorized tabs available": "許可済みのタブがありません",
   "Open in split": "分割して開く",
-  "Open the Ovis extension on the host tab and enter a one-time code. Disconnecting leaves the original tab open.": "ホストの対象タブで Ovis 拡張機能を開き、ワンタイムコードを入力してください。接続解除後も元のタブは開いたままです。",
+  "Open the Ovis extension on the tab to share — on this computer or another computer on the same private network — and paste a one-time code. Disconnecting leaves the original tab open.": "共有するタブで Ovis 拡張機能を開き（このコンピューターでも、同じプライベートネットワーク上の別のコンピューターでも可）、ワンタイムコードを貼り付けてください。接続解除後も元のタブは開いたままです。",
   "Revoke terminal access": "端末の許可を取り消す",
   "Session name": "セッション名",
   "Session options for {name}": "{name} のセッション設定",

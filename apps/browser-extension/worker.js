@@ -1,9 +1,15 @@
 import { WEB_AI_URLS, webAiProvider } from "../../packages/protocol/web-ai.ts";
 import { personInput, MAX_TYPED_TEXT } from "../../packages/protocol/browser-control.ts";
+import {
+  extensionPairingKey, openExtensionFrame, parseExtensionPairingCode, sealExtensionFrame,
+} from "../../packages/protocol/extension-pairing.ts";
 
 // No externally_connectable, browser-wide enumeration, durable grants or remote code. The tab is
 // recorded with rrweb by content.js (injected into the one authorized tab); there is no debugger
-// permission, no screencast and no embedded browser.
+// permission, no screencast and no embedded browser. The pairing code names the Ovis Host's
+// private addresses (#124), so this extension may run on another computer on the same private
+// network than the Host: every host in the code is tried, frames are sealed under a key derived
+// from the one-time token, and a code naming a public address is refused outright.
 const links = new Map();
 const invalid = () => new Error("Unavailable");
 const browser = navigator.userAgent.includes("Edg/") ? "Edge" : navigator.userAgent.includes("Chrome/") ? "Chrome" : "Chromium";
@@ -25,6 +31,7 @@ function stop(link) {
   clearTimeout(link.deadline);
   try { link.port?.postMessage({ kind: "stop" }); } catch { /* content already gone */ }
   link.port?.disconnect();
+  for (const socket of link.attempts ?? []) socket.close();
   link.socket?.close();
   link.reply(false);
   links.delete(link.tabId);
@@ -37,8 +44,12 @@ function guard(link) {
 
 function send(link, value) {
   guard(link);
-  if (link.socket.readyState !== WebSocket.OPEN) throw invalid();
-  link.socket.send(JSON.stringify(value));
+  // Sealing is asynchronous; the lane keeps rrweb batches in the order the page made them.
+  link.sendLane = (link.sendLane ?? Promise.resolve()).then(async () => {
+    if (link.stopped) return;
+    if (link.socket.readyState !== WebSocket.OPEN) throw invalid();
+    link.socket.send(link.key ? await sealExtensionFrame(link.key, value) : JSON.stringify(value));
+  }).catch(() => stop(link));
 }
 
 async function inject(link) {
@@ -136,15 +147,6 @@ async function execute(link, command) {
 
 async function handle(link, message) {
   if (message.kind === "pong") return;
-  if (!link.authorized && message.kind === "authorized") {
-    link.authorized = true;
-    clearTimeout(link.deadline);
-    link.ping = setInterval(() => send(link, { kind: "ping" }), 15_000);
-    await chrome.action.setBadgeText({ tabId: link.tabId, text: "ON" });
-    await inject(link);
-    link.reply(true);
-    return;
-  }
   if (!link.authorized || !Number.isSafeInteger(message.seq)) throw invalid();
   const seq = message.seq;
   let result, ok = false;
@@ -153,24 +155,97 @@ async function handle(link, message) {
   send(link, { kind: "result", seq, result, ok, address: link.address });
 }
 
-async function connect(request, reply) {
-  const { tabId, windowId, site, code } = request;
-  const match = /^ovis87:([1-9]\d{0,4}):([A-Za-z0-9_-]{32})$/.exec(code);
-  if (!match || Number(match[1]) > 65535 || links.has(tabId)) throw invalid();
-  const tab = await chrome.tabs.get(tabId);
-  if (!tab.active || tab.incognito || tab.windowId !== windowId || !permitted(tab.url, site) || links.has(tabId)) throw invalid();
-  const link = { tabId, site, reply, live: false, address: address(tab.url), port: null, ready: Promise.resolve() };
-  links.set(tabId, link);
-  try {
-    const socket = new WebSocket("ws://127.0.0.1:" + match[1] + "/tab");
-    link.socket = socket;
-    link.deadline = setTimeout(() => stop(link), 12_000);
-    socket.onopen = () => send(link, { token: match[2], browser, url: WEB_AI_URLS[site], tabId, windowId });
-    socket.onclose = socket.onerror = () => stop(link);
+/**
+ * One host from the code, dialed and handshaken: the Host's challenge answered with a sealed
+ * hello (or, for a legacy loopback code, the plaintext hello an older Host expects). Resolves
+ * with the socket once the Host authorizes it; frames after that are handed to `deliver`.
+ */
+function attempt(link, parsed, key, host, deliver) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket("ws://" + host + ":" + parsed.port + "/tab");
+    link.attempts.add(socket);
+    let authorized = false;
+    let nonce = null;
+    const timer = setTimeout(() => { socket.close(); reject(invalid()); }, 6_000);
+    const fail = () => {
+      clearTimeout(timer);
+      if (authorized && link.socket === socket) stop(link);
+      else reject(invalid());
+    };
+    socket.onopen = () => {
+      // A legacy code's Host may predate the challenge and expect the hello at once.
+      if (!parsed.sealed) {
+        socket.send(JSON.stringify({
+          token: parsed.token, browser, url: WEB_AI_URLS[link.site], tabId: link.tabId, windowId: link.windowId,
+        }));
+      }
+    };
+    socket.onclose = socket.onerror = fail;
     let lane = Promise.resolve();
     socket.onmessage = event => {
-      lane = lane.then(() => handle(link, JSON.parse(event.data))).catch(() => stop(link));
+      lane = lane.then(async () => {
+        const raw = String(event.data);
+        if (authorized) {
+          const message = key ? await openExtensionFrame(key, raw) : JSON.parse(raw);
+          if (!message || typeof message !== "object") throw invalid();
+          deliver(message);
+          return;
+        }
+        if (raw.startsWith("s:")) {
+          const message = key ? await openExtensionFrame(key, raw) : null;
+          if (message?.kind !== "authorized" || message.nonce !== nonce) throw invalid();
+        } else {
+          const message = JSON.parse(raw);
+          if (message.kind === "challenge" && typeof message.nonce === "string") {
+            nonce = message.nonce;
+            if (parsed.sealed) {
+              socket.send(await sealExtensionFrame(key, {
+                kind: "hello", nonce, browser, url: WEB_AI_URLS[link.site], tabId: link.tabId, windowId: link.windowId,
+              }));
+            }
+            return;
+          }
+          if (parsed.sealed || message.kind !== "authorized") throw invalid();
+        }
+        authorized = true;
+        clearTimeout(timer);
+        resolve(socket);
+      }).catch(() => { socket.close(); fail(); });
     };
+  });
+}
+
+async function connect(request, reply) {
+  const { tabId, windowId, site, code } = request;
+  const parsed = parseExtensionPairingCode(typeof code === "string" ? code : "");
+  if (!parsed || links.has(tabId)) throw invalid();
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.active || tab.incognito || tab.windowId !== windowId || !permitted(tab.url, site) || links.has(tabId)) throw invalid();
+  const link = {
+    tabId, windowId, site, reply, live: false, address: address(tab.url), port: null,
+    ready: Promise.resolve(), attempts: new Set(), socket: null, key: null, sendLane: Promise.resolve(),
+  };
+  links.set(tabId, link);
+  link.deadline = setTimeout(() => stop(link), 15_000);
+  try {
+    const key = parsed.sealed ? await extensionPairingKey(parsed.token) : null;
+    let lane = Promise.resolve();
+    const deliver = message => {
+      lane = lane.then(() => handle(link, message)).catch(() => stop(link));
+    };
+    // Every address the code names at once: loopback answers first on the Host itself, the
+    // private-network address answers from another computer, the rest are refused or time out.
+    const socket = await Promise.any(parsed.hosts.map(host => attempt(link, parsed, key, host, deliver)));
+    guard(link);
+    link.socket = socket;
+    link.key = key;
+    link.authorized = true;
+    for (const other of link.attempts) if (other !== socket) other.close();
+    clearTimeout(link.deadline);
+    link.ping = setInterval(() => send(link, { kind: "ping" }), 15_000);
+    await chrome.action.setBadgeText({ tabId, text: "ON" });
+    await inject(link);
+    link.reply(true);
   } catch { stop(link); }
 }
 

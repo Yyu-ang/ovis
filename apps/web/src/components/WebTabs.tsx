@@ -10,6 +10,7 @@ import type { AlertPrefs } from "../../../../packages/protocol/notify-policy.ts"
 import { LOCAL_MACHINE, pcAlertKey, type Machine } from "../../../../packages/protocol/machines.ts";
 import { WEB_AI_URLS, webAiProvider, type WebAiProvider, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
+import { copyText } from "../lib/clipboard.ts";
 import { host } from "../lib/host.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
 import { useBrowserControl } from "../lib/useBrowserControl.ts";
@@ -524,9 +525,11 @@ function BrowserPicker({ tabs, request }: { tabs: Tabs; request: NonNullable<Tab
     <UiDialogHeader><UiDialogTitle>{old ? t("Reconnect") + " · " + sessionName(old) : t("Connect existing browser")}</UiDialogTitle></UiDialogHeader>
     <UiDialogBody>
       <p className="text-sm text-text-dim">{t("Host")} · {tabs.workspace.host || targets[0]?.host || LOCAL_MACHINE}</p>
-      <p className="my-3 text-sm">{t("Open the Ovis extension on the host tab and enter a one-time code. Disconnecting leaves the original tab open.")}</p>
+      <p className="my-3 text-sm">{t("Open the Ovis extension on the tab to share — on this computer or another computer on the same private network — and paste a one-time code. Disconnecting leaves the original tab open.")}</p>
       <div className="flex items-center flex-wrap gap-2">
-        {code ? <output className="font-mono text-lg">{code.code} · {t("Valid for two minutes")}</output> :
+        {code ? <><output className="font-mono text-sm break-all">{code.code}</output>
+          <button className="btn" onClick={() => void copyText(code.code)}>{t("Copy code")}</button>
+          <span className="text-sm text-text-dim">{t("Valid for two minutes")}</span></> :
           <button className="btn btn-primary" disabled={busy} onClick={() => run(async () => setCode(await host.browser.pairExtension()))}>{t("Get one-time code")}</button>}
         <button className="btn" disabled={busy} onClick={() => { setError(""); setRefresh(n => n + 1); }}>{t("Refresh")}</button>
       </div>
