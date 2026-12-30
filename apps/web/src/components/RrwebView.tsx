@@ -135,15 +135,42 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     const atNode = focusNode.current === null ? {} : { nodeId: focusNode.current.nodeId, nodeTag: focusNode.current.nodeTag };
     for (let from = 0; from < text.length; from += MAX_TYPED_TEXT) onInput({ kind: "text", text: text.slice(from, from + MAX_TYPED_TEXT), ...atNode });
   };
+  // Touch: a tap clicks, a drag scrolls the remote page (the wheel path phones do not have).
+  const touch = useRef<{ id: number; x: number; y: number; lastX: number; lastY: number; dragged: boolean } | null>(null);
   const onPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return;
-    if (event.pointerType !== "touch") {
-      event.preventDefault();
-      typing.current?.focus({ preventScroll: true });
+    if (event.pointerType === "touch") {
+      touch.current = { id: event.pointerId, x: event.clientX, y: event.clientY, lastX: event.clientX, lastY: event.clientY, dragged: false };
+      return;
     }
+    event.preventDefault();
+    typing.current?.focus({ preventScroll: true });
     const node = nodeAt(event);
     if (node) focusNode.current = node;
     onInput({ kind: "click", ...at(event), ...(node ?? {}) });
+  };
+  const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
+    const drag = touch.current;
+    if (event.pointerType !== "touch" || drag === null || drag.id !== event.pointerId) return;
+    if (!drag.dragged && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 8) return;
+    drag.dragged = true;
+    const node = nodeAt(event);
+    onInput({ kind: "scroll", dx: drag.lastX - event.clientX, dy: drag.lastY - event.clientY, ...(node === null ? {} : { nodeId: node.nodeId, nodeTag: node.nodeTag }) });
+    drag.lastX = event.clientX;
+    drag.lastY = event.clientY;
+  };
+  const onPointerUp = (event: PointerEvent<HTMLDivElement>): void => {
+    if (event.pointerType === "touch") {
+      const drag = touch.current;
+      touch.current = null;
+      if (drag === null || drag.id !== event.pointerId || drag.dragged) return;
+      const node = nodeAt(event);
+      if (node) focusNode.current = node;
+      onInput({ kind: "click", ...at(event), ...(node ?? {}) });
+      return;
+    }
+    event.preventDefault();
+    typing.current?.focus({ preventScroll: true });
   };
   const onWheel = (event: WheelEvent<HTMLDivElement>): void => {
     const node = nodeAt(event);
@@ -166,9 +193,9 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     <div ref={box} className="rrweb-view relative w-full overflow-auto bg-[var(--pdf-page)]" data-remote-keys=""
       style={{ minHeight: page ? undefined : "12rem" }}>
      <div className="relative mx-auto overflow-hidden"
-      style={{ width: shownWidth, maxWidth: zoom === null ? "100%" : undefined, height: page ? page.height * scale : undefined, minHeight: page ? undefined : "12rem" }}
-      onPointerDown={onPointerDown} onWheel={onWheel}
-      onPointerUp={(event) => { if (event.pointerType !== "touch") { event.preventDefault(); typing.current?.focus({ preventScroll: true }); } }}
+      style={{ width: shownWidth, maxWidth: zoom === null ? "100%" : undefined, height: page ? page.height * scale : undefined, minHeight: page ? undefined : "12rem", touchAction: zoom === null ? "none" : undefined }}
+      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onWheel={onWheel}
+      onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }}
       onClick={(event) => { if (event.detail > 0) { event.preventDefault(); typing.current?.focus({ preventScroll: true }); } }}>
       <div ref={stage} className="rrweb-stage pointer-events-none absolute top-0 left-0 origin-top-left"
         style={{ transform: `scale(${scale})`, width: page?.width, height: page?.height, pointerEvents: "none" }} aria-hidden="true" />

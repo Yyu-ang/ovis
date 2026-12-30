@@ -208,7 +208,7 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
           <LensToggle view={view === "web" ? "chat" : "terminal"} peek={false} terminalAttach
             title={label => label} onToggle={() => switchView(view === "web" ? "chat" : "web")} />
           {view === "web" && <WebZoomControl zoom={zoom} onZoom={setZoom} />}
-          <span className="min-w-0 flex-auto text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
+          <span className="min-w-0 flex-auto truncate text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
           {agent && (person
             ? view === "chat" && <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
             : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>)}
@@ -259,7 +259,7 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
           event.preventDefault();
           if (ready && draft.trim()) void run({ op: "send", text: draft });
         }}>
-          <textarea className="min-w-0 flex-1 resize-none rounded-md border border-border bg-input p-[var(--space-2)]" data-remote-keys="" rows={2} maxLength={MAX_TYPED_TEXT}
+          <textarea className="min-w-0 flex-1 resize-none rounded-md border border-border bg-input p-[var(--space-2)] [@media(pointer:coarse)]:text-base" data-remote-keys="" rows={2} maxLength={MAX_TYPED_TEXT}
             aria-label={t("Message {site}", { site })} placeholder={t("Message {site}", { site })} value={draft} disabled={busy} onChange={event => setDraft(event.target.value)}
             onKeyDown={event => {
               if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
