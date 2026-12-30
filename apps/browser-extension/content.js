@@ -29,8 +29,45 @@ if (!window.__ovisRrweb) {
   const emit = (event) => {
     queue.push(event);
     // A Meta/FullSnapshot pair goes at once so the replay can start; incrementals batch briefly.
+    // 30 ms keeps streaming text and other motion updating at about 33 Hz in the replay instead
+    // of the visibly stepped 12 Hz an 80 ms batch gave (issue #130).
     if (event.type === 2 || event.type === 4 || queue.length >= 200) flush();
-    else if (!flushTimer) flushTimer = setTimeout(flush, 80);
+    else if (!flushTimer) flushTimer = setTimeout(flush, 30);
+  };
+
+  // A Web Animation (element.animate()) leaves no DOM mutation for rrweb to record and page
+  // scripts do not run in the replay, so running WAAPI animations are sampled here and sent as
+  // rrweb custom events for the replay to apply to the mirrored node. CSS animations and
+  // transitions replay natively and are not sampled. Only transform and opacity are synced;
+  // pseudo-element animations are not.
+  let waapiTimer = null;
+  const waapiSeen = new Map();
+  const sampleWaapi = () => {
+    if (!stopRecord) return;
+    const live = new Set();
+    let sampled = 0;
+    for (const animation of document.getAnimations()) {
+      if (sampled >= 64) break;
+      const kind = animation.constructor?.name;
+      if (kind === "CSSAnimation" || kind === "CSSTransition" || animation.playState !== "running") continue;
+      const effect = animation.effect;
+      const target = effect?.target;
+      if (!target || effect.pseudoElement || target.closest?.('input[type="password"]')) continue;
+      const id = record.mirror?.getId(target);
+      if (!id || id <= 0) continue;
+      live.add(id);
+      sampled += 1;
+      const style = getComputedStyle(target);
+      const key = style.transform + "|" + style.opacity;
+      if (waapiSeen.get(id) === key) continue;
+      waapiSeen.set(id, key);
+      record.addCustomEvent("ovis-waapi", { id, transform: style.transform, opacity: style.opacity });
+    }
+    for (const id of [...waapiSeen.keys()]) {
+      if (live.has(id)) continue;
+      waapiSeen.delete(id);
+      record.addCustomEvent("ovis-waapi", { id, transform: null, opacity: null });
+    }
   };
 
   function startRecording() {
@@ -44,8 +81,9 @@ if (!window.__ovisRrweb) {
       slimDOMOptions: { script: true, comment: true },
       maskInputOptions: { password: true },
       blockSelector: 'input[type="password"],input[autocomplete="one-time-code"],input[autocomplete^="cc-"]',
-      sampling: { mousemove: false, mouseInteraction: true, scroll: 100, input: "all" },
+      sampling: { mousemove: false, mouseInteraction: true, scroll: 50, input: "all" },
     });
+    if (stopRecord && !waapiTimer) waapiTimer = setInterval(sampleWaapi, 50);
     return !!stopRecord;
   }
   function stopRecording() {
@@ -54,6 +92,9 @@ if (!window.__ovisRrweb) {
     queue = [];
     clearTimeout(flushTimer);
     flushTimer = null;
+    clearInterval(waapiTimer);
+    waapiTimer = null;
+    waapiSeen.clear();
   }
 
   // A protected field appearing mid-session ends sharing, as the frame capture did before.

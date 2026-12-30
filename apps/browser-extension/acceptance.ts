@@ -31,7 +31,7 @@ async function main() {
       for (let i = 0; i < 120; i++) { if (fn()) return; await Bun.sleep(50); }
       throw Error("Timed out");
     };
-    const fixture = '<html><title>Fixture</title><body><div role="button"><textarea style="position:fixed;left:12px;top:12px" aria-label="Message"></textarea><button aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'textarea\').value">Send</button></div><output></output><div style="height:1900px"></div></body></html>';
+    const fixture = '<html><title>Fixture</title><body><div role="button"><textarea style="position:fixed;left:12px;top:12px" aria-label="Message"></textarea><button aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'textarea\').value">Send</button></div><output></output><div id="waapi" style="width:20px;height:20px"></div><script>document.getElementById("waapi").animate([{transform:"translateX(0px)"},{transform:"translateX(120px)"}],{duration:800,iterations:Infinity,direction:"alternate"})</script><div style="height:1900px"></div></body></html>';
     // The ChatGPT shape the fixed operations read: author-role turns, a ProseMirror editor in a
     // form, and its send button. Both fixtures are intercepted locally; no account is involved.
     const chatgptFixture = '<html><title>Fixture</title><body><main>'
@@ -137,14 +137,20 @@ async function main() {
     let width = 0;
     let exited = 0;
     const recorded: number[] = [];
+    const waapiTransforms = new Set<string>();
     let snapshot: unknown = null;
     const page = await bridge.open(target.id, { onExit: () => { exited++; }, onFrame: () => {}, onRrweb: event => {
-      const e = event as { type: number; data: { width?: number } };
+      const e = event as { type: number; data: { width?: number; tag?: string; payload?: { transform?: string | null } } };
       recorded.push(e.type);
       if (e.type === 4) width = e.data.width ?? 0;
       if (e.type === 2) snapshot = event;
+      if (e.type === 5 && e.data.tag === "ovis-waapi" && e.data.payload?.transform) waapiTransforms.add(e.data.payload.transform);
     } });
     await wait(() => recorded.includes(2));
+    // The fixture's Web Animation leaves no DOM mutation; the content script samples it into
+    // rrweb custom events so the replay moves too (issue #130).
+    await wait(() => waapiTransforms.size >= 3);
+    console.log("WAAPI motion sampled into the recording, distinct transforms", waapiTransforms.size);
     console.log("Edge first rrweb full snapshot, meta width", width, "ms including popup", Math.round(performance.now() - started));
     assert.equal(page.url(), "https://muse.ai/c/a");
     assert.equal(width, 970);

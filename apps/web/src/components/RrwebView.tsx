@@ -14,6 +14,7 @@ import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, NAMED_KEYS, type PersonInput, type Pe
 import { host } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
+import { replayConfig, stampEvent } from "./rrweb-replay.ts";
 import type { WebZoom } from "./WebZoom.tsx";
 
 const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
@@ -47,7 +48,6 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     const stop = new AbortController();
     let replayer: Replayer | null = null;
     let cursor: number | undefined;
-    let lastStamp = 0;
     const apply = (raw: unknown, reset: boolean): void => {
       const event = raw as RecordedEvent;
       if (typeof event?.type !== "number" || typeof event?.timestamp !== "number") return;
@@ -55,20 +55,15 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
         if (event.type !== 4 && replayer !== null && !reset) return;
         replayer?.pause();
         stage.current!.replaceChildren();
-        // triggerFocus off: replaying the tab's focus must not steal this window's keyboard.
-        replayer = new Replayer([], { root: stage.current!, liveMode: true, mouseTail: false, showWarning: false, triggerFocus: false });
+        replayer = new Replayer([], replayConfig(stage.current!));
         replayerRef.current = replayer;
         focusNode.current = null;
         replayer.startLive(Date.now());
-        lastStamp = 0;
       }
       if (event.type === 4 && event.data.width && event.data.height) {
         setPage({ width: event.data.width, height: event.data.height });
       }
-      // Catch-up events are old; stamp them now, in order, so the replay applies them at once
-      // instead of re-living the minutes since the tab was authorized.
-      lastStamp = Math.max(Date.now(), lastStamp + 1);
-      replayer.addEvent({ ...event, timestamp: lastStamp } as never);
+      replayer.addEvent(stampEvent(event, Date.now()) as never);
       // The replay iframe must never take focus: a click on the view would otherwise leave the
       // keyboard in the inert replay instead of the typing field that forwards to the tab.
       if (replayer.iframe) {
