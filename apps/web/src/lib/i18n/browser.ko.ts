@@ -80,7 +80,7 @@ export const BROWSER_KO: Record<string, string> = {
   "Name and workspace": "이름 및 작업 공간",
   "No authorized tabs available": "승인된 탭이 없습니다",
   "Open in split": "분할 화면에서 열기",
-  "Open the Ovis extension on the host tab and enter a one-time code. Disconnecting leaves the original tab open.": "호스트의 대상 탭에서 Ovis 확장 프로그램을 열고 일회용 코드를 입력하세요. 연결을 해제해도 원래 탭은 열려 있습니다.",
+  "Open the Ovis extension on the tab to share — on this computer or another computer on the same private network — and paste a one-time code. Disconnecting leaves the original tab open.": "공유할 탭에서 Ovis 확장 프로그램을 열고(이 컴퓨터 또는 같은 사설 네트워크의 다른 컴퓨터) 일회용 코드를 붙여넣으세요. 연결을 해제해도 원래 탭은 열려 있습니다.",
   "Revoke terminal access": "터미널 권한 취소",
   "Session name": "세션 이름",
   "Session options for {name}": "{name} 세션 옵션",

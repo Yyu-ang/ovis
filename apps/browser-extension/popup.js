@@ -10,8 +10,8 @@ const end = document.querySelector("#end");
 const code = document.querySelector("input");
 if (zh) {
   document.documentElement.lang = "zh";
-  document.querySelector("#warning").textContent = "允许本机 Ovis 共享此标签页的实时页面和聊天。已授权设备和代理可读取并操作页面，包括在你切换对话后。共享期间请勿输入凭据。";
-  document.querySelector("label").firstChild.textContent = "来自你本机 Ovis Host 的一次性配对码";
+  document.querySelector("#warning").textContent = "允许你的 Ovis Host 共享此标签页的实时页面和聊天，Host 可在本机或同一专网的另一台电脑上。已授权设备和代理可读取并操作页面，包括在你切换对话后。共享期间请勿输入凭据。";
+  document.querySelector("label").firstChild.textContent = "来自你 Ovis Host 的一次性配对码（可跨机粘贴）";
   button.textContent = "连接此标签页";
   end.textContent = "停止共享";
 }
@@ -39,7 +39,7 @@ async function init() {
     code.value = "";
     const ok = await connection.catch(() => false);
     show(ok);
-    if (!ok) status.textContent = label("Check this tab and request a new code.", "请检查当前页面并重新获取配对码。");
+    if (!ok) status.textContent = label("Could not reach that Host. Check this tab, that both computers are on the same private network, and request a new code.", "无法连接该 Host。请检查当前页面、两台电脑是否在同一专网，并重新获取配对码。");
     button.disabled = false;
   };
   end.onclick = async () => { await send("stop"); show(false); };

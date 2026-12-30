@@ -1,7 +1,7 @@
 # Ovis Web AI tab connector
 
-This desktop Manifest V3 extension shares **one explicitly selected tab** with Ovis on
-the same computer. A phone connects through its authorized Ovis Host. It needs no
+This desktop Manifest V3 extension shares **one explicitly selected tab** with an Ovis
+Host on the same computer, or on another computer on the same private network. A phone connects through its authorized Ovis Host. It needs no
 Android extension. Use a regular window on Edge or Chrome. An organization can disable extensions by policy.
 
 ## Install and connect
@@ -9,12 +9,15 @@ Android extension. Use a regular window on Edge or Chrome. An organization can d
 1. In the repository root run `bun apps/browser-extension/build.ts --out <folder>`.
    Use a fresh, private directory. The output is the unpacked extension. A distributed
    unpacked copy can be used directly. Keep the folder in place after installation.
-2. On the **Host computer**, open `edge://extensions` or `chrome://extensions`,
+2. On the **browser computer** (the Host computer, or another computer on the same
+   private network as the Host), open `edge://extensions` or `chrome://extensions`,
    enable developer mode and load that folder using **Load unpacked**. Review the
    scripting permission and the two site permissions. Pin Ovis Web AI to the toolbar.
 3. Open Muse at https://muse.ai/ or ChatGPT at https://chatgpt.com/. Finish sign-in
    in the browser **before** sharing. In Ovis, use the new-tab menu to connect an
    existing browser and request a one-time code. Use only a code from your own Host.
+   The code names the Host's private addresses, so it can be pasted into the extension
+   on the other computer as-is; both computers must be on the same private network.
 4. Focus the exact browser tab to share. Click the extension, check the site, window
    and tab number, paste the code and click **Connect this tab**. A code expires
    after two minutes. In Ovis, select that authorized target. Use a new code per tab.
@@ -32,8 +35,12 @@ The extension has no cookie/storage permission, no static content script, no ext
 entry point and no general-purpose command channel. On connect it injects one bundled content
 script into the authorized tab only; that script records the page with
 [rrweb](https://github.com/rrweb-io/rrweb) (DOM mutations and inline styles) and executes the
-fixed chat/input operations. The Host opens a temporary, random
-IPv4 loopback WebSocket listener for extension-origin requests with one-time grants.
+fixed chat/input operations. The Host opens a temporary, random-port WebSocket listener
+on its loopback and private IPv4 addresses only (never a public address) for
+extension-origin requests with one-time grants. A peer must be on the same kind of
+private network as the address it dialed. The one-time token never crosses the network:
+frames are sealed under a key derived from it, with a per-socket challenge against
+replay, so the page stream is not readable on the private network either.
 There is no browser debugging TCP port. Actions address the granted tab ID. Moving to
 another origin or encountering protected sign-in fields ends the grant. Normal reload
 and same-site history changes retain the connection. Recording uses the actual tab's viewport, so its size and background throttling can affect
