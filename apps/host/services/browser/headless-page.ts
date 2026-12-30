@@ -108,11 +108,13 @@ export const AGENT_BROWSERS_DIR = "agent-browsers";
 const LOAD_WAIT_MS = 30_000;
 /**
  * How long the acknowledgement of a frame is held back. Chrome sends FRAMES_AHEAD frames that wait for theirs and drops
- * what it draws meanwhile, so a page that scrolls or animates is shown at about 22 frames a second: at its own rate (up
- * to 60) the frames' decoding, here and in the window that shows them, took turns with the terminal and doubled its
- * slowest key echoes.
+ * what it draws meanwhile, so this bounds how fast a page that scrolls or animates is shown. At 100 ms an animated page
+ * measured about 26 frames a second with an 84 ms p95 frame gap through this path, which read as choppy motion; at 50 ms
+ * it measured 45 frames a second with a 35 ms p95 gap (issue #130). At the page's own rate (up to 60) the frames'
+ * decoding, here and in the window that shows them, took turns with the terminal and doubled its slowest key echoes, so
+ * the acknowledgement is still held back rather than sent at once.
  */
-const FRAME_GAP_MS = 100;
+const FRAME_GAP_MS = 50;
 const FRAMES_AHEAD = 3;
 // The frame is shown at panel size, often wider than the logical viewport and on a scaled
 // display: at scale 1 and quality 60 it was upscaled into blur (issue #117). Rendering at

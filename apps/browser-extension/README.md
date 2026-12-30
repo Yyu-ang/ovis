@@ -58,6 +58,12 @@ and virtualized history can restrict what it can read. ChatGPT is experimental.
 Neither a successful extension install nor a public homepage load proves signed-in
 chat support.
 
+Motion replays with the page: CSS animations and transitions run in the replay, streaming text
+and other DOM changes land as they happen, and running Web Animations (`element.animate()`) are
+sampled in the tab (transform and opacity, 20 times a second) and applied to the mirrored
+element. Canvas drawing does not replay — a canvas shows as it was when recorded — and neither
+do pseudo-element Web Animations or Web Animation properties other than transform and opacity.
+
 ## Isolated checks
 
 Build to `<out>/unpacked`, then run `bun apps/browser-extension/acceptance.ts <out>`.
