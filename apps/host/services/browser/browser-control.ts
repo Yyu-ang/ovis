@@ -596,7 +596,9 @@ export class BrowserControls {
       await this.turn(control, async () => {
         check();
         try {
-          switch (input.kind) {
+          // A co-browsed tab takes the input by rrweb node id; the agent browser's page by coordinates.
+          if (input.nodeId !== undefined && page.personInput) { check(); await page.personInput(input); }
+          else switch (input.kind) {
             case "click": await page.click(input.x, input.y, check); break;
             case "scroll": await page.scroll(input.dx, input.dy); break;
             case "press": await page.press(input.key); break;

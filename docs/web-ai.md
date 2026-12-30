@@ -58,8 +58,7 @@ Windows 试用启动器使用可见的完整 Edge。Host 经 DevTools 管道接�
 在新建入口选择连接现有浏览器，获取一次性配对码，在目标标签页点击扩展并粘贴配对码授权。
 扩展（`apps/browser-extension`，Manifest V3，仅 `scripting` 权限 + 两站点 host 权限）向被授权
 标签注入 content script，用 [rrweb](https://github.com/rrweb-io/rrweb) 录制 DOM 与内联样式；
-Ovis 网页视图以 rrweb 实时重放接近原页面，聊天视图同步同一会话消息，在重放上的点击、滚动、
-输入回扩展在原标签执行。不是内嵌浏览器，也不是投屏/录屏；无 debugger 权限、不开调试端口、
+Ovis 网页视图以 rrweb 实时重放接近原页面，聊天视图同步同一会话消息，在重放上的点击、滚动、输入按 rrweb 节点 id 寻址，回扩展在原标签的同一节点上执行，双方共同操作同一页面，窗口尺寸不同也不会点偏。不是内嵌浏览器，也不是投屏/录屏；无 debugger 权限、不开调试端口、
 不读 Cookie/token。密码与一次性验证码字段被屏蔽录制，共享期间出现受保护字段会结束授权。
 关闭 Ovis 中的关联不关闭原标签；标签关闭、跨站导航或停止共享后需重新授权选择。重放中
 canvas、跨域 iframe、原生对话框、文件选择等仍需回原窗口操作。ChatGPT 仍为实验功能。

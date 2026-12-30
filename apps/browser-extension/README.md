@@ -42,7 +42,9 @@ protected field appearing while sharing ends the grant.
 
 Web view replays the rrweb stream live in Ovis — close to the original page, with selectable
 DOM structure rather than video pixels — and sends clicks, text, keys and wheel input back to
-that tab, where they run as DOM events. There is no embedded browser and no screencast. Browser chrome, native dialogs, file picking, embedded cross-origin
+that tab addressed by rrweb node id, where they run as DOM events on that same node in the
+original page, whatever size either window is. Both sides operate one page; this is
+co-browsing, not a picture of it. There is no embedded browser and no screencast. Browser chrome, native dialogs, file picking, embedded cross-origin
 frames, drag gestures and protected fields need the original window. Chat view uses
 the same fixed site operations as an Ovis-owned page. Site redesigns, verification
 and virtualized history can restrict what it can read. ChatGPT is experimental.

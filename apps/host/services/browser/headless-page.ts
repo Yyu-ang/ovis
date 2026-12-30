@@ -22,7 +22,7 @@ import { chmodSync, existsSync, mkdirSync, readlinkSync, rmdirSync, rmSync } fro
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { CONTROL_VIEWPORT, type ControlFrame } from "../../../../packages/protocol/browser-control.ts";
+import { CONTROL_VIEWPORT, type ControlFrame, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
 
 /** A message of the DevTools Protocol that answers nothing: an event of the browser, or with `sessionId` of a session. */
 export interface CdpEvent { readonly method: string; readonly params: Record<string, unknown>; readonly sessionId?: string }
@@ -70,6 +70,8 @@ export interface ControlledPage {
   screenshot(): Promise<string>;
   /** an authorized tab: restart its rrweb recording so a fresh Meta + FullSnapshot is emitted */
   requestSnapshot?: (() => Promise<void>) | undefined;
+  /** a co-browsed tab: the person's input addressed by rrweb mirror node id, run on that node in the original tab */
+  personInput?: ((input: PersonInput) => Promise<void>) | undefined;
   close(): void;
 }
 
