@@ -541,13 +541,13 @@ export function App() {
     },
   });
   useEffect(() => { if (webAllowed && !connected) void browserPanels.refresh(); }, [webAllowed, connected]);
-  const { openWebAi, terminal: returnToTerminal } = webTabs;
+  const { openWebAi, connectExisting: connectExistingBrowser, terminal: returnToTerminal } = webTabs;
   const actions = useAppActions({
     selectPane, snapshotRef, selectedPaneId, selectedMachineId, selectedPane, reorderCoordinator, load, afterTabCreate, settings, updateSettings, resolvedTheme, setView, view,
     terminalPeek, endPeek, setDrawerOpen, setSidebarCollapsed, openSidebarFilter, paneControls, paneActionsRef, setNewSessionMachineId, setNewTab, setNewSessionOpen,
     setSessionHistory, setWorktreeFor, tabStripMounted, appLayout, requestRename, requestCloseTab, selectionRef, movingPanes, selectTarget, selectTargetRef, picks,
     machinesRef, shownMachinesRef, followPaneMove, moveRefused, layoutRefused, openPalette, lenses, setFindRequest, setSettingsSection, setSettingsOpen, setUpdateRemote, addPcFocusReturn,
-    setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, openWebAi, setLayoutNotice, selectedSearchable,
+    setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, openWebAi, connectExistingBrowser, setLayoutNotice, selectedSearchable,
     requestSearch, split, soloSlot, guideShown, paneLocked
   });
   // an agent a restart stopped that starts fresh: its last conversation is resumed through Earlier sessions, for its pane

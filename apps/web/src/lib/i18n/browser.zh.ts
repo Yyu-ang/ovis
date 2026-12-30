@@ -70,6 +70,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "Authorize terminal": "授权终端",
   "Choose a terminal": "选择终端",
   "Connect existing browser": "连接现有浏览器",
+  "Extension": "扩展",
   "Default workspace": "默认工作区",
   "Disconnect browser tab": "解除浏览器标签关联",
   "Browser disconnected": "浏览器已断开",

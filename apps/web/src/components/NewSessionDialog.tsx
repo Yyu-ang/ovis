@@ -71,6 +71,8 @@ export interface NewSessionDialogProps {
   groupKept?: (groupOf: Readonly<Record<string, string>>) => ReadonlySet<string>;
   /** Open a Web AI tab (Web Muse / Web ChatGPT) from the Agent list instead of a terminal (#80). */
   onOpenWebAi?: ((provider: "muse" | "chatgpt") => void) | undefined;
+  /** Connect an existing browser tab through the extension (#87): same Agent list, next to Web Muse. */
+  onConnectExistingBrowser?: (() => void) | undefined;
 }
 
 export interface DialogFields {
@@ -148,7 +150,7 @@ export function insertToken(text: string, at: number, token: string): { text: st
   return { text: `${head}${after}`.slice(0, MAX_COMPOSER_CHARS), caret: Math.min(head.length, MAX_COMPOSER_CHARS) };
 }
 
-export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPending, onCreated, machineName, prefill = null, onDraft, worktrees = [], onOpenPane, watching = false, groupKept, onOpenWebAi }: NewSessionDialogProps) {
+export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPending, onCreated, machineName, prefill = null, onDraft, worktrees = [], onOpenPane, watching = false, groupKept, onOpenWebAi, onConnectExistingBrowser }: NewSessionDialogProps) {
   const t = useT();
   const { settings, update: updateSettings } = useSettings();
   const machineId = useMachineId();
@@ -663,7 +665,7 @@ export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPend
       </UiDialogBody> : <><UiDialogBody className="pb-2">
         <div className="field">
           <span className="field-label" id="new-session-agent">{t("Agent")}</span>
-          <AgentPicker ref={firstFieldRef} agents={agents} value={agentKind} disabled={fieldsDisabled} labelledBy="new-session-agent" hints={pickerHints} addAgent={watching ? undefined : { label: t("Add another agent…"), onSelect: () => setAdding(true) }} webAgents={!onOpenWebAi ? undefined : [{ label: "Web Muse", hint: "muse.ai", onSelect: () => onOpenWebAi("muse") }, { label: "Web ChatGPT", hint: "chatgpt.com", onSelect: () => onOpenWebAi("chatgpt") }]} onChange={pickAgent} />
+          <AgentPicker ref={firstFieldRef} agents={agents} value={agentKind} disabled={fieldsDisabled} labelledBy="new-session-agent" hints={pickerHints} addAgent={watching ? undefined : { label: t("Add another agent…"), onSelect: () => setAdding(true) }} webAgents={!onOpenWebAi && !onConnectExistingBrowser ? undefined : [...(onOpenWebAi ? [{ label: "Web Muse", hint: "muse.ai", onSelect: () => onOpenWebAi("muse") }, { label: "Web ChatGPT", hint: "chatgpt.com", onSelect: () => onOpenWebAi("chatgpt") }] : []), ...(onConnectExistingBrowser ? [{ label: t("Connect existing browser"), hint: t("Extension"), onSelect: onConnectExistingBrowser }] : [])]} onChange={pickAgent} />
         </div>
         {tab ? (
           <div className="field">
