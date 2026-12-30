@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { ControlFrame } from "../../../../packages/protocol/browser-control.ts";
 import { withEnv, withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { AgentCdp } from "./agent-cdp.ts";
-import { AgentBrowser } from "./headless-page.ts";
+import { AGENT_BROWSER_DIR, AGENT_BROWSERS_DIR, AgentBrowser, PanelBrowsers } from "./headless-page.ts";
 
 it("refuses at once a browser that cannot be started, rather than waiting on it, and tries again for the next page", () => withTempDir("ovis-headless-", async (dir) => {
   const chrome = join(dir, "chrome");
@@ -346,4 +346,56 @@ it.skipIf(process.platform === "win32")("does not blame a lock that lies on the 
   expect(failure).toBeInstanceOf(Error);
   expect(failure?.message).not.toContain("another-pc-4242");
   expect(lock()).toBe("another-pc-4242");
+}));
+
+it("gives each instance a profile of its own, and removes it with the instance", () => withTempDir("ovis-panels-", async (dir) => {
+  const browsers = new PanelBrowsers(dir, 0, null);
+  const one = browsers.profileFor("bp_one");
+  const two = browsers.profileFor("bp_two");
+  expect(one).toBe(join(dir, AGENT_BROWSERS_DIR, "bp_one"));
+  expect(two).toBe(join(dir, AGENT_BROWSERS_DIR, "bp_two"));
+  expect(one).not.toBe(two);
+  mkdirSync(one, { recursive: true });
+  writeFileSync(join(one, "Cookies"), "one");
+  mkdirSync(two, { recursive: true });
+  writeFileSync(join(two, "Cookies"), "two");
+  await browsers.forget("bp_one");
+  expect(existsSync(one)).toBe(false);
+  // the other instance's profile is untouched
+  expect(readFileSync(join(two, "Cookies"), "utf8")).toBe("two");
+  expect(() => browsers.profileFor("../escape")).toThrow();
+}));
+
+it("hands the one shared legacy profile to the oldest kept instance alone, sign-ins and all", () => withTempDir("ovis-panels-", async (dir) => {
+  const legacy = join(dir, AGENT_BROWSER_DIR);
+  mkdirSync(legacy, { recursive: true });
+  writeFileSync(join(legacy, "Cookies"), "signed-in");
+  const browsers = new PanelBrowsers(dir, 0, "bp_oldest");
+  // a newer instance asked for first starts empty; it does not inherit the shared sign-ins
+  expect(browsers.profileFor("bp_newer")).toBe(join(dir, AGENT_BROWSERS_DIR, "bp_newer"));
+  expect(existsSync(join(dir, AGENT_BROWSERS_DIR, "bp_newer", "Cookies"))).toBe(false);
+  const inherited = browsers.profileFor("bp_oldest");
+  expect(inherited).toBe(join(dir, AGENT_BROWSERS_DIR, "bp_oldest"));
+  expect(readFileSync(join(inherited, "Cookies"), "utf8")).toBe("signed-in");
+  expect(existsSync(legacy)).toBe(false);
+  // asked again, it is still that instance's profile
+  expect(browsers.profileFor("bp_oldest")).toBe(inherited);
+}));
+
+it("hands the legacy profile to the first instance where none was kept, and to no second one", () => withTempDir("ovis-panels-", async (dir) => {
+  const legacy = join(dir, AGENT_BROWSER_DIR);
+  mkdirSync(legacy, { recursive: true });
+  writeFileSync(join(legacy, "Cookies"), "signed-in");
+  const browsers = new PanelBrowsers(dir, 0, null);
+  expect(readFileSync(join(browsers.profileFor("bp_first"), "Cookies"), "utf8")).toBe("signed-in");
+  expect(existsSync(join(browsers.profileFor("bp_second"), "Cookies"))).toBe(false);
+}));
+
+it("removes the legacy profile with the instance that was to inherit it, before it ever opened", () => withTempDir("ovis-panels-", async (dir) => {
+  const legacy = join(dir, AGENT_BROWSER_DIR);
+  mkdirSync(legacy, { recursive: true });
+  writeFileSync(join(legacy, "Cookies"), "signed-in");
+  const browsers = new PanelBrowsers(dir, 0, "bp_oldest");
+  await browsers.forget("bp_oldest");
+  expect(existsSync(legacy)).toBe(false);
 }));

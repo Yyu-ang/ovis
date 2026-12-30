@@ -2,7 +2,7 @@ import "./platform/adopt-legacy-env.ts";
 import { ExtensionBridge } from "./services/browser/extension-bridge.ts";
 import { BrowserPanels } from "./services/browser/browser-panels.ts";
 import { BrowserControls } from "./services/browser/browser-control.ts";
-import { AGENT_BROWSER_DIR, AgentBrowser } from "./services/browser/headless-page.ts";
+import { PanelBrowsers } from "./services/browser/headless-page.ts";
 import { AuditLog } from "./services/access/audit-log.ts";
 import { LAUNCHED_BY_RUST } from "./platform/launcher-channel.ts";
 import { launcherUpdates } from "./services/updates/launcher-updates.ts";
@@ -1152,12 +1152,29 @@ export function createServer(
     release: (id, remotePort, bind) => machines.releaseWebPort(id, remotePort, bind),
   }) : null;
   // an agent's control of a panel's page goes with its pane and the panel (BrowserControls.observe); its page is a tab
-  // of the agent's browser, on the agent profile kept in this server's state folder, which the agent may also reach by
-  // the DevTools Protocol on a loopback port of its own (agent-cdp-server.ts)
-  // Keep the visible browser warm across panel changes. Closed targets and fresh contexts are still disposed.
-  const agentBrowser = new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR), process.env["OVIS_BROWSER_HEADED"] === "1" ? 300_000 : 0);
+  // of that panel's own built-in browser, on a profile of its own in this server's state folder (PanelBrowsers), which
+  // the agent may also reach by the DevTools Protocol on a loopback port of its own (agent-cdp-server.ts). The oldest
+  // panel this server already kept inherits the one shared profile earlier releases used, sign-ins and all; every
+  // other panel starts with a profile of its own. A browser stays warm for five minutes after its last page, so
+  // reopening a panel is not a cold start every time, and a panel's browser is started ahead of its first page —
+  // at this server's start for the panels it already kept, and as a panel is made for a new one — so the click that
+  // opens it does not pay the process and profile start. A panel that goes takes its profile with it.
+  const keptPanels = browserPanels?.list().filter((panel) => panel.runs_in === "pc" && !panel.connection) ?? [];
+  const oldestPanel = [...keptPanels].sort((a, b) => a.opened_at - b.opened_at)[0]?.id ?? null;
+  const panelBrowsers = new PanelBrowsers(stateDir, 300_000, oldestPanel);
   const browserControls = browserPanels && machines
-    ? new BrowserControls({ panels: browserPanels, onWebAi: push.onWebAi, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: agentBrowser.openPage, cdp: true }) : null;
+    ? new BrowserControls({ panels: browserPanels, onWebAi: push.onWebAi, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: panelBrowsers.openPage, cdp: true }) : null;
+  if (browserPanels) {
+    // one at a time, in the background: eight browsers at once would be their own cold start
+    void (async () => { for (const panel of keptPanels) { panelBrowsers.prewarm(panel.id); await Bun.sleep(250); } })();
+    let knownPanels = new Set(browserPanels.list().map((panel) => panel.id));
+    browserPanels.subscribe(() => {
+      const now = browserPanels.list();
+      for (const panel of now) if (!knownPanels.has(panel.id) && panel.runs_in === "pc" && !panel.connection) panelBrowsers.prewarm(panel.id);
+      for (const id of knownPanels) if (!now.some((panel) => panel.id === id)) void panelBrowsers.forget(id).catch(() => undefined);
+      knownPanels = new Set(now.map((panel) => panel.id));
+    });
+  }
   if (browserPanels) machines?.subscribe((event) => {
     if (event.type !== "machines") return;
     browserPanels.observe(event.machines);
@@ -1310,7 +1327,7 @@ export function createServer(
       // here, not in stopHost: a failed listen stops the host before the panels exist
       browserPanels?.stop();
       browserControls?.stop();
-      agentBrowser.stop();
+      const browsersStopped = panelBrowsers.stop();
       const stopped = stopHost(() => {
         void options.portal?.shutdown();
         registration?.close();
@@ -1328,7 +1345,7 @@ export function createServer(
       releaseCommandHistory();
       requestLog.close();
       auditLog.close();
-      return stopped;
+      return Promise.all([stopped, browsersStopped]).then(() => undefined);
     },
   };
 }

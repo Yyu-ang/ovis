@@ -8,10 +8,11 @@
  * - `runs_in: "pc"`: the page the agent drives is a headless browser the server runs on this PC, not the window that
  *   shows the panel. The panel shows that browser's page while the control lasts, a site that refuses to be framed
  *   included.
- * - `profile`: `agent`, the agent browser's own profile, one per PC in Ovis's state folder: what an agent signs in to
- *   stays signed in for the next control. `fresh`: an empty profile asked for at the start, gone with the control.
- *   Neither the viewer's cookies and sign-ins nor the PC user's own browser profile are used, and the agent never
- *   reaches another tab: one control is one page (`target_id`).
+ * - `profile`: `agent`, this panel's own built-in browser profile in Ovis's state folder, one per panel: what is
+ *   signed in to there stays signed in for that panel's next control, and no other panel sees it. `fresh`: an empty
+ *   profile asked for at the start, gone with the control. Neither the viewer's cookies and sign-ins nor the PC
+ *   user's own browser profile are used, and the agent never reaches another tab: one control is one page
+ *   (`target_id`).
  * - `agent`: the pane that started it. Only the key that start returned drives it (the server keeps its sha256).
  * - `holder`: who has the page now. `person` from the moment the person uses the page in the panel until they hand it
  *   back or leave it alone for `PERSON_HOLD_MS`, or from the moment they take it until they hand it back, however long
