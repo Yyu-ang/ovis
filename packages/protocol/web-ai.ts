@@ -114,6 +114,8 @@ export type WebAiCommand =
   | { op: "state" | "read" | "takeOver" | "diagnostics" }
   | { op: "interrupt" | "reload"; conversation_id?: string }
   | { op: "send"; text: string; conversation_id?: string }
+  /** Open one of the site's own conversations (its conversation rail), or a new one when `site_id` is null. Person only. */
+  | { op: "open"; site_id: string | null }
   | { op: "wait"; task_id: string; timeout_ms?: number };
 
 export interface WebAiSelected {
@@ -131,11 +133,22 @@ export interface WebAiConversation {
   url: string;
 }
 
+/** One entry of the site's own conversation list, as its sidebar shows it. */
+export interface WebAiConversationRef {
+  /** The site's public identifier (the `/c/<id>` path segment). */
+  site_id: string;
+  title: string;
+  /** The conversation the page is showing now. */
+  current?: boolean;
+}
+
 export interface WebAiState {
   /** Per-page metadata, never a workspace label or a substitute for the panel ID. */
   conversation?: WebAiConversation;
   /** The website shows content that is absent from the text transcript. */
   partial?: boolean;
+  /** The site's conversation list (its own sidebar), when the page exposes one. */
+  conversations?: WebAiConversationRef[];
   messages: { role: "user" | "assistant"; text: string }[];
   status: "loading" | "ready" | "generating" | "complete" | "blocked" | "interrupted" | "error";
   url: string;

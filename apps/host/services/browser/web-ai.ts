@@ -43,7 +43,7 @@ function sameTurn(a: WebAiTarget, b: WebAiTarget): boolean {
     (!!a.userId || (a.users === b.users && a.lastUser === b.lastUser));
 }
 
-type Result = Pick<WebAiState, "conversation" | "partial" | "url" | "messages" | "status" | "detail" | "task_id">;
+type Result = Pick<WebAiState, "conversation" | "conversations" | "partial" | "url" | "messages" | "status" | "detail" | "task_id">;
 export class WebAiFailure extends Error {}
 
 /** One in-flight turn per real page. A previous answer must never satisfy a new wait. */
@@ -118,6 +118,7 @@ export class WebAiPage {
     const result = (status: Result["status"], detail = ""): Result => ({
       status, detail, url, messages: this.retiring ? [] : data.messages, task_id: this.task?.id ?? null,
       ...(data.partial && { partial: true }),
+      ...(data.conversations?.length && { conversations: data.conversations }),
       conversation: { id: this.visit, title: this.retiring ? "" : data.title ?? "", url, ...(siteId && { site_id: siteId }) },
     });
     if (changed && priorTask) return result("error", "The conversation changed.");
@@ -215,6 +216,19 @@ export class WebAiPage {
       }
       if (bound) task.interrupted = true;
       else this.task = null;
+    }
+    if (command.op === "open") {
+      const state = await this.read(page);
+      if (state.status === "blocked") throw new WebAiFailure(state.detail);
+      if (state.status === "generating") throw new WebAiFailure("Interrupt the turn before switching conversations.");
+      guard();
+      if (await evaluateOperation(page, this.provider, { op: "open", site_id: command.site_id }) !== true) {
+        throw new WebAiFailure("That conversation could not be opened. Check Web view.");
+      }
+      this.task = null;
+      this.seen = null;
+      this.retiring = false;
+      this.visit = randomUUID();
     }
     if (command.op === "reload") {
       const state = await this.read(page);

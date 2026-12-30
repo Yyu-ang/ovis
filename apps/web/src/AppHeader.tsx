@@ -1,6 +1,7 @@
 import { useContext, type ReactNode, type RefObject } from "react";
 import { WebTabsContext, sessionName } from "./components/WebTabs.tsx";
-import { ChevronDown, ClipboardList, Ellipsis, Eye, FileDiff, FolderOpen, Inbox, GitPullRequest, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
+import { webAiProvider } from "../../../packages/protocol/web-ai.ts";
+import { ChevronDown, Globe, Monitor, ClipboardList, Ellipsis, Eye, FileDiff, FolderOpen, Inbox, GitPullRequest, Menu, MessageCircle, PanelLeft, Plus, Search, SquareTerminal, Target, X } from "lucide-react";
 import { cn } from "./components/ui/cn.ts";
 import { badgeClasses } from "./components/ui/Badge.tsx";
 import { AgentMark } from "./components/AgentMark.tsx";
@@ -72,6 +73,41 @@ const HEADER_ICON_BASE_CLS =
   "relative w-[var(--bar-control-h)] h-[var(--bar-control-h)] rounded-sm border-transparent bg-transparent shadow-none text-text [@media(min-width:769px)]:[&_svg]:w-[var(--icon-size-sm)] [@media(min-width:769px)]:[&_svg]:h-[var(--icon-size-sm)] hover-fine:hover:enabled:bg-[var(--tab-hover-bg)] hover-fine:hover:enabled:text-text-strong hover-fine:active:bg-hover hover-fine:active:border-transparent hover-fine:active:text-text-strong hover-fine:aria-expanded:bg-hover hover-fine:aria-expanded:border-transparent hover-fine:aria-expanded:text-text-strong pointer-coarse:after:content-[''] pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:min-h-[var(--touch-target)] pointer-coarse:after:w-full pointer-coarse:after:h-full [@media(max-width:768px)]:w-[var(--touch-target-header)] [@media(max-width:768px)]:h-[var(--touch-target-header)]";
 const HEADER_UTIL_BTN_CLS =
   `icon-button ${HEADER_ICON_BASE_CLS} aria-pressed:bg-hover aria-pressed:text-text-strong aria-pressed:border-transparent`;
+
+/**
+ * The header's chat/terminal switch, one form for every window (issue #125): an
+ * ordinary agent's chat against its terminal, a Web session's chat against its
+ * page. Only the second side's name and icon differ.
+ */
+function ViewSwitch({ view, terminalAttach, terminalLabel, terminalTitle, chatTitle, onChat, onTerminal }: {
+  view: "chat" | "terminal";
+  terminalAttach: boolean;
+  terminalLabel?: string;
+  terminalTitle: string;
+  chatTitle: string;
+  onChat: () => void;
+  onTerminal: () => void;
+}) {
+  const t = useT();
+  const second = terminalLabel ?? t("Terminal");
+  return (
+    <div className="view-switch group/vs relative inline-grid grid-cols-2 gap-x-[var(--space-half)] flex-none h-[var(--bar-control-h)] p-[var(--space-half)] bg-[var(--switch-track-bg)] rounded-md shadow-[var(--shadow-inset),inset_0_0_0_var(--hairline)_var(--border-hairline)] [@media(max-width:768px)]:h-[var(--control-h)] [@media(max-width:768px)]:shadow-[inset_0_0_0_var(--hairline)_var(--border-hairline)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:grid-cols-[auto] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:grid-rows-2 [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:gap-y-[var(--space-half)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:h-auto [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:w-[calc(var(--touch-target-header)+2*var(--space-half))]"
+      data-view={view} role="group" aria-label={`${t("Chat")} / ${second}`}>
+      <button type="button" className={`${LENS_OPTION_CLS} is-chat`} aria-pressed={view === "chat"} aria-label={t("Chat")} title={chatTitle}
+        onPointerEnter={loadChatView} onFocus={loadChatView} onClick={onChat}>
+        <MessageCircle aria-hidden="true" />
+        <span className={LENS_LABEL_CLS}>{t("Chat")}</span>
+      </button>
+      <button type="button" className={`${LENS_OPTION_CLS} is-terminal`} aria-pressed={view === "terminal"}
+        aria-label={terminalAttach ? second : `${second} · ${t("soon")}`} title={terminalTitle} onClick={onTerminal}>
+        {terminalLabel ? <Globe aria-hidden="true" /> : <SquareTerminal aria-hidden="true" />}
+        <span className={LENS_LABEL_CLS}>{second}</span>
+        {!terminalAttach && <span className={badgeClasses("pill pill-soon [&.pill-soon]:min-h-0 h-auto [&.pill-soon]:px-[var(--space-1)] [&.pill-soon]:py-[var(--space-half)] ml-[var(--space-1)] [:root[data-fold-rail]_&]:hidden", { tone: "accent", radius: "sm" })}>{t("soon")}</span>}
+      </button>
+      <span className={cn("lens-thumb absolute top-[var(--space-half)] bottom-[var(--space-half)] left-[var(--space-half)] w-[calc(50%-var(--space-px-3))] bg-[var(--tab-open-bg)] rounded-sm shadow-[var(--shadow-thumb),var(--surface-highlight),inset_0_0_0_var(--hairline)_var(--tab-open-border)] [transition:transform_var(--dur-base)_var(--ease-spring)] motion-reduce:transition-none [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:right-[var(--space-half)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:w-auto [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:h-[calc(50%-var(--space-px-3))] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:bottom-auto", view === "terminal" && "[transform:translateX(calc(100%+var(--space-half)))] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:[transform:translateY(calc(100%+var(--space-half)))]")} aria-hidden="true" />
+    </div>
+  );
+}
 
 function HeaderNote({ note }: { note: string | null }) {
   const shown = useAnnouncedText(note);
@@ -364,7 +400,20 @@ export function AppHeader({
               <ChevronDown aria-hidden="true" />
             </button>}
           </div>
-        ) : note !== null ? null : webOnly && !drawerHead ? <span className="min-w-0 truncate text-sm">{sessionName(webOnly)}</span> : selectedPane ? (
+        ) : note !== null ? null : webOnly && !drawerHead ? (
+          <div className={`${CONTEXT_BASE_CLS} max-h-[var(--context-line)]`} title={sessionName(webOnly)}>
+            <div className={CONTEXT_TITLE_CLS}>
+              {webAiProvider(webOnly.url) === "muse" ? <AgentMark agent="muse" size={18} />
+                : webOnly.connection ? <Monitor aria-hidden="true" className="w-[var(--icon-size)] h-[var(--icon-size)] text-text-dim" />
+                : <Globe aria-hidden="true" className="w-[var(--icon-size)] h-[var(--icon-size)] text-text-dim" />}
+              <span className="context-title-text min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{sessionName(webOnly)}</span>
+            </div>
+            <div className={CONTEXT_SUB_CLS}>
+              <span>{[web?.workspace.host, web?.workspace.list?.find(item => item.workspace_id === webOnly.workspace_id)?.label,
+                webOnly.connection?.browser].filter(Boolean).join(" › ")}</span>
+            </div>
+          </div>
+        ) : selectedPane ? (
           <SessionSummaryContext.Consumer>{({ title, crumb }) => {
             if (!crumb) return null;
             if (drawerHead) return <DrawerHeadTitle machine={crumb.machine} workspace={crumb.workspace} connection={headerConnection} watching={viewOnly(selectedMachineId)} pcSwitch={pcSwitch} />;
@@ -416,22 +465,23 @@ export function AppHeader({
             title={(label) => shortcutTitle(label, "toggle-view")} onToggle={() => actions.toggleView("header")} />
         )}
         {selectedPane && !webOnly && !isSheetWidth && (
-          <div className="view-switch group/vs relative inline-grid grid-cols-2 gap-x-[var(--space-half)] flex-none h-[var(--bar-control-h)] p-[var(--space-half)] bg-[var(--switch-track-bg)] rounded-md shadow-[var(--shadow-inset),inset_0_0_0_var(--hairline)_var(--border-hairline)] [@media(max-width:768px)]:h-[var(--control-h)] [@media(max-width:768px)]:shadow-[inset_0_0_0_var(--hairline)_var(--border-hairline)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:grid-cols-[auto] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:grid-rows-2 [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:gap-y-[var(--space-half)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:h-auto [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:w-[calc(var(--touch-target-header)+2*var(--space-half))]" data-view={view} role="group" aria-label={`${t("Chat")} / ${t("Terminal")}`}>
-            <button type="button" className={`${LENS_OPTION_CLS} is-chat`} aria-pressed={view === "chat"} aria-label={t("Chat")} title={shortcutTitle(t("Chat transcript"), "toggle-view")}
-              onPointerEnter={loadChatView} onFocus={loadChatView}
-              onClick={() => { setView("chat", "header"); setDrawerOpen(false); }}>
-              <MessageCircle aria-hidden="true" />
-              <span className={LENS_LABEL_CLS}>{t("Chat")}</span>
-            </button>
-            <button type="button" className={`${LENS_OPTION_CLS} is-terminal`} aria-pressed={view === "terminal"} aria-label={terminalAttach ? t("Terminal") : `${t("Terminal")} · ${t("soon")}`}
-              title={!terminalAttach ? t("Live terminal: coming to Windows PCs once herdr can attach there") : shortcutTitle(t("Live terminal"), "toggle-view")}
-              onClick={() => { setView("terminal", "header"); setDrawerOpen(false); }}>
-              <SquareTerminal aria-hidden="true" />
-              <span className={LENS_LABEL_CLS}>{t("Terminal")}</span>
-              {!terminalAttach && <span className={badgeClasses("pill pill-soon [&.pill-soon]:min-h-0 h-auto [&.pill-soon]:px-[var(--space-1)] [&.pill-soon]:py-[var(--space-half)] ml-[var(--space-1)] [:root[data-fold-rail]_&]:hidden", { tone: "accent", radius: "sm" })}>{t("soon")}</span>}
-            </button>
-            <span className={cn("lens-thumb absolute top-[var(--space-half)] bottom-[var(--space-half)] left-[var(--space-half)] w-[calc(50%-var(--space-px-3))] bg-[var(--tab-open-bg)] rounded-sm shadow-[var(--shadow-thumb),var(--surface-highlight),inset_0_0_0_var(--hairline)_var(--tab-open-border)] [transition:transform_var(--dur-base)_var(--ease-spring)] motion-reduce:transition-none [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:right-[var(--space-half)] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:w-auto [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:h-[calc(50%-var(--space-px-3))] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:bottom-auto", view === "terminal" && "[transform:translateX(calc(100%+var(--space-half)))] [:root[data-fold-rail=right]_&,:root[data-fold-rail=left]_&]:[transform:translateY(calc(100%+var(--space-half)))]")} aria-hidden="true" />
-          </div>
+          <ViewSwitch view={view} terminalAttach={terminalAttach}
+            chatTitle={shortcutTitle(t("Chat transcript"), "toggle-view")}
+            terminalTitle={!terminalAttach ? t("Live terminal: coming to Windows PCs once herdr can attach there") : shortcutTitle(t("Live terminal"), "toggle-view")}
+            onChat={() => { setView("chat", "header"); setDrawerOpen(false); }}
+            onTerminal={() => { setView("terminal", "header"); setDrawerOpen(false); }} />
+        )}
+        {webOnly && web && webAiProvider(webOnly.url) && isSheetWidth && (
+          <LensToggle webPage view={web.webView(webOnly.id) === "chat" ? "chat" : "terminal"} peek={false} terminalAttach
+            title={(label) => label}
+            onToggle={() => web.setWebView(webOnly.id, web.webView(webOnly.id) === "chat" ? "web" : "chat")} />
+        )}
+        {webOnly && web && webAiProvider(webOnly.url) && !isSheetWidth && (
+          <ViewSwitch view={web.webView(webOnly.id) === "chat" ? "chat" : "terminal"} terminalAttach
+            terminalLabel={t("Web page")}
+            chatTitle={t("Chat transcript")} terminalTitle={t("Web page")}
+            onChat={() => { web.setWebView(webOnly.id, "chat"); setDrawerOpen(false); }}
+            onTerminal={() => { web.setWebView(webOnly.id, "web"); setDrawerOpen(false); }} />
         )}
         {onOpenPullRequests && wideScreen && (
           <button type="button" className={`${HEADER_UTIL_BTN_CLS} is-icon`} aria-label={t("Pull requests")} title={t("Pull requests")} onClick={onOpenPullRequests}>

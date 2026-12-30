@@ -8,7 +8,7 @@
  */
 import { useState, type ReactNode } from "react";
 
-import { webAiProvider } from "../../../../packages/protocol/web-ai.ts";
+import { webAiProvider, type WebAiView } from "../../../../packages/protocol/web-ai.ts";
 import { isLocalhostPage } from "../../../../packages/protocol/browser-panel.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
@@ -20,6 +20,7 @@ import { useBrowserPanel, type BrowserPanelOptions } from "../lib/useBrowserPane
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { BrowserPanelDetails, BrowserPanelNotice, BrowserSiteNotice, type PanelFacts } from "./BrowserPanelFacts.tsx";
 import { WebAiPanel } from "./WebAiPanel.tsx";
+import { LensToggle } from "./LensToggle.tsx";
 import { WebPanel } from "./WebPanel.tsx";
 
 export interface BrowserPanelSlotProps extends Omit<BrowserPanelOptions, "machines" | "panels" | "drawn"> {
@@ -69,8 +70,9 @@ export function BrowserPanelSlot({ covered, panelStart, inView = true, ...option
   if (!pcPage && !options.watching && remote === null && held && provider) {
     const owner = browserPanels.list().find(entry => entry.id === held.panelId)?.owners.find(entry => entry.tab_id === held.tabId);
     const pane = owner?.pane_id ?? options.pane?.pane_id;
-    if (pane) return <WebPanel key={held.panelId} url={panel.address} details={details} docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} frame={null}
-      notice={<WebAiPanel provider={provider} id={held.panelId} pane={pane} active={inView && options.live} driven={driven} />} />;
+    if (pane) return <WebAiSlot key={held.panelId} url={panel.address} details={details} docked={docked} covered={covered}
+      onClose={() => close()} panelStart={panelStart} provider={provider} id={held.panelId} pane={pane}
+      active={inView && options.live} driven={driven} />;
   }
   if (remote === null && driven.state?.control) {
     const agentDetails = (className: string, modal: boolean): ReactNode => <BrowserPanelDetails facts={{ ...facts, agent: true }} className={className} modal={modal} />;
@@ -92,4 +94,20 @@ export function BrowserPanelSlot({ covered, panelStart, inView = true, ...option
   return <WebPanel key={page} url={panel.address} frame={remote.frame} source={facts.pc} details={details} onReload={reload}
     notice={<BrowserPanelNotice address={facts.address} pc={facts.pc} failure={remote.failure} onRetry={reload} />}
     docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} />;
+}
+
+/** A Web session docked beside a pane: its chat/page switch stands in the panel
+ * header, the same lens an ordinary window's header carries (issue #125). */
+function WebAiSlot(props: {
+  url: string; details: (className: string, modal: boolean) => ReactNode; docked: boolean; covered: boolean;
+  onClose: () => void; panelStart?: ReactNode; provider: NonNullable<ReturnType<typeof webAiProvider>>;
+  id: string; pane: string; active: boolean; driven: ReturnType<typeof useBrowserControl>;
+}) {
+  const [view, setView] = useState<WebAiView>("web");
+  const toggle = <LensToggle webPage view={view === "chat" ? "chat" : "terminal"} peek={false} terminalAttach
+    title={(label) => label} onToggle={() => setView(view === "chat" ? "web" : "chat")} />;
+  return <WebPanel url={props.url} details={props.details} docked={props.docked} covered={props.covered}
+    onClose={props.onClose} panelStart={<>{props.panelStart}{toggle}</>} frame={null}
+    notice={<WebAiPanel provider={props.provider} id={props.id} pane={props.pane} active={props.active}
+      driven={props.driven} view={view} onViewChange={setView} />} />;
 }

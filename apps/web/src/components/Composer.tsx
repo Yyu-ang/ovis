@@ -123,6 +123,9 @@ export interface ComposerProps {
   /** a masked prompt is on screen now, read at once: what the keyboard commits, a paste or a dictation then is not
    * written to the draft, though React has not taken the composer away yet (apps/web/src/AGENTS.md) */
   secretUp?: () => boolean;
+  /** false for a composer with no terminal pane behind it (a Web session): the same box and
+   * controls, without the pane's slash commands, file mentions, attachments or side questions */
+  paneFeatures?: boolean;
 }
 
 const SLASH_USAGE_KEY = "ovis:slash-usage";
@@ -181,6 +184,7 @@ export function Composer({
   onAbort,
   onUploadImage,
   secretUp,
+  paneFeatures = true,
 }: ComposerProps) {
   const t = useT();
   const activeRef = useRef(active);
@@ -324,7 +328,7 @@ export function Composer({
   }, [draftKey, dropPlaces, setText, syncPlaces]);
   /** the restored text the box was filled with: only that fill is ever cleared, never the user's own typing */
   const filledFrom = useRef<string | null>(null);
-  const commands = usePaneCommands(paneId, agent);
+  const commands = usePaneCommands(paneFeatures ? paneId : null, agent);
   const paneModel = usePaneModel(paneId, agent, metadata, !viewOnly && agent !== null, agentStatus, codexTarget);
   const { state: modelState, opener: openModelSwitch } = paneModel;
   const [files, setFiles] = useState<string[]>([]);
@@ -421,7 +425,7 @@ export function Composer({
 
   useEffect(() => {
     const request = ++fileRequest.current;
-    if (trigger?.kind !== "file") {
+    if (!paneFeatures || trigger?.kind !== "file") {
       setFiles([]);
       setFilesFailed(false);
       return;
@@ -436,7 +440,7 @@ export function Composer({
         });
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [paneId, trigger?.kind, trigger?.query]);
+  }, [paneId, paneFeatures, trigger?.kind, trigger?.query]);
 
   const searchKey = trigger === null ? null : `${trigger.kind}:${trigger.prefix ?? ""}:${trigger.query}`;
 
@@ -703,7 +707,7 @@ export function Composer({
       return true;
     }
     // `/btw <question>` asks beside the conversation and never enters it; OMP answers its own /btw in its terminal
-    const side = agent !== null && kind !== "omp" ? sideQuestionOf(text) : null;
+    const side = paneFeatures && agent !== null && kind !== "omp" ? sideQuestionOf(text) : null;
     if (side !== null) {
       if (carried.length > 0 || attachments.length > 0) { setNote(t("A side question can't carry files or comments.")); return false; }
       if (!side) { setNote(t("Write your question after /btw.")); return false; }
@@ -833,7 +837,7 @@ export function Composer({
     return underSendLock(draftKey, () => {
       try { return claim(); } finally { release(); }
     });
-  }, [agent, askSideQuestion, attachments, boxed, closeSideQuestion, carried, commands, commentsKey, composerSkills, connected, dictation.forget, draftKey, drafted, forgetErased, kind, machineId, modelState, movePlaces, onClaim, onOpenHistory, onSend, openModelSwitch, origin, paneId, releasePreview, replaceText, replacements, roomless, sending, syncPlaces, t, text, thread, uploading, viewOnly]);
+  }, [agent, askSideQuestion, attachments, boxed, closeSideQuestion, carried, commands, commentsKey, composerSkills, connected, dictation.forget, draftKey, drafted, forgetErased, kind, machineId, modelState, movePlaces, onClaim, onOpenHistory, onSend, openModelSwitch, origin, paneFeatures, paneId, releasePreview, replaceText, replacements, roomless, sending, syncPlaces, t, text, thread, uploading, viewOnly]);
   /** a side question's answer put in the box, quoted, after what is there: the person sends it, or not */
   const addToMessage = useCallback((quoted: string) => {
     const current = textRef.current.trimEnd();
@@ -1163,7 +1167,7 @@ export function Composer({
         <ComposerLeftControls viewOnly={viewOnly} connected={connected} uploading={uploading}
           onPick={(picked) => void uploadImages(picked, placeHere())}
           onAttach={(openPicker) => { tally(() => usageCounters.paneUse("composer_attach", machineId)); openPicker(); }}
-          pasteSendShown={settings.composerPasteSend && !viewOnly} pasteReading={pasteReading}
+          pasteSendShown={paneFeatures && settings.composerPasteSend && !viewOnly} attachShown={paneFeatures} pasteReading={pasteReading}
           pasteSendDisabled={!connected || sending || uploading || pasteReading || text !== "" || attachments.length > 0}
           onPasteSend={() => { tally(() => usageCounters.paneUse("composer_paste_send", machineId)); pasteAndSend(); }}
           dictation={dictation} paneId={paneId} agent={agent} kind={kind} backgroundTasks={backgroundTasks} plan={plan} agentStatus={agentStatus}

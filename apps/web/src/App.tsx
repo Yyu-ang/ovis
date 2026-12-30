@@ -793,7 +793,7 @@ export function App() {
   const paneSplit = splitOn;
   useShownCount("view_switch_pane", paneSplit, selectedMachineId);
 
-  const guideFront = guideShown && !webTabs.current && !webTabs.editing && !webTabs.picker && !webTabs.editingTab && !webTabs.grant;
+  const guideFront = guideShown && !webTabs.current && !webTabs.editing && !webTabs.picker && !webTabs.editingTab;
   const tabBar = <WebTabBar fallback={guideShown || !tabStripMounted || phoneTabRow || (!classicStripInHeader && (!hasTabMenu || (!!webTabs.current && webTabs.partner !== "@terminal")))} onTerminal={() => {
     if (!selectedPane) { setupGuide.stepAside(); actions.openNewSession(); }
     else void actions.openTerminalTab().catch((error: unknown) => setLayoutNotice(String(error)));

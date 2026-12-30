@@ -158,6 +158,10 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
     if ((op === "interrupt" || op === "reload") && only("conversation_id")) {
       return jsonResponse(await controls.webAi(id, caller, { op, ...binding }, request.signal), 200, NO_STORE);
     }
+    const siteId = given?.["site_id"];
+    if (op === "open" && window && only("site_id") && (siteId === null || (typeof siteId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(siteId)))) {
+      return jsonResponse(await controls.webAi(id, caller, { op, site_id: siteId }, request.signal), 200, NO_STORE);
+    }
     if (only() && (op === "state" || op === "read" || op === "takeOver" || op === "diagnostics")) {
       return jsonResponse(await controls.webAi(id, caller, { op }, request.signal), 200, NO_STORE);
     }

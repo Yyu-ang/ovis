@@ -167,3 +167,45 @@ it("expires drafts when an empty tab restores history without changing its URL o
   await expect(session.run(page, { op: "send", text: "unsafe", conversation_id: empty.conversation!.id }, noGuard)).rejects.toThrow("conversation changed");
   expect(operations.every(op => op === "snapshot")).toBe(true);
 });
+
+it("lists the site's conversations and opens another one (issue #125)", async () => {
+  const { page, state, operations } = attached();
+  state.url = "https://muse.ai/c/x";
+  state.conversations = [
+    { site_id: "x", title: "At home", current: true },
+    { site_id: "y", title: "Elsewhere" },
+  ];
+  const session = new WebAiPage(url);
+  const read = await session.run(page, { op: "read" }, noGuard);
+  expect(read.conversations).toEqual(state.conversations);
+  const before = read.conversation!.id;
+  const opened = await session.run(page, { op: "open", site_id: "y" }, noGuard, true);
+  expect(operations).toContain("open");
+  expect(opened.conversation!.id).not.toBe(before);
+  state.busy = true;
+  state.messages.push({ role: "user", text: "q" });
+  await session.run(page, { op: "read" }, noGuard);
+  await expect(session.run(page, { op: "open", site_id: null }, noGuard, true))
+    .rejects.toThrow("Interrupt the turn before switching");
+});
+
+it("reads the conversation list from the page's own sidebar links (issue #125)", async () => {
+  const win = new Window({ url: "https://muse.ai/c/x" });
+  try {
+    win.document.body.innerHTML =
+      '<nav><a href="/c/x">At home</a><a href="/c/y">Elsewhere</a>' +
+      '<a href="/c/y">duplicate</a><a href="https://example.org/c/z">off site</a><a href="/settings">Settings</a></nav>' +
+      '<div role="button"><textarea aria-label="Message"></textarea></div>';
+    for (const node of win.document.querySelectorAll("*")) Object.defineProperty(node, "getClientRects", { value: () => [{}] });
+    const snapshot = runInNewContext(operationScript("muse", { op: "snapshot" }), {
+      document: win.document, location: win.location, getComputedStyle: win.getComputedStyle.bind(win),
+      performance: win.performance, navigation: undefined, URL,
+    }) as Snapshot;
+    expect(snapshot.conversations).toEqual([
+      { site_id: "x", title: "At home", current: true },
+      { site_id: "y", title: "Elsewhere" },
+    ]);
+  } finally {
+    await win.happyDOM.close();
+  }
+});
