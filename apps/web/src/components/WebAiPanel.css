@@ -69,7 +69,7 @@
   min-width: 0;
 }
 
-.web-chat-frame {
+.web-ai-panel .web-chat-frame {
   position: relative;
   inset: auto;
   flex: 1 1 auto;
