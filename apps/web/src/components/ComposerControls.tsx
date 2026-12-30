@@ -70,6 +70,8 @@ export interface ComposerLeftControlsProps {
   onPick: (files: File[]) => void;
   onAttach: (openPicker: () => void) => void;
   pasteSendShown: boolean;
+  /** false where there is no pane to attach files to (a Web session's composer): no attach button */
+  attachShown?: boolean;
   pasteReading: boolean;
   pasteSendDisabled: boolean;
   onPasteSend: () => void;
@@ -85,7 +87,7 @@ export interface ComposerLeftControlsProps {
 
 /** The card's last row, left of the status: attach, paste and send, the microphone, background tasks and the agent's own panels. */
 export function ComposerLeftControls({
-  viewOnly, connected, uploading, onPick, onAttach, pasteSendShown, pasteReading, pasteSendDisabled, onPasteSend, dictation,
+  viewOnly, connected, uploading, onPick, onAttach, pasteSendShown, attachShown = true, pasteReading, pasteSendDisabled, onPasteSend, dictation,
   paneId, agent, kind, backgroundTasks, plan, agentStatus, backgroundWait,
 }: ComposerLeftControlsProps) {
   const t = useT();
@@ -103,7 +105,7 @@ export function ComposerLeftControls({
           onPick(picked);
         }}
       />
-      <button
+      {attachShown && <button
         type="button"
         className={`${COMPOSER_ICON_BTN_CLS} composer-attach`}
         aria-label={t("Attach files")}
@@ -112,7 +114,7 @@ export function ComposerLeftControls({
         onClick={() => onAttach(() => fileInputRef.current?.click())}
       >
         <Plus aria-hidden="true" />
-      </button>
+      </button>}
       {/* only once this device turned it on (Settings → Chat → Composer): the composer's row stays minimal */}
       {pasteSendShown && (
         <button

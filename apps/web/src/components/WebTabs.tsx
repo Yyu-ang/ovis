@@ -1,4 +1,4 @@
-import { Activity, Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Activity, Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { ChevronDown, Globe, Plus, Terminal, X, Columns2, Monitor, Ellipsis, Pencil, ExternalLink, Unlink, Link, Maximize2 } from "lucide-react";
 import { ApiError } from "@ovis/sdk/host";
 import { BROWSER_PANEL_ID, browserPanelUrl, isLocalhostPage, type BrowserPanel, type BrowserTarget } from "../../../../packages/protocol/browser-panel.ts";
@@ -8,7 +8,8 @@ import { currentPaneMutes } from "../lib/paneMutes.ts";
 import { dropletAllows } from "../lib/droplet.ts";
 import type { AlertPrefs } from "../../../../packages/protocol/notify-policy.ts";
 import { LOCAL_MACHINE, pcAlertKey, type Machine } from "../../../../packages/protocol/machines.ts";
-import { WEB_AI_URLS, webAiProvider, type WebAiProvider, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
+import { WEB_AI_URLS, webAiProvider, type WebAiProvider, type WebAiState, type WebAiView } from "../../../../packages/protocol/web-ai.ts";
+import type { AgentStatus } from "../../../../packages/protocol/protocol.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { host } from "../lib/host.ts";
@@ -29,6 +30,9 @@ import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
 import { WebZoomControl, useWebZoom } from "./WebZoom.tsx";
 import { WebAiPanel } from "./WebAiPanel.tsx";
+import { AgentMark } from "./AgentMark.tsx";
+import { onRowContextMenu, StatusBadge } from "./SidebarParts.tsx";
+import { cn } from "./ui/cn.ts";
 
 const lastTab = "ovis:active-web-tab";
 const reason = (error: unknown) => error instanceof ApiError ? error.detail : String(error);
@@ -91,9 +95,22 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   const [ratio, setRatio] = useState(() => limitRatio(Number(storage(key + ":ratio")) || 0.5));
   const [editing, setEditing] = useState(false);
   const [picker, setPicker] = useState<{ reconnect?: BrowserPanel; split?: boolean } | null>(null);
-  const [grant, setGrant] = useState<BrowserPanel | null>(null);
   const [editingTab, setEditingTab] = useState<BrowserPanel | null>(null);
   const [statuses, setStatuses] = useState<Record<string, Progress>>({});
+  // Which side of a Web session shows -- its chat or its page -- held here, where the
+  // header's chat/terminal switch (AppHeader) and the panel itself both read it, the
+  // same switch an ordinary agent window has. Persisted per tab as before.
+  const [views, setViews] = useState<Record<string, WebAiView>>({});
+  const webView = useCallback((id: string): WebAiView => {
+    if (views[id]) return views[id];
+    try { return window.localStorage.getItem(`ovis:web-ai-view:${pc}:${id}`) === "chat" ? "chat" : "web"; }
+    catch { return "web"; }
+  }, [views, pc]);
+  const setWebView = useCallback((id: string, view: WebAiView) => {
+    setViews(prev => prev[id] === view ? prev : { ...prev, [id]: view });
+    try { window.localStorage.setItem(`ovis:web-ai-view:${pc}:${id}`, view); } catch { /* session only */ }
+    if (inAndroidApp()) keepSelection(pc, { view });
+  }, [pc]);
   const t = useT();
   const tabs = enabled ? browserPanels.list().filter(panel => panel.machine_id === LOCAL_MACHINE && panel.owners.some(owner => owner.placement === "standalone")) : [];
   const current = tabs.find(tab => tab.id === selected);
@@ -220,7 +237,7 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
     };
   });
   return { tabs, current, select, terminal, open, openWebAi, connectExisting: () => setPicker({}), close, editing, setEditing, notice, picker, setPicker,
-    editingTab, setEditingTab, grant, setGrant, workspace, update, status, statuses, partner, ratio, resize, choose };
+    editingTab, setEditingTab, workspace, update, status, statuses, partner, ratio, resize, choose, webView, setWebView };
 }
 
 const limitRatio = (n: number) => Math.max(MIN_SPLIT_RATIO, Math.min(1 - MIN_SPLIT_RATIO, n));
@@ -329,7 +346,7 @@ function PageAddress({ tabs }: { tabs: Tabs }) {
   </form>;
 }
 
-function StandalonePage({ panel, status }: { panel: BrowserPanel; status: Tabs["status"] }) {
+function StandalonePage({ panel, status, view, onViewChange }: { panel: BrowserPanel; status: Tabs["status"]; view: WebAiView; onViewChange: (view: WebAiView) => void }) {
   const onStatus = useCallback((state: WebAiState) => status(panel.id, state), [panel.id, status]);
   const t = useT();
   const provider = webAiProvider(panel.url);
@@ -364,24 +381,20 @@ function StandalonePage({ panel, status }: { panel: BrowserPanel; status: Tabs["
     const timer = window.setTimeout(() => setWaitingTooLong(true), 15000);
     return () => { window.clearTimeout(timer); setWaitingTooLong(false); };
   }, [waiting, attempt]);
-  if (provider) return <WebAiPanel standalone external={!!panel.connection} onStatus={onStatus} provider={provider} id={panel.id} pane={panel.id} active driven={driven} />;
+  if (provider) return <WebAiPanel standalone external={!!panel.connection} onStatus={onStatus} provider={provider} id={panel.id} pane={panel.id} active driven={driven} view={view} onViewChange={onViewChange} />;
   if (viewer && shellMode() === "relay") return <p className="m-auto" role="status">{t("A page on a PC's localhost cannot be shown through the relay. Open Ovis at the PC's own address.")}</p>;
   if (error || (waiting && (waitingTooLong || driven.state !== null))) return <div className="m-auto p-[var(--space-3)]" role="alert">{error || t("Check the browser connection")}
     <button type="button" className="btn" onClick={() => { setStarted(false); setWaitingTooLong(false); setError(""); retry(n => n + 1); }}>{t("Retry")}</button></div>;
-  if (viewer && frame) return <div className="flex min-h-0 flex-auto flex-col">
-    <div className="flex flex-none items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
-      <WebZoomControl zoom={zoom} onZoom={setZoom} />
-    </div>
+  if (viewer && frame) return <div className="relative flex min-h-0 flex-auto flex-col">
+    <div className="web-zoom-overlay"><WebZoomControl zoom={zoom} onZoom={setZoom} /></div>
     <div className="min-h-0 flex-auto overflow-auto">
       <iframe className="h-full border-0" title={panel.url} src={frame}
         style={{ width: zoom === null ? "100%" : `${zoom * 100}%` }}
         sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads" />
     </div>
   </div>;
-  if (driven.state?.control) return <div className="flex min-h-0 flex-auto flex-col">
-    <div className="flex flex-none items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
-      <WebZoomControl zoom={zoom} onZoom={setZoom} />
-    </div>
+  if (driven.state?.control) return <div className="relative flex min-h-0 flex-auto flex-col">
+    <div className="web-zoom-overlay"><WebZoomControl zoom={zoom} onZoom={setZoom} /></div>
     <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
       <BrowserControlView external={!!panel.connection} state={driven.state} onInput={driven.input} zoom={zoom} touchInput />
     </div>
@@ -389,9 +402,14 @@ function StandalonePage({ panel, status }: { panel: BrowserPanel; status: Tabs["
   return <p className="m-auto" role="status">{t("Opening…")}</p>;
 }
 
+/**
+ * One Web session, in the same form as an ordinary agent session (issue #125): in the
+ * sidebar the agent row itself (mark, title over context, state at the right, the
+ * hover ... and the right-click menu), in the tab strip the ordinary tab.
+ */
 function SessionItem({ tab, tabs, sidebar, hostName }: { tab: BrowserPanel; tabs: Tabs; sidebar: boolean; hostName?: string | undefined }) {
   const t = useT();
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const [menu, setMenu] = useState<{ anchor: HTMLElement; point?: { x: number; y: number } } | null>(null);
   const primary = tabs.current?.id === tab.id;
   const visible = primary || tabs.partner === tab.id;
   const name = sessionName(tab);
@@ -403,48 +421,95 @@ function SessionItem({ tab, tabs, sidebar, hostName }: { tab: BrowserPanel; tabs
   const state = tabs.statuses[tab.id]?.status;
   const status = disconnected ? t("Browser disconnected") : state === "generating" ? t("Generating reply…")
     : state === "complete" ? t("Reply complete") : state === "blocked" || state === "error" ? t("Check the browser connection") : "";
+  const agentStatus: AgentStatus | undefined = disconnected || state === "error" || state === "blocked" ? "blocked"
+    : state === "generating" ? "working" : state === "complete" ? "done" : undefined;
   const close = tab.connection ? t("Disconnect browser tab") : t("Close web tab {name}", { name });
-  const Icon = tab.connection ? Monitor : Globe;
+  const provider = webAiProvider(tab.url);
   const workspace = tabs.workspace.list?.find(item => item.workspace_id === tab.workspace_id);
+  const context = [hostName, workspace?.label, tab.connection?.browser].filter(Boolean).join(" · ");
   const canSplit = tabs.current?.id === tab.id ? !!tabs.workspace.id : !!tabs.workspace.id || !!tabs.current;
-  return <div className={sidebar
-    ? "flex items-center min-w-0 rounded-md mx-[var(--side-gutter)] hover:bg-[var(--side-hover)]"
-    : "tab-strip-item relative flex items-center flex-none border-r border-border" + (primary ? " is-active bg-[var(--tab-open-bg)]" : "")}>
-    <button type="button" ref={active} {...(sidebar ? { "aria-pressed": visible } : { role: "tab", "aria-selected": primary })}
-      title={[name, tab.connection?.browser, status].filter(Boolean).join(" · ")}
-      className={"inline-flex gap-2 items-center min-w-0 px-2 cursor-pointer border-none text-sm [@media(pointer:coarse)]:min-h-[var(--touch-target)] " +
-        (sidebar ? "flex-1 min-h-[var(--side-row)] text-left" : "h-full min-h-[var(--control-h)] max-w-[14rem]") +
-        (visible ? " text-accent font-semibold" : " text-text-dim hover:text-text-strong")}
-      onClick={() => tabs.select(tab.id)} onDoubleClick={() => tabs.setEditingTab(tab)}
-      onContextMenu={event => { event.preventDefault(); setAnchor(event.currentTarget); }}
-      onKeyDown={event => {
-        if (event.key === "F2") tabs.setEditingTab(tab);
-        else if (event.key === "Delete" && !event.repeat) tabs.close(tab);
-        else if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) setAnchor(event.currentTarget);
-        else return;
-        event.stopPropagation(); event.preventDefault();
-      }}>
-      <Icon className="size-4 shrink-0" aria-hidden="true" />
-      <span className="min-w-0 truncate">{name}
-        {sidebar && <small className="block truncate text-text-dim">{[hostName, workspace?.label, tab.connection?.browser, status].filter(Boolean).join(" · ")}</small>}
-      </span>
-      {status && <span className={"shrink-0 rounded-full size-2 " + (disconnected || state === "error" || state === "blocked" ? "bg-status-blocked" : state === "generating" ? "bg-status-working" : "bg-accent")} role="img" aria-label={status} />}
-    </button>
-    <button type="button" className="icon-button" aria-haspopup="menu" aria-expanded={!!anchor}
-      aria-label={t("Session options for {name}", { name })} onClick={event => setAnchor(event.currentTarget)}><Ellipsis aria-hidden="true" /></button>
-    {!sidebar && <button type="button" className="icon-button" aria-label={close} title={close} onClick={() => tabs.close(tab)}><X aria-hidden="true" /></button>}
-    {anchor && <RowMenu anchor={anchor} title={name} onClose={() => setAnchor(null)} restoreFocusTo={anchor} items={[
+  const toggleMenu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
+    setMenu(menu ? null : { anchor, ...(point && { point }) });
+  const mark = (size: number) => provider === "muse"
+    ? <AgentMark agent="muse" size={size} />
+    : tab.connection ? <Monitor aria-hidden="true" /> : <Globe aria-hidden="true" />;
+  const menuNode = menu && <RowMenu anchor={menu.anchor} point={menu.point} title={name}
+    subtitle={context || undefined} detail={[status, new URL(tab.url).host].filter(Boolean).join(" · ") || undefined}
+    onClose={() => setMenu(null)} restoreFocusTo={menu.anchor} items={[
       { id: "rename", icon: Pencil, label: t("Name and workspace"), run: () => tabs.setEditingTab(tab) },
       ...(visible && tabs.partner ? [{ id: "solo", icon: Maximize2, label: t("Show this session only"), run: () => tabs.select(tab.id) }] : []),
       ...(canSplit ? [{ id: "split", icon: Columns2, label: primary ? t("Split with terminal") : t("Open in split"), run: () => tabs.select(tab.id, true) }] : []),
       ...(tab.connection && !disconnected ? [{ id: "focus", icon: ExternalLink, label: t("Show original browser tab"), run: () => { void host.browser.focusTab(tab.id).catch(error => tabs.notice(reason(error))); } }] : []),
       ...(disconnected ? [{ id: "connect", icon: Link, label: t("Reconnect"), run: () => tabs.setPicker({ reconnect: tab }) }] : []),
-      ...(tabs.workspace.drive && webAiProvider(tab.url) && visible && !disconnected ? [
-        ...(tabs.workspace.panes?.length ? [{ id: "grant", icon: Terminal, label: t("Authorize terminal"), run: () => tabs.setGrant(tab) }] : []),
-        { id: "revoke", icon: Unlink, label: t("Revoke terminal access"), run: () => { void host.browser.allowAgent(tab.id, null).then(() => tabs.notice(t("Terminal access revoked")), error => tabs.notice(reason(error))); } },
-      ] : []),
       { id: "close", icon: tab.connection ? Unlink : X, label: close, divider: true, run: () => tabs.close(tab) },
-    ]} />}
+    ]} />;
+  const keys = (event: ReactKeyboardEvent) => {
+    if (event.key === "F2") tabs.setEditingTab(tab);
+    else if (event.key === "Delete" && !event.repeat) tabs.close(tab);
+    else if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) toggleMenu(event.currentTarget as HTMLElement);
+    else return;
+    event.stopPropagation(); event.preventDefault();
+  };
+  if (sidebar) return <li className={cn(
+      "agent-item group/agent relative flex items-center rounded-md pr-[var(--space-6)] [--agent-tail:var(--space-6)]",
+      visible && "is-selected",
+      disconnected && "is-offline opacity-50",
+      visible ? "[--row-fill:var(--side-selected)] bg-[var(--side-selected)]"
+        : "[--row-fill:var(--bg-panel)] hover:[--row-fill:var(--side-hover)] hover:bg-[var(--side-hover)]",
+    )} data-web-session-row={tab.id}
+    onMouseDownCapture={event => { if (event.button === 2) event.preventDefault(); }}
+    onContextMenu={event => onRowContextMenu(event, toggleMenu)}>
+    <button type="button" ref={active} aria-current={visible ? "true" : undefined}
+      title={[name, context, status].filter(Boolean).join("\n")}
+      className="agent-select agent-row flex flex-auto items-center min-w-0 min-h-[var(--side-row)] p-0 border-0 rounded-md bg-transparent text-text text-left cursor-pointer focus-visible:outline-offset-[var(--ring-offset)]"
+      onClick={() => tabs.select(tab.id)} onDoubleClick={() => tabs.setEditingTab(tab)} onKeyDown={keys}>
+      <span className="sidebar-mark" aria-hidden="true">{mark(18)}</span>
+      <span className="agent-copy flex flex-auto flex-col gap-[var(--space-1)] min-w-0 py-[var(--space-1)]">
+        <span className="agent-title-line flex items-center gap-[var(--space-1)] min-w-0 overflow-hidden">
+          <span className={cn("agent-title max-w-full overflow-hidden leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap text-md",
+            visible ? "font-[var(--fw-selected)] text-text-strong" : "font-[var(--fw-regular)] text-text-dim")}>{name}</span>
+        </span>
+        {context && <span className="agent-context overflow-hidden leading-[var(--lh-tight)] text-ellipsis whitespace-nowrap text-text-dim text-xs">{context}</span>}
+      </span>
+      <span className="agent-row-state absolute inset-y-0 right-0 w-[var(--space-6)] inline-flex items-center justify-center [&>.sidebar-status]:basis-full [&>.sidebar-status]:w-full">
+        <StatusBadge status={agentStatus} compact detail={status || null} />
+      </span>
+    </button>
+    <div className={cn("agent-actions flex items-center flex-none", menu
+      ? "w-auto overflow-visible opacity-100 visible"
+      : "w-0 overflow-hidden opacity-0 invisible group-focus-within/agent:w-auto group-focus-within/agent:overflow-visible group-focus-within/agent:opacity-100 group-focus-within/agent:visible group-hover/agent:w-auto group-hover/agent:overflow-visible group-hover/agent:opacity-100 group-hover/agent:visible [@media(pointer:coarse)]:w-auto [@media(pointer:coarse)]:overflow-visible [@media(pointer:coarse)]:opacity-100 [@media(pointer:coarse)]:visible")}>
+      <button type="button" className="sidebar-row-action row-menu-toggle" aria-label={t("More for {title}", { title: name })}
+        aria-haspopup="menu" aria-expanded={!!menu} onClick={event => toggleMenu(event.currentTarget)}>
+        <Ellipsis aria-hidden="true" />
+      </button>
+    </div>
+    {menuNode}
+  </li>;
+  return <div className={cn(
+      "tab-strip-item relative flex items-center h-[var(--tab-h)] mb-0 border-[length:var(--hairline)] border-solid rounded-sm bg-clip-padding flex-[0_1_auto] min-w-[var(--tab-min-w)] max-w-[var(--tab-max-w)] [@media(pointer:coarse)]:h-[var(--touch-target)]",
+      primary
+        ? "is-active bg-[var(--tab-open-bg)] border-[var(--tab-open-border)] shadow-[var(--tab-open-shadow),var(--surface-highlight)]"
+        : "border-transparent hover-fine:hover:bg-[var(--tab-hover-bg)] hover-fine:hover:border-[var(--border-hairline)] hover-fine:hover:shadow-[var(--surface-highlight)]",
+    )} data-web-session-tab={tab.id}
+    onMouseDownCapture={event => { if (event.button === 2) event.preventDefault(); }}
+    onContextMenu={event => { event.preventDefault(); toggleMenu(event.currentTarget as HTMLElement, { x: event.clientX, y: event.clientY }); }}>
+    <button type="button" ref={active} role="tab" aria-selected={primary}
+      title={[name, tab.connection?.browser, status].filter(Boolean).join(" · ")}
+      className={cn("tab-strip-tab inline-flex items-center gap-[var(--space-1-5)] h-full min-w-0 flex-auto py-0 pl-[var(--space-2)] pr-[var(--space-1)] overflow-hidden bg-transparent border-0 text-sm whitespace-nowrap cursor-pointer [&_.tab-strip-label]:min-w-0 [&_.tab-strip-label]:overflow-hidden [&_.tab-strip-label]:text-ellipsis",
+        primary ? "text-text-strong font-semibold tracking-[var(--tracking-tight)]" : "text-text-dim font-normal hover:text-text-strong")}
+      onClick={() => tabs.select(tab.id)} onDoubleClick={() => tabs.setEditingTab(tab)} onKeyDown={keys}>
+      <span className="tab-strip-agent [&_svg]:w-[var(--icon-size-sm)] [&_svg]:h-[var(--icon-size-sm)]" aria-hidden="true">{mark(14)}</span>
+      <span className="tab-strip-label">{name}</span>
+      {agentStatus && <StatusBadge status={agentStatus} compact detail={status || null} />}
+    </button>
+    {primary && <button type="button" className="sidebar-row-action row-menu-toggle" aria-haspopup="menu" aria-expanded={!!menu}
+      aria-label={t("Session options for {name}", { name })} onClick={event => toggleMenu(event.currentTarget)}>
+      <Ellipsis aria-hidden="true" />
+    </button>}
+    <button type="button" className="icon-button" aria-label={close} title={close} onClick={() => tabs.close(tab)}>
+      <X aria-hidden="true" />
+    </button>
+    {menuNode}
   </div>;
 }
 
@@ -460,9 +525,9 @@ export function WebSessionRows({ query, machineId, hostName }: { query: string; 
   const shown = tabs.tabs.filter(tab => (tab.machine_id ?? LOCAL_MACHINE) === machineId)
     .filter(tab => [sessionName(tab), hostName, tab.connection?.browser, new URL(tab.url).host,
       tabs.workspace.list?.find(w => w.workspace_id === tab.workspace_id)?.label].join(" ").toLowerCase().includes(filter));
-  return shown.length > 0 ? <div className="min-h-0 max-h-[36dvh] overflow-y-auto" data-web-sessions={machineId}>
+  return shown.length > 0 ? <ul className="agent-list m-0 p-0 list-none min-h-0 max-h-[36dvh] overflow-y-auto" data-web-sessions={machineId}>
     {shown.map(tab => <SessionItem key={tab.id} tab={tab} tabs={tabs} sidebar hostName={hostName} />)}
-  </div> : null;
+  </ul> : null;
 }
 
 export function WebTabItems({ workspace }: { workspace?: string | undefined }) {
@@ -551,47 +616,35 @@ function BrowserPicker({ tabs, request }: { tabs: Tabs; request: NonNullable<Tab
   </UiDialog>;
 }
 
-function SessionDialog({ tabs, tab, grant }: { tabs: Tabs; tab: BrowserPanel; grant: boolean }) {
+function SessionDialog({ tabs, tab }: { tabs: Tabs; tab: BrowserPanel }) {
   const t = useT();
   const [name, setName] = useState(tab.label ?? "");
   const [workspace, setWorkspace] = useState(tab.workspace_id ?? "");
-  const [pane, setPane] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const close = () => { tabs.setEditingTab(null); tabs.setGrant(null); };
+  const close = () => tabs.setEditingTab(null);
   const submit = async () => {
-    if (busy || (grant && !pane)) return;
+    if (busy) return;
     setBusy(true);
     try {
-      if (grant) {
-        await host.browser.allowAgent(tab.id, pane);
-        tabs.notice(t("Terminal authorized") + " · " + pane);
-      } else await tabs.update(tab, { label: name.trim(), workspace_id: workspace || null });
+      await tabs.update(tab, { label: name.trim(), workspace_id: workspace || null });
       close();
     } catch (error) { setError(reason(error)); setBusy(false); }
   };
   return <UiDialog open overModal busy={busy} onClose={close} className="w-[min(100%,460px)]">
-    <UiDialogHeader><UiDialogTitle>{grant ? t("Authorize terminal") : t("Name and workspace")}</UiDialogTitle></UiDialogHeader>
+    <UiDialogHeader><UiDialogTitle>{t("Name and workspace")}</UiDialogTitle></UiDialogHeader>
     <form onSubmit={event => { event.preventDefault(); void submit(); }}>
       <UiDialogBody>
-        {grant ? <>
-          <p className="my-3">{sessionName(tab)} · {t("Allow chat tasks on this connection only. Access ends on disconnect or terminal exit.")}</p>
-          <select className="input w-full" aria-label={t("Terminal")} value={pane} onChange={event => setPane(event.target.value)} required>
-            <option value="">{t("Choose a terminal")}</option>
-            {tabs.workspace.panes?.map(item => <option key={item.pane_id} value={item.pane_id}>{item.label || item.workspace_id} · {item.pane_id}</option>)}
-          </select>
-        </> : <>
-          <input className="input w-full" aria-label={t("Session name")} placeholder={sessionName({ ...tab, label: "" })} value={name} onChange={event => setName(event.target.value)} maxLength={MAX_LABEL_CHARS} />
-          <select className="input w-full mt-3" aria-label={t("Workspace")} value={workspace} onChange={event => setWorkspace(event.target.value)}>
-            <option value="">{t("Default workspace")}</option>
-            {tabs.workspace.list?.map(item => <option key={item.workspace_id} value={item.workspace_id}>{item.label}</option>)}
-          </select>
-        </>}
+        <input className="input w-full" aria-label={t("Session name")} placeholder={sessionName({ ...tab, label: "" })} value={name} onChange={event => setName(event.target.value)} maxLength={MAX_LABEL_CHARS} />
+        <select className="input w-full mt-3" aria-label={t("Workspace")} value={workspace} onChange={event => setWorkspace(event.target.value)}>
+          <option value="">{t("Default workspace")}</option>
+          {tabs.workspace.list?.map(item => <option key={item.workspace_id} value={item.workspace_id}>{item.label}</option>)}
+        </select>
         {error && <p role="alert" className="text-status-blocked">{error}</p>}
       </UiDialogBody>
       <UiDialogFooter>
         <button type="button" className="btn" disabled={busy} onClick={close}>{t("Cancel")}</button>
-        <button type="submit" className="btn btn-primary" disabled={busy || (grant && !pane)}>{grant ? t("Authorize terminal") : t("Save")}</button>
+        <button type="submit" className="btn btn-primary" disabled={busy}>{t("Save")}</button>
       </UiDialogFooter>
     </form>
   </UiDialog>;
@@ -630,8 +683,7 @@ export function WebTabs({ children }: { children?: ReactNode }) {
   const first = other ? { flex: "0 0 " + ratio * 100 + "%", order: -1 } : undefined;
   return <>
     {tabs?.picker && <BrowserPicker tabs={tabs} request={tabs.picker} />}
-    {tabs?.editingTab && <SessionDialog tabs={tabs} tab={tabs.editingTab} grant={false} />}
-    {tabs?.grant && <SessionDialog tabs={tabs} tab={tabs.grant} grant />}
+    {tabs?.editingTab && <SessionDialog tabs={tabs} tab={tabs.editingTab} />}
     {tabs?.editing && <PageAddress tabs={tabs} />}
     <div ref={area} className={"relative min-h-0 min-w-0 flex-auto " + (other ? "flex " + (narrow ? "flex-col" : "flex-row") : "contents")}>
       <Activity mode={!id || other === terminalSlot ? "visible" : "hidden"}>
@@ -647,14 +699,15 @@ export function WebTabs({ children }: { children?: ReactNode }) {
           <Activity mode={shown ? "visible" : "hidden"}>
             <div className="web-panel-body web-tab-content flex min-h-0 min-w-0 flex-1 flex-col overflow-auto"
               style={panel.id === other ? first : undefined} data-web-session={panel.id}>
-              {other && <div className="flex items-center border-b border-border pl-2 text-sm">
-                <span className="truncate flex-1">{sessionName(panel)}</span>
+              {other && <div className="tab-strip-row flex flex-none min-w-0 items-center gap-[var(--space-1-5)] border-b border-border bg-surface-chrome pl-[var(--space-2)] text-sm">
+                {webAiProvider(panel.url) === "muse" && <AgentMark agent="muse" size={14} />}
+                <span className="truncate flex-1 font-semibold text-text-strong">{sessionName(panel)}</span>
                 <button type="button" className="icon-button" aria-label={t("Show this session only")} onClick={() => tabs.select(panel.id)}><Maximize2 aria-hidden="true" /></button>
               </div>}
               {disconnected ? <div className="m-auto p-3" role="status">
                 <p>{t("Browser disconnected")} · {sessionName(panel)}</p>
                 <button className="btn btn-primary" onClick={() => tabs.setPicker({ reconnect: panel })}>{t("Reconnect")}</button>
-              </div> : <StandalonePage panel={panel} key={panel.connection?.id ?? panel.id} status={tabs.status} />}
+              </div> : <StandalonePage panel={panel} key={panel.connection?.id ?? panel.id} status={tabs.status} view={tabs.webView(panel.id)} onViewChange={view => tabs.setWebView(panel.id, view)} />}
             </div>
           </Activity>
         </Fragment>;

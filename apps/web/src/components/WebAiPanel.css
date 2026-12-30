@@ -1,10 +1,15 @@
+/* A Web session's window in the ordinary agent window's form (issue #125). The chat
+   side is the ordinary chat window (ChatView.css / Composer.css); only the page
+   frame, its overlays and the conversation rail are Web-specific. The panel is a
+   size container, so the layout adapts to the window it actually has -- a split
+   pane, a dragged window, a phone -- not only to the viewport. */
 .web-ai-panel {
   display: flex;
   flex-direction: column;
-}
-
-.web-ai-tools {
-  flex: none;
+  container-type: inline-size;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface-card);
 }
 
 .web-ai-frame .browser-control {
@@ -20,18 +25,183 @@
   align-items: start;
 }
 
-/* Leave the page and composer usable when a phone rotates or its keyboard opens. */
-@media (min-width: 480px) and (max-height: 500px) {
-  :is(.web-panel-popup, .web-tab-content) .web-ai-panel {
-    display: grid;
-    grid-template-columns: 36% minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto;
-  }
+/* Page controls float over the page, as a terminal's do, instead of a toolbar row
+   no ordinary window has. */
+.web-zoom-overlay {
+  position: absolute;
+  right: var(--space-2);
+  bottom: var(--space-2);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-half);
+  border: var(--hairline) solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-menu);
+}
 
-  :is(.web-panel-popup, .web-tab-content) .web-ai-tools,
-  :is(.web-panel-popup, .web-tab-content) .web-ai-frame {
-    grid-row: 1 / -1;
-    overflow: auto;
+.web-status-overlay {
+  position: absolute;
+  left: var(--space-2);
+  bottom: var(--space-2);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: min(34rem, calc(100% - 2 * var(--space-2)));
+  padding: var(--space-1) var(--space-2);
+  border: var(--hairline) solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow-menu);
+  color: var(--text-dim);
+}
+
+/* The chat side: transcript and conversation rail share the row; the composer
+   below spans the whole window, exactly as under an ordinary agent chat. */
+.web-chat-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.web-chat-frame {
+  position: relative;
+  inset: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.web-conversations {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 16rem;
+  width: 16rem;
+  min-width: 11rem;
+  min-height: 0;
+  border-left: var(--hairline) solid var(--border-hairline);
+  background: var(--bg-nav);
+}
+
+.web-conversations-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+  min-height: var(--side-row, var(--control-h));
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border-bottom: var(--hairline) solid var(--border-hairline);
+}
+
+.web-conversations-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-semibold);
+}
+
+.web-conversations-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-1);
+}
+
+/* A conversation row in the sidebar rows' form: same height, radius, hover and
+   selected fill as an agent row. */
+.web-conversation-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: var(--side-row, var(--control-h));
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.web-conversation-row:hover:not(:disabled) {
+  background: var(--side-hover);
+  color: var(--text);
+}
+
+.web-conversation-row.is-current {
+  background: var(--side-selected);
+  color: var(--text-strong);
+  font-weight: var(--fw-selected);
+}
+
+.web-conversation-row:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.web-conversation-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: var(--lh-tight);
+}
+
+.web-conversations-empty {
+  margin: 0;
+  padding: var(--space-2);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+.web-conversations-toggle {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  z-index: 3;
+  background: var(--surface-overlay);
+  border: var(--hairline) solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-menu);
+}
+
+/* Narrow windows (a split pane, a dragged window, a phone): the rail leaves the
+   row and overlays the right edge when opened, so the transcript and composer
+   keep the full width and nothing is squeezed or covered at rest. */
+@container (max-width: 760px) {
+  .web-conversations {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    width: min(17rem, 85%);
+    min-width: 0;
+    box-shadow: var(--shadow-menu);
+  }
+}
+
+@container (max-width: 480px) {
+  .web-status-overlay {
+    left: var(--space-1);
+    right: var(--space-1);
+    bottom: calc(var(--space-1) + var(--touch-target));
+    max-width: none;
+  }
+  .web-zoom-overlay {
+    right: var(--space-1);
+    bottom: var(--space-1);
   }
 }
 

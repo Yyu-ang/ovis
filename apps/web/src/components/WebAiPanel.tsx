@@ -1,21 +1,29 @@
 import { useEffect, useRef, useState } from "react";
+import { PanelRight, Plus, X } from "lucide-react";
 import { ApiError } from "@ovis/sdk/host";
 import type { WebAiCommand, WebAiProvider, WebAiState, WebAiView } from "../../../../packages/protocol/web-ai.ts";
-import { MAX_TYPED_TEXT } from "../../../../packages/protocol/browser-control.ts";
+import type { AgentStatus } from "../../../../packages/protocol/protocol.ts";
 import { host } from "../lib/host.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import type { BrowserControlView as Driven } from "../lib/useBrowserControl.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RrwebView } from "./RrwebView.tsx";
-import { LensToggle } from "./LensToggle.tsx";
 import { Turn } from "./ChatTurn.tsx";
+import { Composer } from "./Composer.tsx";
+import { ComposerNotices, COMPOSER_NOTICE_ACTION_CLASS, type ComposerNoticeRow } from "./ComposerNotices.tsx";
 import type { ConversationTurn } from "../../../../packages/protocol/protocol.ts";
 import { WebZoomControl, useWebZoom } from "./WebZoom.tsx";
 import { serverIdOfPath } from "../lib/shellMode.ts";
 import { keepSelection, readKeptSelection } from "../lib/keptWebSelection.ts";
 import { inAndroidApp } from "../lib/nativeApp.ts";
+import { cn } from "./ui/cn.ts";
+import { composerDraftKey, composerDrafts } from "../lib/composerDraft.ts";
+import { useMachineId } from "../lib/machineContext.tsx";
+import { paneStorageId } from "../../../../packages/protocol/machines.ts";
 import "./WebAiPanel.css";
+import "./ChatView.css";
+import "./ChatTimeline.css";
 
 function statusText(status: WebAiState["status"], site: string, t: Translate): string {
   switch (status) {
@@ -40,6 +48,9 @@ interface Props {
   standalone?: boolean;
   external?: boolean;
   onStatus?: (state: WebAiState) => void;
+  /** Held by the tab strip's owner (WebTabs) so the header switch drives it; absent, the panel holds it. */
+  view?: WebAiView;
+  onViewChange?: (view: WebAiView) => void;
 }
 
 export function WebAiPanel(props: Props) {
@@ -48,40 +59,48 @@ export function WebAiPanel(props: Props) {
   return <ConnectedChat key={storageKey} {...props} pc={pc} storageKey={storageKey} />;
 }
 
-function ConnectedChat({ id, pane, active, driven, provider, standalone = false, external = false, onStatus, pc, storageKey }: Props & { pc: string; storageKey: string }) {
+/**
+ * A Web session's window, in the same form as an ordinary agent window (issue #125):
+ * the page side is the live surface (the terminal side of the header switch), the
+ * chat side is the ordinary chat window -- the same transcript frame, Turn rows and
+ * Composer -- with the site's own conversation list as a rail on the right.
+ */
+function ConnectedChat({ id, pane, active, driven, provider, standalone = false, external = false, onStatus, pc, storageKey, view: heldView, onViewChange }: Props & { pc: string; storageKey: string }) {
   const site = provider === "muse" ? "Muse" : "ChatGPT";
   const t = useT();
-  const [view, setView] = useState<WebAiView>(() => {
+  const [ownView, setOwnView] = useState<WebAiView>(() => {
     try { return standalone && window.localStorage.getItem(storageKey) === "chat" ? "chat" : "web"; }
     catch { return "web"; }
   });
+  const view = heldView ?? ownView;
   const chosen = useRef(false);
-  // Android's WebView can drop the localStorage write below when the app is force-stopped. What this
-  // PC kept is read once, and only while this person has not chosen a view of their own: a kept
-  // entry is the authority and localStorage is its mirror, so it stands even over a stale value.
+  const machineId = useMachineId();
+  // A header switch is this person's choice too: a kept view read late never stands over it.
+  const heldBefore = useRef(heldView);
+  if (heldView !== undefined && heldBefore.current !== undefined && heldBefore.current !== heldView) chosen.current = true;
+  heldBefore.current = heldView;
   useEffect(() => {
     if (!standalone || !inAndroidApp()) return;
     let stop = false;
     void readKeptSelection(pc).then((kept) => {
-      // A view belongs to the tab that was showing it and to nothing else: a tab this person opened
-      // since never inherits it, and one opened after this page went never receives it.
       if (stop || chosen.current || kept?.view == null || kept.tab !== id) return;
-      setView(kept.view);
+      if (onViewChange) onViewChange(kept.view); else setOwnView(kept.view);
       try { window.localStorage.setItem(storageKey, kept.view); } catch { /* session only */ }
     });
     return () => { stop = true; };
-  }, [id, pc, standalone, storageKey]);
+  }, [id, pc, standalone, storageKey, onViewChange]);
   const switchView = (next: WebAiView) => {
     chosen.current = true;
-    setView(next);
+    if (onViewChange) { onViewChange(next); return; }
+    setOwnView(next);
     if (!standalone) return;
     try { window.localStorage.setItem(storageKey, next); } catch { /* session only */ }
     if (inAndroidApp()) keepSelection(pc, { view: next });
   };
+  const [railOpen, setRailOpen] = useState(() => standalone && (typeof window === "undefined" || window.innerWidth > 900));
   const [snapshot, setSnapshot] = useState<WebAiState | null>(null);
   const [failure, setFailure] = useState("");
   const [actionError, setActionError] = useState<{ message: string; handBack?: boolean } | null>(null);
-  const [draft, setDraft] = useState("");
   const [zoom, setZoom] = useWebZoom(`ovis:web-ai-zoom:${pc}:${provider}`);
   const lastVisit = useRef<string | undefined>(undefined);
   const statusListener = useRef(onStatus);
@@ -98,15 +117,14 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   const selected = useRef(false);
   const verification = useRef(false);
   const accept = (next: WebAiState) => {
-    // A takeover can return a new snapshot. Only Retry may resume a paused check.
     if (verification.current) return;
     verification.current = next.status === "blocked";
-    if (verification.current) setView("web");
+    if (verification.current) switchView("web");
     if (next.conversation && lastVisit.current !== next.conversation.id) {
-      // A draft belongs to its destination. A different site conversation never inherits it.
       if (lastVisit.current) {
-        setDraft("");
         setActionError(null);
+        // A draft belongs to its destination: another conversation never inherits it.
+        composerDrafts.set(composerDraftKey(paneStorageId(machineId, id)), "", "replace");
       }
       following.current = true;
       lastVisit.current = next.conversation.id;
@@ -142,10 +160,8 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
             if (!stop.signal.aborted) setSnapshot(info);
           } catch { /* Keep the first failure. */ }
         } else {
-          // A restarted host may still have the panel but no running Chromium target.
           if (error instanceof ApiError && error.code === "browser_control_ended") {
             selected.current = false;
-            // Reconnect once to the same person-owned tab, never replay a task or refresh a challenge.
             if (standalone && !external && recover && !verification.current) await read(false);
             return;
           }
@@ -161,8 +177,8 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
     if (following.current && log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [view, snapshot?.messages]);
 
-  const run = async (command: Exclude<WebAiCommand, { op: "select" }>): Promise<void> => {
-    if (!active || sending.current) return;
+  const run = async (command: Exclude<WebAiCommand, { op: "select" }>): Promise<boolean> => {
+    if (!active || sending.current) return false;
     sending.current = true;
     setBusy(true);
     setActionError(null);
@@ -172,13 +188,12 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
         ? { ...command, conversation_id: expected } : command;
       const next = await host.browser.webAi(id, guarded);
       accept(next);
-      if (command.op === "send") {
-        following.current = true;
-        setDraft("");
-      }
-      if (command.op === "takeOver") setView("web");
+      if (command.op === "send" || command.op === "open") following.current = true;
+      if (command.op === "takeOver") switchView("web");
+      return true;
     } catch (error) {
       setActionError({ message: reason(error) });
+      return false;
     } finally {
       sending.current = false;
       setBusy(false);
@@ -194,81 +209,145 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   const person = driven.state?.control?.holder === "person";
   const destinationKnown = !standalone || !!snapshot?.conversation?.id;
   const ready = destinationKnown && active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
-  // The chat side is the existing chat page (issue #117): Web messages are adapted to the
-  // ConversationTurn shape ChatView renders, and the same Turn component draws them.
+  const agentStatus: AgentStatus | undefined = status === "generating" ? "working"
+    : status === "blocked" || status === "error" ? "blocked" : status === "complete" ? "done" : "idle";
   const turns: ConversationTurn[] = (snapshot?.messages ?? []).map(({ role, text }) => ({
     role, ts: null, parts: [{ kind: "text", text }],
   }));
-  return (
+  const conversations = snapshot?.conversations ?? [];
+  const retryNow = () => {
+    if (actionError?.handBack && person) { handBack(); return; }
+    verification.current = false;
+    if (status !== "blocked" || failure) selected.current = false;
+    setActionError(null);
+    setRetry(n => n + 1);
+  };
+  const reload = () => void run({ op: "reload" });
+  const canReload = !busy && destinationKnown && !!driven.state?.control;
+  const takeOver = agent && (person
+    ? <button type="button" className={COMPOSER_NOTICE_ACTION_CLASS} onClick={handBack}>{t("Let the agent continue")}</button>
+    : <button type="button" className={COMPOSER_NOTICE_ACTION_CLASS} disabled={!active || busy || !driven.state?.control}
+        onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>);
+  const notices: ComposerNoticeRow[] = [];
+  const alertText = actionError?.message || failure
+    || (status === "blocked" ? [statusText(status, site, t), snapshot?.detail].filter(Boolean).join(" ")
+      : snapshot?.detail || "");
+  if (alertText) notices.push({
+    id: "web-alert", priority: "activity", revision: alertText, warning: true, mark: null,
+    text: <>{alertText}{diagnostics && (failure || status === "error") &&
+      <span className="block text-text-dim">{t("Host")} · {diagnostics.host} · {diagnostics.browser ?? t("Browser missing")} · {diagnostics.proxy}</span>}</>,
+    actions: <>
+      {status === "error" && canReload &&
+        <button type="button" className={COMPOSER_NOTICE_ACTION_CLASS} disabled={busy} onClick={reload}>{t("Reload {site}", { site })}</button>}
+      <button type="button" className={COMPOSER_NOTICE_ACTION_CLASS} disabled={busy} onClick={retryNow}>{t("Retry")}</button>
+    </>,
+  });
+  else if (!ready && status !== "generating") notices.push({
+    id: "web-status", priority: "activity", revision: status, warning: false, mark: null,
+    text: <span role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>,
+    actions: <>{takeOver}{canReload && status !== "loading" &&
+      <button type="button" className={COMPOSER_NOTICE_ACTION_CLASS} disabled={busy} onClick={reload}>{t("Reload {site}", { site })}</button>}</>,
+  });
+  else if (agent) notices.push({
+    id: "web-agent", priority: "activity", revision: person ? "person" : "agent", warning: false, mark: null,
+    text: <span role="status">{statusText(status, site, t)}</span>,
+    actions: <>{takeOver}{canReload &&
+      <button type="button" className={COMPOSER_NOTICE_ACTION_CLASS} disabled={busy} onClick={reload}>{t("Reload {site}", { site })}</button>}</>,
+  });
+  const openConversation = (siteId: string | null) => {
+    if (busy || status === "generating") return;
+    void run({ op: "open", site_id: siteId });
+  };
+  const rail = <aside className="web-conversations" aria-label={t("Conversations")}>
+    <div className="web-conversations-head">
+      <span className="web-conversations-title">{t("Conversations")}</span>
+      <button type="button" className="icon-button" aria-label={t("New conversation")} title={t("New conversation")}
+        disabled={busy || status === "generating" || !destinationKnown} onClick={() => openConversation(null)}>
+        <Plus aria-hidden="true" />
+      </button>
+      <button type="button" className="icon-button" aria-label={t("Hide conversations")} title={t("Hide conversations")}
+        onClick={() => setRailOpen(false)}>
+        <X aria-hidden="true" />
+      </button>
+    </div>
+    <div className="web-conversations-list" role="list">
+      {conversations.map(entry => <button key={entry.site_id} type="button" role="listitem"
+        className={cn("web-conversation-row", entry.current && "is-current")}
+        aria-current={entry.current ? "true" : undefined}
+        title={entry.title || entry.site_id}
+        disabled={busy || status === "generating"}
+        onClick={() => { if (!entry.current) openConversation(entry.site_id); }}>
+        <span className="web-conversation-name">{entry.title || entry.site_id}</span>
+      </button>)}
+      {conversations.length === 0 &&
+        <p className="web-conversations-empty">{t("No conversations listed on the page yet.")}</p>}
+    </div>
+  </aside>;
+  if (view === "web") return (
     <section className="web-ai-panel min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
-      <div className="web-ai-tools">
-        <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
-          {/* The pane chat/terminal lens, unchanged (issue #117): its chat side shows the web
-              page, its terminal side shows the chat. No Web-only switch buttons. */}
-          <LensToggle view={view === "web" ? "chat" : "terminal"} peek={false} terminalAttach
-            title={label => label} onToggle={() => switchView(view === "web" ? "chat" : "web")} />
-          {view === "web" && <WebZoomControl zoom={zoom} onZoom={setZoom} />}
-          <span className="min-w-0 flex-auto truncate text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
+      <div className="web-ai-frame relative min-h-0 flex-auto overflow-auto">
+        {external
+          ? <RrwebView id={id} active={active} onInput={driven.input} zoom={zoom} />
+          : driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} zoom={zoom} {...(agent && { onHandBack: handBack })} touchInput />}
+        <div className="web-zoom-overlay"><WebZoomControl zoom={zoom} onZoom={setZoom} /></div>
+        {(status === "generating" || alertText || agent) && <div className="web-status-overlay" role="status">
+          <span className="min-w-0 truncate" role="status">{alertText || statusText(status, site, t)}</span>
+          {status === "generating" && <button type="button" className="btn" disabled={busy || !destinationKnown}
+            onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
           {agent && (person
-            ? view === "chat" && <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
-            : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control} onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>)}
-          {status === "generating" && <button type="button" className="btn" disabled={busy || !destinationKnown} onClick={() => void run({ op: "interrupt" })}>{t("Stop reply")}</button>}
-        </div>
-        {(!standalone || !!failure || status === "error" || !destinationKnown) && <details className="flex-none border-b border-border px-[var(--space-3)] py-[var(--space-1)] text-xs text-text-dim wrap-anywhere">
-          <summary className="cursor-pointer">{t("Host")} · {diagnostics?.host ?? "…"} · {diagnostics?.proxy ?? "…"}</summary>
-          <p>{!standalone && t("Agent browser") + " · "}{diagnostics ? diagnostics.browser ?? t("Browser missing") : "…"}</p>
-          <p>{snapshot?.url} · {id}</p>
-          <button type="button" className="btn" disabled={!active || busy || (external && !destinationKnown) || status === "blocked" || status === "generating" || !driven.state?.control} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>
-        </details>}
-        {(failure || actionError || snapshot?.detail || status === "blocked") && <div className="flex flex-wrap items-center gap-[var(--space-2)] p-[var(--space-2)] wrap-anywhere" role="alert">
-          <span className="min-w-0 flex-1">{actionError?.message || failure || snapshot?.detail}</span>
-          {status === "error" && destinationKnown && driven.state?.control && <button type="button" className="btn" disabled={busy} onClick={() => void run({ op: "reload" })}>{t("Reload {site}", { site })}</button>}
-          <button type="button" className="btn" disabled={busy} onClick={() => {
-            if (actionError?.handBack && person) { handBack(); return; }
-            verification.current = false;
-            if (status !== "blocked" || failure) selected.current = false;
-            setActionError(null);
-            setRetry(n => n + 1);
-          }}>{t("Retry")}</button>
+            ? <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
+            : <button type="button" className="btn" disabled={!active || busy || !driven.state?.control}
+                onClick={() => void run({ op: "takeOver" })}>{t("Take over page")}</button>)}
+          {alertText && <button type="button" className="btn" disabled={busy} onClick={retryNow}>{t("Retry")}</button>}
         </div>}
       </div>
-      {view === "web" ? (
-        <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
-          {external
-            ? <RrwebView id={id} active={active} onInput={driven.input} zoom={zoom} />
-            : driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} zoom={zoom} {...(agent && { onHandBack: handBack })} touchInput />}
-        </div>
-      ) : <>
-        <div ref={log} className="chat-transcript min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {
-          following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-        }}>
-          {snapshot?.conversation && <header className="mb-[var(--space-3)] break-words text-xs text-text-dim">
-            <strong className="block text-sm text-text-strong">{snapshot.conversation.title || site}</strong>
-            <span className="wrap-anywhere">{snapshot.conversation.url} · {snapshot.conversation.site_id ?? snapshot.conversation.id}</span>
-          </header>}
-          {snapshot?.partial && <p className="text-xs text-text-dim">{t("Some items are only available in Web view.")}</p>}
-          <div role="log" aria-busy={status === "generating"} key={snapshot?.conversation?.id}>
-            {turns.map((turn, index) => (
-              <Turn key={index} paneId={id} agent={provider} turn={turn} rowKey={`${id}-${index}`}
-                live={index === turns.length - 1 && status === "generating"}
-                waiting={index === turns.length - 1 && status === "generating"} showThinking={false} />
-            ))}
+    </section>
+  );
+  return (
+    <section className="web-ai-panel is-chat min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
+      <div className="web-chat-body">
+        <div className="chat-frame web-chat-frame">
+          <div className="chat-frame-body">
+            <div ref={log} className="chat-view" role="log" aria-label={site} aria-busy={status === "generating"}
+              onScroll={({ currentTarget: box }) => {
+                following.current = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+              }}>
+              <div className="chat-transcript" key={snapshot?.conversation?.id}>
+                {snapshot?.partial && <p className="chat-inline-state">{t("Some items are only available in Web view.")}</p>}
+                {turns.map((turn, index) => (
+                  <Turn key={index} paneId={id} agent={provider} turn={turn} rowKey={`${id}-${index}`}
+                    live={index === turns.length - 1 && status === "generating"}
+                    waiting={index === turns.length - 1 && status === "generating"} showThinking={false} />
+                ))}
+                {turns.length === 0 && <div className="chat-empty"><p role="status">{statusText(status, site, t)}</p></div>}
+              </div>
+            </div>
           </div>
         </div>
-        <form className="flex flex-none items-end gap-[var(--space-2)] border-t border-border p-[var(--space-2)]" onSubmit={event => {
-          event.preventDefault();
-          if (ready && draft.trim()) void run({ op: "send", text: draft });
-        }}>
-          <textarea className="min-w-0 flex-1 resize-none rounded-md border border-border bg-input p-[var(--space-2)] [@media(pointer:coarse)]:text-base" data-remote-keys="" rows={2} maxLength={MAX_TYPED_TEXT}
-            aria-label={t("Message {site}", { site })} placeholder={t("Message {site}", { site })} value={draft} disabled={busy} onChange={event => setDraft(event.target.value)}
-            onKeyDown={event => {
-              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
-              event.preventDefault();
-              event.currentTarget.form?.requestSubmit();
-            }} />
-          <button className="btn btn-primary" type="submit" disabled={!ready || !draft.trim()}>{t("Send")}</button>
-        </form>
-      </>}
+        {railOpen ? rail : <button type="button" className="icon-button web-conversations-toggle"
+          aria-label={t("Show conversations")} title={t("Show conversations")} onClick={() => setRailOpen(true)}>
+          <PanelRight aria-hidden="true" />
+        </button>}
+      </div>
+      <Composer
+        key={id}
+        paneId={id}
+        paneFeatures={false}
+        active={active}
+        autoFocus={active}
+        agent={provider === "muse" ? "muse" : "ChatGPT"}
+        agentStatus={agentStatus}
+        connected={ready || status === "generating"}
+        notices={notices.length > 0
+          ? <ComposerNotices notices={notices} onDismiss={() => {}} />
+          : null}
+        onSend={async (text) => {
+          if (!ready) return statusText(status, site, t);
+          return await run({ op: "send", text });
+        }}
+        onAbort={() => void run({ op: "interrupt" })}
+        onUploadImage={async () => { throw new Error(t("Attachments are not available in a Web session.")); }}
+      />
     </section>
   );
 }

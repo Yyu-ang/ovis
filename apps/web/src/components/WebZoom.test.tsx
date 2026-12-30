@@ -42,7 +42,9 @@ it("lists Web sessions only under their own host, named (issue #117)", async () 
   expect(groups.length).toBe(1);
   expect(groups[0]!.getAttribute("data-web-sessions")).toBe("local");
   expect(groups[0]!.textContent).toContain("Desk");
-  expect(groups[0]!.querySelectorAll("button[aria-pressed]").length).toBe(2);
+  // the ordinary agent row's form (issue #125): agent-item rows with a mark and context
+  expect(groups[0]!.querySelectorAll("li.agent-item .agent-select .sidebar-mark").length).toBe(2);
+  expect(groups[0]!.querySelectorAll(".agent-context").length).toBe(2);
 });
 
 function ZoomProbe() {

@@ -12,6 +12,7 @@ export interface WebAiTarget {
 export type WebAiOperation =
   | { op: "snapshot" }
   | { op: "type" | "submit"; text: string; target: WebAiTarget }
+  | { op: "open"; site_id: string | null }
   | { op: "stop"; target: WebAiTarget };
 
 export interface Snapshot {
@@ -27,6 +28,7 @@ export interface Snapshot {
   ready: boolean;
   blocked: boolean;
   failed: boolean;
+  conversations?: { site_id: string; title: string; current?: boolean }[];
 }
 
 // Site differences stay in the DOM adapter. The task lifecycle and control holder are shared.
@@ -121,6 +123,18 @@ export function runWebAiOperation(provider: WebAiProvider, op: WebAiOperation): 
     user = (rows as any).findLast((row: any) => row.role === "user")?.node;
   }
 
+  // The site's own conversation list, from its sidebar links: both sites address a
+  // conversation as /c/<id>. Titles are the link's visible words; nothing else is read.
+  const conversations: { site_id: string; title: string; current?: boolean }[] = [];
+  for (const link of document.querySelectorAll('a[href]')) {
+    if (conversations.length >= 60) break;
+    let path = "";
+    try { const url = new URL(link.href); if (url.origin !== location.origin) continue; path = url.pathname; } catch { continue; }
+    const siteId = path.match(/^\/c\/([a-zA-Z0-9_-]+)$/)?.[1];
+    if (!siteId || conversations.some(entry => entry.site_id === siteId)) continue;
+    const title = (link.innerText || link.getAttribute("aria-label") || "").trim().split("\n")[0]?.trim().slice(0, 160) ?? "";
+    conversations.push({ site_id: siteId, title, ...(path === location.pathname && { current: true }) });
+  }
   const nav = (globalThis as any).navigation;
   const current = {
     // Never transport query strings, fragments, browser storage or credentials. The Navigation
@@ -141,8 +155,25 @@ export function runWebAiOperation(provider: WebAiProvider, op: WebAiOperation): 
         /just a moment|checking your browser|verify you are human|请稍候/i.test(document.title) ||
         [...document.querySelectorAll("button,a")].some((e: any) => visible(e) && /^(登录|Log in|Sign in)$/i.test(e.innerText)))),
     failed: !!find('[data-testid="conversation-turn-error"],[data-testid="error-message"],#main-frame-error'),
+    conversations,
   };
   if (op.op === "snapshot") return current;
+  if (op.op === "open") {
+    if (current.blocked) return false;
+    if (op.site_id === null) {
+      if (location.pathname === "/") return true;
+      location.assign(location.origin + "/");
+      return true;
+    }
+    if (!/^[a-zA-Z0-9_-]+$/.test(op.site_id)) return false;
+    if (location.pathname === "/c/" + op.site_id) return true;
+    const link = [...document.querySelectorAll('a[href]')].find((a: any) => {
+      try { const url = new URL(a.href); return url.origin === location.origin && url.pathname === "/c/" + op.site_id; }
+      catch { return false; }
+    });
+    if (link) link.click(); else location.assign(location.origin + "/c/" + op.site_id);
+    return true;
+  }
   const expected = op.target;
   const users = messages.filter(m => m.role === "user");
   if (current.blocked || current.failed || current.url !== expected.url || current.key !== expected.key ||

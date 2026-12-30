@@ -484,7 +484,7 @@ export class BrowserControls {
     const panel = this.options.panels.get(panelId);
     if (!isWebAiUrl(panel.url)) throw new BrowserPanelRefused("browser_not_web");
     const control = key === null ? this.controls.get(panelId) : this.keyed(panelId, key);
-    if (key !== null && control?.standalone && (command.op === "reload" || command.op === "takeOver")) {
+    if (key !== null && control?.standalone && (command.op === "reload" || command.op === "takeOver" || command.op === "open")) {
       throw new BrowserPanelRefused("browser_control_person_only");
     }
     const diagnostics = webAiDiagnostics();
@@ -517,7 +517,7 @@ export class BrowserControls {
       throw new ActionFailed("Read the current conversation before acting.");
     }
     const page = control.page;
-    const changes = command.op === "send" || command.op === "interrupt" || command.op === "reload";
+    const changes = command.op === "send" || command.op === "interrupt" || command.op === "reload" || command.op === "open";
     if (command.op === "takeOver") this.hold(control, Infinity);
     else if (changes && key === null) this.hold(control, this.now() + PERSON_HOLD_MS);
     const turn = control.turn;
@@ -526,7 +526,7 @@ export class BrowserControls {
       if (key !== null) this.keyed(panelId, key);
       if (key !== null) this.agentTurn(control, turn);
       if (!changes) return;
-      if (command.op !== "reload" && webAiProvider(page.url()) !== webAiProvider(panel.url)) {
+      if (command.op !== "reload" && command.op !== "open" && webAiProvider(page.url()) !== webAiProvider(panel.url)) {
         throw new ActionFailed("Return to the original Web AI site before acting.");
       }
       if (key === null && turn !== control.turn) throw new BrowserPanelRefused("browser_control_paused");
