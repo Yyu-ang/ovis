@@ -27,6 +27,8 @@ Flags:
   --context              print the detected machine, workspace, AI, pane and session, then exit
   --machine <name|id>    override the machine
   --workspace <id|name>  override the workspace
+  --project <name>       override the project identity shown on the notification card
+  --folder <name>        override the folder identity (default: basename of the pane working directory)
   --ai <agent>           agent kind/name from Settings → Agents discovery (e.g. pi, claude, muse); unknown agents are refused
   --pane <pane_id>       override the pane
   --session <id>         override the session
@@ -67,11 +69,15 @@ export interface PaneLike {
   readonly agent?: string | null;
   readonly display_agent?: string | null;
   readonly agent_session?: { readonly value?: string | null } | null;
+  readonly cwd?: string | null;
+  readonly foreground_cwd?: string | null;
 }
 
 export interface ReportExplicit {
   readonly machine?: string;
   readonly workspace?: string;
+  readonly project?: string;
+  readonly folder?: string;
   readonly ai?: string;
   readonly pane?: string;
   readonly session?: string;
@@ -105,6 +111,8 @@ const VALUE_FLAGS: Readonly<Record<string, keyof ReportExplicit | "type" | "deta
   "--body-file": "detailFile",
   "--machine": "machine",
   "--workspace": "workspace",
+  "--project": "project",
+  "--folder": "folder",
   "--ai": "ai",
   "--pane": "pane",
   "--session": "session",
@@ -191,6 +199,8 @@ export interface ResolvedReportContext {
   readonly machine_id?: string;
   readonly workspace: string;
   readonly workspace_id?: string;
+  readonly project?: string;
+  readonly folder?: string;
   readonly ai: string;
   readonly ai_id: string;
   readonly session_id?: string;
@@ -308,6 +318,15 @@ export function resolveReportContext(input: {
     return { ok: false, code: "ai_unknown", message: `Unknown agent "${ai}": reports carry only agents Ovis discovers (Settings → Agents). Known agents: ${knownReportAgentList()}.` };
   }
 
+  // Source identity for the card: folder is the basename of the reporting pane's working
+  // directory; project defaults to the workspace label (herdr names a workspace after its
+  // project folder) and falls back to the folder. Anything still unknown stays absent and
+  // the UI labels it unknown instead of guessing.
+  const paneCwd = (pane?.foreground_cwd ?? pane?.cwd ?? "").trim();
+  const paneFolder = paneCwd.split(/[\\/]+/).filter((part) => part.length > 0).pop();
+  const folder = explicit.folder?.trim() || paneFolder;
+  const project = explicit.project?.trim() || (workspace !== "unknown" ? workspace : folder);
+
   const explicitSession = explicit.session?.trim() || undefined;
   const paneSession = pane?.agent_session?.value?.trim() || undefined;
   const sessionId = explicitSession ?? paneSession;
@@ -316,6 +335,7 @@ export function resolveReportContext(input: {
   const context: ResolvedReportContext = {
     machine, ...(machineId === undefined ? {} : { machine_id: machineId }),
     workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+    ...(project === undefined ? {} : { project }), ...(folder === undefined ? {} : { folder }),
     ai: identity.ai, ai_id: identity.ai_id,
     ...(sessionId === undefined ? {} : { session_id: sessionId }),
     ...(paneId === undefined ? {} : { pane_id: paneId }),
@@ -351,6 +371,8 @@ export function buildReportInput(context: ResolvedReportContext, options: {
     ...(context.machine_id === undefined ? {} : { machine_id: context.machine_id }),
     workspace: context.workspace,
     ...(context.workspace_id === undefined ? {} : { workspace_id: context.workspace_id }),
+    ...(context.project === undefined ? {} : { project: context.project }),
+    ...(context.folder === undefined ? {} : { folder: context.folder }),
     ai: context.ai, ai_id: context.ai_id,
     ...(context.session_id === undefined ? {} : { session_id: context.session_id }),
     ...(context.pane_id === undefined ? {} : { pane_id: context.pane_id }),

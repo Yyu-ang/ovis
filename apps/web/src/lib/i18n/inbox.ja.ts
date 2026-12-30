@@ -1,4 +1,5 @@
 export const INBOX_JA: Record<string, string> = {
+  "Folder": "フォルダー",
   "Unread": "未読",
   "Updated": "更新済み",
   "AI": "AI",

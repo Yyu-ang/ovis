@@ -237,6 +237,8 @@ export class InboxStore {
       ...(input.machine_id === undefined ? {} : { machine_id: input.machine_id }),
       workspace: input.workspace,
       ...(input.workspace_id === undefined ? {} : { workspace_id: input.workspace_id }),
+      ...(input.project === undefined ? {} : { project: input.project }),
+      ...(input.folder === undefined ? {} : { folder: input.folder }),
       ai: input.ai,
       ...(input.ai_id === undefined ? {} : { ai_id: input.ai_id }),
       ...(input.session_id === undefined ? {} : { session_id: input.session_id }),
@@ -280,7 +282,7 @@ export class InboxStore {
       if (filter.type !== undefined && item.type !== filter.type) return false;
       if (filter.requirement_id !== undefined && item.requirement_id !== filter.requirement_id) return false;
       if (query !== undefined && query !== "") {
-        const haystack = `${item.id}\n${item.body}\n${item.detail ?? ""}\n${item.machine}\n${item.machine_id ?? ""}\n${item.workspace}\n${item.ai}\n${item.type}\n${item.requirement_id ?? ""}`.toLowerCase();
+        const haystack = `${item.id}\n${item.body}\n${item.detail ?? ""}\n${item.machine}\n${item.machine_id ?? ""}\n${item.workspace}\n${item.project ?? ""}\n${item.folder ?? ""}\n${item.ai}\n${item.type}\n${item.requirement_id ?? ""}`.toLowerCase();
         if (!haystack.includes(query)) return false;
       }
       return true;

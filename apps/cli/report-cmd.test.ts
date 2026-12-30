@@ -14,7 +14,7 @@ const MACHINES: readonly MachineLike[] = [
     snapshot: {
       workspaces: [{ workspace_id: "w1", label: "ovis" }, { workspace_id: "w2", label: "docs" }],
       panes: [
-        { pane_id: "w1:p1", workspace_id: "w1", agent: "claude", display_agent: "Claude Code", agent_session: { value: "sess-123" } },
+        { pane_id: "w1:p1", workspace_id: "w1", agent: "claude", display_agent: "Claude Code", agent_session: { value: "sess-123" }, cwd: "E:\\code\\ovis" },
         { pane_id: "w2:p2", workspace_id: "w2", agent: "codex", display_agent: null, agent_session: null },
       ],
     },
@@ -61,7 +61,7 @@ describe("resolveReportContext source detection", () => {
     if (!result.ok) return;
     expect(result.context).toMatchObject({
       machine: "xyp", machine_id: "0123456789abcdef0123456789abcdef",
-      workspace: "ovis", workspace_id: "w1", ai: "Claude Code", ai_id: "claude", session_id: "sess-123", pane_id: "w1:p1", time: now,
+      workspace: "ovis", workspace_id: "w1", project: "ovis", folder: "ovis", ai: "Claude Code", ai_id: "claude", session_id: "sess-123", pane_id: "w1:p1", time: now,
       sources: { machine: "local", workspace: "env", ai: "pane", pane: "env", session: "pane" },
     });
   });
