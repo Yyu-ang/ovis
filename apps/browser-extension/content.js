@@ -73,10 +73,41 @@ if (!window.__ovisRrweb) {
   }, 500);
 
   const protectedTarget = (el) => !el || el.closest?.("iframe,object,embed,input[type=password],input[type=file]");
+  // Co-browsing addressing: the replay names the element by its rrweb mirror node id, and the same
+  // id resolves here through record.mirror, so a click lands on that node whatever size either
+  // window is. A named node that is gone, retagged (a stale id from before a fresh snapshot) or
+  // protected fails instead of guessing by coordinates. Coordinates remain only for input that
+  // names no node (an older panel).
+  function nodeTarget(action) {
+    if (action.nodeId === undefined) return null;
+    const node = record.mirror?.getNode(action.nodeId);
+    if (!node || node.nodeType !== 1 || node.tagName !== action.nodeTag || !node.isConnected
+      || protectedTarget(node)) throw new Error("Unavailable");
+    return node;
+  }
+  const editableOf = (el) => el?.closest?.('[contenteditable="true"],textarea,input:not([type=password]):not([type=file])') ?? null;
+  function focusNode(action) {
+    const node = nodeTarget(action);
+    if (!node) return null;
+    const inner = node.querySelectorAll?.('[contenteditable="true"],textarea,input:not([type=password]):not([type=file])');
+    const target = editableOf(node) ?? (inner?.length === 1 ? inner[0] : node);
+    if (protectedTarget(target)) throw new Error("Unavailable");
+    if (typeof target.focus === "function") target.focus({ preventScroll: true });
+    return target;
+  }
   function click(action) {
-    const x = action.x / CONTROL_VIEWPORT.width * innerWidth;
-    const y = action.y / CONTROL_VIEWPORT.height * innerHeight;
-    const el = document.elementFromPoint(x, y);
+    const named = nodeTarget(action);
+    let el, x, y;
+    if (named) {
+      el = named;
+      const rect = el.getBoundingClientRect();
+      x = rect.left + (action.fx ?? 0.5) * rect.width;
+      y = rect.top + (action.fy ?? 0.5) * rect.height;
+    } else {
+      x = action.x / CONTROL_VIEWPORT.width * innerWidth;
+      y = action.y / CONTROL_VIEWPORT.height * innerHeight;
+      el = document.elementFromPoint(x, y);
+    }
     if (protectedTarget(el)) throw new Error("Unavailable");
     const init = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button: 0, buttons: 1, view: window };
     el.dispatchEvent(new PointerEvent("pointerdown", { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true }));
@@ -87,7 +118,7 @@ if (!window.__ovisRrweb) {
     el.dispatchEvent(new MouseEvent("click", { ...init, buttons: 0 }));
   }
   function scroll(action) {
-    let el = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+    let el = nodeTarget(action) ?? document.elementFromPoint(innerWidth / 2, innerHeight / 2);
     while (el && el !== document.body) {
       const style = getComputedStyle(el);
       if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight) {
@@ -99,7 +130,8 @@ if (!window.__ovisRrweb) {
     }
     window.scrollBy(action.dx, action.dy);
   }
-  function insertText(text) {
+  function insertText(text, action) {
+    if (action) focusNode(action);
     const el = document.activeElement;
     if (protectedTarget(el) || el === document.body) throw new Error("Unavailable");
     if (document.execCommand("insertText", false, text)) return;
@@ -112,7 +144,8 @@ if (!window.__ovisRrweb) {
     }
     throw new Error("Unavailable");
   }
-  function press(key) {
+  function press(key, action) {
+    if (action) focusNode(action);
     const el = document.activeElement;
     if (protectedTarget(el)) throw new Error("Unavailable");
     const init = { key, code: key, bubbles: true, cancelable: true, composed: true };
@@ -120,7 +153,11 @@ if (!window.__ovisRrweb) {
     // Synthetic keys have no default editing behavior; do the edit the key means, unless the
     // page handled the key itself (Enter-to-send in a chat editor is the page's handler).
     if (notPrevented) {
-      if (key.length === 1) insertText(key);
+      // Enter or Space on a button is its activation, as a real key press would be.
+      if ((key === "Enter" || key === "Space") && el.closest?.('button,[role="button"]') && !editableOf(el)) {
+        el.closest('button,[role="button"]').dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: window }));
+      }
+      else if (key.length === 1) insertText(key);
       else if (key === "Enter" && el !== document.body) document.execCommand("insertText", false, "\n");
       else if (key === "Space") insertText(" ");
       else if (key === "Backspace") document.execCommand("delete");
@@ -143,8 +180,8 @@ if (!window.__ovisRrweb) {
     if (!parsed) throw new Error("Unavailable");
     if (parsed.kind === "click") click(parsed);
     else if (parsed.kind === "scroll") scroll(parsed);
-    else if (parsed.kind === "text") insertText(parsed.text);
-    else press(parsed.key);
+    else if (parsed.kind === "text") insertText(parsed.text, parsed);
+    else press(parsed.key, parsed);
   }
 
   port.onMessage.addListener((message) => {

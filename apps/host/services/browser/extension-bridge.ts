@@ -213,6 +213,7 @@ export class ExtensionBridge {
         return ask({ kind: "chat", operation: op });
       },
       click: async (x, y, beforePress) => { beforePress?.(); await input({ kind: "click", x, y }); },
+      personInput: async action => { await input(action); },
       type: text => input({ kind: "text", text }),
       press: key => input({ kind: "press", key }),
       scroll: (dx, dy) => input({ kind: "scroll", dx, dy }),

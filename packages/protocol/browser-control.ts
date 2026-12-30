@@ -193,11 +193,21 @@ export type ActionResult =
   | { kind: "done"; url: string; title: string };
 
 /** The person's input in the panel, in the page's own CSS pixels. */
+/**
+ * Where in the recorded page the person acted, for a co-browsed tab (the rrweb replay): the rrweb
+ * mirror node id of the element under the pointer (or last clicked, for typing), its tag name as a
+ * stale-id guard, and for a click the point inside that element as fractions of its box. The
+ * extension resolves the id in the original tab (record.mirror) and acts on that node, so the
+ * replay's size never shifts a click onto a neighbour. Absent for the agent browser's page, which
+ * the person drives by coordinates in CONTROL_VIEWPORT.
+ */
+export interface PersonNode { nodeId: number; nodeTag: string; fx?: number; fy?: number }
+
 export type PersonInput =
-  | { kind: "click"; x: number; y: number }
-  | { kind: "scroll"; dx: number; dy: number }
-  | { kind: "press"; key: string }
-  | { kind: "text"; text: string };
+  | ({ kind: "click"; x: number; y: number } & Partial<PersonNode>)
+  | ({ kind: "scroll"; dx: number; dy: number } & Partial<PersonNode>)
+  | ({ kind: "press"; key: string } & Partial<PersonNode>)
+  | ({ kind: "text"; text: string } & Partial<PersonNode>);
 
 /** Keys `press` sends by name; any other key is one character. */
 export const NAMED_KEYS = ["Enter", "Tab", "Space", "Backspace", "Delete", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"] as const;
@@ -242,14 +252,31 @@ export function agentAction(value: unknown): AgentAction | null {
   }
 }
 
+const NODE_KEYS = ["nodeId", "nodeTag", "fx", "fy"];
+const isFraction = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+/** The node part of a person's input, or null when it names no node, or undefined when it is malformed. */
+function personNode(input: Record<string, unknown>): PersonNode | null | undefined {
+  const { nodeId, nodeTag, fx, fy } = input;
+  if (nodeId === undefined && nodeTag === undefined && fx === undefined && fy === undefined) return null;
+  if (!Number.isSafeInteger(nodeId) || (nodeId as number) <= 0
+    || typeof nodeTag !== "string" || !/^[A-Z][A-Z0-9-]{0,31}$/.test(nodeTag)
+    || (fx !== undefined && !isFraction(fx)) || (fy !== undefined && !isFraction(fy))
+    || (fx === undefined) !== (fy === undefined)) return undefined;
+  return { nodeId: nodeId as number, nodeTag, ...(fx === undefined ? {} : { fx, fy: fy as number }) };
+}
+
 /** The person's input as the wire carries it, or null for anything else. */
 export function personInput(value: unknown): PersonInput | null {
   const input = record(value);
-  switch (input?.["kind"]) {
-    case "click": return only(input, ["kind", "x", "y"]) && isPoint(input["x"], input["y"]) ? { kind: "click", x: input["x"] as number, y: input["y"] as number } : null;
-    case "scroll": return only(input, ["kind", "dx", "dy"]) && isDelta(input["dx"]) && isDelta(input["dy"]) ? { kind: "scroll", dx: input["dx"], dy: input["dy"] } : null;
-    case "press": return only(input, ["kind", "key"]) && isKey(input["key"]) ? { kind: "press", key: input["key"] } : null;
-    case "text": return only(input, ["kind", "text"]) && isText(input["text"], MAX_TYPED_TEXT) ? { kind: "text", text: input["text"] } : null;
+  if (input === null) return null;
+  const node = personNode(input);
+  if (node === undefined) return null;
+  const at = node === null ? {} : node;
+  switch (input["kind"]) {
+    case "click": return only(input, ["kind", "x", "y", ...NODE_KEYS]) && isPoint(input["x"], input["y"]) ? { kind: "click", x: input["x"] as number, y: input["y"] as number, ...at } : null;
+    case "scroll": return only(input, ["kind", "dx", "dy", ...NODE_KEYS]) && isDelta(input["dx"]) && isDelta(input["dy"]) ? { kind: "scroll", dx: input["dx"], dy: input["dy"], ...at } : null;
+    case "press": return only(input, ["kind", "key", ...NODE_KEYS]) && isKey(input["key"]) ? { kind: "press", key: input["key"], ...at } : null;
+    case "text": return only(input, ["kind", "text", ...NODE_KEYS]) && isText(input["text"], MAX_TYPED_TEXT) ? { kind: "text", text: input["text"], ...at } : null;
     default: return null;
   }
 }

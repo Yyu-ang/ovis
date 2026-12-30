@@ -30,7 +30,31 @@ async function main() {
       throw Error("Timed out");
     };
     const fixture = '<html><title>Fixture</title><body><div role="button"><textarea style="position:fixed;left:12px;top:12px" aria-label="Message"></textarea><button aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'textarea\').value">Send</button></div><output></output><div style="height:1900px"></div></body></html>';
-    if (!live) await context.route("https://**/*", route => route.fulfill({ contentType: "text/html", body: fixture }));
+    // The ChatGPT shape the fixed operations read: author-role turns, a ProseMirror editor in a
+    // form, and its send button. Both fixtures are intercepted locally; no account is involved.
+    const chatgptFixture = '<html><title>Fixture</title><body><main>'
+      + '<div data-message-author-role="user" data-message-id="u1"><div class="whitespace-pre-wrap">hello</div></div>'
+      + '<div data-message-author-role="assistant"><div class="markdown">hi there</div></div></main>'
+      + '<form><div class="ProseMirror" role="textbox" contenteditable="true" id="prompt-textarea" style="position:fixed;left:12px;top:120px;width:300px;height:60px"></div>'
+      + '<button type="button" data-testid="send-button" aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'.ProseMirror\').innerText">Send</button></form>'
+      + '<output></output><div style="height:1900px"></div></body></html>';
+    if (!live) await context.route("https://**/*", route => route.fulfill({
+      contentType: "text/html",
+      body: new URL(route.request().url()).hostname === "chatgpt.com" ? chatgptFixture : fixture,
+    }));
+    // rrweb mirror node ids from a FullSnapshot, as the replay names elements by them.
+    interface Serialized { id: number; tagName?: string; attributes?: Record<string, string>; childNodes?: Serialized[] }
+    const nodeIdOf = (snapshot: unknown, tag: string, label: string): number => {
+      const walk = (node: Serialized): number => {
+        if (node.tagName === tag && (node.attributes?.["aria-label"] === label || node.attributes?.id === label)) return node.id;
+        for (const child of node.childNodes ?? []) { const found = walk(child); if (found) return found; }
+        return 0;
+      };
+      const rootNode = (snapshot as { data: { node: Serialized } }).data.node;
+      const id = walk(rootNode);
+      assert(id > 0, `no ${tag} ${label} in rrweb snapshot`);
+      return id;
+    };
     const a = context.pages()[0]!;
     if (!live) await a.goto("https://muse.ai/c/a?private=never-sent");
     const authorize = async (tab: typeof a, code: string) => {
@@ -111,10 +135,12 @@ async function main() {
     let width = 0;
     let exited = 0;
     const recorded: number[] = [];
+    let snapshot: unknown = null;
     const page = await bridge.open(target.id, { onExit: () => { exited++; }, onFrame: () => {}, onRrweb: event => {
       const e = event as { type: number; data: { width?: number } };
       recorded.push(e.type);
       if (e.type === 4) width = e.data.width ?? 0;
+      if (e.type === 2) snapshot = event;
     } });
     await wait(() => recorded.includes(2));
     console.log("Edge first rrweb full snapshot, meta width", width, "ms including popup", Math.round(performance.now() - started));
@@ -131,6 +157,22 @@ async function main() {
     await page.scroll(0, 250);
     await a.waitForFunction(() => window.scrollY > 0);
     console.log("Live click, text, key and wheel reached the authorized tab");
+    // Co-browsing by rrweb node id: the tab is 970 wide, the control viewport 1280, and the
+    // coordinates sent here are deliberately wrong (0,0). Only the node id can land these.
+    await a.evaluate(() => { window.scrollTo(0, 0); document.querySelector("textarea")!.value = ""; });
+    const editorNode = nodeIdOf(snapshot, "textarea", "Message");
+    const sendNode = nodeIdOf(snapshot, "button", "Send");
+    await page.personInput!({ kind: "click", x: 0, y: 0, nodeId: editorNode, nodeTag: "TEXTAREA", fx: 0.5, fy: 0.5 });
+    await page.personInput!({ kind: "text", text: "by node", nodeId: editorNode, nodeTag: "TEXTAREA" });
+    await page.personInput!({ kind: "press", key: "!", nodeId: editorNode, nodeTag: "TEXTAREA" });
+    assert.equal(await a.locator("textarea").inputValue(), "by node!");
+    await page.personInput!({ kind: "scroll", dx: 0, dy: 300, nodeId: editorNode, nodeTag: "TEXTAREA" });
+    await a.waitForFunction(() => window.scrollY > 0);
+    await assert.rejects(page.personInput!({ kind: "click", x: 0, y: 0, nodeId: 999999, nodeTag: "BUTTON" }));
+    await assert.rejects(page.personInput!({ kind: "click", x: 0, y: 0, nodeId: sendNode, nodeTag: "TEXTAREA" }));
+    await page.personInput!({ kind: "click", x: 0, y: 0, nodeId: sendNode, nodeTag: "BUTTON", fx: 0.5, fy: 0.5 });
+    assert.equal(await a.locator("output").textContent(), "by node!");
+    console.log("Node-addressed click, text, key, scroll and send reached the Muse fixture tab");
     await a.locator("textarea").fill("");
     const text = "Tab A test " + String.fromCharCode(34) + "); throw new Error(0); //";
     const sent = await chat.run(page, { op: "send", text, conversation_id: state.conversation!.id }, () => {});
@@ -203,6 +245,33 @@ async function main() {
     await a.close();
     await wait(() => !bridge.list().length);
     console.log("Cross-provider revoke, focus, detach without closing, reconnect with new ID, close passed");
+
+    // ChatGPT fixture: the same grant, chat operations and node addressing on the other site.
+    assert(await authorize(b, bridge.pair().code));
+    const gptTarget = bridge.list().at(-1)!;
+    let gptSnapshot: unknown = null;
+    const gptPage = await bridge.open(gptTarget.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => {
+      if ((event as { type: number }).type === 2) gptSnapshot = event;
+    } });
+    await wait(() => gptSnapshot !== null);
+    const gptChat = new WebAiPage(gptTarget.url);
+    const gptState = await gptChat.run(gptPage, { op: "state" }, () => {});
+    assert.ok(gptState.status === "ready" || gptState.status === "complete", gptState.status);
+    assert.equal(gptState.messages.at(-1)?.text, "hi there");
+    const gptEditor = nodeIdOf(gptSnapshot, "div", "prompt-textarea");
+    const gptSend = nodeIdOf(gptSnapshot, "button", "Send");
+    await gptPage.personInput!({ kind: "click", x: 0, y: 0, nodeId: gptEditor, nodeTag: "DIV", fx: 0.5, fy: 0.5 });
+    await gptPage.personInput!({ kind: "text", text: "gpt by node", nodeId: gptEditor, nodeTag: "DIV" });
+    await b.waitForFunction(() => document.querySelector(".ProseMirror")?.textContent?.includes("gpt by node"));
+    await gptPage.personInput!({ kind: "click", x: 0, y: 0, nodeId: gptSend, nodeTag: "BUTTON", fx: 0.5, fy: 0.5 });
+    assert.equal(await b.locator("output").textContent(), "gpt by node");
+    await b.evaluate(() => { document.querySelector(".ProseMirror")!.textContent = ""; });
+    const gptSent = await gptChat.run(gptPage, { op: "send", text: "gpt chat op", conversation_id: gptState.conversation!.id }, () => {});
+    assert.notEqual(gptSent.status, "blocked");
+    assert.equal(await b.locator("output").textContent(), "gpt chat op");
+    console.log("ChatGPT fixture state, chat send and node-addressed input passed");
+    bridge.disconnect(gptTarget.id);
+    await wait(() => !bridge.list().length);
 
     // A protected field appearing while rrweb records revokes the grant; the tab stays usable.
     // (The reconnect above left one tab authorized; reauthorize the other fixture tab.)
