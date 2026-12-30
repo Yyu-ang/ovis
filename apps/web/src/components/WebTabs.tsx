@@ -11,7 +11,7 @@ import { LOCAL_MACHINE, pcAlertKey, type Machine } from "../../../../packages/pr
 import { WEB_AI_URLS, webAiProvider, type WebAiProvider, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
 import { browserPanels } from "../lib/browserPanels.ts";
 import { host } from "../lib/host.ts";
-import { useT } from "../lib/i18n.ts";
+import { useT, type Translate } from "../lib/i18n.ts";
 import { useBrowserControl } from "../lib/useBrowserControl.ts";
 import { MAX_LABEL_CHARS } from "../../../../packages/protocol/labels.ts";
 import { MIN_SPLIT_RATIO, splitDividers } from "../lib/split.ts";
@@ -25,7 +25,8 @@ import { keepSelection, readKeptSelection } from "../lib/keptWebSelection.ts";
 import { inAndroidApp } from "../lib/nativeApp.ts";
 import { panelUrl } from "../lib/webPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
-import { RowMenu } from "./RowMenu.tsx";
+import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
+import { WebZoomControl, useWebZoom } from "./WebZoom.tsx";
 import { WebAiPanel } from "./WebAiPanel.tsx";
 
 const lastTab = "ovis:active-web-tab";
@@ -226,8 +227,45 @@ const limitRatio = (n: number) => Math.max(MIN_SPLIT_RATIO, Math.min(1 - MIN_SPL
 type Tabs = ReturnType<typeof useWebTabs>;
 export const WebTabsContext = createContext<Tabs | null>(null);
 
+/**
+ * The one new-session menu (issue #117): the tab strip's dropdown and the sidebar's + open the
+ * same options -- a terminal agent, the built-in Web Muse / Web ChatGPT, connecting an existing
+ * browser tab, and a plain web page -- instead of two different choice lists.
+ */
+export function newSessionItems(tabs: Tabs, t: Translate, open: {
+  terminalAgent: () => void;
+  terminalShell?: (() => void) | undefined;
+  terminalDisabled?: boolean | undefined;
+}): RowMenuItem[] {
+  const splitAside = (run: () => void) => tabs.current || tabs.workspace.id ? { aside: { label: t("Open in split"), icon: Columns2, run } } : {};
+  const ai = (provider: WebAiProvider, split = false) => void tabs.openWebAi(provider, split).catch(error => tabs.notice(reason(error)));
+  return [
+    { id: "terminal-agent", label: t("Terminal agent…"), icon: Terminal, disabled: open.terminalDisabled === true, run: open.terminalAgent },    ...(open.terminalShell ? [{ id: "terminal", label: t("New terminal"), icon: Terminal, disabled: open.terminalDisabled === true, run: open.terminalShell, ...(tabs.current && { aside: {
+      label: t("Open in split"), icon: Columns2, run: () => { tabs.choose(tabs.current!.id, terminalSlot); open.terminalShell!(); },
+    } }) }] : []),
+    { id: "muse", label: "Web Muse", hint: "muse.ai", icon: Globe, run: () => ai("muse"), ...splitAside(() => ai("muse", true)) },
+    { id: "chatgpt", label: "Web ChatGPT", hint: t("Experimental"), icon: Globe, run: () => ai("chatgpt"), ...splitAside(() => ai("chatgpt", true)) },
+    { id: "existing", label: t("Connect existing browser"), icon: Monitor, run: () => tabs.setPicker({}), ...splitAside(() => tabs.setPicker({ split: true })) },
+    { id: "web", label: t("Web page"), icon: Globe, run: () => tabs.setEditing(true) },
+  ];
+}
+
+/** The shared menu itself, anchored wherever the entry that opened it stands. */
+export function NewSessionMenu({ anchor, onClose, terminalAgent, terminalShell, terminalDisabled }: {
+  anchor: HTMLElement;
+  onClose: () => void;
+  terminalAgent: () => void;
+  terminalShell?: (() => void) | undefined;
+  terminalDisabled?: boolean | undefined;
+}) {
+  const tabs = useContext(WebTabsContext);
+  const t = useT();
+  if (!tabs) return null;
+  return <RowMenu anchor={anchor} restoreFocusTo={anchor} title={t("New tab options")} align="end" onClose={onClose}
+    items={newSessionItems(tabs, t, { terminalAgent, terminalShell, terminalDisabled })} />;
+}
 /** The existing + still creates a shell. The arrow and a touch hold expose the same menu. */
-export function NewTabButtons({ onTerminal, prefetch, terminalDisabled = false }: { onTerminal: () => void; prefetch?: () => void; terminalDisabled?: boolean }) {
+export function NewTabButtons({ onTerminal, onAgent, prefetch, terminalDisabled = false }: { onTerminal: () => void; onAgent?: (() => void) | undefined; prefetch?: () => void; terminalDisabled?: boolean }) {
   const tabs = useContext(WebTabsContext);
   const t = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -241,8 +279,7 @@ export function NewTabButtons({ onTerminal, prefetch, terminalDisabled = false }
   if (!tabs) return null;
   const title = t("New tab options");
   const terminal = () => { tabs.terminal(); onTerminal(); };
-  const splitAside = (run: () => void) => tabs.current || tabs.workspace.id ? { aside: { label: t("Open in split"), icon: Columns2, run } } : {};
-  const ai = (provider: WebAiProvider, split = false) => void tabs.openWebAi(provider, split).catch(error => tabs.notice(reason(error)));
+  const agent = () => { tabs.terminal(); onAgent?.(); };
   return <div className="web-tab-new sticky right-0 inline-flex flex-none items-center bg-surface-chrome">
     <button type="button" className="icon-button tab-strip-add" disabled={terminalDisabled} aria-label={t("New terminal")} title={terminalDisabled ? `${t("New terminal")} · ${t("View only")}` : t("New terminal")} onFocus={prefetch} onPointerEnter={prefetch}
       onPointerDown={event => {
@@ -260,15 +297,7 @@ export function NewTabButtons({ onTerminal, prefetch, terminalDisabled = false }
       onClick={event => { if (!suppress.current || event.detail === 0) terminal(); suppress.current = false; }}><Plus aria-hidden="true" /></button>
     <button type="button" className="icon-button web-tab-menu" aria-label={title} title={title} aria-haspopup="menu" aria-expanded={!!anchor}
       onClick={event => setAnchor(anchor ? null : event.currentTarget)}><ChevronDown aria-hidden="true" /></button>
-    {anchor && <RowMenu anchor={anchor} restoreFocusTo={anchor} title={title} align="end" onClose={() => setAnchor(null)} items={[
-      { id: "terminal", label: t("New terminal"), icon: Terminal, disabled: terminalDisabled, run: terminal, ...(tabs.current && { aside: {
-        label: t("Open in split"), icon: Columns2, run: () => { tabs.choose(tabs.current!.id, terminalSlot); onTerminal(); },
-      } }) },
-      { id: "muse", label: "Muse", icon: Globe, run: () => ai("muse"), ...splitAside(() => ai("muse", true)) },
-      { id: "chatgpt", label: "ChatGPT", hint: t("Experimental"), icon: Globe, run: () => ai("chatgpt"), ...splitAside(() => ai("chatgpt", true)) },
-      { id: "existing", label: t("Connect existing browser"), icon: Monitor, run: () => tabs.setPicker({}), ...splitAside(() => tabs.setPicker({ split: true })) },
-      { id: "web", label: t("Web page"), icon: Globe, run: () => tabs.setEditing(true) },
-    ]} />}
+    {anchor && <NewSessionMenu anchor={anchor} onClose={() => setAnchor(null)} terminalAgent={agent} terminalShell={terminal} terminalDisabled={terminalDisabled} />}
   </div>;
 }
 
@@ -310,6 +339,7 @@ function StandalonePage({ panel, status }: { panel: BrowserPanel; status: Tabs["
   const [error, setError] = useState("");
   const [frame, setFrame] = useState<string | null>(null);
   const [attempt, retry] = useState(0);
+  const [zoom, setZoom] = useWebZoom(`ovis:web-page-zoom:${serverIdOfPath(window.location.pathname) ?? "local"}`);
   useEffect(() => {
     if (provider || (viewer && shellMode() === "relay")) return;
     const stop = new AbortController();
@@ -337,15 +367,28 @@ function StandalonePage({ panel, status }: { panel: BrowserPanel; status: Tabs["
   if (viewer && shellMode() === "relay") return <p className="m-auto" role="status">{t("A page on a PC's localhost cannot be shown through the relay. Open Ovis at the PC's own address.")}</p>;
   if (error || (waiting && (waitingTooLong || driven.state !== null))) return <div className="m-auto p-[var(--space-3)]" role="alert">{error || t("Check the browser connection")}
     <button type="button" className="btn" onClick={() => { setStarted(false); setWaitingTooLong(false); setError(""); retry(n => n + 1); }}>{t("Retry")}</button></div>;
-  if (viewer && frame) return <iframe className="min-h-0 flex-auto w-full border-0" title={panel.url} src={frame}
-    sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads" />;
-  if (driven.state?.control) return <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
-    <BrowserControlView external={!!panel.connection} state={driven.state} onInput={driven.input} touchInput />
+  if (viewer && frame) return <div className="flex min-h-0 flex-auto flex-col">
+    <div className="flex flex-none items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
+      <WebZoomControl zoom={zoom} onZoom={setZoom} />
+    </div>
+    <div className="min-h-0 flex-auto overflow-auto">
+      <iframe className="h-full border-0" title={panel.url} src={frame}
+        style={{ width: zoom === null ? "100%" : `${zoom * 100}%` }}
+        sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads" />
+    </div>
+  </div>;
+  if (driven.state?.control) return <div className="flex min-h-0 flex-auto flex-col">
+    <div className="flex flex-none items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
+      <WebZoomControl zoom={zoom} onZoom={setZoom} />
+    </div>
+    <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
+      <BrowserControlView external={!!panel.connection} state={driven.state} onInput={driven.input} zoom={zoom} touchInput />
+    </div>
   </div>;
   return <p className="m-auto" role="status">{t("Opening…")}</p>;
 }
 
-function SessionItem({ tab, tabs, sidebar }: { tab: BrowserPanel; tabs: Tabs; sidebar: boolean }) {
+function SessionItem({ tab, tabs, sidebar, hostName }: { tab: BrowserPanel; tabs: Tabs; sidebar: boolean; hostName?: string | undefined }) {
   const t = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const primary = tabs.current?.id === tab.id;
@@ -382,7 +425,7 @@ function SessionItem({ tab, tabs, sidebar }: { tab: BrowserPanel; tabs: Tabs; si
       }}>
       <Icon className="size-4 shrink-0" aria-hidden="true" />
       <span className="min-w-0 truncate">{name}
-        {sidebar && <small className="block truncate text-text-dim">{[workspace?.label, tab.connection?.browser, status].filter(Boolean).join(" · ")}</small>}
+        {sidebar && <small className="block truncate text-text-dim">{[hostName, workspace?.label, tab.connection?.browser, status].filter(Boolean).join(" · ")}</small>}
       </span>
       {status && <span className={"shrink-0 rounded-full size-2 " + (disconnected || state === "error" || state === "blocked" ? "bg-status-blocked" : state === "generating" ? "bg-status-working" : "bg-accent")} role="img" aria-label={status} />}
     </button>
@@ -404,14 +447,20 @@ function SessionItem({ tab, tabs, sidebar }: { tab: BrowserPanel; tabs: Tabs; si
   </div>;
 }
 
-export function WebSessionRows({ query }: { query: string }) {
+/**
+ * A host's Web sessions, listed under that host like its workspaces (issue #117) -- never pinned
+ * above every PC. Only the local host runs Web sessions today; a panel without a machine id
+ * belongs to it too, so old sessions are not lost.
+ */
+export function WebSessionRows({ query, machineId, hostName }: { query: string; machineId: string; hostName?: string | undefined }) {
   const tabs = useContext(WebTabsContext);
-  if (!tabs) return null;
+  if (!tabs || machineId !== LOCAL_MACHINE) return null;
   const filter = query.trim().toLowerCase();
-  const shown = tabs.tabs.filter(tab => [sessionName(tab), tab.connection?.browser, new URL(tab.url).host,
-    tabs.workspace.list?.find(w => w.workspace_id === tab.workspace_id)?.label].join(" ").toLowerCase().includes(filter));
-  return shown.length > 0 ? <div className="min-h-0 max-h-[36dvh] overflow-y-auto">
-    {shown.map(tab => <SessionItem key={tab.id} tab={tab} tabs={tabs} sidebar />)}
+  const shown = tabs.tabs.filter(tab => (tab.machine_id ?? LOCAL_MACHINE) === machineId)
+    .filter(tab => [sessionName(tab), hostName, tab.connection?.browser, new URL(tab.url).host,
+      tabs.workspace.list?.find(w => w.workspace_id === tab.workspace_id)?.label].join(" ").toLowerCase().includes(filter));
+  return shown.length > 0 ? <div className="min-h-0 max-h-[36dvh] overflow-y-auto" data-web-sessions={machineId}>
+    {shown.map(tab => <SessionItem key={tab.id} tab={tab} tabs={tabs} sidebar hostName={hostName} />)}
   </div> : null;
 }
 

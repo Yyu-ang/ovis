@@ -14,12 +14,13 @@ import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, NAMED_KEYS, type PersonInput, type Pe
 import { host } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
+import type { WebZoom } from "./WebZoom.tsx";
 
 const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
 
 interface RecordedEvent { type: number; timestamp: number; data: { width?: number; height?: number } }
 
-export function RrwebView({ id, active, onInput }: { id: string; active: boolean; onInput: (input: PersonInput) => void }) {
+export function RrwebView({ id, active, onInput, zoom = null }: { id: string; active: boolean; onInput: (input: PersonInput) => void; zoom?: WebZoom }) {
   const t = useT();
   const visible = usePageVisible();
   const box = useRef<HTMLDivElement>(null);
@@ -156,10 +157,16 @@ export function RrwebView({ id, active, onInput }: { id: string; active: boolean
     onInput({ kind: "press", key: event.key, ...atNode });
   };
 
-  const scale = page && boxWidth > 0 ? boxWidth / page.width : 1;
+  // Fit never enlarges the replica past the original tab's own size; a chosen percentage is of
+  // that size and may overflow the panel, which then scrolls (issue #117).
+  const fit = page && boxWidth > 0 ? Math.min(1, boxWidth / page.width) : 1;
+  const scale = zoom ?? fit;
+  const shownWidth = page ? page.width * scale : undefined;
   return (
-    <div ref={box} className="rrweb-view relative w-full overflow-hidden bg-[var(--pdf-page)]" data-remote-keys=""
-      style={{ height: page ? page.height * scale : undefined, minHeight: page ? undefined : "12rem" }}
+    <div ref={box} className="rrweb-view relative w-full overflow-auto bg-[var(--pdf-page)]" data-remote-keys=""
+      style={{ minHeight: page ? undefined : "12rem" }}>
+     <div className="relative mx-auto overflow-hidden"
+      style={{ width: shownWidth, maxWidth: zoom === null ? "100%" : undefined, height: page ? page.height * scale : undefined, minHeight: page ? undefined : "12rem" }}
       onPointerDown={onPointerDown} onWheel={onWheel}
       onPointerUp={(event) => { if (event.pointerType !== "touch") { event.preventDefault(); typing.current?.focus({ preventScroll: true }); } }}
       onClick={(event) => { if (event.detail > 0) { event.preventDefault(); typing.current?.focus({ preventScroll: true }); } }}>
@@ -171,6 +178,7 @@ export function RrwebView({ id, active, onInput }: { id: string; active: boolean
         onKeyDown={onKeyDown}
         onInput={(event) => { if (!(event.nativeEvent as InputEvent).isComposing) sendTyped(); }}
         onCompositionEnd={() => setTimeout(sendTyped)} />
+     </div>
     </div>
   );
 }

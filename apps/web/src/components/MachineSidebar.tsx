@@ -1,6 +1,6 @@
-import { WebSessionRows } from "./WebTabs.tsx";
+import { NewSessionMenu, WebSessionRows, WebTabsContext } from "./WebTabs.tsx";
 import { tally } from "../lib/usageCounters.ts";
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowDownAZ, ChevronDown, ChevronRight, Download, EyeOff, Pencil, Plug, Plus, RefreshCw, Search, Settings, Trash2, Unplug, X } from "lucide-react";
 import { OWN_UPDATE_OFFER, pairedPc, type Machine, type MachineUpdate, type RemoteOvis } from "../../../../packages/protocol/machines.ts";
 import { copyText } from "../lib/clipboard.ts";
@@ -388,7 +388,7 @@ export function MachineSidebar(props: Props) {
   // a filter reaches into the fold: a PC that is off and matches shows, and the filter hides the rest as anywhere else
   const offShown = offOpen || filter.active;
   // another PC the page opens itself is driven or watched as that PC admitted this device, whatever the page's PC did
-  const group = (machine: Machine, neighbours: readonly Machine[], offlineFolded = false) => <MachineGroup key={machine.id} {...props} agentOwnItems={(paneId) => { const row = ownMenu.rowOf(machine.id, paneId); return row === undefined ? [] : ownMenu.items(row, { listed: !hideAgentsList }); }} watching={otherPcServer(machine.id) === null ? props.watching || machine.view_only === true : machine.view_only === true} machine={machine} headerless={headerless && machine.id === loneHost} offlineFolded={offlineFolded} canHide={canHideMachine(roster, hiddenIds, machine.id)} onHide={() => hideMachine(machine.id)} tail={tails.get(machine.id)} arrange={offlineFolded ? null : pcArrange(machine.id, neighbours)} />;
+  const group = (machine: Machine, neighbours: readonly Machine[], offlineFolded = false) => <MachineGroup key={machine.id} {...props} agentOwnItems={(paneId) => { const row = ownMenu.rowOf(machine.id, paneId); return row === undefined ? [] : ownMenu.items(row, { listed: !hideAgentsList }); }} watching={otherPcServer(machine.id) === null ? props.watching || machine.view_only === true : machine.view_only === true} machine={machine} headerless={headerless && machine.id === loneHost} offlineFolded={offlineFolded} canHide={canHideMachine(roster, hiddenIds, machine.id)} onHide={() => hideMachine(machine.id)} tail={tails.get(machine.id)} arrange={offlineFolded ? null : pcArrange(machine.id, neighbours)} query={query} />;
   // One keyed row list: a recovering PC moves up without remounting, so Check again can return focus to its header.
   const signInNotice = page.removedSignIn !== undefined
     // a signed-out desktop signs in on Add a connection's relay tab (AccountSection signInElsewhere), not in an account group
@@ -448,7 +448,10 @@ export function MachineSidebar(props: Props) {
         keep their list), so the note when the filter keeps no agent and the desktop app's Sign in again stand here */}
     {agentsOnly && <p className={noMatchWords === null ? "visually-hidden" : "tree-state sidebar-filter-empty"} role="status">{noMatchWords}</p>}
     {agentsOnly && signInNotice}
-    {agentsOnly && <WebSessionRows query={query} />}
+    {agentsOnly && props.machines.filter((machine) => machine.id === "local").map((machine) => <section key="web-sessions" aria-label={machine.name}>
+      <p className="machine-header is-compact m-0 flex min-h-[var(--side-row)] items-center px-[var(--side-gutter)] text-meta font-[var(--fw-semibold)] text-text-dim">{machine.name}</p>
+      <WebSessionRows query={query} machineId={machine.id} hostName={machine.name} />
+    </section>)}
     {/* a PC waiting for its first Connect has no notice but its row's (machineNotice.ts), out of sight here: it stands above the agents */}
     {agentsOnly && props.machines.filter((machine) => machine.action_required === "connect").map((machine) => <section key={machine.id} className="sidebar-alone-pc" aria-label={machine.name}>
       <p className="sidebar-alone-pc-name">{machine.name}</p>
@@ -459,7 +462,6 @@ export function MachineSidebar(props: Props) {
     <section className="pcs-sidebar" aria-label={t("PCs")}>
       <div ref={machineList} className="machine-list relative min-h-0 scroll-pb-4 overflow-y-auto overscroll-contain" id={listId} aria-label={t("PCs and workspaces")}>
         <p className={noMatchWords === null ? "visually-hidden" : "tree-state sidebar-filter-empty"} role="status">{noMatchWords}</p>
-        <WebSessionRows query={query} />
         {pcRows}
       </div>
     </section>
@@ -533,7 +535,7 @@ interface PcArrange {
   onDrop(event: DragEvent<HTMLElement>): void;
 }
 
-function MachineGroup({ machine, headerless = false, offlineFolded = false, canHide, onHide, tail, agentOwnItems, arrange, ...props }: Props & { machine: Machine; headerless?: boolean; offlineFolded?: boolean; canHide: boolean; onHide(): void; tail?: string | undefined; agentOwnItems(paneId: string): RowMenuItem[]; arrange: PcArrange | null }) {
+function MachineGroup({ machine, headerless = false, offlineFolded = false, canHide, onHide, tail, agentOwnItems, arrange, query, ...props }: Props & { machine: Machine; headerless?: boolean; offlineFolded?: boolean; canHide: boolean; onHide(): void; tail?: string | undefined; agentOwnItems(paneId: string): RowMenuItem[]; arrange: PcArrange | null; query: string }) {
   const t = useT();
   const compact = useSettingsSelector((settings) => settings.sidebarRows === "one");
   const drawer = useMediaQuery(DRAWER_QUERY);
@@ -710,6 +712,13 @@ function MachineGroup({ machine, headerless = false, offlineFolded = false, canH
     // the PC's own fold, not a filter's view of it: that is what connects it
     : otherPc && !props.watching && !row.failure ? () => { if (collapsed) toggleCollapsed(); setNewOnceOnline(true); } : undefined;
   const createTitle = props.watching ? `${t("New workspace")} · ${t("View only")}` : t("New workspace");
+  // The sidebar + opens the same new-session menu as the tab strip (issue #117); where Web
+  // sessions are not offered it keeps opening the new-workspace dialog directly.
+  const webTabs = useContext(WebTabsContext);
+  const [newMenu, setNewMenu] = useState<HTMLElement | null>(null);
+  const openNew = newHere === undefined ? undefined
+    : webTabs === null ? () => newHere()
+    : (anchorEl: HTMLElement) => setNewMenu(anchorEl);
   const renameField = renaming ? <input
           className="input machine-rename-input -ml-1 h-[calc(var(--control-h)-var(--space-2))] min-w-0 flex-auto py-0 pr-2 pl-[calc(var(--space-1)-var(--hairline))] font-semibold focus-visible:outline-offset-[var(--ring-inset-offset)]"
           aria-label={t("PC name")}
@@ -738,7 +747,8 @@ function MachineGroup({ machine, headerless = false, offlineFolded = false, canH
       actions={lostWords !== null ? <button type="button" className="sidebar-row-action machine-lost w-[var(--side-action)]" aria-label={lostWords.word} title={lostWords.word} aria-haspopup={sheet ? "dialog" : "menu"} aria-expanded={lostMenu !== null} onClick={(event) => setLostMenu(lostMenu === null ? event.currentTarget : null)}><span className="machine-dot is-error ml-0 size-[var(--dot-size)] flex-none rounded-pill bg-status-blocked" aria-hidden="true" /></button> : null}
       menu={{ handlers: pressMenu, open: menu !== null, sheet, onOpen: (anchor) => setMenu({ anchor, point: undefined }) }}
       arrange={arrange === null ? undefined : { onDragStart: arrange.onDragStart, onDragEnd: arrange.onDragEnd, onMove: movePc }}
-      onNew={renameField === undefined ? newHere : undefined} />}
+      onNew={renameField === undefined ? openNew : undefined} />}
+    {newMenu && <NewSessionMenu anchor={newMenu} onClose={() => setNewMenu(null)} terminalAgent={() => props.onNew(machine.id)} />}
     {noticed && <MachineActionNotice machine={machine} onSetup={props.onSetup} />}
     {lostWords !== null ? <p className="machine-state visually-hidden p-0" role="status">{lostWords.word}</p>
     : showRecheckLine ? <MachineOffLine word={words} reason={reason} nextStep={machine.kind === "local" && lost === null ? nextStep : null} title={reason ?? words} retryAt={retryDeadline(machine, Date.now())} checking={recheck.checking} failure={recheck.failure} onCheck={row.actions.recheck ? recheck.check : undefined} onAddBack={row.addBack} returnFocus={() => titleButton.current} />
@@ -769,6 +779,9 @@ function MachineGroup({ machine, headerless = false, offlineFolded = false, canH
       }} onClose={() => setConfirmRemove(false)} />}
     {error && <p className="machine-error m-0 pt-0 pr-3 pb-2 pl-[var(--machine-indent)] text-xs wrap-anywhere text-status-blocked" role="alert">{error}</p>}
     {!quiet && !folded && !online && !machine.snapshot && machineSessionEnded(machine) && <p className="tree-state machine-empty pt-0 pr-[var(--side-gutter)] pb-2 pl-[var(--machine-indent)]" role="status">{t("No saved sessions")}</p>}
+    {!folded && <div className="ml-[var(--space-3)]" hidden={folded}>
+      <WebSessionRows query={query} machineId={machine.id} hostName={machine.name} />
+    </div>}
     {(!folded || filtered !== null) && (machine.snapshot !== null || online) && <div className={online ? "" : "machine-offline opacity-50"} inert={!online} hidden={folded}>
       <MachineContext.Provider value={machine.id}><AppLayoutContext.Provider value={props.appLayout?.(machine.id) ?? FULL_LAYOUT}><Sidebar snapshot={machine.snapshot} online={online} selectedPaneId={props.selectedMachineId === machine.id ? props.selectedPaneId : null} actions={actions} watching={props.watching} agentOwnItems={agentOwnItems} /></AppLayoutContext.Provider></MachineContext.Provider>
     </div>}

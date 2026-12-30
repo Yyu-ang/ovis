@@ -102,7 +102,11 @@ const LOAD_WAIT_MS = 30_000;
  */
 const FRAME_GAP_MS = 100;
 const FRAMES_AHEAD = 3;
-const FRAME = { format: "jpeg", quality: 60 };
+// The frame is shown at panel size, often wider than the logical viewport and on a scaled
+// display: at scale 1 and quality 60 it was upscaled into blur (issue #117). Rendering at
+// twice the logical size keeps the same layout and input coordinates, with a sharper frame.
+export const FRAME_SCALE = 2;
+const FRAME = { format: "jpeg", quality: 82 };
 const CALL_WAIT_MS = 30_000;
 /** How long an agent's own call waits (agent-cdp.ts): its tool sets its own waits, which may be longer than this server's. */
 const AGENT_CALL_WAIT_MS = 10 * 60_000;
@@ -447,7 +451,7 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     const call = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> => pipe.call(method, params, sessionId);
     await call("Page.enable");
     await call("Emulation.setFocusEmulationEnabled", { enabled: true });
-    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: 1, mobile: false });
+    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: FRAME_SCALE, mobile: false });
     await setView();
     let url = "about:blank";
     let title = "";
@@ -475,7 +479,7 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     const recovery = new FrameRecovery(2 * FRAME_GAP_MS, async () => {
       crowded = false;
       return (await call("Page.captureScreenshot", FRAME))["data"] as string;
-    }, data => show(data, CONTROL_VIEWPORT.width, CONTROL_VIEWPORT.height));
+    }, data => show(data, CONTROL_VIEWPORT.width * FRAME_SCALE, CONTROL_VIEWPORT.height * FRAME_SCALE));
     let mainPainted = false;
     offs.push(
       () => recovery.close(),
@@ -506,7 +510,7 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
         void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined);
       }, FRAME_GAP_MS);
     }, sessionId));
-    await call("Page.startScreencast", { ...FRAME, maxWidth: CONTROL_VIEWPORT.width, maxHeight: CONTROL_VIEWPORT.height });
+    await call("Page.startScreencast", { ...FRAME, maxWidth: CONTROL_VIEWPORT.width * FRAME_SCALE, maxHeight: CONTROL_VIEWPORT.height * FRAME_SCALE });
     running.exits.add(exit);
     const mouse = (type: string, x: number, y: number, extra: Record<string, unknown> = {}) => call("Input.dispatchMouseEvent", { type, x, y, ...extra });
     const key = async (pressed: string): Promise<void> => {

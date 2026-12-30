@@ -41,8 +41,14 @@ afterEach(async () => {
 });
 
 const show = (active = true) => page.render(<SettingsProvider><WebAiPanel provider="chatgpt" id="a" pane="p" active={active} driven={driven} /></SettingsProvider>);
+// The chat/terminal lens is the pane's own toggle (issue #117): its chat side shows the web
+// page, its terminal side shows the chat, so "Chat"/"Web page" here press that one button.
 const click = (name: string) => act(async () => {
-  [...document.querySelectorAll("button")].find(b => b.textContent === name)!.click();
+  const lens = name === "Chat" ? "Switch to terminal" : name === "Web page" ? "Switch to chat" : null;
+  const button = lens
+    ? document.querySelector<HTMLButtonElement>(`.lens-toggle[aria-label="${lens}"]`)
+    : [...document.querySelectorAll("button")].find(b => b.textContent === name);
+  button!.click();
 });
 
 it("maps touches within the fitted frame and keeps a drag stable as takeover resizes it", async () => {
@@ -265,7 +271,7 @@ it("replays an attached tab with rrweb and keeps click coordinates in the logica
   await page.render(<SettingsProvider><WebAiPanel provider="muse" id="a" pane="a" standalone external active driven={attached} /></SettingsProvider>);
   await act(async () => { await settle(); });
   expect(document.querySelector(".browser-control-page")).toBeNull();
-  const frame = page.one<HTMLDivElement>(".rrweb-view");
+  const frame = page.one<HTMLDivElement>(".rrweb-view").firstElementChild as HTMLDivElement;
   frame.getBoundingClientRect = () => new DOMRect(0, 0, 360, 480);
   frame.dispatchEvent(new page.window.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 180, clientY: 240 }) as unknown as Event);
   expect(input).toEqual([{ kind: "click", x: 640, y: 400 }]);
@@ -323,6 +329,8 @@ it("never stands over the view this person chose before the kept read returned",
   keptSelectionEnv.indexedDB = indexedDBFixture({ local: { tab: "a", view: "chat", at: Date.now() } }, { delay: 40 }).indexedDB;
   androidApp(page);
   await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  // the lens toggle only switches: choosing the web page is a round trip through the chat
+  await click("Chat");
   await click("Web page");
   await act(async () => { await settle(90); });
   expect(page.window.localStorage.getItem("ovis:web-ai-view:local:a")).toBe("web");

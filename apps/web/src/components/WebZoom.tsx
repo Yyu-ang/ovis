@@ -1,0 +1,49 @@
+/**
+ * Page zoom for a Web session (issue #117): one control and one remembered choice, shared by the
+ * extension co-browsing view, the built-in browser view and a plain web page, so the three never
+ * grow separate size controls. The default fits the panel without ever enlarging the page past
+ * its own size (a replica wider than the original tab was the complaint); a percentage is of the
+ * page's own width, and the choice is kept per PC and provider.
+ */
+import { useState } from "react";
+import { useT } from "../lib/i18n.ts";
+
+/** null fits the panel (capped at the page's own size); a number is a fraction of that size. */
+export type WebZoom = number | null;
+
+export const WEB_ZOOM_STEPS: readonly (readonly [string, WebZoom])[] = [
+  ["fit", null], ["50", 0.5], ["75", 0.75], ["100", 1], ["125", 1.25], ["150", 1.5],
+];
+
+export function useWebZoom(storageKey: string): [WebZoom, (zoom: WebZoom) => void] {
+  const [zoom, setZoom] = useState<WebZoom>(() => {
+    try {
+      const kept = window.localStorage.getItem(storageKey);
+      const step = WEB_ZOOM_STEPS.find(([value]) => value === kept);
+      return step ? step[1] : null;
+    } catch { return null; }
+  });
+  const choose = (next: WebZoom) => {
+    setZoom(next);
+    try {
+      window.localStorage.setItem(storageKey, WEB_ZOOM_STEPS.find(([, value]) => value === next)?.[0] ?? "fit");
+    } catch { /* session only */ }
+  };
+  return [zoom, choose];
+}
+
+export function WebZoomControl({ zoom, onZoom }: { zoom: WebZoom; onZoom: (zoom: WebZoom) => void }) {
+  const t = useT();
+  const value = WEB_ZOOM_STEPS.find(([, step]) => step === zoom)?.[0] ?? "fit";
+  return (
+    <label className="inline-flex flex-none items-center gap-[var(--space-1)] text-text-dim">
+      <span className="visually-hidden">{t("Page zoom")}</span>
+      <select className="btn" aria-label={t("Page zoom")} title={t("Page zoom")} value={value}
+        onChange={event => onZoom(WEB_ZOOM_STEPS.find(([step]) => step === event.target.value)?.[1] ?? null)}>
+        {WEB_ZOOM_STEPS.map(([step]) => (
+          <option key={step} value={step}>{step === "fit" ? t("Fit page") : `${step}%`}</option>
+        ))}
+      </select>
+    </label>
+  );
+}

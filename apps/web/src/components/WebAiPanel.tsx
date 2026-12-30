@@ -8,8 +8,10 @@ import { usePageVisible } from "../lib/visibility.ts";
 import type { BrowserControlView as Driven } from "../lib/useBrowserControl.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RrwebView } from "./RrwebView.tsx";
-import { Markdown } from "./Markdown.tsx";
-import { CHAT_BUBBLE_CLS, CHAT_TURN_CLS, CHAT_TURN_USER_CLS } from "./chatClasses.ts";
+import { LensToggle } from "./LensToggle.tsx";
+import { Turn } from "./ChatTurn.tsx";
+import type { ConversationTurn } from "../../../../packages/protocol/protocol.ts";
+import { WebZoomControl, useWebZoom } from "./WebZoom.tsx";
 import { serverIdOfPath } from "../lib/shellMode.ts";
 import { keepSelection, readKeptSelection } from "../lib/keptWebSelection.ts";
 import { inAndroidApp } from "../lib/nativeApp.ts";
@@ -80,6 +82,7 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   const [failure, setFailure] = useState("");
   const [actionError, setActionError] = useState<{ message: string; handBack?: boolean } | null>(null);
   const [draft, setDraft] = useState("");
+  const [zoom, setZoom] = useWebZoom(`ovis:web-ai-zoom:${pc}:${provider}`);
   const lastVisit = useRef<string | undefined>(undefined);
   const statusListener = useRef(onStatus);
   statusListener.current = onStatus;
@@ -191,12 +194,20 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   const person = driven.state?.control?.holder === "person";
   const destinationKnown = !standalone || !!snapshot?.conversation?.id;
   const ready = destinationKnown && active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
+  // The chat side is the existing chat page (issue #117): Web messages are adapted to the
+  // ConversationTurn shape ChatView renders, and the same Turn component draws them.
+  const turns: ConversationTurn[] = (snapshot?.messages ?? []).map(({ role, text }) => ({
+    role, ts: null, parts: [{ kind: "text", text }],
+  }));
   return (
     <section className="web-ai-panel min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
       <div className="web-ai-tools">
         <div className="flex flex-none flex-wrap items-center gap-[var(--space-1)] border-b border-border px-[var(--space-2)] py-[var(--space-1)]">
-          <button type="button" className={view === "web" ? "btn btn-primary" : "btn"} aria-pressed={view === "web"} onClick={() => switchView("web")}>{t("Web page")}</button>
-          <button type="button" className={view === "chat" ? "btn btn-primary" : "btn"} aria-pressed={view === "chat"} onClick={() => switchView("chat")}>{t("Chat")}</button>
+          {/* The pane chat/terminal lens, unchanged (issue #117): its chat side shows the web
+              page, its terminal side shows the chat. No Web-only switch buttons. */}
+          <LensToggle view={view === "web" ? "chat" : "terminal"} peek={false} terminalAttach
+            title={label => label} onToggle={() => switchView(view === "web" ? "chat" : "web")} />
+          {view === "web" && <WebZoomControl zoom={zoom} onZoom={setZoom} />}
           <span className="min-w-0 flex-auto text-text-dim" role="status">{provider === "chatgpt" && t("Experimental") + " · "}{statusText(status, site, t)}</span>
           {agent && (person
             ? view === "chat" && <button type="button" className="btn" onClick={handBack}>{t("Let the agent continue")}</button>
@@ -224,8 +235,8 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
       {view === "web" ? (
         <div className="web-ai-frame min-h-0 flex-auto overflow-auto">
           {external
-            ? <RrwebView id={id} active={active} onInput={driven.input} />
-            : driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} {...(agent && { onHandBack: handBack })} touchInput />}
+            ? <RrwebView id={id} active={active} onInput={driven.input} zoom={zoom} />
+            : driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} zoom={zoom} {...(agent && { onHandBack: handBack })} touchInput />}
         </div>
       ) : <>
         <div ref={log} className="chat-transcript min-h-0 flex-auto overflow-auto p-[var(--space-3)]" onScroll={({ currentTarget: box }) => {
@@ -237,12 +248,10 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
           </header>}
           {snapshot?.partial && <p className="text-xs text-text-dim">{t("Some items are only available in Web view.")}</p>}
           <div role="log" aria-busy={status === "generating"} key={snapshot?.conversation?.id}>
-            {snapshot?.messages.map(({ role, text }, index, all) => (
-              <article key={index} aria-label={role === "assistant" ? site : t("Your message")}
-                className={`mb-[var(--space-4)] wrap-anywhere ${role === "user" ? CHAT_TURN_USER_CLS : CHAT_TURN_CLS + " chat-turn-agent"}`}>
-                {role === "user" ? <div className={CHAT_BUBBLE_CLS + " whitespace-pre-wrap"}>{text}</div>
-                  : <Markdown streaming={index === all.length - 1 && status === "generating"}>{text}</Markdown>}
-              </article>
+            {turns.map((turn, index) => (
+              <Turn key={index} paneId={id} agent={provider} turn={turn} rowKey={`${id}-${index}`}
+                live={index === turns.length - 1 && status === "generating"}
+                waiting={index === turns.length - 1 && status === "generating"} showThinking={false} />
             ))}
           </div>
         </div>
