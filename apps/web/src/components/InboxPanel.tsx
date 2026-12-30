@@ -97,6 +97,32 @@ export function sortInboxReports(reports: readonly InboxReportView[], sort: Inbo
   }
 }
 
+
+/** Labeled source identity for a card; every field is present, missing ones are explicit. */
+export interface InboxSourceIdentity {
+  readonly project: string;
+  readonly folder: string;
+  readonly workspace: string;
+  readonly host: string;
+  readonly agent: string;
+}
+
+export function inboxSourceIdentity(
+  report: Pick<InboxReport, "project" | "folder" | "workspace" | "machine" | "ai">,
+): InboxSourceIdentity {
+  const value = (text: string | undefined): string => {
+    const trimmed = (text ?? "").trim();
+    return trimmed.length > 0 ? trimmed : "unknown";
+  };
+  return {
+    project: value(report.project),
+    folder: value(report.folder),
+    workspace: value(report.workspace),
+    host: value(report.machine),
+    agent: value(report.ai),
+  };
+}
+
 interface InboxKnown {
   readonly machines: readonly string[];
   readonly workspaces: readonly string[];
@@ -360,6 +386,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
   const [showArchived, setShowArchived] = useState(false);
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<InboxSort>(INBOX_DEFAULT_SORT);
+  const [panel, setPanel] = useState<"none" | "filters" | "prefs">("none");
   const [reports, setReports] = useState<readonly InboxReportView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -554,7 +581,7 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
   const query = search.trim().toLowerCase();
   const narrowing = query.length > 0 || activeFilterCount > 0;
   const matched = query.length === 0 ? reports : reports.filter((report) => [
-    report.workspace, report.machine, report.ai, typeLabel(report.type), report.body, report.requirement_id ?? "",
+    report.workspace, report.project ?? "", report.folder ?? "", report.machine, report.ai, typeLabel(report.type), report.body, report.requirement_id ?? "",
   ].some((text) => text.toLowerCase().includes(query)));
   const visibleReports = sortInboxReports(matched, sort, typeLabel);
   const selectedVisible = visibleReports.filter((report) => selected.has(report.id)).length;
@@ -664,14 +691,21 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
             ))}
           </select>
         </label>
+        <button type="button" className={cn("inbox-tool-btn", panel === "filters" && "is-on")} aria-expanded={panel === "filters"}
+          onClick={() => setPanel(panel === "filters" ? "none" : "filters")}>
+          <SlidersHorizontal aria-hidden="true" /><span>{t("Filters")}</span>
+          {activeFilterCount > 0 && <span className="inbox-filter-count">{activeFilterCount}</span>}
+        </button>
+        <button type="button" className={cn("inbox-tool-btn is-icon", panel === "prefs" && "is-on")} aria-expanded={panel === "prefs"}
+          aria-label={t("Notifications")} title={t("Notifications")}
+          onClick={() => setPanel(panel === "prefs" ? "none" : "prefs")}>
+          <Bell aria-hidden="true" />
+        </button>
       </div>
 
-      <details className="inbox-disclosure">
-        <summary>
-          <SlidersHorizontal aria-hidden="true" />{t("Filters")}
-          {activeFilterCount > 0 && <span className="inbox-filter-count">{activeFilterCount}</span>}
-        </summary>
-        <div className="inbox-disclosure-body inbox-filter-grid">
+      {panel === "filters" && (
+        <div className="inbox-pop">
+          <div className="inbox-disclosure-body inbox-filter-grid">
           <label className="inbox-field">
             <span>{t("Machine")}</span>
             <select className={SELECT_CLS} value={filterMachine} onChange={(event) => setFilterMachine(event.target.value)}>
@@ -708,11 +742,11 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
             <button type="button" className="inbox-ghost inbox-clear-filters" onClick={clearFilters}>{t("Clear filters")}</button>
           )}
         </div>
-      </details>
-
-      <details className="inbox-disclosure">
-        <summary><Bell aria-hidden="true" />{t("Notifications")}</summary>
-        {prefs !== null && (
+        </div>
+      )}
+      {panel === "prefs" && (
+        <div className="inbox-pop">
+          {prefs !== null && (
           <div className="inbox-disclosure-body inbox-prefs">
             <label className="inbox-check">
               <input type="checkbox" checked={prefs.enabled} onChange={(event) => void savePrefs({ ...prefs, enabled: event.target.checked })} />
@@ -741,7 +775,8 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
             )}
           </div>
         )}
-      </details>
+        </div>
+      )}
 
       {notice !== null && <p className="inbox-notice">{notice}</p>}
       {loadError && <div className="inbox-error"><span>{t("Could not load reports.")} {t("Check you are signed in, then retry.")}</span><button type="button" className="inbox-ghost ml-auto" onClick={() => void load()}>{t("Retry")}</button></div>}
@@ -779,7 +814,15 @@ export function InboxBoard({ standalone, machines, summary, onChanged, onClose, 
               {report.updated_at !== undefined && <span className="inbox-state">{t("Updated")}</span>}
               <span className="inbox-time">{formatTime(report.updated_at ?? report.created_at)}</span>
             </div>
-            <div className="inbox-source"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span>{report.machine} · {report.workspace.trim() || "unknown"} · {report.ai}</span></div>
+            {(() => { const source = inboxSourceIdentity(report); return (
+              <div className="inbox-source" data-testid="inbox-source">
+                <span className="inbox-source-item"><span className="inbox-source-label">{t("Project")}</span><span className="inbox-source-value" title={source.project}>{source.project}</span></span>
+                <span className="inbox-source-item"><span className="inbox-source-label">{t("Folder")}</span><span className="inbox-source-value" title={source.folder}>{source.folder}</span></span>
+                <span className="inbox-source-item"><span className="inbox-source-label">{t("Workspace")}</span><span className="inbox-source-value" title={source.workspace}>{source.workspace}</span></span>
+                <span className="inbox-source-item"><span className="inbox-source-label">{t("Host")}</span><span className="inbox-source-value" title={source.host}>{source.host}</span></span>
+                <span className="inbox-source-item"><AgentMark agent={report.ai_id ?? report.ai} size={15} /><span className="inbox-source-label">{t("Agent")}</span><span className="inbox-source-value" title={source.agent}>{source.agent}</span></span>
+              </div>
+            ); })()}
             <div className="inbox-body">{report.body.replace(/^["\u201c](.*)["\u201d]$/s, "$1")}</div>
             {report.next_step !== undefined && (
               <div className="inbox-next" data-testid="inbox-next">

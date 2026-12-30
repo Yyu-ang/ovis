@@ -1,4 +1,5 @@
 export const INBOX_KO: Record<string, string> = {
+  "Folder": "폴더",
   "Unread": "읽지 않음",
   "Updated": "업데이트됨",
   "AI": "AI",

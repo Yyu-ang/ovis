@@ -1,4 +1,5 @@
 export const INBOX_ZH: Record<string, string> = {
+  "Folder": "文件夹",
   "Unread": "未读",
   "Updated": "已更新",
   "AI": "AI",

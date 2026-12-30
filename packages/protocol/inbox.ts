@@ -34,6 +34,10 @@ export interface InboxReportInput {
   readonly machine_id?: string;
   readonly workspace: string;
   readonly workspace_id?: string;
+  /** Project the report belongs to, when known. Absent renders as an explicit unknown in the UI. */
+  readonly project?: string;
+  /** Folder (basename of the reporting pane's working directory) the report came from, when known. */
+  readonly folder?: string;
   readonly ai: string;
   /** Stable agent kind id from the discovered/catalog agent set (report-agent.ts); ai is its display name. */
   readonly ai_id?: string;
@@ -188,6 +192,10 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
   if (id !== undefined && !ID_RE.test(id)) return null;
   const machineId = optionalText("machine_id", 128); if (machineId === null) return null;
   const workspaceId = optionalText("workspace_id", 128); if (workspaceId === null) return null;
+  const projectRaw = optionalText("project"); if (projectRaw === null) return null;
+  const project = projectRaw?.trim() ? projectRaw.trim() : undefined;
+  const folderRaw = optionalText("folder"); if (folderRaw === null) return null;
+  const folder = folderRaw?.trim() ? folderRaw.trim() : undefined;
   const sessionId = optionalText("session_id", 128); if (sessionId === null) return null;
   const paneId = optionalText("pane_id", 128); if (paneId === null) return null;
   const aiId = optionalText("ai_id", 64); if (aiId === null) return null;
@@ -203,6 +211,7 @@ export function reportInputFrom(value: unknown): InboxReportInput | null {
     ...(id === undefined ? {} : { id }),
     machine, ...(machineId === undefined ? {} : { machine_id: machineId }),
     workspace, ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }),
+    ...(project === undefined ? {} : { project }), ...(folder === undefined ? {} : { folder }),
     ai, ...(aiId === undefined ? {} : { ai_id: aiId }), ...(sessionId === undefined ? {} : { session_id: sessionId }), ...(paneId === undefined ? {} : { pane_id: paneId }),
     type, body, action,
     ...(detail === undefined ? {} : { detail }),
