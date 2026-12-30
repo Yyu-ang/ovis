@@ -38,7 +38,7 @@ export function WebZoomControl({ zoom, onZoom }: { zoom: WebZoom; onZoom: (zoom:
   return (
     <label className="inline-flex flex-none items-center gap-[var(--space-1)] text-text-dim">
       <span className="visually-hidden">{t("Page zoom")}</span>
-      <select className="btn" aria-label={t("Page zoom")} title={t("Page zoom")} value={value}
+      <select className="btn [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:text-base" aria-label={t("Page zoom")} title={t("Page zoom")} value={value}
         onChange={event => onZoom(WEB_ZOOM_STEPS.find(([step]) => step === event.target.value)?.[1] ?? null)}>
         {WEB_ZOOM_STEPS.map(([step]) => (
           <option key={step} value={step}>{step === "fit" ? t("Fit page") : `${step}%`}</option>

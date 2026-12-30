@@ -281,6 +281,26 @@ it("replays an attached tab with rrweb and keeps click coordinates in the logica
   expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(0);
 });
 
+it("scrolls the attached tab on a touch drag and clicks on a touch tap", async () => {
+  const input: PersonInput[] = [];
+  const attached = { ...driven, input: (event: PersonInput) => input.push(event) };
+  rrweb.mockResolvedValue({ seq: 1, reset: true, events: [
+    { type: 4, timestamp: 1, data: { href: "https://muse.ai/", width: 720, height: 960 } },
+  ] });
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" id="a" pane="a" standalone external active driven={attached} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  const frame = page.one<HTMLDivElement>(".rrweb-view").firstElementChild as HTMLDivElement;
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 360, 480);
+  const send = (kind: string, x: number, y: number) => frame.dispatchEvent(new page.window.PointerEvent(kind, { bubbles: true, button: 0, pointerId: 7, pointerType: "touch", clientX: x, clientY: y }) as unknown as Event);
+  send("pointerdown", 180, 300);
+  send("pointermove", 180, 240);
+  send("pointerup", 180, 240);
+  expect(input).toEqual([{ kind: "scroll", dx: 0, dy: 60 }]);
+  send("pointerdown", 180, 240);
+  send("pointerup", 180, 240);
+  expect(input[1]).toEqual({ kind: "click", x: 640, y: 400 });
+});
+
 const realKept = keptSelectionEnv.indexedDB;
 afterEach(() => { keptSelectionEnv.indexedDB = realKept; });
 
