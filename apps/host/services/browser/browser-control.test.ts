@@ -16,7 +16,7 @@ import { pane, roster } from "./ssh-pc.test-helpers.ts";
 /** A page that records, in one list for every page, each input it was sent; `hold` keeps its next call of a kind pending. */
 function pages() {
   const sent: string[] = [];
-  const opened: (ControlledPage & { closed: boolean; fresh: boolean; frame(frame: ControlFrame): void; crash(): void })[] = [];
+  const opened: (ControlledPage & { closed: boolean; fresh: boolean; instance: string | undefined; waits: ("load" | "domcontentloaded" | "commit" | undefined)[]; frame(frame: ControlFrame): void; crash(): void })[] = [];
   /** each page's DevTools Protocol, as an agent's own connection meets it */
   const wires: ReturnType<typeof fakeWire>[] = [];
   const held = new Map<string, { gate: PromiseWithResolvers<void>; began: PromiseWithResolvers<void> }>();
@@ -33,9 +33,10 @@ function pages() {
     const wired = fakeWire(`target-${n}`);
     wires.push(wired);
     const page = {
-      targetId: `target-${n}`, wire: wired.wire, closed: false, fresh: options?.fresh === true,
+      targetId: `target-${n}`, wire: wired.wire, closed: false, fresh: options?.fresh === true, instance: options?.instance, waits: [] as ("load" | "domcontentloaded" | "commit" | undefined)[],
       url: () => url, title: () => "Test page",
-      navigate: async (to: string, signal?: AbortSignal) => {
+      navigate: async (to: string, signal?: AbortSignal, wait?: "load" | "domcontentloaded" | "commit") => {
+        page.waits.push(wait);
         const stopped = new Promise<never>((_, reject) => signal?.addEventListener("abort", () => reject(new Error("wait stopped")), { once: true }));
         url = to;
         await Promise.race([step("navigate", ""), stopped]);
@@ -133,7 +134,21 @@ describe("starting a control", () => {
     expect(fake.opened).toHaveLength(1);
   }));
 
-  it("runs on the agent profile, or on an empty one of its own when asked for a fresh one", () => withTempDir("ovis-control-", async (dir) => {
+  it("opens each panel in its own browser instance, and waits only for the navigation to commit on a cold open", () => withTempDir("ovis-control-", async (dir) => {
+    const fake = pages();
+    const { controls, panels, panelId } = await setup(dir, fake.open);
+    const other = await panels.open({ machineId: "local", paneId: "w1:p2", url: "https://example.com/" });
+    const first = await controls.start(panelId, "w1:p1");
+    await controls.start(other.id, "w1:p2");
+    // two panels, two instances: neither page is opened in the other's profile
+    expect(fake.opened.map((page) => page.instance)).toEqual([panelId, other.id]);
+    // the cold open waits for the commit, not the document or load; an agent's own navigation still waits for the load
+    expect(fake.opened.map((page) => page.waits)).toEqual([["commit"], ["commit"]]);
+    await controls.act(panelId, first.key, { kind: "navigate", url: "https://example.com/next" });
+    expect(fake.opened[0]!.waits).toEqual(["commit", undefined]);
+  }));
+
+  it("runs on the panel's own profile, or on an empty one of its own when asked for a fresh one", () => withTempDir("ovis-control-", async (dir) => {
     const fake = pages();
     const { controls, panelId } = await setup(dir, fake.open);
     expect((await controls.start(panelId, "w1:p1")).control.profile).toBe("agent");

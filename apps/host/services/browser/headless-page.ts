@@ -4,12 +4,15 @@
  * file descriptors 3 and 4 (`--remote-debugging-pipe`), so no port is opened that another program on this PC could
  * reach. The page may be any web page, and goes wherever its links, redirects and windows take it.
  *
- * The browser keeps one profile, the agent profile, in a folder of Ovis's state (AGENT_BROWSER_DIR), never the PC
- * user's own browser profile: what an agent signs in to there stays signed in for the next control. A control may ask
- * for a fresh profile instead: its page then opens in a browser context of its own (`Target.createBrowserContext`),
- * empty, kept in memory and gone with the control. The browser runs while a control has a page in it, and is asked to
- * close over that pipe (`Browser.close`, so it writes its profile out and takes its lock off it) once the last one
- * ends. The agent drives its one page; a window that page opens stays inside this browser, the page is brought back in
+ * Each built-in browser instance (one panel, named by `PageOptions.instance`) keeps a profile of its own
+ * (PanelBrowsers): its cookies, sign-ins and site storage are its alone, never another instance's and never the PC
+ * user's own browser profile, and they stay on disk while the instance exists, so reopening it — after its browser
+ * closed or the host restarted — finds it signed in as it was. Deleting the instance deletes its profile. A control
+ * may ask for a fresh profile instead: its page then opens in a browser context of its own
+ * (`Target.createBrowserContext`), empty, kept in memory and gone with the control. An instance's browser runs while
+ * a control has a page in it and for a grace period after (so reopening is not a cold start every time), and is
+ * asked to close over that pipe (`Browser.close`, so it writes its profile out and takes its lock off it) once that
+ * period ends. The agent drives its one page; a window that page opens stays inside this browser, the page is brought back in
  * front of it, and it is closed with the page. An agent's own DevTools Protocol connection (agent-cdp.ts) gets sessions
  * of its own on its page (PageWire), beside the one the server draws the panel's frames on.
  *
@@ -18,7 +21,7 @@
  */
 import { FrameRecovery } from "./frame-recovery.ts";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readlinkSync, rmdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readlinkSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -58,8 +61,13 @@ export interface ControlledPage {
   readonly wire: PageWire;
   url(): string;
   title(): string;
-  /** waits for the page's load, unless `signal` ends the wait first (the person took the page) */
-  navigate(url: string, signal?: AbortSignal): Promise<void>;
+  /**
+   * Waits for the page's load — or, with `wait: "domcontentloaded"`, only for its document, or with
+   * `wait: "commit"`, only until the navigation commits: a heavy page is painted and usable long before its
+   * document, let alone its load event, and its frames flow either way. Unless `signal` ends the wait first
+   * (the person took the page)
+   */
+  navigate(url: string, signal?: AbortSignal, wait?: "load" | "domcontentloaded" | "commit"): Promise<void>;
   evaluate(script: string): Promise<unknown>;
   /** `beforePress` runs between the move and the press, and stops the click by throwing: the press is never sent */
   click(x: number, y: number, beforePress?: () => void): Promise<void>;
@@ -85,14 +93,18 @@ export interface PageEvents {
 }
 
 export interface PageOptions {
-  /** an empty profile of the page's own, gone with it, instead of the agent profile */
+  /** an empty profile of the page's own, gone with it, instead of the instance's profile */
   readonly fresh?: boolean | undefined;
+  /** the built-in browser instance (its panel's ID) whose own profile the page uses; none is the shared legacy one */
+  readonly instance?: string | undefined;
 }
 
 export type OpenPage = (events: PageEvents, options?: PageOptions) => Promise<ControlledPage>;
 
-/** The agent profile's folder, in Ovis's state folder. */
+/** The one shared profile folder earlier releases kept, in Ovis's state folder; PanelBrowsers migrates it. */
 export const AGENT_BROWSER_DIR = "agent-browser";
+/** Where each instance's own profile lives, in Ovis's state folder: one folder per instance, named by its ID. */
+export const AGENT_BROWSERS_DIR = "agent-browsers";
 const LOAD_WAIT_MS = 30_000;
 /**
  * How long the acknowledgement of a frame is held back. Chrome sends FRAMES_AHEAD frames that wait for theirs and drops
@@ -124,8 +136,20 @@ const PROFILE_COOKIE = "SingletonCookie";
  */
 const PROFILE_IN_USE = 21;
 
+let chromeFound: { key: string; chrome: string | null } | null = null;
+
 /** Where Chrome, Chromium, Edge or Brave is on this PC: OVIS_CHROME_PATH when set, else the usual places. */
 export function findChrome(env: NodeJS.ProcessEnv = process.env): string | null {
+  // asked on every browser start, and the PATH search behind it is not free on Windows: the answer only changes
+  // with the settings it reads, so it is kept for those
+  const key = JSON.stringify([process.platform, env["OVIS_CHROME_PATH"] ?? "", env["PATH"] ?? "", env["ProgramFiles"] ?? "", env["ProgramFiles(x86)"] ?? "", env["LOCALAPPDATA"] ?? "", env["HOME"] ?? ""]);
+  if (chromeFound?.key === key) return chromeFound.chrome;
+  const chrome = findChromeUncached(env);
+  chromeFound = { key, chrome };
+  return chrome;
+}
+
+function findChromeUncached(env: NodeJS.ProcessEnv): string | null {
   const named = env["OVIS_CHROME_PATH"];
   if (named) return existsSync(named) ? named : null;
   for (const name of ["google-chrome-stable", "google-chrome", "chromium-browser", "chromium", "brave-browser", "microsoft-edge", "chrome"]) {
@@ -264,11 +288,11 @@ class Pipe {
   }
 }
 
-/** The page's own events for one load: resolves at its `load`, rejects when it did not load. */
-function loaded(pipe: Pipe, sessionId: string, signal?: AbortSignal): { promise: Promise<void>; stop(): void } {
+/** The page's own events for one load: resolves at its `load` (or its document, with `wait`), rejects when it did not. */
+function loaded(pipe: Pipe, sessionId: string, signal?: AbortSignal, wait: "load" | "domcontentloaded" | "commit" = "load"): { promise: Promise<void>; stop(): void } {
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   const timer = setTimeout(() => reject(new Error("the page did not finish loading")), LOAD_WAIT_MS);
-  const off = pipe.on("Page.loadEventFired", () => resolve(), sessionId);
+  const off = pipe.on(wait === "load" ? "Page.loadEventFired" : "Page.domContentEventFired", () => resolve(), sessionId);
   const abort = (): void => reject(new Error("the wait for the page was stopped"));
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
@@ -329,7 +353,12 @@ export function browserProxy(value = process.env["OVIS_BROWSER_PROXY"]): string 
   return `${url.protocol}//${url.host}`;
 }
 
+/** Cold-start segments, for whoever is measuring them: OVIS_BROWSER_TIMING=1 logs each start and tab setup. */
+const timing = (): boolean => process.env["OVIS_BROWSER_TIMING"] === "1";
+const since = (from: number): number => Math.round(performance.now() - from);
+
 async function startBrowser(profile: string): Promise<Running> {
+  const began = performance.now();
   const chrome = findChrome();
   if (chrome === null) throw new Error("no Chrome, Chromium, Edge or Brave found (set OVIS_CHROME_PATH)");
   // the profile holds the agent's sign-ins: this user's alone, a folder made by an earlier release or by hand included
@@ -388,7 +417,10 @@ async function startBrowser(profile: string): Promise<Running> {
     void gone.then(() => clearTimeout(killer));
   };
   try {
-    // its answer, or null from a browser that ended before it gave one: its end is what refuses the call
+    // its answer, or null from a browser that ended before it gave one: its end is what refuses the call. Target
+    // discovery is asked in the same breath: the pipe carries the calls in order, so waiting for one answer before
+    // sending the next only adds the wait between them
+    const discovering = pipe.call("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
     const started = await pipe.call("Target.getTargets").catch((error: unknown) => { if (ended) return null; throw error; });
     if (started === null) {
       // what it said last may still be on its way when its end is heard
@@ -403,12 +435,13 @@ async function startBrowser(profile: string): Promise<Running> {
       const theirs = code === PROFILE_IN_USE ? linkIn(profile, PROFILE_LOCK) : null;
       throw new Error(theirs === null ? "the browser ended as it started" : `another browser has the agent profile (its lock ${join(profile, PROFILE_LOCK)} reads ${theirs})`);
     }
-    await pipe.call("Target.setDiscoverTargets", { discover: true });
+    await discovering;
   } catch (error) {
     close();
     await gone;
     throw error;
   }
+  if (timing()) console.warn(`[browser-timing] process+profile ready in ${since(began)}ms`);
   return { pipe, gone, exits, close };
 }
 
@@ -449,10 +482,15 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     offs.push(pipe.on("Target.targetDestroyed", ended), pipe.on("Target.targetCrashed", ended));
     sessionId = (await pipe.call("Target.attachToTarget", { targetId, flatten: true }))["sessionId"] as string;
     const call = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> => pipe.call(method, params, sessionId);
-    await call("Page.enable");
-    await call("Emulation.setFocusEmulationEnabled", { enabled: true });
     const setView = () => call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: FRAME_SCALE, mobile: false });
-    await setView();
+    // sent together, in this order over the pipe: each is independent, and awaiting one before sending the next
+    // only serialises their waits on a cold start's critical path
+    await Promise.all([
+      call("Page.enable"),
+      call("Emulation.setFocusEmulationEnabled", { enabled: true }),
+      setView(),
+      call("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => undefined),
+    ]);
     let url = "about:blank";
     let title = "";
     const look = async (): Promise<void> => {
@@ -496,7 +534,6 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
       }, sessionId),
       pipe.on("Page.loadEventFired", () => recovery.loaded(), sessionId),
     );
-    void call("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => undefined);
     offs.push(pipe.on("Page.screencastFrame", (params) => {
       const data = params["data"] as string;
       const metadata = params["metadata"] as { deviceWidth: number; deviceHeight: number };
@@ -540,8 +577,8 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
       wire,
       url: () => url,
       title: () => title,
-      async navigate(to, signal) {
-        const load = loaded(pipe, sessionId, signal);
+      async navigate(to, signal, wait) {
+        const load = loaded(pipe, sessionId, signal, wait);
         // the person took the page: the load is stopped, and its answer (a slow server's headers) is not waited for
         const stopped = new Promise<never>((_, reject) => {
           const stop = (): void => { void call("Page.stopLoading").catch(() => undefined); reject(new Error("the wait for the page was stopped")); };
@@ -557,8 +594,9 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
           await look().catch(() => undefined);
           throw new Error(answer["errorText"]);
         }
-        // a change of the address within the same document fires no load
-        if (answer["loaderId"] === undefined) load.stop();
+        // a change of the address within the same document fires no load, and a commit wait is already over:
+        // the navigation has committed, which is all that was asked
+        if (answer["loaderId"] === undefined || wait === "commit") load.stop();
         else await load.promise;
         await look();
       },
@@ -612,7 +650,27 @@ export class AgentBrowser {
 
   private idle: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly profile: string, private readonly idleMs = 0) {}
+  constructor(readonly profile: string, private readonly idleMs = 0) {}
+
+  /**
+   * Starts the browser now, with no page in it, so the first page asked for does not pay the process and profile
+   * start (a cold start) on the click that opens it. It closes again after the idle grace period, as after a page.
+   * A browser that cannot start is not an error here: the first page asked for is refused with the reason, as ever.
+   */
+  warm(): void {
+    if (this.current !== null) return;
+    void this.running().catch(() => undefined);
+    this.releaseIdle();
+  }
+
+  private releaseIdle(): void {
+    if (this.pages > 0 || this.current === null) return;
+    if (this.idleMs > 0) {
+      clearTimeout(this.idle);
+      this.idle = setTimeout(() => this.stop(), this.idleMs);
+      this.idle.unref();
+    } else this.stop();
+  }
 
   private running(): Promise<Running> {
     if (this.current === null) {
@@ -626,11 +684,7 @@ export class AgentBrowser {
 
   private release(): void {
     this.pages -= 1;
-    if (this.pages > 0 || this.current === null) return;
-    if (this.idleMs > 0) {
-      this.idle = setTimeout(() => this.stop(), this.idleMs);
-      this.idle.unref();
-    } else this.stop();
+    this.releaseIdle();
   }
 
   /** Host shutdown must flush the profile even when the last tab just closed. */
@@ -642,14 +696,127 @@ export class AgentBrowser {
     this.previous = closing.then((running) => { running.close(); return running.gone; }, () => undefined);
   }
 
+  /** Closes the browser and waits until it is gone, so its profile can be removed or handed over. */
+  async shutdown(): Promise<void> {
+    this.stop();
+    await this.previous;
+  }
+
   readonly openPage: OpenPage = async (events, options) => {
+    const began = performance.now();
     clearTimeout(this.idle);
     this.pages += 1;
     try {
-      return await openTab(await this.running(), events, options?.fresh === true, () => this.release());
+      const page = await openTab(await this.running(), events, options?.fresh === true, () => this.release());
+      if (timing()) console.warn(`[browser-timing] tab ready in ${since(began)}ms`);
+      return page;
     } catch (error) {
       this.release();
       throw error;
     }
   };
+}
+
+const INSTANCE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Every built-in browser instance's own browser and profile, in Ovis's state folder: instance `<id>` runs on
+ * `agent-browsers/<id>`, so two instances are two browsers — separate cookies, sign-ins and site storage, kept
+ * while the instance exists and removed with it (`forget`). A page asked for with no instance uses the one shared
+ * legacy profile (`agent-browser`), as earlier releases did for every page.
+ *
+ * The legacy profile holds the sign-ins made before instances had profiles of their own, so it is not thrown
+ * away: `legacyInstance` — the oldest instance that already existed when this host started, or null where none
+ * did — is the one instance that inherits it, by renaming it to that instance's folder the first time that
+ * instance's browser is asked for (or, with no such instance, the first instance asked for at all). Every other
+ * instance starts with a profile of its own, empty. Where the rename cannot be done (a browser of an earlier
+ * host still has the folder), that instance simply keeps running on the legacy folder itself.
+ */
+export class PanelBrowsers {
+  private readonly browsers = new Map<string, AgentBrowser>();
+  private readonly forgetting = new Set<Promise<void>>();
+  private stopped = false;
+  private readonly legacy: AgentBrowser;
+  /** the instance that inherited the legacy profile, once one has, and the folder it runs on; no other may */
+  private claimed: { instance: string; profile: string } | null = null;
+
+  constructor(private readonly stateDir: string, private readonly idleMs = 0, private readonly legacyInstance: string | null = null) {
+    this.legacy = new AgentBrowser(join(stateDir, AGENT_BROWSER_DIR), idleMs);
+  }
+
+  /** The profile folder `instance` runs on, inheriting the legacy profile where this instance is the one to. */
+  profileFor(instance: string): string {
+    if (!INSTANCE_ID.test(instance)) throw new Error(`not a browser instance id: ${instance}`);
+    const own = join(this.stateDir, AGENT_BROWSERS_DIR, instance);
+    if (this.claimed?.instance === instance) return this.claimed.profile;
+    if (existsSync(own) || this.claimed !== null) return own;
+    if (this.legacyInstance !== null && this.legacyInstance !== instance) return own;
+    const legacy = join(this.stateDir, AGENT_BROWSER_DIR);
+    if (!existsSync(legacy)) return own;
+    try {
+      mkdirSync(join(this.stateDir, AGENT_BROWSERS_DIR), { recursive: true, mode: 0o700 });
+      renameSync(legacy, own);
+      this.claimed = { instance, profile: own };
+      return own;
+    } catch {
+      // still held by an earlier host's browser: this instance runs on the legacy folder itself, and no other
+      // instance is given it
+      this.claimed = { instance, profile: legacy };
+      return legacy;
+    }
+  }
+
+  private browserFor(instance: string): AgentBrowser {
+    let browser = this.browsers.get(instance);
+    if (browser === undefined) {
+      browser = new AgentBrowser(this.profileFor(instance), this.idleMs);
+      this.browsers.set(instance, browser);
+    }
+    return browser;
+  }
+
+  readonly openPage: OpenPage = (events, options) =>
+    options?.instance === undefined ? this.legacy.openPage(events, options) : this.browserFor(options.instance).openPage(events, options);
+
+  /** Starts `instance`'s browser ahead of its first page (AgentBrowser.warm), so opening it is not a cold start. */
+  prewarm(instance: string): void {
+    if (this.stopped || !INSTANCE_ID.test(instance)) return;
+    this.browserFor(instance).warm();
+  }
+
+  /**
+   * The instance is gone: its browser is closed and its profile removed, sign-ins and all, so nothing of it is
+   * left for a later instance to inherit. The legacy profile goes with it where this instance was the one to
+   * inherit it and had not yet.
+   */
+  forget(instance: string): Promise<void> {
+    const done = this.forgetNow(instance);
+    this.forgetting.add(done);
+    void done.catch(() => undefined).finally(() => this.forgetting.delete(done));
+    return done;
+  }
+
+  private async forgetNow(instance: string): Promise<void> {
+    if (!INSTANCE_ID.test(instance)) return;
+    const browser = this.browsers.get(instance);
+    this.browsers.delete(instance);
+    if (browser !== undefined) {
+      await browser.shutdown();
+      rmSync(browser.profile, { recursive: true, force: true });
+      if (this.claimed?.instance === instance) this.claimed = null;
+      return;
+    }
+    rmSync(join(this.stateDir, AGENT_BROWSERS_DIR, instance), { recursive: true, force: true });
+    if (this.legacyInstance === instance && this.claimed === null) rmSync(join(this.stateDir, AGENT_BROWSER_DIR), { recursive: true, force: true });
+  }
+
+  /**
+   * Host shutdown: every instance's browser is asked to close and waited for, so each profile is written out and
+   * let go of before the host is gone — a browser left closing behind it would hold its profile against the next
+   * host (and against anything removing the state folder).
+   */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    await Promise.all([this.legacy.shutdown(), ...[...this.browsers.values()].map((browser) => browser.shutdown()), ...this.forgetting]);
+  }
 }

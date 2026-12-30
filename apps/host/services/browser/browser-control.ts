@@ -224,7 +224,8 @@ export class BrowserControls {
         },
         // the page or its browser crashed or was killed: there is no page left to drive
         onExit: () => this.end(control),
-      }, { fresh });
+        // the panel is the instance: its page runs in that instance's own profile, never another panel's
+      }, { fresh, instance: panelId });
     } catch (error) {
       if (this.controls.get(panelId) === control) this.end(control);
       console.warn(`Could not start a browser for an agent's control: ${error instanceof Error ? error.message : String(error)}`);
@@ -239,7 +240,11 @@ export class BrowserControls {
     if (!panel.connection) await this.turn(control, async () => {
       const stop = new AbortController();
       control.inflight = stop;
-      try { await page.navigate(panel.url, stop.signal); } catch { /* the page says why itself (a dev server not up yet): the control stands */ }
+      // only the navigation's commit is waited for, not its document or load: a heavy page is painted and usable
+      // long before either, and holding the start (and with it the window's first read) for the load event was
+      // most of a cold open's wait. The frames are already flowing; what the page still loads, it loads in view,
+      // and a read of it says "loading" until it is ready.
+      try { await page.navigate(panel.url, stop.signal, "commit"); } catch { /* the page says why itself (a dev server not up yet): the control stands */ }
       this.did(control, "navigate", { target: panel.url });
       control.inflight = null;
     });

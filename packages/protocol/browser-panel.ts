@@ -11,8 +11,9 @@
  * - `machine_id`: the PC the page is opened on. A localhost page is that PC's own; a site is opened on this PC alone.
  * - `runs_in`: where the page is drawn. `viewer`: the window that looks at it, in the app's own frame
  *   (apps/web/src/components/WebPanel.tsx). `pc`: the agent's browser on that PC, while an agent drives it.
- * - `profile`: whose cookies and sign-ins the page uses. `viewer`: that window's own browser profile. `agent`: the
- *   agent browser's own profile on that PC (browser-control.ts), never the person's browser profile.
+ * - `profile`: whose cookies and sign-ins the page uses. `viewer`: that window's own browser profile. `agent`: this
+ *   panel's own built-in browser profile on that PC (browser-control.ts) — each panel has one of its own, kept
+ *   while the panel exists and removed with it — never another panel's and never the person's browser profile.
  * - `owners`: the tabs that hold it open, each by the pane it stands beside. `placement: "pane"`: in that pane's own
  *   panel, as an agent placed it; without it, where the window's Open files setting puts a page. Closing it for a tab
  *   lets go of that tab alone; once no tab holds it, the panel is gone and so is what the server kept open for it (an
