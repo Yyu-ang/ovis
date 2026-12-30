@@ -200,6 +200,28 @@ describe("NewSessionDialog", () => {
     expect(opened).toEqual(["muse"]);
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
   });
+
+  it("offers Connect existing browser in the Agent list next to Web Muse (#87)", async () => {
+    let connected = 0;
+    await page.render(
+      <SettingsProvider>
+        <MachineContext.Provider value="local">
+          <NewSessionDialog open defaultCwd="/work" onClose={() => {}} onCreated={() => {}}
+            onOpenWebAi={() => {}} onConnectExistingBrowser={() => { connected += 1; }} />
+        </MachineContext.Provider>
+      </SettingsProvider>,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const trigger = document.querySelector<HTMLButtonElement>(".agent-picker-trigger")!;
+    Object.defineProperty(trigger.parentElement!, "getBoundingClientRect", {
+      value: () => new page.window.DOMRect(0, 100, 300, 40),
+    });
+    await act(async () => { trigger.click(); });
+    const rows = [...document.querySelectorAll<HTMLElement>(".agent-picker-web")];
+    expect(rows.map((row) => row.textContent)).toEqual(["Web Musemuse.ai", "Web ChatGPTchatgpt.com", "Connect existing browserExtension"]);
+    await act(async () => { rows[2]!.click(); });
+    expect(connected).toBe(1);
+  });
   it.each(["folder", "git", "pr", "ask"])("keeps the first message from a %s launch after queue refusal and opens without resending", async via => {
     rejectPrompt = true;
     pullRequest = via === "pr" || via === "ask";

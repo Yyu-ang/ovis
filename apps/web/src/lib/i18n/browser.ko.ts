@@ -70,6 +70,7 @@ export const BROWSER_KO: Record<string, string> = {
   "Authorize terminal": "터미널 승인",
   "Choose a terminal": "터미널 선택",
   "Connect existing browser": "기존 브라우저 연결",
+  "Extension": "확장 프로그램",
   "Default workspace": "기본 작업 공간",
   "Disconnect browser tab": "브라우저 탭 연결 해제",
   "Browser disconnected": "브라우저 연결 끊김",

@@ -70,6 +70,7 @@ export const BROWSER_JA: Record<string, string> = {
   "Authorize terminal": "端末を許可",
   "Choose a terminal": "端末を選択",
   "Connect existing browser": "既存のブラウザーに接続",
+  "Extension": "拡張機能",
   "Default workspace": "既定のワークスペース",
   "Disconnect browser tab": "ブラウザータブとの接続を解除",
   "Browser disconnected": "ブラウザーが切断されました",

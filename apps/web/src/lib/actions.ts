@@ -57,6 +57,7 @@ export interface AppActions {
   openFiles: (() => void) | null;
   reopenPanel?: (() => void) | null;
   openWebAi?: ((provider: WebAiProvider) => void) | null;
+  connectExistingBrowser?: (() => void) | null;
   openLocalPage: ((url: string) => void) | null;
   searchConversation: (() => void) | null;
   /**

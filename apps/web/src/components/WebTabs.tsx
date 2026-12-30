@@ -217,7 +217,7 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
       navigator.serviceWorker?.removeEventListener("message", fromWorker);
     };
   });
-  return { tabs, current, select, terminal, open, openWebAi, close, editing, setEditing, notice, picker, setPicker,
+  return { tabs, current, select, terminal, open, openWebAi, connectExisting: () => setPicker({}), close, editing, setEditing, notice, picker, setPicker,
     editingTab, setEditingTab, grant, setGrant, workspace, update, status, statuses, partner, ratio, resize, choose };
 }
 
@@ -227,7 +227,7 @@ type Tabs = ReturnType<typeof useWebTabs>;
 export const WebTabsContext = createContext<Tabs | null>(null);
 
 /** The existing + still creates a shell. The arrow and a touch hold expose the same menu. */
-export function NewTabButtons({ onTerminal, prefetch }: { onTerminal: () => void; prefetch?: () => void }) {
+export function NewTabButtons({ onTerminal, prefetch, terminalDisabled = false }: { onTerminal: () => void; prefetch?: () => void; terminalDisabled?: boolean }) {
   const tabs = useContext(WebTabsContext);
   const t = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -244,7 +244,7 @@ export function NewTabButtons({ onTerminal, prefetch }: { onTerminal: () => void
   const splitAside = (run: () => void) => tabs.current || tabs.workspace.id ? { aside: { label: t("Open in split"), icon: Columns2, run } } : {};
   const ai = (provider: WebAiProvider, split = false) => void tabs.openWebAi(provider, split).catch(error => tabs.notice(reason(error)));
   return <div className="web-tab-new sticky right-0 inline-flex flex-none items-center bg-surface-chrome">
-    <button type="button" className="icon-button tab-strip-add" aria-label={t("New terminal")} title={t("New terminal")} onFocus={prefetch} onPointerEnter={prefetch}
+    <button type="button" className="icon-button tab-strip-add" disabled={terminalDisabled} aria-label={t("New terminal")} title={terminalDisabled ? `${t("New terminal")} · ${t("View only")}` : t("New terminal")} onFocus={prefetch} onPointerEnter={prefetch}
       onPointerDown={event => {
         cancel();
         suppress.current = false;
@@ -261,7 +261,7 @@ export function NewTabButtons({ onTerminal, prefetch }: { onTerminal: () => void
     <button type="button" className="icon-button web-tab-menu" aria-label={title} title={title} aria-haspopup="menu" aria-expanded={!!anchor}
       onClick={event => setAnchor(anchor ? null : event.currentTarget)}><ChevronDown aria-hidden="true" /></button>
     {anchor && <RowMenu anchor={anchor} restoreFocusTo={anchor} title={title} align="end" onClose={() => setAnchor(null)} items={[
-      { id: "terminal", label: t("New terminal"), icon: Terminal, run: terminal, ...(tabs.current && { aside: {
+      { id: "terminal", label: t("New terminal"), icon: Terminal, disabled: terminalDisabled, run: terminal, ...(tabs.current && { aside: {
         label: t("Open in split"), icon: Columns2, run: () => { tabs.choose(tabs.current!.id, terminalSlot); onTerminal(); },
       } }) },
       { id: "muse", label: "Muse", icon: Globe, run: () => ai("muse"), ...splitAside(() => ai("muse", true)) },
