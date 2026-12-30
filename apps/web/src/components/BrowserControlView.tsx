@@ -12,10 +12,13 @@ import { useRef, type KeyboardEvent, type PointerEvent, type WheelEvent } from "
 import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, NAMED_KEYS, type ControlAction, type ControlState, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
 import { cn } from "./ui/cn.ts";
+import type { WebZoom } from "./WebZoom.tsx";
 
 export interface BrowserControlViewProps {
   touchInput?: boolean;
   external?: boolean;
+  /** page zoom (issue #117): null fits the panel capped at the page's own size */
+  zoom?: WebZoom;
   state: ControlState;
   onInput: (input: PersonInput) => void;
   onHandBack?: () => void;
@@ -38,7 +41,7 @@ function said(t: Translate, action: ControlAction): string {
 
 const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
 
-export function BrowserControlView({ state, onInput, onHandBack, touchInput, external }: BrowserControlViewProps) {
+export function BrowserControlView({ state, onInput, onHandBack, touchInput, external, zoom = null }: BrowserControlViewProps) {
   const t = useT();
   const typing = useRef<HTMLTextAreaElement>(null);
   const touch = useRef<{ pointer: number; x: number; y: number; moved: boolean; box: DOMRect } | null>(null);
@@ -109,7 +112,13 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
   const screen = (
     <div className="browser-control-page relative w-full flex-none cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
       style={{ touchAction: touchInput ? "none" : undefined,
-        maxWidth: touchInput ? `calc(100cqh * ${size.width / size.height})` : undefined,
+        // Fit fills the panel but never stretches the frame past the page's own size, so the
+        // picture is not upscaled into blur; a percentage is of that size (issue #117).
+        width: zoom === null ? undefined : size.width * zoom,
+        maxWidth: zoom === null
+          ? (touchInput ? `min(${size.width}px, calc(100cqh * ${size.width / size.height}))` : `${size.width}px`)
+          : undefined,
+        marginInline: "auto",
         aspectRatio: `${size.width} / ${size.height}` }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
       <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={onHandBack ? t("The agent's page. Click, scroll or type here to take it over.") : t("Web page")}

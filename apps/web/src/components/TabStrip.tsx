@@ -1096,7 +1096,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, pick
         }}</RosterPanes>)}
         {webTabs && !phoneRow && <WebTabItems workspace={workspace.workspace_id} />}
         {!phoneRow && webTabs ? (
-          <NewTabButtons onTerminal={newTerminal} terminalDisabled={!closable} prefetch={() => prefetchAgentKinds(machineId, fetchAgentKinds)} />
+          <NewTabButtons onTerminal={newTerminal} onAgent={onNewTab} terminalDisabled={!closable} prefetch={() => prefetchAgentKinds(machineId, fetchAgentKinds)} />
         ) : !phoneRow && (
           <button
             type="button"

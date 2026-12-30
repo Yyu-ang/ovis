@@ -70,7 +70,7 @@ export interface MachineHeaderProps {
   /** the PC can move among the others (lib/machineOrder.ts): a drag of its header, or Alt+↑/↓ on its title */
   arrange?: { onDragStart(event: DragEvent<HTMLElement>): void; onDragEnd(): void; onMove(direction: -1 | 1): void } | undefined;
   /** a new workspace on this PC, the PC menu's own New workspace a press away */
-  onNew?: (() => void) | undefined;
+  onNew?: ((anchor: HTMLElement) => void) | undefined;
 }
 
 export function MachineHeader({ machine, accountStatus, folded, onToggle, compact, dot, current = false, name, tail, titleRef, actions, menu, arrange, onNew }: MachineHeaderProps) {
@@ -123,6 +123,6 @@ export function MachineHeader({ machine, accountStatus, folded, onToggle, compac
     {menu && <button type="button" className="visually-hidden machine-menu-reader" tabIndex={-1} aria-haspopup={menu.sheet ? "dialog" : "menu"} aria-expanded={menu.open}
       onClick={(event) => menu.onOpen(event.currentTarget.closest<HTMLElement>(".machine-header")!)}>{t("Manage {name}", { name: machine.name })}</button>}
     {actions}
-    {onNew && <button type="button" className="machine-new sidebar-row-action [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:absolute [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:inset-y-0 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:right-[var(--side-gutter)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:group-focus-within/mh:opacity-100 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:group-hover/mh:opacity-100" aria-label={`${t("New workspace")} · ${machine.name}`} title={t("New workspace")} onClick={onNew}><Plus aria-hidden="true" /></button>}
+    {onNew && <button type="button" className="machine-new sidebar-row-action [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:absolute [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:inset-y-0 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:right-[var(--side-gutter)] [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:group-focus-within/mh:opacity-100 [@media(hover:hover)_and_(pointer:fine)_and_(min-width:769px)]:group-hover/mh:opacity-100" aria-label={`${t("New workspace")} · ${machine.name}`} title={t("New workspace")} aria-haspopup="menu" onClick={event => onNew(event.currentTarget)}><Plus aria-hidden="true" /></button>}
   </header>;
 }
