@@ -1,6 +1,6 @@
 import {
   BROWSER_PANELS_PATH,
-  type BrowserPanel, type BrowserTarget, type BrowserTabUpdate, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type OpenBrowserPanelRequest,
+  type BrowserDevice, type BrowserPanel, type BrowserTarget, type BrowserTabUpdate, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type OpenBrowserPanelRequest,
 } from "../protocol/browser-panel.ts";
 import {
   ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, RRWEB_SEGMENT,
@@ -33,8 +33,17 @@ export function browserRequests(ask: Ask, base: string = BROWSER_PANELS_PATH) {
     pairExtension(signal?: AbortSignal): Promise<{ code: string; expires: number }> {
       return ask(`${base}/extension/pair`, post({}, {}, signal));
     },
-    async targets(signal?: AbortSignal): Promise<BrowserTarget[]> {
-      return (await ask<{ targets: BrowserTarget[] }>(`${base}/extension/targets`, post({}, {}, signal))).targets;
+    /** The paired browsers and the tabs the person can pick from them (issue #135). */
+    targets(signal?: AbortSignal): Promise<{ targets: BrowserTarget[]; devices: BrowserDevice[] }> {
+      return ask(`${base}/extension/targets`, post({}, {}, signal));
+    },
+    /** Start sharing a picked tab; answers the live grant a panel claims. No pairing code. */
+    async shareTab(targetId: string, signal?: AbortSignal): Promise<BrowserTarget> {
+      return (await ask<{ target: BrowserTarget }>(`${base}/extension/share`, post({ target_id: targetId }, {}, signal))).target;
+    },
+    /** Remove a paired browser: its trust ends and live sharing stops. */
+    async revokeBrowser(deviceId: string, signal?: AbortSignal): Promise<void> {
+      await ask(`${base}/extension/revoke`, post({ device_id: deviceId }, {}, signal));
     },
     async updateTab(id: string, changes: BrowserTabUpdate, signal?: AbortSignal): Promise<BrowserPanel> {
       return (await ask<BrowserPanelOpened>(one(id, "/tab"), post(changes, {}, signal))).panel;

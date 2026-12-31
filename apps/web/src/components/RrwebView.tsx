@@ -28,7 +28,11 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
   const stage = useRef<HTMLDivElement>(null);
   const typing = useRef<HTMLTextAreaElement>(null);
   const [page, setPage] = useState<{ width: number; height: number } | null>(null);
-  const [boxWidth, setBoxWidth] = useState(0);
+  const [boxSize, setBoxSize] = useState({ width: 0, height: 0 });
+  const boxSizeRef = useRef(boxSize);
+  boxSizeRef.current = boxSize;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const replayerRef = useRef<Replayer | null>(null);
   // The node last clicked in the replay: typing and keys are addressed to it, as focus is there.
   const focusNode = useRef<PersonNode | null>(null);
@@ -36,12 +40,28 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
   useEffect(() => {
     const element = box.current;
     if (!element) return;
-    setBoxWidth(element.clientWidth);
+    const measure = () => setBoxSize({ width: element.clientWidth, height: element.clientHeight });
+    measure();
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => setBoxWidth(element.clientWidth));
+    const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
+
+  // Fit is adaptive (issue #135): the replay iframe takes the window's size, so the
+  // recorded page's own responsive layout reflows at that size -- a phone-sized window
+  // gets the phone layout, not a shrunk desktop page. rrweb sizes the iframe from the
+  // recording; this puts it back to the window's size after every event and resize.
+  const fitIframe = (): void => {
+    const iframe = replayerRef.current?.iframe;
+    const { width, height } = boxSizeRef.current;
+    if (!iframe || zoomRef.current !== null || width === 0 || height === 0) return;
+    iframe.style.width = width + "px";
+    iframe.style.height = height + "px";
+    iframe.setAttribute("width", String(width));
+    iframe.setAttribute("height", String(height));
+  };
+  useEffect(fitIframe, [boxSize, zoom]);
 
   useEffect(() => {
     if (!active || !visible || !stage.current) return;
@@ -70,6 +90,7 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
         replayer.iframe.tabIndex = -1;
         replayer.iframe.inert = true;
       }
+      fitIframe();
     };
     const poll = async (): Promise<void> => {
       while (!stop.signal.aborted) {
@@ -112,8 +133,11 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     if (!replayer || !doc || !page) return null;
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
-    const px = (event.clientX - rect.left) / rect.width * page.width;
-    const py = (event.clientY - rect.top) / rect.height * page.height;
+    // In fit the replay viewport is the window itself; at a chosen zoom it is the
+    // recorded page size, scaled.
+    const view = zoom === null ? boxSize : page;
+    const px = (event.clientX - rect.left) / rect.width * view.width;
+    const py = (event.clientY - rect.top) / rect.height * view.height;
     let node: Element | null = doc.elementFromPoint(px, py);
     const mirror = replayer.getMirror();
     while (node && mirror.getId(node) <= 0) node = node.parentElement;
@@ -179,21 +203,25 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     onInput({ kind: "press", key: event.key, ...atNode });
   };
 
-  // Fit never enlarges the replica past the original tab's own size; a chosen percentage is of
-  // that size and may overflow the panel, which then scrolls (issue #117).
-  const fit = page && boxWidth > 0 ? Math.min(1, boxWidth / page.width) : 1;
-  const scale = zoom ?? fit;
-  const shownWidth = page ? page.width * scale : undefined;
+  // Fit adapts to the window (issue #135): the replay viewport is the window's size and
+  // the page reflows in it, unscaled. A chosen percentage scales the recorded page size
+  // instead and may overflow the panel, which then scrolls.
+  const adaptive = zoom === null;
+  const scale = zoom ?? 1;
+  const shownWidth = adaptive ? boxSize.width || undefined : page ? page.width * scale : undefined;
+  const shownHeight = adaptive ? boxSize.height || undefined : page ? page.height * scale : undefined;
   return (
-    <div ref={box} className="rrweb-view relative w-full overflow-auto bg-[var(--pdf-page)]" data-remote-keys=""
+    <div ref={box} className={"rrweb-view relative h-full w-full bg-[var(--pdf-page)] " + (adaptive ? "overflow-hidden" : "overflow-auto")} data-remote-keys=""
       style={{ minHeight: page ? undefined : "12rem" }}>
      <div className="relative mx-auto overflow-hidden"
-      style={{ width: shownWidth, maxWidth: zoom === null ? "100%" : undefined, height: page ? page.height * scale : undefined, minHeight: page ? undefined : "12rem", touchAction: zoom === null ? "none" : undefined }}
+      style={{ width: shownWidth, height: shownHeight, minHeight: page ? undefined : "12rem", touchAction: adaptive ? "none" : undefined }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onWheel={onWheel}
       onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }}
       onClick={(event) => { if (event.detail > 0) { event.preventDefault(); typing.current?.focus({ preventScroll: true }); } }}>
       <div ref={stage} className="rrweb-stage pointer-events-none absolute top-0 left-0 origin-top-left"
-        style={{ transform: `scale(${scale})`, width: page?.width, height: page?.height, pointerEvents: "none" }} aria-hidden="true" />
+        style={adaptive
+          ? { width: boxSize.width || undefined, height: boxSize.height || undefined, pointerEvents: "none" }
+          : { transform: `scale(${scale})`, width: page?.width, height: page?.height, pointerEvents: "none" }} aria-hidden="true" />
       {!page && <p className="m-0 p-[var(--space-4)] text-sm text-text-dim">{t("Opening…")}</p>}
       <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={t("Web page")}
         autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}

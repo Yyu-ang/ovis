@@ -25,7 +25,7 @@ import { chmodSync, existsSync, mkdirSync, readlinkSync, renameSync, rmdirSync, 
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { CONTROL_VIEWPORT, type ControlFrame, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
+import { CONTROL_VIEWPORT, MAX_VIEWPORT, MIN_VIEWPORT, type ControlFrame, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
 
 /** A message of the DevTools Protocol that answers nothing: an event of the browser, or with `sessionId` of a session. */
 export interface CdpEvent { readonly method: string; readonly params: Record<string, unknown>; readonly sessionId?: string }
@@ -80,6 +80,8 @@ export interface ControlledPage {
   requestSnapshot?: (() => Promise<void>) | undefined;
   /** a co-browsed tab: the person's input addressed by rrweb mirror node id, run on that node in the original tab */
   personInput?: ((input: PersonInput) => Promise<void>) | undefined;
+  /** lay the page out at the showing window's size instead of the starting size (issue #135) */
+  setViewport?: ((width: number, height: number) => Promise<void>) | undefined;
   close(): void;
 }
 
@@ -484,7 +486,10 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     offs.push(pipe.on("Target.targetDestroyed", ended), pipe.on("Target.targetCrashed", ended));
     sessionId = (await pipe.call("Target.attachToTarget", { targetId, flatten: true }))["sessionId"] as string;
     const call = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> => pipe.call(method, params, sessionId);
-    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...CONTROL_VIEWPORT, deviceScaleFactor: FRAME_SCALE, mobile: false });
+    // The page lays out at the showing window's size (issue #135); until a window reports
+    // one, and for an agent's page nobody shows, it keeps the starting size.
+    let viewport: { width: number; height: number } = { ...CONTROL_VIEWPORT };
+    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: FRAME_SCALE, mobile: false });
     // sent together, in this order over the pipe: each is independent, and awaiting one before sending the next
     // only serialises their waits on a cold start's critical path
     await Promise.all([
@@ -519,7 +524,7 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     const recovery = new FrameRecovery(2 * FRAME_GAP_MS, async () => {
       crowded = false;
       return (await call("Page.captureScreenshot", FRAME))["data"] as string;
-    }, data => show(data, CONTROL_VIEWPORT.width * FRAME_SCALE, CONTROL_VIEWPORT.height * FRAME_SCALE));
+    }, data => show(data, viewport.width * FRAME_SCALE, viewport.height * FRAME_SCALE));
     let mainPainted = false;
     offs.push(
       () => recovery.close(),
@@ -549,7 +554,8 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
         void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined);
       }, FRAME_GAP_MS);
     }, sessionId));
-    await call("Page.startScreencast", { ...FRAME, maxWidth: CONTROL_VIEWPORT.width * FRAME_SCALE, maxHeight: CONTROL_VIEWPORT.height * FRAME_SCALE });
+    const startCast = () => call("Page.startScreencast", { ...FRAME, maxWidth: viewport.width * FRAME_SCALE, maxHeight: viewport.height * FRAME_SCALE });
+    await startCast();
     running.exits.add(exit);
     const mouse = (type: string, x: number, y: number, extra: Record<string, unknown> = {}) => call("Input.dispatchMouseEvent", { type, x, y, ...extra });
     const key = async (pressed: string): Promise<void> => {
@@ -622,10 +628,23 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
         await look().catch(() => undefined);
       },
       async scroll(dx, dy) {
-        await mouse("mouseWheel", CONTROL_VIEWPORT.width / 2, CONTROL_VIEWPORT.height / 2, { deltaX: dx, deltaY: dy });
+        await mouse("mouseWheel", viewport.width / 2, viewport.height / 2, { deltaX: dx, deltaY: dy });
       },
       async screenshot() {
         return (await call("Page.captureScreenshot", { format: "png" }))["data"] as string;
+      },
+      async setViewport(width, height) {
+        const next = {
+          width: Math.min(MAX_VIEWPORT.width, Math.max(MIN_VIEWPORT.width, Math.round(width))),
+          height: Math.min(MAX_VIEWPORT.height, Math.max(MIN_VIEWPORT.height, Math.round(height))),
+        };
+        if (next.width === viewport.width && next.height === viewport.height) return;
+        viewport = next;
+        await setView();
+        // The cast was capped at the old size; restart it at the new one so frames are
+        // drawn at the size the page now lays out at, not scaled from the old cap.
+        await call("Page.stopScreencast").catch(() => undefined);
+        await startCast();
       },
       close() {
         if (closed) return;

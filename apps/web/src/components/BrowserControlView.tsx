@@ -7,7 +7,7 @@
  * them, once each. The field and the page keep their keys: the panel's own Escape and Tab handling skip them
  * (`data-remote-keys`).
  */
-import { useRef, type KeyboardEvent, type PointerEvent, type WheelEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent, type PointerEvent, type WheelEvent } from "react";
 
 import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, NAMED_KEYS, type ControlAction, type ControlState, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
@@ -45,14 +45,45 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
   const t = useT();
   const typing = useRef<HTMLTextAreaElement>(null);
   const touch = useRef<{ pointer: number; x: number; y: number; moved: boolean; box: DOMRect } | null>(null);
+  const area = useRef<HTMLDivElement>(null);
+  const reported = useRef("");
   const { control, frame } = state;
+  // The page lays out at this window's size (issue #135): report the area the page is
+  // shown in, divided by the chosen zoom, whenever it changes. The built-in browser
+  // re-lays-out at that size; a co-browsed tab (external) adapts in its replay instead.
+  useEffect(() => {
+    const element = area.current;
+    if (!element || external || typeof ResizeObserver === "undefined") return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const report = () => {
+      const factor = zoom ?? 1;
+      const width = Math.round(element.clientWidth / factor);
+      const height = Math.round(element.clientHeight / factor);
+      if (width < 240 || height < 240) return;
+      const key = width + "x" + height;
+      if (reported.current === key) return;
+      reported.current = key;
+      onInput({ kind: "viewport", width, height });
+    };
+    const observer = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(report, 120);
+    });
+    observer.observe(element);
+    report();
+    return () => { observer.disconnect(); clearTimeout(timer); };
+  }, [external, zoom, onInput, control !== null]);
   if (control === null) return null;
   const person = control.holder === "person";
+  // Coordinates are in the page's current logical size: its frame is drawn at twice it.
+  const logical = frame && frame.width > 0
+    ? { width: external ? frame.width : frame.width / 2, height: external ? frame.height : frame.height / 2 }
+    : CONTROL_VIEWPORT;
   const at = (event: { clientX: number; clientY: number; currentTarget: Element }, box = event.currentTarget.getBoundingClientRect()): { x: number; y: number } => {
     const clamp = (value: number, size: number): number => Math.min(Math.max(Math.round(value), 0), size - 1);
     return {
-      x: clamp((event.clientX - box.left) / box.width * CONTROL_VIEWPORT.width, CONTROL_VIEWPORT.width),
-      y: clamp((event.clientY - box.top) / box.height * CONTROL_VIEWPORT.height, CONTROL_VIEWPORT.height),
+      x: clamp((event.clientX - box.left) / box.width * logical.width, logical.width),
+      y: clamp((event.clientY - box.top) / box.height * logical.height, logical.height),
     };
   };
   // what the field holds is sent and cleared, so it goes once: after compositionend the send waits a task, since WebKit
@@ -107,19 +138,12 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
     sendTyped();
     onInput({ kind: "press", key: event.key });
   };
-  // Existing tabs retain their own screen size. Input still uses the shared logical viewport.
-  const size = external && frame && frame.width > 0 && frame.height > 0 ? frame : CONTROL_VIEWPORT;
+  // The page fills the area it is shown in and lays out at that size (issue #135), so
+  // resizing the window reflows the page instead of scaling a fixed picture. A chosen
+  // zoom divides the reported viewport, which is a real zoom with reflow.
   const screen = (
-    <div className="browser-control-page relative w-full flex-none cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
-      style={{ touchAction: touchInput ? "none" : undefined,
-        // Fit fills the panel but never stretches the frame past the page's own size, so the
-        // picture is not upscaled into blur; a percentage is of that size (issue #117).
-        width: zoom === null ? undefined : size.width * zoom,
-        maxWidth: zoom === null
-          ? (touchInput ? `min(${size.width}px, calc(100cqh * ${size.width / size.height}))` : `${size.width}px`)
-          : undefined,
-        marginInline: "auto",
-        aspectRatio: `${size.width} / ${size.height}` }}
+    <div ref={area} className="browser-control-page relative min-h-0 w-full flex-auto cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
+      style={{ touchAction: touchInput ? "none" : undefined, minHeight: "12rem" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
       <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={onHandBack ? t("The agent's page. Click, scroll or type here to take it over.") : t("Web page")}
         autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
@@ -131,7 +155,7 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
   );
   const done = control.last_action === null ? null : said(t, control.last_action);
   return (
-    <div className="browser-control flex w-full min-h-0 flex-col self-stretch" data-holder={control.holder}>
+    <div className="browser-control flex h-full w-full min-h-0 flex-col self-stretch" data-holder={control.holder}>
       {/* A panel is as narrow as a split or a phone leaves it. The row breaks between its parts, and squeezes none of
           them beside another: what was last done goes under the sentence once less than a short phrase's width is left
           beside it, the button goes under them rather than out of the panel, and the sentence itself breaks only once

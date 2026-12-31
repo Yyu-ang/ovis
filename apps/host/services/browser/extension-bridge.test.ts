@@ -1,4 +1,7 @@
 import { expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { NetworkInterfaceInfo } from "node:os";
 import {
   extensionPairingKey, openExtensionFrame, parseExtensionPairingCode, sealExtensionFrame,
@@ -11,6 +14,7 @@ const hello = { tabId: 11, windowId: 1, browser: "Edge", url: "https://muse.ai/"
 interface Dialed {
   socket: WebSocket;
   key: CryptoKey;
+  authorized: Record<string, unknown>;
   send(value: unknown): Promise<void>;
   next(): Promise<Record<string, unknown>>;
 }
@@ -45,10 +49,13 @@ function dial(url: string, token: string, options: {
       const value = await openExtensionFrame(key, raw) as Record<string, unknown> | null;
       if (!value) { finish(null); return; }
       if (value["kind"] === "authorized" && !settled) {
+        // Pairing answers a trust secret; later frames seal under it, as the extension does.
+        const trust = value["trust"] as { secret?: string } | undefined;
+        if (trust?.secret) key = await extensionPairingKey(trust.secret);
         const dialedKey = key;
         finish({
-          socket, key: dialedKey,
-          send: async (frame) => socket.send(await sealExtensionFrame(dialedKey, frame)),
+          socket, key: dialedKey, authorized: value,
+          send: async (frame) => socket.send(await sealExtensionFrame(key!, frame)),
           next: () => inbox.length ? Promise.resolve(inbox.shift()!)
             : new Promise((wake) => waiters.push(wake)),
         });
@@ -194,5 +201,81 @@ it("still pairs a pre-#124 extension over loopback with its plaintext hello", as
   } finally {
     socket.close();
     bridge.stop();
+  }
+});
+
+it("pairs a browser once, shares any of its tabs without a code, and survives a Host restart (#135)", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "ovis-trust-"));
+  const deviceId = "device-135-test";
+  const tabs = [
+    { tabId: 11, windowId: 1, url: "https://muse.ai/", address: "https://muse.ai/c/a", title: "First" },
+    { tabId: 12, windowId: 1, url: "https://chatgpt.com/", address: "https://chatgpt.com/c/b", title: "Second" },
+  ];
+  let bridge = new ExtensionBridge({ addresses: () => [], stateDir });
+  let secret = "";
+  try {
+    const parsed = parseExtensionPairingCode(bridge.pair().code)!;
+    const url = "ws://127.0.0.1:" + parsed.port + "/tab";
+    const device = await dial(url, parsed.token, {
+      fields: { kind: "pair", deviceId, tabs },
+    });
+    expect(device).not.toBeNull();
+    const trust = device!.authorized["trust"] as { secret: string; port: number; hostId: string };
+    expect(trust.secret.length).toBeGreaterThanOrEqual(32);
+    expect(trust.port).toBe(parsed.port);
+    secret = trust.secret;
+    expect(bridge.pairedDevices()).toMatchObject([{ id: deviceId, online: true, tabs: 2 }]);
+    expect(bridge.tabs().map(tab => tab.title)).toEqual(["First", "Second"]);
+
+    // Pick the second tab: the Host asks the paired browser, which streams it under the
+    // trust secret. No pairing code is involved.
+    const sharing = bridge.share(`tab:${deviceId}:12`);
+    const ask = await device!.next();
+    expect(ask).toMatchObject({ kind: "share", tabId: 12 });
+    const tabSocket = await dial(url, trust.secret, {
+      fields: { kind: "tab", deviceId, tabId: 12, windowId: 1, url: "https://chatgpt.com/" },
+    });
+    expect(tabSocket).not.toBeNull();
+    const shared = await sharing;
+    expect(shared.title).toBe("Second");
+    expect(bridge.tabs().find(tab => tab.tabId === 12)).toMatchObject({ shared: true, linkId: shared.id });
+    // Sharing the same tab again answers the same grant at once.
+    expect((await bridge.share(`tab:${deviceId}:12`)).id).toBe(shared.id);
+
+    // A tab opened later is reported and can be picked the same way.
+    await device!.send({ kind: "tabs", tabs: [...tabs,
+      { tabId: 13, windowId: 2, url: "https://muse.ai/", address: "https://muse.ai/c/new", title: "Later" }] });
+    for (let i = 0; i < 40 && bridge.tabs().length < 3; i++) await Bun.sleep(25);
+    expect(bridge.tabs().map(tab => tab.title)).toContain("Later");
+    device!.socket.close();
+    tabSocket!.socket.close();
+  } finally { bridge.stop(); }  // Host restart: trust is read back, the listener is on the paired port, and the
+  // browser reconnects with its secret -- still no code.
+    bridge = new ExtensionBridge({ addresses: () => [], stateDir });
+  try {
+    expect(bridge.pairedDevices()).toMatchObject([{ id: deviceId, online: false }]);
+    const port = (bridge as unknown as { port: number }).port;
+    const device = await dial("ws://127.0.0.1:" + port + "/tab", secret, {
+      fields: { kind: "device", deviceId, tabs },
+    });
+    expect(device).not.toBeNull();
+    expect(bridge.pairedDevices()).toMatchObject([{ id: deviceId, online: true, tabs: 2 }]);
+    expect(bridge.tabs().map(tab => tab.title)).toEqual(["First", "Second"]);
+    // A wrong secret, and a replayed device hello, are refused.
+    expect(await dial("ws://127.0.0.1:" + port + "/tab", "C".repeat(43), {
+      fields: { kind: "device", deviceId, tabs },
+    })).toBeNull();
+    // Revoking ends trust: the browser is told, and its secret no longer admits it.
+    bridge.revoke(deviceId);
+    expect(await device!.next()).toMatchObject({ kind: "revoke" });
+    expect(bridge.pairedDevices()).toEqual([]);
+    // With a fresh pairing code keeping the listener up, the old secret still admits nothing.
+    const again = parseExtensionPairingCode(bridge.pair().code)!;
+    expect(await dial("ws://127.0.0.1:" + again.port + "/tab", secret, {
+      fields: { kind: "device", deviceId, tabs },
+    })).toBeNull();
+  } finally {
+    bridge.stop();
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });

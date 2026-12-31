@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
 import { ExtensionBridge, extensionPairingAddresses } from "../host/services/browser/extension-bridge.ts";
@@ -15,7 +15,8 @@ async function main() {
   const browser = findChrome();
   if (!browser) throw Error("Set OVIS_CHROME_PATH");
   const profile = mkdtempSync(join(out, "isolated-"));
-  const bridge = new ExtensionBridge();
+  rmSync(join(out, "extension-trust.json"), { force: true });
+  let bridge = new ExtensionBridge({ stateDir: out });
   const context = await chromium.launchPersistentContext(profile, {
     headless: false, executablePath: browser, chromiumSandbox: true, timeout: 20_000,
     ignoreDefaultArgs: ["--disable-extensions"], viewport: { width: 970, height: 620 },
@@ -28,7 +29,7 @@ async function main() {
     console.log("Loaded MV3 worker", new URL(worker.url()).pathname);
     worker.on("console", message => console.log("worker:", message.text()));
     const wait = async (fn: () => unknown) => {
-      for (let i = 0; i < 120; i++) { if (fn()) return; await Bun.sleep(50); }
+      for (let i = 0; i < 400; i++) { if (fn()) return; await Bun.sleep(50); }
       throw Error("Timed out");
     };
     const fixture = '<html><title>Fixture</title><body><div role="button"><textarea style="position:fixed;left:12px;top:12px" aria-label="Message"></textarea><button aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'textarea\').value">Send</button></div><output></output><div id="waapi" style="width:20px;height:20px"></div><script>document.getElementById("waapi").animate([{transform:"translateX(0px)"},{transform:"translateX(120px)"}],{duration:800,iterations:Infinity,direction:"alternate"})</script><div style="height:1900px"></div></body></html>';
@@ -59,28 +60,52 @@ async function main() {
     };
     const a = context.pages()[0]!;
     if (!live) await a.goto("https://muse.ai/c/a?private=never-sent");
-    const authorize = async (tab: typeof a, code: string) => {
-      await tab.bringToFront();
+    // Pair this browser once through the real popup, then pick tabs in Ovis (the bridge)
+    // with no further code (issue #135).
+    const pairBrowser = async (code: string) => {
       const opened = context.waitForEvent("page");
       await worker.evaluate(async () => {
-        // Load the extension's actual popup in a background tab. The selected site stays active.
         const ext = (globalThis as typeof globalThis & { chrome: { runtime: { getURL(path: string): string }; tabs: { create(tab: { active: boolean; url: string }): Promise<unknown> } } }).chrome;
         await ext.tabs.create({ active: false, url: ext.runtime.getURL("popup.html") });
       });
       const popup = await opened;
-      await popup.waitForSelector("form:not([hidden])");
+      await popup.waitForSelector("form");
       await popup.evaluate(value => {
         const field = document.querySelector("input")!;
         field.value = value;
         document.querySelector("form")!.requestSubmit();
       }, code);
-      await popup.waitForFunction(() => document.querySelector<HTMLButtonElement>("#end")?.hidden === false || !document.querySelector<HTMLButtonElement>("form button")!.disabled);
-      const ok = await popup.isVisible("#end");
-      if (!ok) console.log("Authorization rejected");
+      await popup.waitForFunction(() => {
+        const text = document.querySelector("#status")?.textContent ?? "";
+        return text.includes("Paired") || text.includes("已配对")
+          || text.includes("Could not") || text.includes("无法");
+      });
+      const ok = await popup.evaluate(() => {
+        const text = document.querySelector("#status")?.textContent ?? "";
+        return (text.includes("Paired") || text.includes("已配对"))
+          && !text.includes("Could not") && !text.includes("无法");
+      });
       await popup.close();
       return ok;
     };
-
+    const pickTab = async (tab: typeof a) => {
+      const wanted = new URL(tab.url());
+      const address = wanted.origin + wanted.pathname;
+      for (let i = 0; i < 60; i++) {
+        const entry = bridge.tabs().find(candidate => candidate.address === address);
+        if (entry) {
+          if (!entry.shared) await bridge.share(entry.id);
+          return true;
+        }
+        await Bun.sleep(100);
+      }
+      return false;
+    };
+    const authorize = async (tab: typeof a, code?: string) => {
+      await tab.bringToFront();
+      if (code !== undefined && !(await pairBrowser(code))) return false;
+      return pickTab(tab);
+    };
     if (live) {
       const memory = (dir: string) => {
         if (process.platform !== "win32") return;
@@ -206,10 +231,9 @@ async function main() {
 
     const b = await context.newPage();
     await b.goto("https://muse.ai/c/b");
-    const second = bridge.pair();
-    assert.equal(await authorize(b, first.code), false);
+    assert.equal(await pairBrowser(first.code), false);
     assert.equal(bridge.list().length, 1);
-    assert(await authorize(b, second.code));
+    assert(await authorize(b));
     const other = bridge.list()[1]!;
     assert.notEqual(target.id, other.id);
     assert.notEqual(target.tabId, other.tabId);
@@ -248,7 +272,7 @@ async function main() {
     await a.locator("textarea").fill("browser still usable");
     assert.equal(await a.locator("textarea").inputValue(), "browser still usable");
     await assert.rejects(page.type("stale"));
-    assert(await authorize(a, bridge.pair().code));
+    assert(await authorize(a));
     assert.notEqual(bridge.list()[0]!.id, target.id);
     await a.close();
     await wait(() => !bridge.list().length);
@@ -272,8 +296,8 @@ async function main() {
       console.log("No private address on this machine; cross-computer pairing check skipped");
     }
 
-    // ChatGPT fixture: the same grant, chat operations and node addressing on the other site.
-    assert(await authorize(b, bridge.pair().code));
+    // ChatGPT fixture: picked with no code, chat operations and node addressing on the other site.
+    assert(await authorize(b));
     const gptTarget = bridge.list().at(-1)!;
     let gptSnapshot: unknown = null;
     const gptPage = await bridge.open(gptTarget.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => {
@@ -299,9 +323,20 @@ async function main() {
     bridge.disconnect(gptTarget.id);
     await wait(() => !bridge.list().length);
 
+    // Host restart: trust is read back from the state folder and the paired browser
+    // reconnects on its own; its tab can be picked again with no code (#135).
+    bridge.stop();
+    bridge = new ExtensionBridge({ stateDir: out });
+    assert.equal(bridge.pairedDevices().length, 1);
+    await wait(() => bridge.pairedDevices()[0]?.online);
+    assert(await authorize(b));
+    assert.equal(bridge.list().length, 1);
+    bridge.disconnect(bridge.list()[0]!.id);
+    await wait(() => !bridge.list().length);
+    console.log("Paired browser reconnected after Host restart and its tab was picked with no code");
+
     // A protected field appearing while rrweb records revokes the grant; the tab stays usable.
-    // (The reconnect above left one tab authorized; reauthorize the other fixture tab.)
-    if (!bridge.list().length) assert(await authorize(b, bridge.pair().code));
+    if (!bridge.list().length) assert(await authorize(b));
     let snapshots = 0;
     await bridge.open(bridge.list()[0]!.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) snapshots++; } });
     await wait(() => snapshots > 0);

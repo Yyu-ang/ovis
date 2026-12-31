@@ -596,6 +596,13 @@ export class BrowserControls {
     };
     check();
     const page = control.page;
+    // A window reporting its size is not using the page: the page lays out at that size
+    // (issue #135) and whoever holds it keeps it. A co-browsed tab has no viewport to set;
+    // its replay adapts in the window instead.
+    if (input.kind === "viewport") {
+      await page.setViewport?.(input.width, input.height).catch(() => undefined);
+      return this.shown(control);
+    }
     this.hold(control, this.now() + PERSON_HOLD_MS);
     try {
       await this.turn(control, async () => {

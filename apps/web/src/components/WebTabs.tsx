@@ -1,7 +1,7 @@
 import { Activity, Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { ChevronDown, Globe, Plus, Terminal, X, Columns2, Monitor, Ellipsis, Pencil, ExternalLink, Unlink, Link, Maximize2 } from "lucide-react";
 import { ApiError } from "@ovis/sdk/host";
-import { BROWSER_PANEL_ID, browserPanelUrl, isLocalhostPage, type BrowserPanel, type BrowserTarget } from "../../../../packages/protocol/browser-panel.ts";
+import { BROWSER_PANEL_ID, browserPanelUrl, isLocalhostPage, type BrowserDevice, type BrowserPanel, type BrowserTarget } from "../../../../packages/protocol/browser-panel.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import { alertPcAllowed, paneAlertsMuted, showWebTabNotification } from "../lib/notifications.ts";
 import { currentPaneMutes } from "../lib/paneMutes.ts";
@@ -553,6 +553,7 @@ export function WebTabBar({ fallback, onTerminal }: { fallback: boolean; onTermi
 function BrowserPicker({ tabs, request }: { tabs: Tabs; request: NonNullable<Tabs["picker"]> }) {
   const t = useT();
   const [targets, setTargets] = useState<BrowserTarget[]>([]);
+  const [devices, setDevices] = useState<BrowserDevice[]>([]);
   const [code, setCode] = useState<{ code: string; expires: number } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -565,15 +566,16 @@ function BrowserPicker({ tabs, request }: { tabs: Tabs; request: NonNullable<Tab
     const read = async () => {
       try {
         const next = await host.browser.targets(stop.signal);
-        if (!stop.signal.aborted) setTargets(next);
+        if (!stop.signal.aborted) { setTargets(next.targets); setDevices(next.devices ?? []); }
       } catch (error) {
         if (!stop.signal.aborted) setError(reason(error));
       }
-      if (!stop.signal.aborted && code) timer = setTimeout(() => void read(), 2500);
+      // Tabs open and close in the paired browser; keep the list current while picking.
+      if (!stop.signal.aborted) timer = setTimeout(() => void read(), 2500);
     };
     void read();
     return () => { stop.abort(); clearTimeout(timer); };
-  }, [code, refresh]);
+  }, [refresh]);
   useEffect(() => {
     if (!code) return;
     const timer = setTimeout(() => setCode(null), Math.max(0, Math.min(120000, code.expires - Date.now())));
@@ -585,37 +587,52 @@ function BrowserPicker({ tabs, request }: { tabs: Tabs; request: NonNullable<Tab
     void work().catch(error => setError(reason(error))).finally(() => setBusy(false));
   };
   const matches = targets.filter(target => !old || (webAiProvider(old.url)
-    ? webAiProvider(target.url) === webAiProvider(old.url) : new URL(target.url).origin === new URL(old.url).origin));
-  return <UiDialog open overModal busy={busy} onClose={close} className="w-[min(100%,560px)]">
+    ? webAiProvider(target.url) === webAiProvider(old.url) : new URL(target.url).origin === new URL(old.url).origin));  return <UiDialog open overModal busy={busy} onClose={close} className="w-[min(100%,560px)]">
     <UiDialogHeader><UiDialogTitle>{old ? t("Reconnect") + " · " + sessionName(old) : t("Connect existing browser")}</UiDialogTitle></UiDialogHeader>
     <UiDialogBody>
-      <p className="text-sm text-text-dim">{t("Host")} · {tabs.workspace.host || targets[0]?.host || LOCAL_MACHINE}</p>
-      <p className="my-3 text-sm">{t("Open the Ovis extension on the tab to share — on this computer or another computer on the same private network — and paste a one-time code. Disconnecting leaves the original tab open.")}</p>
-      <div className="flex items-center flex-wrap gap-2">
-        {code ? <><output className="font-mono text-sm break-all">{code.code}</output>
-          <button className="btn" onClick={() => void copyText(code.code)}>{t("Copy code")}</button>
-          <span className="text-sm text-text-dim">{t("Valid for two minutes")}</span></> :
-          <button className="btn btn-primary" disabled={busy} onClick={() => run(async () => setCode(await host.browser.pairExtension()))}>{t("Get one-time code")}</button>}
-        <button className="btn" disabled={busy} onClick={() => { setError(""); setRefresh(n => n + 1); }}>{t("Refresh")}</button>
-      </div>
-      {matches.length === 0 && <p role="status" className="my-3 text-sm">{t("No authorized tabs available")}</p>}
-      {matches.map(target => <button type="button" key={target.id} className="my-2 w-full rounded-md border border-border p-2 text-left hover:bg-elevated disabled:opacity-60"
+      <p className="text-sm text-text-dim">{t("Host")} · {tabs.workspace.host || devices[0]?.host || targets[0]?.host || LOCAL_MACHINE}</p>
+      <p className="my-3 text-sm">{t("Pair a browser once, then pick any of its Muse or ChatGPT tabs here — opening another tab never needs a new code. The browser may be on this computer or another on the same private network.")}</p>
+      {devices.map(device => <div key={device.id} className="my-2 flex items-center gap-2 rounded-md border border-border p-2">
+        <span className="min-w-0 flex-1">
+          <strong className="block truncate">{t("Paired browser")} · {device.browser} · {device.host}</strong>
+          <span className="block text-sm text-text-dim">{device.online
+            ? t("Connected · {count} shareable tabs", { count: String(device.tabs) })
+            : t("Not connected — open that browser and it reconnects on its own")}</span>
+        </span>
+        <button type="button" className="btn flex-none" disabled={busy}
+          onClick={() => run(async () => { await host.browser.revokeBrowser(device.id); setRefresh(n => n + 1); })}>
+          {t("Remove paired browser")}
+        </button>
+      </div>)}
+      {matches.length === 0 && <p role="status" className="my-3 text-sm">{devices.some(device => device.online)
+        ? t("No Muse or ChatGPT tabs open in the paired browser yet")
+        : t("No paired browser connected yet")}</p>}      {matches.map(target => <button type="button" key={target.id} className="my-2 w-full rounded-md border border-border p-2 text-left hover:bg-elevated disabled:opacity-60"
         disabled={target.attached || busy} onClick={() => run(async () => {
+          const shared = await host.browser.shareTab(target.id);
           if (old) {
-            await tabs.update(old, { connection_id: target.id });
+            await tabs.update(old, { connection_id: shared.id });
             close();
-          } else await tabs.open(target.url, target.id, request.split);
+          } else await tabs.open(shared.url, shared.id, request.split);
         })}>
-        <strong className="block truncate">{target.browser} · {target.host} · {target.title || new URL(target.url).host}</strong>
-        <span className="block text-sm">{t("Window {window} · Tab {tab}", { window: String(target.windowId), tab: String(target.tabId) })}</span>
-        <span className="block truncate text-sm">{target.attached ? t("Already connected") : new URL(target.url).origin + new URL(target.url).pathname} · {target.id.slice(-6)}</span>
+        <strong className="block truncate">{target.title || new URL(target.url).host}</strong>
+        <span className="block truncate text-sm">{target.browser} · {target.host} · {t("Window {window} · Tab {tab}", { window: String(target.windowId), tab: String(target.tabId) })}</span>
+        <span className="block truncate text-sm">{target.attached ? t("Already connected") : target.address ?? target.url}</span>
       </button>)}
+      <div className="mt-4 border-t border-border pt-3">
+        <p className="my-2 text-sm">{t("Pair a new browser: get a one-time code, then paste it into the Ovis extension in that browser. You only do this once per browser.")}</p>
+        <div className="flex items-center flex-wrap gap-2">
+          {code ? <><output className="font-mono text-sm break-all">{code.code}</output>
+            <button className="btn" onClick={() => void copyText(code.code)}>{t("Copy code")}</button>
+            <span className="text-sm text-text-dim">{t("Valid for two minutes")}</span></> :
+            <button className="btn btn-primary" disabled={busy} onClick={() => run(async () => setCode(await host.browser.pairExtension()))}>{t("Get one-time code")}</button>}
+          <button className="btn" disabled={busy} onClick={() => { setError(""); setRefresh(n => n + 1); }}>{t("Refresh")}</button>
+        </div>
+      </div>
       {error && <p role="alert" className="text-status-blocked">{error}</p>}
     </UiDialogBody>
     <UiDialogFooter><button type="button" className="btn" disabled={busy} onClick={close}>{t("Cancel")}</button></UiDialogFooter>
   </UiDialog>;
 }
-
 function SessionDialog({ tabs, tab }: { tabs: Tabs; tab: BrowserPanel }) {
   const t = useT();
   const [name, setName] = useState(tab.label ?? "");
