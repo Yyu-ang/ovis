@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ovis Web AI",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Pair this browser with your Ovis Host once, then pick any Muse or ChatGPT tab to share from Ovis. The page is recorded with rrweb (DOM and styles), not captured as video.",
   "minimum_chrome_version": "118",
   "permissions": [

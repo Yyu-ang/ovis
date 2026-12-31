@@ -129,7 +129,16 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
       following.current = true;
       lastVisit.current = next.conversation.id;
     }
-    setSnapshot(next);
+    // Keep the last known list (issue #137): a collapsed or remounting site sidebar reports
+    // no links after a move/resize/switch, and that must not empty the rail.
+    setSnapshot(prev => {
+      if (next.conversations?.length || !prev?.conversations?.length) return next;
+      const siteId = next.conversation?.site_id;
+      return { ...next, conversations: prev.conversations.map(entry => ({
+        site_id: entry.site_id, title: entry.title,
+        ...(entry.site_id === siteId && { current: true }),
+      })) };
+    });
     setFailure("");
   };
 

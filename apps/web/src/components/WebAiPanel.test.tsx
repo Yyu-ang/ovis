@@ -410,3 +410,22 @@ it("shows the ordinary chat window with the site's conversation rail and switche
   await click("New conversation");
   expect(request.mock.calls.filter(([, cmd]) => cmd.op === "open").at(-1)).toEqual(["a", { op: "open", site_id: null }]);
 });
+
+it("keeps the conversation rail when a snapshot lists no conversations (issue #137)", async () => {
+  const state = { ...initial, conversation: { id: "first", title: "At home", url: "https://muse.ai/c/x", site_id: "x" },
+    conversations: [{ site_id: "x", title: "At home", current: true }, { site_id: "y", title: "Elsewhere" }],
+    messages: [{ role: "assistant" as const, text: "home reply" }] };
+  request.mockResolvedValue(state);
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" standalone id="a" pane="a" active driven={driven} /></SettingsProvider>);
+  await click("Chat");
+  expect(page.one(".web-conversations").textContent).toContain("Elsewhere");
+  // A resize/switch snapshot with no listed conversations must not empty the rail,
+  // and the current marker follows the conversation now showing.
+  const { conversations: _listed, ...unlisted } = state;
+  request.mockResolvedValue({ ...unlisted, conversation: { id: "second", title: "Elsewhere", url: "https://muse.ai/c/y", site_id: "y" },
+    messages: [{ role: "assistant" as const, text: "elsewhere reply" }] });
+  await click("Elsewhere");
+  expect(page.one(".web-conversations").textContent).toContain("At home");
+  expect(page.one('.web-conversation-row[aria-current="true"]').textContent).toContain("Elsewhere");
+  expect(document.body.textContent).not.toContain("No conversations listed");
+});

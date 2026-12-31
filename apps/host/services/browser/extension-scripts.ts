@@ -131,8 +131,12 @@ export function runWebAiOperation(provider: WebAiProvider, op: WebAiOperation): 
     let path = "";
     try { const url = new URL(link.href); if (url.origin !== location.origin) continue; path = url.pathname; } catch { continue; }
     const siteId = path.match(/^\/c\/([a-zA-Z0-9_-]+)$/)?.[1];
-    if (!siteId || conversations.some(entry => entry.site_id === siteId)) continue;
-    const title = (link.innerText || link.getAttribute("aria-label") || "").trim().split("\n")[0]?.trim().slice(0, 160) ?? "";
+    if (!siteId) continue;
+    // A collapsed sidebar hides its links: innerText is empty there, so fall back to the
+    // link's text, and let a later visible duplicate fill in a title the first one lacked.
+    const title = (link.innerText || link.textContent || link.getAttribute("aria-label") || "").trim().split("\n")[0]?.trim().slice(0, 160) ?? "";
+    const existing = conversations.find(entry => entry.site_id === siteId);
+    if (existing) { if (!existing.title && title) existing.title = title; continue; }
     conversations.push({ site_id: siteId, title, ...(path === location.pathname && { current: true }) });
   }
   const nav = (globalThis as any).navigation;
