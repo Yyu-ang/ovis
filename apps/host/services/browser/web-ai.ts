@@ -51,7 +51,12 @@ export class WebAiPage {
   private readonly provider: WebAiProvider;
   private visit: string = randomUUID();
   private retiring = false;
-  private seen: (WebAiTarget & { documentId: string; prompt: string }) | null = null;
+  private seen: (WebAiTarget & { documentId: string; prompt: string; title: string }) | null = null;
+  /** Last conversation list the page showed. The site collapses or unmounts its sidebar when
+   * the viewport narrows (move/resize, split pane) or a switch remounts the page, so a snapshot
+   * with no links means "not listed right now", never "no conversations" (issue #137). */
+  private listed: { site_id: string; title: string }[] = [];
+  private retiringSince: number | null = null;
 
   constructor(url: string) {
     const provider = webAiProvider(url);
@@ -77,9 +82,12 @@ export class WebAiPage {
       this.task = null;
       this.seen = null;
       this.retiring = false;
+      this.retiringSince = null;
       this.visit = randomUUID();
       const failed = page.url().startsWith("chrome-error:") || page.url().startsWith("edge-error:");
-      return { url: webAiAddress(page.url()), messages: [], task_id: null, status: failed ? "error" : "blocked",
+      return { url: webAiAddress(page.url()), messages: [], task_id: null,
+        ...(this.listed.length && { conversations: this.listed.map(entry => ({ ...entry })) }),
+        status: failed ? "error" : "blocked",
         detail: failed ? "Cannot connect to the site. Check the browser proxy and reload." : "Complete sign-in or check the connection in Web view." };
     }
 
@@ -105,20 +113,47 @@ export class WebAiPage {
     const changed = differentDocument || hydrated || ((moved || disjoint) && !assigned);
     // SPA routes and same-path history entries may advance before their virtual list.
     // Wait for new rows even under a verification overlay, or when the site omits IDs.
-    this.retiring = !!previous && !differentDocument && (this.retiring || (!!moved && !assigned)) &&
-      previous.users > 0 && current.users > 0 &&
+    // The wait must still end (issue #137): the same /c/<id> address is the same conversation
+    // however the navigation entry changed, a document title matching the listed current entry
+    // proves the destination loaded, and a bounded wait covers a destination whose last prompt
+    // is the same text as the departing one.
+    const sameSite = !this.retiring && !!siteId && !!previous && conversation(previous.url) === siteId;
+    const listedCurrent = siteId ? data.conversations?.find(entry => entry.site_id === siteId) : undefined;
+    const titleEvidence = !!listedCurrent?.title && listedCurrent.title === data.title && previous?.title !== data.title;
+    let retiring = !!previous && !differentDocument && !sameSite && !titleEvidence &&
+      (this.retiring || (!!moved && !assigned)) && previous.users > 0 && current.users > 0 &&
       (previous.userId && current.userId ? previous.userId === current.userId : previous.prompt === prompt);
+    if (retiring) {
+      this.retiringSince ??= Date.now();
+      if (Date.now() - this.retiringSince >= 10_000) retiring = false;
+    }
+    if (!retiring) this.retiringSince = null;
+    this.retiring = retiring;
     if (changed) {
       this.visit = randomUUID();
       this.task = null;
     }
-    this.seen = { ...current, documentId: data.documentId, prompt };
+    this.seen = { ...current, documentId: data.documentId, prompt, title: data.title ?? "" };
+    // Keep the list stable across move/resize/switch (issue #137): merge each listing into the
+    // known one instead of replacing it, so a collapsed, virtualized or remounting sidebar
+    // never empties the rail, and always list the conversation the page is showing.
+    if (data.conversations?.length) {
+      const fresh = data.conversations.map(entry => ({ site_id: entry.site_id,
+        title: entry.title || this.listed.find(known => known.site_id === entry.site_id)?.title || "" }));
+      this.listed = [...fresh, ...this.listed.filter(known => !fresh.some(entry => entry.site_id === known.site_id))].slice(0, 60);
+    }
+    if (siteId && !this.listed.some(entry => entry.site_id === siteId)) {
+      this.listed = [{ site_id: siteId, title: data.title ?? "" }, ...this.listed].slice(0, 60);
+    }
+    const conversations = this.listed.map(entry => ({ site_id: entry.site_id,
+      title: entry.title || (entry.site_id === siteId ? data.title ?? "" : ""),
+      ...(entry.site_id === siteId && { current: true }) }));
     const task = this.task;
     const url = webAiAddress(data.url);
     const result = (status: Result["status"], detail = ""): Result => ({
       status, detail, url, messages: this.retiring ? [] : data.messages, task_id: this.task?.id ?? null,
       ...(data.partial && { partial: true }),
-      ...(data.conversations?.length && { conversations: data.conversations }),
+      ...(conversations.length && { conversations }),
       conversation: { id: this.visit, title: this.retiring ? "" : data.title ?? "", url, ...(siteId && { site_id: siteId }) },
     });
     if (changed && priorTask) return result("error", "The conversation changed.");
@@ -228,6 +263,7 @@ export class WebAiPage {
       this.task = null;
       this.seen = null;
       this.retiring = false;
+      this.retiringSince = null;
       this.visit = randomUUID();
     }
     if (command.op === "reload") {
@@ -240,6 +276,7 @@ export class WebAiPage {
       this.task = null;
       this.seen = null;
       this.retiring = false;
+      this.retiringSince = null;
       this.visit = randomUUID();
     }
     return this.read(page);

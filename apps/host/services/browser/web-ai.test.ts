@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, setSystemTime } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { Window } from "happy-dom";
 import type { ControlledPage } from "./headless-page.ts";
@@ -193,8 +193,8 @@ it("reads the conversation list from the page's own sidebar links (issue #125)",
   const win = new Window({ url: "https://muse.ai/c/x" });
   try {
     win.document.body.innerHTML =
-      '<nav><a href="/c/x">At home</a><a href="/c/y">Elsewhere</a>' +
-      '<a href="/c/y">duplicate</a><a href="https://example.org/c/z">off site</a><a href="/settings">Settings</a></nav>' +
+      '<nav><a href="/c/x">At home</a><a href="/c/y" style="display:none"></a><a href="/c/y">Elsewhere</a>' +
+      '<a href="https://example.org/c/z">off site</a><a href="/settings">Settings</a></nav>' +
       '<div role="button"><textarea aria-label="Message"></textarea></div>';
     for (const node of win.document.querySelectorAll("*")) Object.defineProperty(node, "getClientRects", { value: () => [{}] });
     const snapshot = runInNewContext(operationScript("muse", { op: "snapshot" }), {
@@ -208,4 +208,95 @@ it("reads the conversation list from the page's own sidebar links (issue #125)",
   } finally {
     await win.happyDOM.close();
   }
+});
+
+it("keeps listing conversations when the site sidebar disappears or shrinks (issue #137)", async () => {
+  const { page, state } = attached();
+  state.url = "https://muse.ai/c/x";
+  state.title = "At home";
+  state.conversations = [
+    { site_id: "x", title: "At home", current: true },
+    { site_id: "y", title: "Elsewhere" },
+  ];
+  const session = new WebAiPage(url);
+  const read = () => session.run(page, { op: "read" }, noGuard);
+  expect((await read()).conversations).toEqual(state.conversations);
+  // Resize/move collapses the sidebar: the page lists nothing, the rail must not empty.
+  state.conversations = [];
+  expect((await read()).conversations).toEqual([
+    { site_id: "x", title: "At home", current: true },
+    { site_id: "y", title: "Elsewhere" },
+  ]);
+  // Switching remounts the page and the sidebar comes back partial: known entries stay,
+  // and the current marker follows the page.
+  state.url = "https://muse.ai/c/y";
+  state.title = "Elsewhere";
+  state.userId = "next";
+  state.userIds = ["next"];
+  state.messages = [{ role: "user", text: "next question" }, { role: "assistant", text: "next reply" }];
+  state.conversations = [{ site_id: "y", title: "Elsewhere", current: true }];
+  expect((await read()).conversations).toEqual([
+    { site_id: "y", title: "Elsewhere", current: true },
+    { site_id: "x", title: "At home" },
+  ]);
+  // A page that never listed anything still lists the conversation it is showing.
+  const fresh = attached();
+  fresh.state.url = "https://chatgpt.com/c/z";
+  fresh.state.title = "Zed";
+  fresh.state.conversations = [];
+  const listed = await new WebAiPage("https://chatgpt.com/").run(fresh.page, { op: "read" }, noGuard);
+  expect(listed.conversations).toEqual([{ site_id: "z", title: "Zed", current: true }]);
+});
+
+it("does not stick on loading for the same conversation or a same-prompt destination (issue #137)", async () => {
+  const { page, state } = attached();
+  state.url = "https://muse.ai/c/a";
+  state.userId = "";
+  state.userIds = [];
+  state.messages = [{ role: "user", text: "continue" }, { role: "assistant", text: "done" }];
+  const session = new WebAiPage(url);
+  const read = () => session.run(page, { op: "read" }, noGuard);
+  expect((await read()).status).toBe("complete");
+  // A new navigation entry for the same /c/<id> is the same conversation, not a switch.
+  state.key = "B";
+  const same = await read();
+  expect(same.status).toBe("complete");
+  expect(same.messages).toEqual(state.messages);
+  // A destination whose last prompt is the same text: loading is bounded, never forever.
+  state.url = "https://muse.ai/c/b";
+  state.key = "C";
+  state.title = "Elsewhere";
+  const pending = await read();
+  expect(pending.status).toBe("loading");
+  expect(pending.messages).toEqual([]);
+  const realNow = Date.now();
+  try {
+    setSystemTime(new Date(realNow + 11_000));
+    const settled = await read();
+    expect(settled.status).toBe("complete");
+    expect(settled.messages).toEqual(state.messages);
+    expect(settled.conversation!.site_id).toBe("b");
+  } finally {
+    setSystemTime(new Date(realNow));
+  }
+});
+
+it("ends the loading wait at once when the title matches the listed destination (issue #137)", async () => {
+  const { page, state } = attached();
+  state.url = "https://muse.ai/c/a";
+  state.title = "At home";
+  state.userId = "";
+  state.userIds = [];
+  state.messages = [{ role: "user", text: "continue" }, { role: "assistant", text: "done" }];
+  state.conversations = [{ site_id: "a", title: "At home", current: true }, { site_id: "b", title: "Elsewhere" }];
+  const session = new WebAiPage(url);
+  const read = () => session.run(page, { op: "read" }, noGuard);
+  await read();
+  state.url = "https://muse.ai/c/b";
+  state.key = "B";
+  state.title = "Elsewhere";
+  state.conversations = [{ site_id: "a", title: "At home" }, { site_id: "b", title: "Elsewhere", current: true }];
+  const settled = await read();
+  expect(settled.status).toBe("complete");
+  expect(settled.messages).toEqual(state.messages);
 });
