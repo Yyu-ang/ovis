@@ -14,7 +14,11 @@ const target = (id: string, tabId: number) => ({
 });
 
 function setup(stateDir: string) {
-  const available = new Map([["A", target("A", 11)], ["B", target("B", 12)], ["C", { ...target("C", 13), url: "https://chatgpt.com/" }]]);
+  const available = new Map<string, ReturnType<typeof target> & { address?: string }>([["A", target("A", 11)], ["B", target("B", 12)], ["C", { ...target("C", 13), url: "https://chatgpt.com/" }]]);
+  const pickedTabs = new Map([
+    ["tab:device1234:21", { ...target("tab:device1234:21", 21), address: "https://muse.ai/chat/picked-conversation" }],
+    ["tab:device1234:22", { ...target("tab:device1234:22", 22), url: "https://chatgpt.com/", address: "https://chatgpt.com/c/picked-conversation" }],
+  ]);
   const closed: string[] = [];
   const navigated: string[] = [];
   const releases: string[] = [];
@@ -23,12 +27,24 @@ function setup(stateDir: string) {
   const dom = { busy: false, revision: 0, messages: [] as { role: string; text: string }[] };
   const bridge: NonNullable<BrowserPanelsOptions["extensions"]> = {
     list: () => [...available.values()],
-    tabs: () => [...available.values()].map(target => ({ ...target, shared: true, linkId: target.id })),
+    tabs: () => [
+      ...[...available.values()].filter(t => !t.id.startsWith("grant-")).map(target => ({ ...target, shared: true, linkId: target.id })),
+      ...[...pickedTabs.values()].map(picked => {
+        const grantId = `grant-${picked.tabId}`;
+        return { ...picked, shared: available.has(grantId), ...(available.has(grantId) ? { linkId: grantId } : {}) };
+      }),
+    ],
     pairedDevices: () => [],
     share: async id => {
-      const target = available.get(id);
-      if (!target) throw new Error("unavailable");
-      return { ...target, shared: true, linkId: target.id };
+      const picked = pickedTabs.get(id);
+      if (picked) {
+        const grantId = `grant-${picked.tabId}`;
+        if (!available.has(grantId)) available.set(grantId, { ...target(grantId, picked.tabId), url: picked.url, address: picked.address });
+        return { ...available.get(grantId)!, shared: true, linkId: grantId };
+      }
+      const existing = available.get(id);
+      if (!existing) throw new Error("unavailable");
+      return { ...existing, shared: true, linkId: existing.id };
     },
     revoke: () => {},
     subscribe: fn => { listeners.add(fn); return () => { listeners.delete(fn); }; },
@@ -64,14 +80,14 @@ it("binds one grant exactly once without navigating and keeps tab identity acros
     expect(selected.key).toBeUndefined();
     expect(s.navigated).toEqual([]);
     const first = await s.controls.webAi(a.id, null, { op: "read" });
-    s.panels.updateTab(a.id, { label: "My site", workspace_id: "moved" });
-    expect(() => s.panels.updateTab(a.id, { connection_id: "B" })).toThrow();
+    await s.panels.updateTab(a.id, { label: "My site", workspace_id: "moved" });
+    await expect(s.panels.updateTab(a.id, { connection_id: "B" })).rejects.toThrow();
     s.bridge.disconnect("A");
     expect(s.closed).toEqual(["A"]);
     expect(s.panels.get(a.id).connection?.state).toBe("disconnected");
     await expect(s.controls.selectWebAi(a.id, a.id, true)).rejects.toMatchObject({ code: "extension_unavailable" });
-    expect(() => s.panels.updateTab(a.id, { connection_id: "C" })).toThrow();
-    s.panels.updateTab(a.id, { connection_id: "B" });
+    await expect(s.panels.updateTab(a.id, { connection_id: "C" })).rejects.toThrow();
+    await s.panels.updateTab(a.id, { connection_id: "B" });
     const b = await s.controls.selectWebAi(a.id, a.id, true);
     expect(b.control.target_id).toBe("B");
     expect(s.panels.get(a.id)).toMatchObject({ id: a.id, label: "My site", workspace_id: "moved", connection: { id: "B" } });
@@ -87,7 +103,7 @@ it("binds one grant exactly once without navigating and keeps tab identity acros
 it("restores only the association metadata, not authorization or a guessed same-site tab", () => withTempDir("ovis-link-", async dir => {
   const s = setup(dir);
   const a = await s.open("A");
-  s.panels.updateTab(a.id, { label: "Stable" });
+  await s.panels.updateTab(a.id, { label: "Stable" });
   await s.controls.selectWebAi(a.id, a.id, true);
   await s.controls.webAi(a.id, null, { op: "read" });
   s.stop();
@@ -148,5 +164,35 @@ it("alerts once for an observed turn and never completes it against a new docume
     await read();
     await read();
     expect(s.alerts).toEqual([id + "/Muse/done"]);
+  } finally { s.stop(); }
+}));
+
+it("opens a picked tab by its tab id and reconnects to a same-site tab, following it (#138)", () => withTempDir("ovis-link-", async dir => {
+  const s = setup(dir);
+  try {
+    // A window from before the pair-once update sends the picked-tab id itself:
+    // the Host starts sharing that tab instead of refusing the pick.
+    const a = await s.open("tab:device1234:21");
+    expect(a.connection).toMatchObject({ id: "grant-21", state: "connected" });
+    // The same tab already attached to a panel is refused, as are an unknown
+    // picked tab and a picked tab of the other site (never shared at all).
+    await expect(s.open("tab:device1234:21")).rejects.toMatchObject({ code: "extension_busy" });
+    await expect(s.open("tab:device1234:99")).rejects.toMatchObject({ code: "extension_unavailable" });
+    await expect(s.open("tab:device1234:22")).rejects.toMatchObject({ code: "extension_unavailable" });
+    expect(s.panels.targets().find(t => t.id === "tab:device1234:22")).toMatchObject({ shared: false });
+    // Reconnecting by picked-tab id follows the tab to its conversation address.
+    s.bridge.disconnect("grant-21");
+    expect(s.panels.get(a.id).connection?.state).toBe("disconnected");
+    const reconnected = await s.panels.updateTab(a.id, { connection_id: "tab:device1234:21" });
+    expect(reconnected).toMatchObject({ connection: { id: "grant-21", state: "connected" }, url: "https://muse.ai/chat/picked-conversation" });
+    // A same-site grant whose address differs from the panel's conversation
+    // address reconnects too, and the panel follows that tab.
+    s.bridge.disconnect("grant-21");
+    const followed = await s.panels.updateTab(a.id, { connection_id: "B" });
+    expect(followed).toMatchObject({ connection: { id: "B", state: "connected" }, url });
+    // The other site is still refused and leaves the panel as it was.
+    s.bridge.disconnect("B");
+    await expect(s.panels.updateTab(a.id, { connection_id: "C" })).rejects.toMatchObject({ code: "extension_unavailable" });
+    expect(s.panels.get(a.id)).toMatchObject({ url, connection: { state: "disconnected" } });
   } finally { s.stop(); }
 }));
