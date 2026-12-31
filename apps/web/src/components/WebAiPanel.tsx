@@ -21,6 +21,7 @@ import { cn } from "./ui/cn.ts";
 import { composerDraftKey, composerDrafts } from "../lib/composerDraft.ts";
 import { useMachineId } from "../lib/machineContext.tsx";
 import { paneStorageId } from "../../../../packages/protocol/machines.ts";
+import { sameWebAiState, stableTurns } from "../lib/webAiTranscript.ts";
 import "./WebAiPanel.css";
 import "./ChatView.css";
 import "./ChatTimeline.css";
@@ -130,14 +131,17 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
       lastVisit.current = next.conversation.id;
     }
     // Keep the last known list (issue #137): a collapsed or remounting site sidebar reports
-    // no links after a move/resize/switch, and that must not empty the rail.
+    // no links after a move/resize/switch, and that must not empty the rail. A poll that
+    // read the same page keeps the same snapshot object (issue #145): a fresh one
+    // re-rendered the whole transcript every 500-1500ms and scrolling stuttered.
     setSnapshot(prev => {
-      if (next.conversations?.length || !prev?.conversations?.length) return next;
-      const siteId = next.conversation?.site_id;
-      return { ...next, conversations: prev.conversations.map(entry => ({
-        site_id: entry.site_id, title: entry.title,
-        ...(entry.site_id === siteId && { current: true }),
-      })) };
+      const merged = next.conversations?.length || !prev?.conversations?.length ? next : {
+        ...next, conversations: prev.conversations.map(entry => ({
+          site_id: entry.site_id, title: entry.title,
+          ...(entry.site_id === next.conversation?.site_id && { current: true }),
+        })),
+      };
+      return sameWebAiState(prev, merged) ? prev : merged;
     });
     setFailure("");
   };
@@ -183,7 +187,12 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   }, [id, pane, visible, active, busy, retry]);
 
   useEffect(() => {
-    if (following.current && log.current) log.current.scrollTop = log.current.scrollHeight;
+    const box = log.current;
+    if (!following.current || !box) return;
+    // Only write when the end actually moved: writing scrollTop on every poll
+    // fought the finger's own scrolling (issue #145).
+    const end = box.scrollHeight - box.clientHeight;
+    if (Math.abs(box.scrollTop - end) > 1) box.scrollTop = end;
   }, [view, snapshot?.messages]);
 
   const run = async (command: Exclude<WebAiCommand, { op: "select" }>): Promise<boolean> => {
@@ -220,9 +229,11 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   const ready = destinationKnown && active && !failure && !busy && ["ready", "complete", "interrupted"].includes(status);
   const agentStatus: AgentStatus | undefined = status === "generating" ? "working"
     : status === "blocked" || status === "error" ? "blocked" : status === "complete" ? "done" : "idle";
-  const turns: ConversationTurn[] = (snapshot?.messages ?? []).map(({ role, text }) => ({
-    role, ts: null, parts: [{ kind: "text", text }],
-  }));
+  // Turns keep their identity while their words stand (lib/webAiTranscript.ts),
+  // so a poll re-renders only the live tail, never the whole transcript.
+  const turnsRef = useRef<ConversationTurn[]>([]);
+  const turns = stableTurns(turnsRef.current, snapshot?.messages ?? []);
+  turnsRef.current = turns;
   const conversations = snapshot?.conversations ?? [];
   const retryNow = () => {
     if (actionError?.handBack && person) { handBack(); return; }

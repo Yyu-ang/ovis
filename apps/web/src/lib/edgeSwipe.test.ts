@@ -516,6 +516,20 @@ describe("watchDrawerSwipe", () => {
     expect(stroke([[4, 400], [24, 400], [90, 400]], false, inner)).toEqual({ reached: 2, calls: [] });
   });
 
+  test("a stroke on the web page view scrolls the page, sideways included, not the drawer", () => {
+    const surface = { tagName: "DIV", scrollLeft: 0, scrollWidth: 0, clientWidth: 0, parentElement: null,
+      getAttribute: (name: string) => name === "data-web-surface" ? "" : null };
+    const inner = { tagName: "IMG", scrollLeft: 0, scrollWidth: 0, clientWidth: 0, parentElement: surface,
+      getAttribute: () => null, closest: (selector: string) => selector === "[data-web-surface]" ? surface : null };
+    for (const target of [surface, inner]) {
+      // in from the edge, across the middle, and back with the drawer open:
+      // the page keeps every stroke that starts on it
+      expect(stroke([[4, 400], [24, 400], [90, 400]], false, target)).toEqual({ reached: 2, calls: [] });
+      expect(stroke([[200, 400], [240, 400], [290, 400]], false, target)).toEqual({ reached: 2, calls: [] });
+      expect(stroke([[300, 400], [260, 400], [200, 400]], true, target)).toEqual({ reached: 2, calls: [] });
+    }
+  });
+
   test("a stroke while text is selected drags the selection, not the drawer", () => {
     selection = { isCollapsed: false };
     expect(stroke([[4, 400], [24, 400], [90, 400]])).toEqual({ reached: 2, calls: [] });

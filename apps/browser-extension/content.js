@@ -103,6 +103,13 @@ if (!window.__ovisRrweb) {
       sampling: { mousemove: false, mouseInteraction: true, scroll: 16, input: "all" },
     });
     if (stopRecord && !waapiTimer) waapiTimer = setInterval(sampleWaapi, 50);
+    if (stopRecord) {
+      // A shared tab that sat in the background has lists it never loaded:
+      // its lazy loading waited on scroll delivery a hidden tab never gets.
+      // One synthetic scroll per container on share wakes them (issue #146).
+      nudgeScrollContainers();
+      reportVisibility();
+    }
     return !!stopRecord;
   }
   function stopRecording() {
@@ -177,21 +184,72 @@ if (!window.__ovisRrweb) {
     el.dispatchEvent(new MouseEvent("mouseup", { ...init, buttons: 0 }));
     el.dispatchEvent(new MouseEvent("click", { ...init, buttons: 0 }));
   }
+  // A container the page can scroll: either axis, overflow auto/scroll/overlay,
+  // with somewhere to go on the axis being scrolled. Sidebars and history
+  // lists are as often overflow-x or overlay as the plain overflow-y auto
+  // this used to require, and a named node inside one must find it (#146).
+  function scrollable(el, dx, dy) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    // Size first: it is the cheap half, and the share-time scan asks every element.
+    const tall = el.scrollHeight > el.clientHeight + 1;
+    const wide = el.scrollWidth > el.clientWidth + 1;
+    if (!tall && !wide) return false;
+    const style = getComputedStyle(el);
+    const y = tall && /(auto|scroll|overlay)/.test(style.overflowY);
+    const x = wide && /(auto|scroll|overlay)/.test(style.overflowX);
+    return (dy !== 0 && y) || (dx !== 0 && x) || (dx === 0 && dy === 0 && (x || y));
+  }
+  // The page hears about a scroll the person made from Ovis. Setting
+  // scrollTop alone is silent in a background tab -- no rendering frame, no
+  // scroll event delivery -- so the page's lazy loading never ran and its
+  // lists stayed empty until the tab was foregrounded (issue #146). The
+  // synthetic event is the same shape the browser would have delivered.
+  function notifyScroll(el) {
+    try { el.dispatchEvent(new Event("scroll", { bubbles: true, composed: true })); } catch { /* page gone */ }
+  }
   function scroll(action) {
     let el = nodeTarget(action) ?? document.elementFromPoint(innerWidth / 2, innerHeight / 2);
-    while (el && el !== document.body) {
-      const style = getComputedStyle(el);
-      if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight) {
-        el.scrollTop += action.dy;
-        el.scrollLeft += action.dx;
+    let dx = action.dx, dy = action.dy;
+    // Scroll chaining: what an inner container cannot take (it is at its
+    // end) goes to its ancestors, then to the page, as a wheel over the
+    // container would have done in the tab itself.
+    while (el && (dx !== 0 || dy !== 0)) {
+      if (scrollable(el, dx, dy)) {
+        const top = el.scrollTop, left = el.scrollLeft;
+        el.scrollTop += dy;
+        el.scrollLeft += dx;
+        dy -= el.scrollTop - top;
+        dx -= el.scrollLeft - left;
+        notifyScroll(el);
         reportScroll(el);
-        return;
       }
       el = el.parentElement;
     }
-    window.scrollBy(action.dx, action.dy);
-    reportScroll(document);
+    if (dx !== 0 || dy !== 0) {
+      window.scrollBy(dx, dy);
+      notifyScroll(document);
+      reportScroll(document);
+    }
   }
+  // One synthetic scroll per scroll container, positions unchanged: wakes
+  // scroll-driven lazy loading in a tab that was shared from the background.
+  function nudgeScrollContainers() {
+    let sent = 0;
+    notifyScroll(document);
+    // A resize listener runs even in a hidden tab (it is only an event), and
+    // list code that re-measures on resize then loads what it was missing.
+    try { window.dispatchEvent(new Event("resize")); } catch { /* page gone */ }
+    for (const el of document.querySelectorAll("*")) {
+      if (sent >= 64) break;
+      if (scrollable(el, 0, 0)) { notifyScroll(el); sent += 1; }
+    }
+  }
+  // The worker keeps a hidden shared tab awake (main-world shim) only while
+  // it is hidden; this isolated world is the one that knows for certain.
+  function reportVisibility() {
+    try { port.postMessage({ kind: "visibility", hidden: document.hidden, address: address() }); } catch { /* worker gone */ }
+  }
+  document.addEventListener("visibilitychange", () => { if (stopRecord) reportVisibility(); });
   // The replay learns of a scroll the person just made from here, at once, not from the
   // page's scroll event: a background tab produces no rendering frame, so its scroll events
   // are coalesced away and rrweb's sampled copy arrives a second or more late, while the

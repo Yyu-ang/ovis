@@ -72,6 +72,18 @@ function onDivider(target: EventTarget | null): boolean {
   return false;
 }
 
+/** The web page view owns its strokes (issue #145): one finger scrolls the page there, sideways
+ * included, so the drawer never takes a stroke that starts on it. The menu button still opens it. */
+function onWebSurface(target: EventTarget | null): boolean {
+  const node = target as HTMLElement | null;
+  if (node === null) return false;
+  if (typeof node.closest === "function") return node.closest("[data-web-surface]") !== null;
+  for (let at: HTMLElement | null = node; at; at = at.parentElement) {
+    if (at.getAttribute?.("data-web-surface") != null) return true;
+  }
+  return false;
+}
+
 /** Text is selected (the transcript's, a long press in the gutter): a stroke drags its handles. */
 function selecting(): boolean {
   const selection = document.getSelection?.() ?? null;
@@ -279,7 +291,7 @@ export function watchDrawerSwipe(isOpen: () => boolean, setOpen: (open: boolean)
     const touch = event.touches[0];
     const open = caught !== null ? caught.targetOpen : (endedFollow !== undefined ? endedFollow : isOpen());
     start = event.touches.length === 1 && touch && narrow.matches && document.querySelector(MODAL) === null && (open || (canOpen() && !scrolledAside(event.target) && !onDivider(event.target)))
-      && !editable(event.target) && !selecting()
+      && !editable(event.target) && !selecting() && !onWebSurface(event.target)
       ? { x: touch.clientX, y: touch.clientY, open, at: event.timeStamp,
         path: event.composedPath?.() ?? (event.target ? [event.target] : []),
         scrolls: !open && touch.clientX > EDGE_PX ? scrollOrigins(event.target) : [],

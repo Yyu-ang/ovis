@@ -3,6 +3,7 @@ import { personInput, MAX_TYPED_TEXT } from "../../packages/protocol/browser-con
 import {
   extensionPairingKey, openExtensionFrame, parseExtensionPairingCode, sealExtensionFrame,
 } from "../../packages/protocol/extension-pairing.ts";
+import { installVisibilityShim, removeVisibilityShim } from "./visibility-shim.js";
 
 // Pair once, trust the browser (issue #135): pairing with an Ovis Host stores a trust
 // secret for that Host in this browser profile. From then on the extension reconnects on
@@ -60,6 +61,11 @@ async function tabList() {
 function stopLink(link) {
   if (link.stopped || links.get(link.key) !== link) return;
   link.stopped = true;
+  void setAwake(link, false);
+  if (link.autoDiscardableWas !== undefined) {
+    void chrome.tabs.update(link.tabId, { autoDiscardable: link.autoDiscardableWas }).catch(() => {});
+    link.autoDiscardableWas = undefined;
+  }
   clearInterval(link.ping);
   clearTimeout(link.deadline);
   try { link.port?.postMessage({ kind: "stop" }); } catch { /* content already gone */ }
@@ -73,6 +79,29 @@ function stopLink(link) {
 
 function guard(link) {
   if (link.stopped || links.get(link.key) !== link) throw invalid();
+}
+
+/**
+ * A shared tab that is hidden gets no rendering frames, so its lists never
+ * load (issue #146). While it is shared and hidden, a fixed main-world shim
+ * (visibility-shim.js) keeps its observers and animation frames running;
+ * shown, paused or unshared, the shim is removed and every original
+ * restored. The tab is never foregrounded and no permission is added.
+ */
+async function setAwake(link, hidden) {
+  const want = hidden && link.live && !link.stopped;
+  if (want === !!link.awake) return;
+  link.awake = want;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: link.tabId }, world: "MAIN",
+      func: want ? installVisibilityShim : removeVisibilityShim,
+    });
+  } catch {
+    // The tab navigated or closed under us; the scroll notifications in
+    // content.js still apply, and the next visibility report retries.
+    link.awake = false;
+  }
 }
 
 function sendLink(link, value) {
@@ -135,6 +164,7 @@ function operation(value) {
 async function execute(link, command) {
   if (command.kind === "pause") {
     link.live = false;
+    await setAwake(link, false);
     if (link.port) await askContent(link, { kind: "pause" }).catch(() => {});
     return;
   }
@@ -408,6 +438,10 @@ async function shareTab(device, tabId) {
     link.socket = won.socket;
     link.authorized = true;
     clearTimeout(link.deadline);
+    // A shared tab must not be discarded out from under the sharing; the
+    // person's own setting is restored when sharing stops (issue #146).
+    link.autoDiscardableWas = tab.autoDiscardable !== false;
+    await chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
     link.ping = setInterval(() => sendLink(link, { kind: "ping" }), 15_000);
     await chrome.action.setBadgeText({ tabId, text: "ON" });
     await inject(link);
@@ -436,6 +470,10 @@ chrome.runtime.onConnect.addListener(port => {
       return;
     }
     if (message.kind === "sensitive") { stopLink(link); return; }
+    if (message.kind === "visibility") {
+      if (permitted(message.address, link.site)) void setAwake(link, message.hidden === true);
+      return;
+    }
     if (!permitted(message.address, link.site)) { stopLink(link); return; }
     link.address = address(message.address);
     if (message.kind === "rrweb") {
