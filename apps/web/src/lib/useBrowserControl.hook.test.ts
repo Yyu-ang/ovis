@@ -43,6 +43,7 @@ async function mount(requests: ReturnType<typeof server>["requests"], pauseHidde
   await page.render(createElement(Probe));
   return {
     get state() { return view?.state ?? null; },
+    input(given: Parameters<BrowserControlView["input"]>[0]) { view?.input(given); },
     async show(panelId: string | null) { await act(async () => { show(panelId); }); },
     async hide(now: boolean) { hidden = now; await act(async () => { page!.window.document.dispatchEvent(new page!.window.Event("visibilitychange")); }); },
   };
@@ -99,4 +100,26 @@ it("drops the previous host's frame cursor on reconnect", async () => {
   expect(reads[2]!.after).toBeUndefined();
   await act(async () => reads[2]!.answer.resolve(driven(1)));
   expect(mounted.state?.seq).toBe(1);
+});
+
+
+it("pipelines wheel steps instead of waiting for each round trip, keeping the node they named", async () => {
+  const { reads, requests } = server();
+  const sent: unknown[] = [];
+  const answers: PromiseWithResolvers<unknown>[] = [];
+  requests.input = ((_id: string, given: unknown) => {
+    sent.push(given);
+    const answer = Promise.withResolvers<unknown>();
+    answers.push(answer);
+    return answer.promise;
+  }) as typeof requests.input;
+  const mounted = await mount(requests);
+  await act(async () => { reads[0]!.answer.resolve(driven(1)); });
+  // six wheel steps while no round trip has landed: four go at once, the rest add up
+  for (let i = 0; i < 6; i++) mounted.input({ kind: "scroll", dx: 0, dy: 40, nodeId: 7, nodeTag: "DIV" });
+  expect(sent).toHaveLength(4);
+  expect(sent[0]).toEqual({ kind: "scroll", dx: 0, dy: 40, nodeId: 7, nodeTag: "DIV" });
+  await act(async () => { answers[0]!.resolve(null); });
+  expect(sent).toHaveLength(5);
+  expect(sent[4]).toEqual({ kind: "scroll", dx: 0, dy: 80, nodeId: 7, nodeTag: "DIV" });
 });

@@ -15,8 +15,18 @@ type Requests = Pick<typeof host.browser, "controlState" | "input" | "handBack">
 
 const RETRY_MS = 3_000;
 
-interface Wheel { dx: number; dy: number; sending: boolean; live: boolean }
-const newWheel = (): Wheel => ({ dx: 0, dy: 0, sending: false, live: true });
+/**
+ * Wheel steps not yet sent, added up while earlier ones are on their way. A few may be in
+ * flight at once: waiting for each step's round trip before sending the next capped the
+ * scroll rate at one step per round trip, so on a slower link the page moved in a few large
+ * jumps a second instead of following the wheel (issue #143). The cap keeps a fast wheel
+ * from queueing unbounded requests behind a slow link; steps beyond it add up here and go
+ * as one when a flight lands. The node the latest step named rides along, so a co-browsed
+ * tab scrolls the element under the pointer, not whatever is at its centre.
+ */
+interface Wheel { dx: number; dy: number; nodeId: number | undefined; nodeTag: string | undefined; inFlight: number; live: boolean }
+const newWheel = (): Wheel => ({ dx: 0, dy: 0, nodeId: undefined, nodeTag: undefined, inFlight: 0, live: true });
+const WHEEL_IN_FLIGHT = 4;
 
 export interface BrowserControlView {
   state: ControlState | null;
@@ -71,16 +81,16 @@ export function useBrowserControl(panelId: string | null, requests: Requests = h
     const buffer = wheel.current;
     buffer.dx += given.dx;
     buffer.dy += given.dy;
-    if (buffer.sending) return;
+    if (given.nodeId !== undefined) { buffer.nodeId = given.nodeId; buffer.nodeTag = given.nodeTag; }
     const send = (): void => {
-      const { dx, dy } = buffer;
+      if (!buffer.live || buffer.inFlight >= WHEEL_IN_FLIGHT || (buffer.dx === 0 && buffer.dy === 0)) return;
+      const { dx, dy, nodeId, nodeTag } = buffer;
       buffer.dx = 0;
       buffer.dy = 0;
-      buffer.sending = true;
-      void requests.input(panelId, { kind: "scroll", dx, dy }).catch(() => undefined).finally(() => {
-        buffer.sending = false;
-        if (buffer.live && (buffer.dx !== 0 || buffer.dy !== 0)) send();
-      });
+      buffer.inFlight += 1;
+      void requests.input(panelId, { kind: "scroll", dx, dy, ...(nodeId === undefined || nodeTag === undefined ? {} : { nodeId, nodeTag }) })
+        .catch(() => undefined)
+        .finally(() => { buffer.inFlight -= 1; send(); });
     };
     send();
   }, [target, requests]);
@@ -95,3 +105,4 @@ export function useBrowserControl(panelId: string | null, requests: Requests = h
 
   return { state: shown?.state ?? null, input, handBack };
 }
+
