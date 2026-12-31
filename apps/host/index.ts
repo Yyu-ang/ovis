@@ -1146,7 +1146,7 @@ export function createServer(
   });
   // a panel goes with its tab: each roster this server reads says which tabs are left (BrowserPanels.observe)
   const browserPanels = machines ? new BrowserPanels({
-    extensions: new ExtensionBridge(),
+    extensions: new ExtensionBridge({ stateDir }),
     stateDir, machines: () => machines.list(), localSnapshot: core.passiveSnapshot,
     forward: (id, remotePort, bind, signal) => machines.forwardWebPort(id, remotePort, bind, server.port ?? DEFAULT_PORT, signal, "panel"),
     release: (id, remotePort, bind) => machines.releaseWebPort(id, remotePort, bind),

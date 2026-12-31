@@ -4,22 +4,27 @@
 <title>Ovis Web AI</title>
 <style>
   :root { color-scheme: light dark; font: 14px/1.5 system-ui; }
-  body { width: 310px; margin: 18px; }
+  body { width: 320px; margin: 18px; }
   h1 { font-size: 18px; margin: 0 0 8px; }
   input, button { font: inherit; width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid GrayText; }
   input { margin-top: 4px; }
   button { margin-top: 10px; background: #186452; color: white; font-weight: 600; cursor: pointer; }
+  button.secondary { background: transparent; color: inherit; font-weight: 400; }
   button:disabled { opacity: .55; }
+  .host { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .host span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .host button { width: auto; margin-top: 0; padding: 4px 10px; }
   #status { margin: 8px 0 0; }
 </style>
 <h1>Ovis Web AI</h1>
-<strong id="target"></strong>
-<form hidden>
-  <p id="warning">Share this tab’s live page and chat with your Ovis Host, on this computer or another computer on the same private network. Authorized devices and agents can read and interact with it, including when you switch chats. Never enter credentials while sharing.</p>
-  <label>One-time code from your own Ovis Host<input required type="password" autocomplete="off" maxlength="192" placeholder="ovis87:…"></label>
-  <button>Connect this tab</button>
+<p id="intro">Pair this browser with your Ovis Host once. After that, Ovis lists this browser's Muse and ChatGPT tabs and you pick which tab to open — no code per tab.</p>
+<div id="hosts"></div>
+<form>
+  <p id="warning">Pairing lets that Host see the titles and addresses of your Muse and ChatGPT tabs, and share a tab only when you pick it in Ovis. The Host may be on this computer or another on the same private network. Never enter credentials while a tab is shared.</p>
+  <label><span id="code-label">One-time pairing code from your own Ovis Host</span><input required type="password" autocomplete="off" maxlength="192" placeholder="ovis87:…"></label>
+  <button id="pair">Pair this browser</button>
 </form>
-<button id="end" hidden>Stop sharing</button>
+<button id="end" class="secondary" hidden>Stop sharing this tab</button>
 <p id="status" role="status"></p>
 <script type="module" src="popup.js"></script>
 </html>

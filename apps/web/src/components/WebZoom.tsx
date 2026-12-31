@@ -1,14 +1,14 @@
 /**
  * Page zoom for a Web session (issue #117): one control and one remembered choice, shared by the
  * extension co-browsing view, the built-in browser view and a plain web page, so the three never
- * grow separate size controls. The default fits the panel without ever enlarging the page past
- * its own size (a replica wider than the original tab was the complaint); a percentage is of the
- * page's own width, and the choice is kept per PC and provider.
+ * grow separate size controls. The default adapts the page to the window: it lays out at the
+ * window's size and reflows as the window is resized (issue #135). A percentage zooms by
+ * laying the page out at the window size divided by it. The choice is kept per PC and provider.
  */
 import { useState } from "react";
 import { useT } from "../lib/i18n.ts";
 
-/** null fits the panel (capped at the page's own size); a number is a fraction of that size. */
+/** null adapts the page to the window; a number zooms by that fraction. */
 export type WebZoom = number | null;
 
 export const WEB_ZOOM_STEPS: readonly (readonly [string, WebZoom])[] = [
@@ -41,7 +41,7 @@ export function WebZoomControl({ zoom, onZoom }: { zoom: WebZoom; onZoom: (zoom:
       <select className="btn [@media(pointer:coarse)]:min-h-[var(--touch-target)] [@media(pointer:coarse)]:text-base" aria-label={t("Page zoom")} title={t("Page zoom")} value={value}
         onChange={event => onZoom(WEB_ZOOM_STEPS.find(([step]) => step === event.target.value)?.[1] ?? null)}>
         {WEB_ZOOM_STEPS.map(([step]) => (
-          <option key={step} value={step}>{step === "fit" ? t("Fit page") : `${step}%`}</option>
+          <option key={step} value={step}>{step === "fit" ? t("Fit window") : `${step}%`}</option>
         ))}
       </select>
     </label>

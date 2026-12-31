@@ -85,7 +85,7 @@ export interface OpenPanel {
   connectionId?: string | undefined;
 }
 
-type Bridge = Pick<ExtensionBridge, "list" | "open" | "pair" | "focus" | "disconnect" | "stop" | "subscribe">;
+type Bridge = Pick<ExtensionBridge, "list" | "tabs" | "pairedDevices" | "share" | "revoke" | "open" | "pair" | "focus" | "disconnect" | "stop" | "subscribe">;
 
 export interface BrowserPanelsOptions {
   extensions?: Bridge;
@@ -199,13 +199,33 @@ export class BrowserPanels {
 
   targets(): BrowserTarget[] {
     const used = new Set(this.list().map(p => p.connection?.id));
-    return this.extensions.list().map(({ id, url, browser, title, host, tabId, windowId }) => ({ id, url, browser, title, host, tabId, windowId, attached: used.has(id) }));
+    return this.extensions.tabs().map(({ linkId, ...target }) => ({
+      ...target, attached: used.has(target.id) || (linkId !== undefined && used.has(linkId)),
+    }));
+  }
+
+  /** The browsers paired with this Host once and trusted since (issue #135). */
+  devices() {
+    return this.extensions.pairedDevices();
+  }
+
+  /** Start sharing a picked tab of a paired browser; answers the grant a panel then claims. */
+  async share(targetId: string): Promise<BrowserTarget> {
+    const used = new Set(this.list().map(p => p.connection?.id));
+    const { linkId, ...target } = await this.extensions.share(targetId);
+    return { ...target, id: linkId ?? target.id, attached: used.has(linkId ?? target.id) };
+  }
+
+  /** Remove a paired browser and end its live sharing. */
+  revokeDevice(deviceId: string): void {
+    this.extensions.revoke(deviceId);
   }
 
   private claim(id: string, url: string): NonNullable<BrowserPanel["connection"]> {
-    const target = this.targets().find(item => item.id === id);
+    // A picked tab is shared first (share above), so what a panel claims is the live grant.
+    const target = this.extensions.list().find(item => item.id === id);
     if (!target || !isWebAiUrl(url) || target.url !== url) throw new BrowserPanelRefused("extension_unavailable");
-    if (target.attached) throw new BrowserPanelRefused("extension_busy");
+    if (this.list().some(panel => panel.connection?.id === id)) throw new BrowserPanelRefused("extension_busy");
     return { id, browser: target.browser, state: "connected" };
   }
 

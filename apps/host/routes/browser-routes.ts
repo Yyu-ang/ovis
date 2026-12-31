@@ -219,11 +219,26 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
     });
     return jsonResponse({ panel } satisfies BrowserPanelOpened, 200, NO_STORE);
   }
-  if (rest.length === 2 && rest[0] === "extension" && (rest[1] === "pair" || rest[1] === "targets")) {
+  if (rest.length === 2 && rest[0] === "extension"
+    && (rest[1] === "pair" || rest[1] === "targets" || rest[1] === "share" || rest[1] === "revoke")) {
     setRequestRoute(`${BROWSER_PANELS_PATH}/extension/${rest[1]}`);
     if (method !== "POST") return fail("method_not_allowed", "Use POST", 405);
     requireWindow(route);
-    if (rest[1] === "targets") return jsonResponse({ targets: panels.targets() }, 200, NO_STORE);
+    if (rest[1] === "targets") {
+      return jsonResponse({ targets: panels.targets(), devices: panels.devices() }, 200, NO_STORE);
+    }
+    if (rest[1] === "share" || rest[1] === "revoke") {
+      const body: unknown = await request.json().catch(() => null);
+      const field = rest[1] === "share" ? "target_id" : "device_id";
+      if (!isJsonObject(body) || Object.keys(body).length !== 1 || !tabText(body[field])) {
+        return fail("invalid_body", `Expected { ${field} }`, 400);
+      }
+      try {
+        if (rest[1] === "share") return jsonResponse({ target: await panels.share(body[field] as string) }, 200, NO_STORE);
+        panels.revokeDevice(body[field] as string);
+        return jsonResponse({ ok: true }, 200, NO_STORE);
+      } catch { throw new BrowserPanelRefused("extension_unavailable"); }
+    }
     try { return jsonResponse(panels.extensions.pair(), 200, NO_STORE); }
     catch { throw new BrowserPanelRefused("extension_unavailable"); }
   }

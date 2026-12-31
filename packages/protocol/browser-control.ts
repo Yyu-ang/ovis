@@ -67,8 +67,17 @@ export const KEY_HEADER = "x-ovis-browser-key";
 export const PERSON_HOLD_MS = 10_000;
 /** How long a read with `after` waits for a change before it answers with what is there. */
 export const CONTROL_WAIT_MS = 25_000;
-/** The page's own size, in CSS pixels, in the headless browser. */
+/**
+ * The page's starting size, in CSS pixels, in the headless browser. A window showing the page
+ * reports its own size (a `viewport` person input) and the page lays out at that size instead,
+ * so resizing the window resizes the page rather than scaling a fixed picture (issue #135).
+ * With no window showing it, an agent's page keeps this size.
+ */
 export const CONTROL_VIEWPORT = { width: 1280, height: 800 } as const;
+/** The largest page size a window may ask for; larger windows are clamped to it. */
+export const MAX_VIEWPORT = { width: 3840, height: 2160 } as const;
+/** The smallest page size a window may ask for; smaller windows are clamped to it. */
+export const MIN_VIEWPORT = { width: 240, height: 240 } as const;
 
 export const MAX_READ_TEXT = 20_000;
 export const MAX_READ_ELEMENTS = 200;
@@ -205,6 +214,8 @@ export type ActionResult =
 export interface PersonNode { nodeId: number; nodeTag: string; fx?: number; fy?: number }
 
 export type PersonInput =
+  /** the size of the window showing the page; the page lays out at it. Not a takeover. */
+  | { kind: "viewport"; width: number; height: number }
   | ({ kind: "click"; x: number; y: number } & Partial<PersonNode>)
   | ({ kind: "scroll"; dx: number; dy: number } & Partial<PersonNode>)
   | ({ kind: "press"; key: string } & Partial<PersonNode>)
@@ -218,7 +229,10 @@ export const ONE_CHARACTER = /^.$/su;
 const isKey = (key: unknown): key is string => typeof key === "string" && ((NAMED_KEYS as readonly string[]).includes(key) || ONE_CHARACTER.test(key));
 const isText = (value: unknown, max: number): value is string => typeof value === "string" && value.length > 0 && value.length <= max;
 const isPoint = (x: unknown, y: unknown): boolean =>
-  typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && x < CONTROL_VIEWPORT.width && y < CONTROL_VIEWPORT.height;
+  typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && x < MAX_VIEWPORT.width && y < MAX_VIEWPORT.height;
+const isViewport = (width: unknown, height: unknown): boolean =>
+  typeof width === "number" && typeof height === "number" && Number.isFinite(width) && Number.isFinite(height)
+  && width >= MIN_VIEWPORT.width && width <= MAX_VIEWPORT.width && height >= MIN_VIEWPORT.height && height <= MAX_VIEWPORT.height;
 const isDelta = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 100_000;
 const isSelector = (value: unknown): value is string => isText(value, MAX_SELECTOR);
 const record = (value: unknown): Record<string, unknown> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -274,6 +288,8 @@ export function personInput(value: unknown): PersonInput | null {
   if (node === undefined) return null;
   const at = node === null ? {} : node;
   switch (input["kind"]) {
+    case "viewport": return node === null && only(input, ["kind", "width", "height"]) && isViewport(input["width"], input["height"])
+      ? { kind: "viewport", width: Math.round(input["width"] as number), height: Math.round(input["height"] as number) } : null;
     case "click": return only(input, ["kind", "x", "y", ...NODE_KEYS]) && isPoint(input["x"], input["y"]) ? { kind: "click", x: input["x"] as number, y: input["y"] as number, ...at } : null;
     case "scroll": return only(input, ["kind", "dx", "dy", ...NODE_KEYS]) && isDelta(input["dx"]) && isDelta(input["dy"]) ? { kind: "scroll", dx: input["dx"], dy: input["dy"], ...at } : null;
     case "press": return only(input, ["kind", "key", ...NODE_KEYS]) && isKey(input["key"]) ? { kind: "press", key: input["key"], ...at } : null;

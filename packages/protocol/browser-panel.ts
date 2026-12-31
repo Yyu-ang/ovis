@@ -60,16 +60,39 @@ export interface BrowserPanelOwner {
   placement?: BrowserPanelPlacement;
 }
 
-/** A single live tab grant. Neither its id nor the public panel id is an agent credential. */
+/**
+ * One shareable tab of a paired browser (issue #135), or one already-shared tab grant from an
+ * older extension. Neither its id nor the public panel id is an agent credential. `id` names
+ * the tab for selection; sharing it (POST extension/share) answers the live grant a panel
+ * claims. `url` is the site's root address a panel opens; `address` is where the tab actually
+ * is (origin and path, never a query), shown so the person picks the right tab.
+ */
 export interface BrowserTarget {
   id: string;
   url: string;
+  address?: string;
   browser: string;
   title: string;
   host: string;
   windowId: number;
   tabId: number;
   attached: boolean;
+  /** the paired browser this tab belongs to, when it came from one */
+  deviceId?: string;
+  /** this tab is already streaming to the Host (a panel may or may not hold it) */
+  shared?: boolean;
+}
+
+/** A browser paired with this Host once and trusted since (issue #135): its tabs can be picked without pairing again. */
+export interface BrowserDevice {
+  id: string;
+  browser: string;
+  /** where the browser is: this computer by name, another by the address it dialed from */
+  host: string;
+  online: boolean;
+  /** shareable tabs it last reported */
+  tabs: number;
+  pairedAt: number;
 }
 
 export interface BrowserTabUpdate {

@@ -23,6 +23,14 @@ function setup(stateDir: string) {
   const dom = { busy: false, revision: 0, messages: [] as { role: string; text: string }[] };
   const bridge: NonNullable<BrowserPanelsOptions["extensions"]> = {
     list: () => [...available.values()],
+    tabs: () => [...available.values()].map(target => ({ ...target, shared: true, linkId: target.id })),
+    pairedDevices: () => [],
+    share: async id => {
+      const target = available.get(id);
+      if (!target) throw new Error("unavailable");
+      return { ...target, shared: true, linkId: target.id };
+    },
+    revoke: () => {},
     subscribe: fn => { listeners.add(fn); return () => { listeners.delete(fn); }; },
     pair: () => ({ code: "test-only", expires: 0 }),
     disconnect: id => { available.delete(id); releases.push(id); for (const fn of listeners) fn(); },

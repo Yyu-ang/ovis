@@ -17,12 +17,13 @@
 }
 
 .web-ai-viewport {
-  container-type: size;
   flex: auto;
-  min-height: var(--touch-target);
+  min-height: 0;
   display: flex;
-  justify-content: center;
-  align-items: start;
+}
+
+.web-ai-frame .rrweb-view {
+  height: 100%;
 }
 
 /* Page controls float over the page, as a terminal's do, instead of a toolbar row
