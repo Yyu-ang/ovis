@@ -9,7 +9,7 @@
  */
 import { useEffect, useRef, type KeyboardEvent, type PointerEvent, type WheelEvent } from "react";
 
-import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, NAMED_KEYS, type ControlAction, type ControlState, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
+import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, MIN_VIEWPORT, NAMED_KEYS, type ControlAction, type ControlState, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
 import { cn } from "./ui/cn.ts";
 import type { WebZoom } from "./WebZoom.tsx";
@@ -17,7 +17,7 @@ import type { WebZoom } from "./WebZoom.tsx";
 export interface BrowserControlViewProps {
   touchInput?: boolean;
   external?: boolean;
-  /** page zoom (issue #117): null fits the panel capped at the page's own size */
+  /** page zoom (issue #117): null adapts the page to the panel, filling it */
   zoom?: WebZoom;
   state: ControlState;
   onInput: (input: PersonInput) => void;
@@ -57,9 +57,12 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
     let timer: ReturnType<typeof setTimeout> | undefined;
     const report = () => {
       const factor = zoom ?? 1;
-      const width = Math.round(element.clientWidth / factor);
-      const height = Math.round(element.clientHeight / factor);
-      if (width < 240 || height < 240) return;
+      if (element.clientWidth < 1 || element.clientHeight < 1) return;
+      // A panel smaller than the page's minimum (a short split, a phone with the
+      // keyboard up) still reports: the page lays out at the minimum and the frame
+      // fills the panel, rather than keeping a stale larger size (issue #140).
+      const width = Math.max(MIN_VIEWPORT.width, Math.round(element.clientWidth / factor));
+      const height = Math.max(MIN_VIEWPORT.height, Math.round(element.clientHeight / factor));
       const key = width + "x" + height;
       if (reported.current === key) return;
       reported.current = key;
@@ -143,19 +146,19 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
   // zoom divides the reported viewport, which is a real zoom with reflow.
   const screen = (
     <div ref={area} className="browser-control-page relative min-h-0 w-full flex-auto cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
-      style={{ touchAction: touchInput ? "none" : undefined, minHeight: "12rem" }}
+      style={{ touchAction: touchInput ? "none" : undefined }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
       <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={onHandBack ? t("The agent's page. Click, scroll or type here to take it over.") : t("Web page")}
         autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
         onKeyDown={onKeyDown} onInput={(event) => { if (!(event.nativeEvent as InputEvent).isComposing) sendTyped(); }} onCompositionEnd={() => setTimeout(sendTyped)} />
       {frame === null
         ? <p className="m-0 p-[var(--space-4)] text-sm text-text-dim">{onHandBack ? t("Starting the agent's browser…") : t("Opening…")}</p>
-        : <img className="block h-full w-full select-none" src={frame.data} alt="" draggable={false} />}
+        : <img className="absolute inset-0 block h-full w-full select-none" src={frame.data} alt="" draggable={false} />}
     </div>
   );
   const done = control.last_action === null ? null : said(t, control.last_action);
   return (
-    <div className="browser-control flex h-full w-full min-h-0 flex-col self-stretch" data-holder={control.holder}>
+    <div className="browser-control flex min-h-0 w-full flex-auto flex-col self-stretch" data-holder={control.holder}>
       {/* A panel is as narrow as a split or a phone leaves it. The row breaks between its parts, and squeezes none of
           them beside another: what was last done goes under the sentence once less than a short phrase's width is left
           beside it, the button goes under them rather than out of the panel, and the sentence itself breaks only once

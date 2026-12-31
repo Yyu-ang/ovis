@@ -19,6 +19,9 @@ export interface WebPanelProps {
   source?: string | undefined;
   /** drawn in the page's place while nothing is framed */
   notice?: ReactNode;
+  /** a live web page stands in the frame's place: as a popup it fills the whole
+   * window instead of a centered card with borders around it (issue #140) */
+  fullPage?: boolean;
   /** one more action in the header, after the page's own, in the class those take */
   details?: ((actionClass: string, modal: boolean) => ReactNode) | undefined;
   onReload?: (() => void) | undefined;
@@ -66,7 +69,7 @@ export const WebPanelTabContext = createContext<{ reloads: number } | null>(null
  * Keeps a single in-place DOM tree across `docked` transitions instead of portaling through
  * `UiDialog` so resizing across the dock threshold does not reparent and reload the `<iframe>`.
  */
-export function WebPanel({ url, onClose, docked = true, panelStart, covered = false, frame: framed = url, source, notice, details, onReload, onLoad }: WebPanelProps) {
+export function WebPanel({ url, onClose, docked = true, panelStart, covered = false, frame: framed = url, source, notice, fullPage = false, details, onReload, onLoad }: WebPanelProps) {
   const t = useT();
   const tab = useContext(WebPanelTabContext);
   const tabbed = docked && tab !== null;
@@ -110,7 +113,7 @@ export function WebPanel({ url, onClose, docked = true, panelStart, covered = fa
     {details?.(actionClass, !docked)}
   </div>;
   const close = <button type="button" className={cn(actionClass, "file-viewer-close", !docked && "[@media(max-width:600px)]:[grid-area:close]")} aria-label={t("Close page")} title={t("Close page")} onClick={onClose}><X aria-hidden="true" /></button>;
-  const page = <div ref={body} className="file-viewer-body web-panel-body flex-auto min-w-0 min-h-0 flex flex-col items-center overflow-auto overscroll-contain [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] p-0 bg-surface-canvas focus:not-focus-visible:outline-none focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-inset-offset)]" tabIndex={-1}>{frame}</div>;
+  const page = <div ref={body} className="file-viewer-body web-panel-body flex-auto min-w-0 min-h-0 flex flex-col items-stretch overflow-auto overscroll-contain [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] p-0 bg-surface-canvas focus:not-focus-visible:outline-none focus-visible:[outline:var(--ring)] focus-visible:outline-offset-[var(--ring-inset-offset)]" tabIndex={-1}>{frame}</div>;
   if (tabbed) return (
     <section ref={surface} className="web-panel web-panel-tab file-viewer file-viewer-docked flex-auto w-full max-w-none min-w-0 min-h-0 max-h-none flex flex-col" aria-label={label} tabIndex={-1}>
       <div className={TAB_TOOLBAR_CLASS}>
@@ -124,9 +127,9 @@ export function WebPanel({ url, onClose, docked = true, panelStart, covered = fa
     </section>
   );
   return (
-    <div className={docked ? FILE_PANEL_CLASS : MODAL_SCRIM_CLASS} onMouseDown={(event) => { if (!docked && event.target === event.currentTarget) onClose(); }}>
+    <div className={docked ? FILE_PANEL_CLASS : fullPage ? MODAL_SCRIM_CLASS + " items-stretch justify-stretch p-0 [@media(max-width:640px)]:items-stretch" : MODAL_SCRIM_CLASS} onMouseDown={(event) => { if (!docked && event.target === event.currentTarget) onClose(); }}>
       {docked ? panelStart : null}
-      <section ref={surface} className={docked ? DOCKED_SECTION_CLASS : MODAL_SECTION_CLASS} role={docked ? undefined : "dialog"} aria-modal={docked ? undefined : true} aria-label={docked ? label : undefined} aria-labelledby={docked ? undefined : "web-panel-title"} tabIndex={-1}>
+      <section ref={surface} className={docked ? DOCKED_SECTION_CLASS : fullPage ? MODAL_SECTION_CLASS + " h-full max-h-none w-full rounded-none [@media(max-width:640px)]:rounded-none" : MODAL_SECTION_CLASS} role={docked ? undefined : "dialog"} aria-modal={docked ? undefined : true} aria-label={docked ? label : undefined} aria-labelledby={docked ? undefined : "web-panel-title"} tabIndex={-1}>
         <header className={docked ? DOCKED_HEADER_CLASS : MODAL_HEADER_CLASS}>
           {docked && <Globe aria-hidden="true" className="file-viewer-glyph flex-none w-[calc(var(--icon-size)-2px)] h-[calc(var(--icon-size)-2px)] text-text-dim [@container_file-panel_(max-width:300px)]:hidden" />}
           <div className={docked ? "file-viewer-name flex-auto flex min-w-0 m-0 whitespace-nowrap text-text-strong text-sm font-medium leading-[var(--lh-tight)]" : "file-viewer-title flex-auto min-w-0 [@media(max-width:600px)]:[grid-area:title]"}>

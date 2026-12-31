@@ -77,7 +77,7 @@ export function BrowserPanelSlot({ covered, panelStart, inView = true, ...option
   if (remote === null && driven.state?.control) {
     const agentDetails = (className: string, modal: boolean): ReactNode => <BrowserPanelDetails facts={{ ...facts, agent: true }} className={className} modal={modal} />;
     return <WebPanel key={page} url={site || pcPage ? panel.address : page} {...named} details={agentDetails} docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} frame={null}
-      notice={<BrowserControlView state={driven.state} onInput={driven.input} onHandBack={driven.handBack} />} />;
+      fullPage notice={<BrowserControlView state={driven.state} onInput={driven.input} onHandBack={driven.handBack} />} />;
   }
   if (site) {
     return <WebPanel key={page} url={panel.address} {...named} details={details} docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} frame={null}
@@ -107,7 +107,7 @@ function WebAiSlot(props: {
   const toggle = <LensToggle webPage view={view === "chat" ? "chat" : "terminal"} peek={false} terminalAttach
     title={(label) => label} onToggle={() => setView(view === "chat" ? "web" : "chat")} />;
   return <WebPanel url={props.url} details={props.details} docked={props.docked} covered={props.covered}
-    onClose={props.onClose} panelStart={<>{props.panelStart}{toggle}</>} frame={null}
+    onClose={props.onClose} panelStart={<>{props.panelStart}{toggle}</>} frame={null} fullPage
     notice={<WebAiPanel provider={props.provider} id={props.id} pane={props.pane} active={props.active}
       driven={props.driven} view={view} onViewChange={setView} />} />;
 }

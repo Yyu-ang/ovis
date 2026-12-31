@@ -305,6 +305,23 @@ it("replays an attached tab with rrweb and keeps click coordinates in the logica
   expect(request.mock.calls.filter(([, cmd]) => cmd.op === "send")).toHaveLength(0);
 });
 
+it("fills the panel with the attached tab at a chosen zoom, with no letterbox (issue #140)", async () => {
+  page.window.localStorage.setItem("ovis:web-ai-zoom:local:muse", "100");
+  rrweb.mockResolvedValue({ seq: 1, reset: true, events: [
+    { type: 4, timestamp: 1, data: { href: "https://muse.ai/", width: 720, height: 960 } },
+  ] });
+  await page.render(<SettingsProvider><WebAiPanel provider="muse" id="a" pane="a" standalone external active driven={driven} /></SettingsProvider>);
+  await act(async () => { await settle(); });
+  const view = page.one<HTMLDivElement>(".rrweb-view");
+  expect(view.className).toContain("flex-auto");
+  expect(view.className).toContain("overflow-hidden");
+  const stage = page.one<HTMLDivElement>(".rrweb-stage");
+  // laid out at the panel divided by the zoom and scaled back to the panel:
+  // never the recorded 720x960 sitting centered with borders around it
+  expect(stage.style.width).toContain("calc(100% / 1)");
+  expect(stage.style.height).toContain("calc(100% / 1)");
+  expect(stage.style.width).not.toContain("720");
+});
 it("scrolls the attached tab on a touch drag and clicks on a touch tap", async () => {
   const input: PersonInput[] = [];
   const attached = { ...driven, input: (event: PersonInput) => input.push(event) };

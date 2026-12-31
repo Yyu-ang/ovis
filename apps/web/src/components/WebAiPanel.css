@@ -12,18 +12,31 @@
   background: var(--surface-card);
 }
 
-.web-ai-frame .browser-control {
-  height: 100%;
+/* The page fills its panel edge to edge, with no letterbox around it (issue #140):
+   the frame is a flex column and the page view is its flex child, so the fill does
+   not depend on a percentage-height chain through whatever ancestor placed the
+   panel (a standalone tab, a docked panel, a popup, a split). */
+.web-ai-frame {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.web-ai-frame .browser-control,
+.web-ai-frame .rrweb-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
 }
 
 .web-ai-viewport {
   flex: auto;
   min-height: 0;
+  min-width: 0;
   display: flex;
-}
-
-.web-ai-frame .rrweb-view {
-  height: 100%;
 }
 
 /* Page controls float over the page, as a terminal's do, instead of a toolbar row
@@ -206,11 +219,20 @@
   }
 }
 
-/* The rrweb replay of an authorized tab: the recorded page, scaled to the panel. */
+/* The rrweb replay of an authorized tab: the recorded page fills the panel. rrweb
+   sizes its iframe from the recording (width/height attributes on every resize
+   event); the stage is the panel divided by the zoom, so the wrapper and iframe
+   take the whole stage and the page reflows at that size instead of sitting at
+   its recorded size with borders around it (issue #140). */
 .rrweb-stage .replayer-wrapper {
   margin: 0;
+  width: 100%;
+  height: 100%;
 }
 .rrweb-stage iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
   border: 0;
   background: #fff;
 }
