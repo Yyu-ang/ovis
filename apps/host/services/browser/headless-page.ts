@@ -114,9 +114,11 @@ const LOAD_WAIT_MS = 30_000;
  * measured about 26 frames a second with an 84 ms p95 frame gap through this path, which read as choppy motion; at 50 ms
  * it measured 45 frames a second with a 35 ms p95 gap (issue #130). At the page's own rate (up to 60) the frames'
  * decoding, here and in the window that shows them, took turns with the terminal and doubled its slowest key echoes, so
- * the acknowledgement is still held back rather than sent at once.
+ * the acknowledgement is still held back rather than sent at once. At 25 ms the same fixture measured about 58 frames a
+ * second with a 32 ms p95 gap and a 14 ms median scroll-to-frame latency, against 45 frames, 36 ms and 19 ms at 50 ms
+ * (issue #143).
  */
-const FRAME_GAP_MS = 50;
+const FRAME_GAP_MS = 25;
 const FRAMES_AHEAD = 3;
 // The frame is shown at panel size, often wider than the logical viewport and on a scaled
 // display: at scale 1 and quality 60 it was upscaled into blur (issue #117). Rendering at

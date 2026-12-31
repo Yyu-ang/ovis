@@ -69,11 +69,17 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     const poll = async (): Promise<void> => {
       while (!stop.signal.aborted) {
         try {
+          const asked = Date.now();
           const batch = await host.browser.rrweb(id, cursor, stop.signal);
           if (stop.signal.aborted) return;
           cursor = batch.seq;
           batch.events.forEach((event, index) => apply(event, batch.reset && index === 0));
-          if (batch.events.length === 0) await new Promise(resolve => setTimeout(resolve, 500));
+          // An empty answer after the host's long wait means the page was quiet: ask again at
+          // once, or the next update waits out a blind sleep here (issue #143). An empty
+          // answer that came back immediately would spin, so that one still waits briefly.
+          if (batch.events.length === 0 && Date.now() - asked < 1000) {
+            await new Promise(resolve => setTimeout(resolve, 250));
+          }
         } catch {
           if (stop.signal.aborted) return;
           cursor = undefined;
@@ -164,9 +170,21 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     event.preventDefault();
     typing.current?.focus({ preventScroll: true });
   };
+  // Naming the node under the pointer walks the replay DOM; a wheel burst fires far faster
+  // than the pointer moves, and the scroll container it names does not change mid-burst, so
+  // the name is reused while the pointer stays put (issue #143).
+  const wheelNode = useRef<{ at: number; x: number; y: number; node: PersonNode | null } | null>(null);
   const onWheel = (event: WheelEvent<HTMLDivElement>): void => {
-    const node = nodeAt(event);
-    onInput({ kind: "scroll", dx: event.deltaX, dy: event.deltaY, ...(node === null ? {} : { nodeId: node.nodeId, nodeTag: node.nodeTag }) });
+    const cached = wheelNode.current;
+    const node = cached !== null && Date.now() - cached.at < 150
+      && Math.hypot(event.clientX - cached.x, event.clientY - cached.y) < 8
+      ? cached.node
+      : nodeAt(event);
+    wheelNode.current = { at: Date.now(), x: event.clientX, y: event.clientY, node };
+    // deltaMode lines/pages are not pixels: unscaled, a line-mode wheel scrolled a few
+    // pixels a notch and the page barely moved.
+    const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? event.currentTarget.clientHeight : 1;
+    onInput({ kind: "scroll", dx: event.deltaX * scale, dy: event.deltaY * scale, ...(node === null ? {} : { nodeId: node.nodeId, nodeTag: node.nodeTag }) });
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || !KEYS.has(event.key)) return;
@@ -196,3 +214,4 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     </div>
   );
 }
+

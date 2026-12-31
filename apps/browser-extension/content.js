@@ -17,22 +17,41 @@ if (!window.__ovisRrweb) {
 
   let stopRecord = null;
   let queue = [];
-  let flushTimer = null;
+  let flushQueued = false;
   const flush = () => {
-    clearTimeout(flushTimer);
-    flushTimer = null;
+    flushQueued = false;
     if (!queue.length) return;
     const events = queue;
     queue = [];
     try { port.postMessage({ kind: "rrweb", events, address: address() }); } catch { stopRecording(); }
   };
+  // The last scroll position sent per node, so a repeated position is not sent again.
+  const sentScroll = new Map();
   const emit = (event) => {
+    // A scroll event rrweb sampled earlier can carry a stale position: its throttle holds the
+    // trailing event on a timer, and a background tab's timers are clamped to a second or
+    // more, so the held position is long past by the time it fires and the replay would jump
+    // back to it. Rewrite it to where the node actually is now, and drop it when that is
+    // where the replay already is (issue #143).
+    if (event.type === 3 && event.data?.source === 3) {
+      const node = record.mirror?.getNode(event.data.id);
+      if (node === document) { event.data.x = scrollX; event.data.y = scrollY; }
+      else if (node && node.nodeType === 1) { event.data.x = node.scrollLeft; event.data.y = node.scrollTop; }
+      const key = event.data.x + "," + event.data.y;
+      if (sentScroll.get(event.data.id) === key) return;
+      sentScroll.set(event.data.id, key);
+      queue.push(event);
+      flush();
+      return;
+    }
     queue.push(event);
-    // A Meta/FullSnapshot pair goes at once so the replay can start; incrementals batch briefly.
-    // 30 ms keeps streaming text and other motion updating at about 33 Hz in the replay instead
-    // of the visibly stepped 12 Hz an 80 ms batch gave (issue #130).
+    // A Meta/FullSnapshot pair goes at once so the replay can start. Incrementals coalesce
+    // only within the current task (a microtask), never on a timer: a timer batch added its
+    // whole wait to every update, and in a background tab that wait is clamped to a second
+    // or more, which froze the replay of a shared background tab (issue #143). A microtask
+    // is not throttled, so streaming text and motion land as they happen in either tab state.
     if (event.type === 2 || event.type === 4 || queue.length >= 200) flush();
-    else if (!flushTimer) flushTimer = setTimeout(flush, 30);
+    else if (!flushQueued) { flushQueued = true; queueMicrotask(flush); }
   };
 
   // A Web Animation (element.animate()) leaves no DOM mutation for rrweb to record and page
@@ -81,7 +100,7 @@ if (!window.__ovisRrweb) {
       slimDOMOptions: { script: true, comment: true },
       maskInputOptions: { password: true },
       blockSelector: 'input[type="password"],input[autocomplete="one-time-code"],input[autocomplete^="cc-"]',
-      sampling: { mousemove: false, mouseInteraction: true, scroll: 50, input: "all" },
+      sampling: { mousemove: false, mouseInteraction: true, scroll: 16, input: "all" },
     });
     if (stopRecord && !waapiTimer) waapiTimer = setInterval(sampleWaapi, 50);
     return !!stopRecord;
@@ -90,8 +109,8 @@ if (!window.__ovisRrweb) {
     stopRecord?.();
     stopRecord = null;
     queue = [];
-    clearTimeout(flushTimer);
-    flushTimer = null;
+    flushQueued = false;
+    sentScroll.clear();
     clearInterval(waapiTimer);
     waapiTimer = null;
     waapiSeen.clear();
@@ -165,11 +184,27 @@ if (!window.__ovisRrweb) {
       if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight) {
         el.scrollTop += action.dy;
         el.scrollLeft += action.dx;
+        reportScroll(el);
         return;
       }
       el = el.parentElement;
     }
     window.scrollBy(action.dx, action.dy);
+    reportScroll(document);
+  }
+  // The replay learns of a scroll the person just made from here, at once, not from the
+  // page's scroll event: a background tab produces no rendering frame, so its scroll events
+  // are coalesced away and rrweb's sampled copy arrives a second or more late, while the
+  // position itself is already final the moment the input above returns (issue #143). The
+  // event is the same incremental scroll rrweb records, named by the same mirror node id;
+  // emit() drops rrweb's own copy when it repeats this position.
+  function reportScroll(node) {
+    if (!stopRecord) return;
+    const id = record.mirror?.getId(node);
+    if (!id || id <= 0) return;
+    emit({ type: 3, timestamp: Date.now(), data: { source: 3, id,
+      x: node === document ? scrollX : node.scrollLeft,
+      y: node === document ? scrollY : node.scrollTop } });
   }
   function insertText(text, action) {
     if (action) focusNode(action);
@@ -278,3 +313,4 @@ if (!window.__ovisRrweb) {
   });
   port.postMessage({ kind: "hello", address: address() });
 }
+
