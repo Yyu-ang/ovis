@@ -14,6 +14,7 @@ import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, NAMED_KEYS, type PersonInput, type Pe
 import { host } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
+import { createWebTouchScroll, type WebTouchScroll } from "../lib/webTouchScroll.ts";
 import { replayConfig, stampEvent } from "./rrweb-replay.ts";
 import type { WebZoom } from "./WebZoom.tsx";
 
@@ -133,12 +134,46 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     const atNode = focusNode.current === null ? {} : { nodeId: focusNode.current.nodeId, nodeTag: focusNode.current.nodeTag };
     for (let from = 0; from < text.length; from += MAX_TYPED_TEXT) onInput({ kind: "text", text: text.slice(from, from + MAX_TYPED_TEXT), ...atNode });
   };
-  // Touch: a tap clicks, a drag scrolls the remote page (the wheel path phones do not have).
-  const touch = useRef<{ id: number; x: number; y: number; lastX: number; lastY: number; dragged: boolean } | null>(null);
+  // Touch: one finger scrolls, a tap clicks (issue #145). The shared gesture
+  // (lib/webTouchScroll.ts) locks the axis, coalesces scroll reports to one a
+  // frame and glides after a flick. The node under the finger is named once,
+  // where the finger landed: naming it again on every move forced a layout
+  // read of the replay per move, and the container being scrolled is the one
+  // the stroke started on anyway.
+  const touchNode = useRef<PersonNode | null>(null);
+  const touchAt = useRef<{ clientX: number; clientY: number; currentTarget: Element } | null>(null);
+  const inputRef = useRef(onInput);
+  inputRef.current = onInput;
+  const gestureRef = useRef<WebTouchScroll | null>(null);
+  // Created lazily and recreated after a dispose (a strict-mode remount runs
+  // the cleanup below and then keeps this same component instance).
+  const gesture = (): WebTouchScroll => {
+    if (gestureRef.current === null || gestureRef.current.disposed) {
+      gestureRef.current = createWebTouchScroll(
+        (dx, dy) => {
+          const node = touchNode.current;
+          inputRef.current({ kind: "scroll", dx, dy, ...(node === null ? {} : { nodeId: node.nodeId, nodeTag: node.nodeTag }) });
+        },
+        () => {
+          const landed = touchAt.current;
+          if (landed === null) return;
+          const node = touchNode.current;
+          if (node) focusNode.current = node;
+          inputRef.current({ kind: "click", ...at(landed), ...(node ?? {}) });
+        },
+      );
+    }
+    return gestureRef.current;
+  };
+  useEffect(() => () => gestureRef.current?.dispose(), []);
   const onPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return;
     if (event.pointerType === "touch") {
-      touch.current = { id: event.pointerId, x: event.clientX, y: event.clientY, lastX: event.clientX, lastY: event.clientY, dragged: false };
+      if (!event.isPrimary && gesture().active) { gesture().cancel(); return; }
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      touchNode.current = nodeAt(event);
+      touchAt.current = { clientX: event.clientX, clientY: event.clientY, currentTarget: event.currentTarget };
+      gesture().down(event.pointerId, event.clientX, event.clientY);
       return;
     }
     event.preventDefault();
@@ -148,23 +183,12 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     onInput({ kind: "click", ...at(event), ...(node ?? {}) });
   };
   const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
-    const drag = touch.current;
-    if (event.pointerType !== "touch" || drag === null || drag.id !== event.pointerId) return;
-    if (!drag.dragged && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 8) return;
-    drag.dragged = true;
-    const node = nodeAt(event);
-    onInput({ kind: "scroll", dx: drag.lastX - event.clientX, dy: drag.lastY - event.clientY, ...(node === null ? {} : { nodeId: node.nodeId, nodeTag: node.nodeTag }) });
-    drag.lastX = event.clientX;
-    drag.lastY = event.clientY;
+    if (event.pointerType !== "touch") return;
+    gesture().move(event.pointerId, event.clientX, event.clientY);
   };
   const onPointerUp = (event: PointerEvent<HTMLDivElement>): void => {
     if (event.pointerType === "touch") {
-      const drag = touch.current;
-      touch.current = null;
-      if (drag === null || drag.id !== event.pointerId || drag.dragged) return;
-      const node = nodeAt(event);
-      if (node) focusNode.current = node;
-      onInput({ kind: "click", ...at(event), ...(node ?? {}) });
+      gesture().up(event.pointerId, event.clientX, event.clientY);
       return;
     }
     event.preventDefault();
@@ -196,10 +220,10 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
 
   return (
     <div className="rrweb-view relative min-h-0 w-full flex-auto overflow-hidden bg-[var(--pdf-page)]" data-remote-keys="">
-     <div className="absolute inset-0 overflow-hidden"
+     <div className="absolute inset-0 overflow-hidden" data-web-surface=""
       style={{ touchAction: "none" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onWheel={onWheel}
-      onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }}
+      onPointerUp={onPointerUp} onPointerCancel={(event) => gesture().cancel(event.pointerId)}
       onClick={(event) => { if (event.detail > 0) { event.preventDefault(); typing.current?.focus({ preventScroll: true }); } }}>
       <div ref={stage} className="rrweb-stage pointer-events-none absolute top-0 left-0 origin-top-left"
         style={{ width: `calc(100% / ${factor})`, height: `calc(100% / ${factor})`,

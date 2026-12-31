@@ -12,6 +12,7 @@ import { useEffect, useRef, type KeyboardEvent, type PointerEvent, type WheelEve
 import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, MIN_VIEWPORT, NAMED_KEYS, type ControlAction, type ControlState, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
 import { useT, type Translate } from "../lib/i18n.ts";
 import { cn } from "./ui/cn.ts";
+import { createWebTouchScroll, type WebTouchScroll } from "../lib/webTouchScroll.ts";
 import type { WebZoom } from "./WebZoom.tsx";
 
 export interface BrowserControlViewProps {
@@ -44,7 +45,28 @@ const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
 export function BrowserControlView({ state, onInput, onHandBack, touchInput, external, zoom = null }: BrowserControlViewProps) {
   const t = useT();
   const typing = useRef<HTMLTextAreaElement>(null);
-  const touch = useRef<{ pointer: number; x: number; y: number; moved: boolean; box: DOMRect } | null>(null);
+  // Taking over may resize the frame mid-drag: the box the stroke landed in is
+  // kept, and the gesture works in the page's logical coordinates.
+  const touchBox = useRef<DOMRect | null>(null);
+  const inputRef = useRef(onInput);
+  inputRef.current = onInput;
+  const gestureRef = useRef<WebTouchScroll | null>(null);
+  const gesture = (): WebTouchScroll => {
+    if (gestureRef.current === null || gestureRef.current.disposed) {
+      gestureRef.current = createWebTouchScroll(
+        (dx, dy) => {
+          const rounded = { dx: Math.round(dx), dy: Math.round(dy) };
+          if (rounded.dx !== 0 || rounded.dy !== 0) inputRef.current({ kind: "scroll", ...rounded });
+        },
+        (x, y) => {
+          typing.current?.focus({ preventScroll: true });
+          inputRef.current({ kind: "click", x: Math.round(x), y: Math.round(y) });
+        },
+      );
+    }
+    return gestureRef.current;
+  };
+  useEffect(() => () => gestureRef.current?.dispose(), []);
   const area = useRef<HTMLDivElement>(null);
   const reported = useRef("");
   const { control, frame } = state;
@@ -101,11 +123,11 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
   const onPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return;
     if (touchInput && event.pointerType === "touch") {
-      if (!event.isPrimary) return;
-      event.currentTarget.setPointerCapture(event.pointerId);
-      // Taking over may resize the frame mid-drag. Keep the gesture in its original coordinates.
-      const box = event.currentTarget.getBoundingClientRect();
-      touch.current = { pointer: event.pointerId, ...at(event, box), moved: false, box };
+      if (!event.isPrimary && gesture().active) { gesture().cancel(); return; }
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      touchBox.current = event.currentTarget.getBoundingClientRect();
+      const landed = at(event, touchBox.current);
+      gesture().down(event.pointerId, landed.x, landed.y);
       return;
     }
     // a pointer with a keyboard types into the page next; a tap on a phone only clicks, and opens no keyboard
@@ -115,24 +137,17 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
     }
     onInput({ kind: "click", ...at(event) });
   };
+  // One finger scrolls with axis locking, frame-coalesced reports and a
+  // flick's glide (lib/webTouchScroll.ts, issue #145); a tap clicks.
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    const start = touch.current;
-    if (!start || start.pointer !== event.pointerId) return;
-    const { x, y } = at(event, start.box);
-    const dx = start.x - x, dy = start.y - y;
-    if (!start.moved && Math.hypot(dx, dy) < 12) return;
-    touch.current = { ...start, x, y, moved: true };
-    onInput({ kind: "scroll", dx, dy });
+    if (!touchInput || event.pointerType !== "touch" || touchBox.current === null) return;
+    const { x, y } = at(event, touchBox.current);
+    gesture().move(event.pointerId, x, y);
   };
   const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (touch.current?.pointer !== event.pointerId) return;
-    const { moved, x, y } = touch.current;
-    touch.current = null;
-    const end = at(event);
-    if (!moved && Math.hypot(end.x - x, end.y - y) < 12) {
-      typing.current?.focus({ preventScroll: true });
-      onInput({ kind: "click", x, y });
-    }
+    if (!touchInput || event.pointerType !== "touch" || touchBox.current === null) return;
+    const { x, y } = at(event, touchBox.current);
+    gesture().up(event.pointerId, x, y);
   };
   const onWheel = (event: WheelEvent<HTMLDivElement>): void => onInput({ kind: "scroll", dx: event.deltaX, dy: event.deltaY });
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -145,9 +160,9 @@ export function BrowserControlView({ state, onInput, onHandBack, touchInput, ext
   // resizing the window reflows the page instead of scaling a fixed picture. A chosen
   // zoom divides the reported viewport, which is a real zoom with reflow.
   const screen = (
-    <div ref={area} className="browser-control-page relative min-h-0 w-full flex-auto cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys=""
+    <div ref={area} className="browser-control-page relative min-h-0 w-full flex-auto cursor-default overflow-hidden bg-[var(--pdf-page)] focus-within:[outline:var(--ring)]" data-remote-keys="" data-web-surface=""
       style={{ touchAction: touchInput ? "none" : undefined }}
-      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { touch.current = null; }} onWheel={onWheel}>
+      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={(event) => gesture().cancel(event.pointerId)} onWheel={onWheel}>
       <textarea ref={typing} className="absolute top-0 left-0 h-px w-px resize-none overflow-hidden border-0 p-0 opacity-0" aria-label={onHandBack ? t("The agent's page. Click, scroll or type here to take it over.") : t("Web page")}
         autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
         onKeyDown={onKeyDown} onInput={(event) => { if (!(event.nativeEvent as InputEvent).isComposing) sendTyped(); }} onCompositionEnd={() => setTimeout(sendTyped)} />

@@ -236,3 +236,16 @@
   border: 0;
   background: #fff;
 }
+
+/* The inline chat on a phone (issue #145): the transcript is the finger's.
+   pan-y keeps a vertical stroke native scrolling instead of a sideways
+   gesture's, and off-screen turns skip layout and paint until they near the
+   viewport, so a long transcript scrolls at frame rate. The intrinsic size
+   is remembered once a turn has rendered (auto), so the scrollbar settles. */
+.web-ai-panel .chat-view {
+  touch-action: pan-y;
+}
+.web-ai-panel .chat-transcript > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}
