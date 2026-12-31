@@ -272,7 +272,7 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
       else return fail("invalid_body", "Invalid tab setting", 400);
     }
     if (!Object.keys(changes).length) return fail("invalid_body", "Empty tab update", 400);
-    return jsonResponse({ panel: panels.updateTab(id, changes) }, 200, NO_STORE);
+    return jsonResponse({ panel: await panels.updateTab(id, changes) }, 200, NO_STORE);
   }
   if (rest[1] === CONTROL_SEGMENT && controls !== null) return control(route, panels, controls, id, rest.slice(2));
   if (rest.length > 2 || (rest.length === 2 && rest[1] !== "display")) return fail("not_found", "not found", 404);

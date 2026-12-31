@@ -44,7 +44,7 @@ export const ROSTER_LAG_MS = 15_000;
 
 const OTHER_REFUSALS = {
   invalid_tab: { status: 400, message: "Invalid web tab settings." },
-  extension_unavailable: { status: 409, message: "This browser tab is no longer connected. Authorize a tab to reconnect." },
+  extension_unavailable: { status: 409, message: "This browser tab is no longer connected. Pick a tab from a paired browser to reconnect." },
   extension_busy: { status: 409, message: "This tab is already associated with another session." },
   machine_not_found: { status: 404, message: "PC not found" },
   pane_not_found: { status: 404, message: "This pane is closed." },
@@ -221,20 +221,46 @@ export class BrowserPanels {
     this.extensions.revoke(deviceId);
   }
 
-  private claim(id: string, url: string): NonNullable<BrowserPanel["connection"]> {
-    // A picked tab is shared first (share above), so what a panel claims is the live grant.
-    const target = this.extensions.list().find(item => item.id === id);
-    if (!target || !isWebAiUrl(url) || target.url !== url) throw new BrowserPanelRefused("extension_unavailable");
-    if (this.list().some(panel => panel.connection?.id === id)) throw new BrowserPanelRefused("extension_busy");
-    return { id, browser: target.browser, state: "connected" };
+  /**
+   * Claim a tab for a panel showing `url`: a live grant id, or a picked tab of a
+   * paired browser (`tab:<device>:<tabId>`), which this Host starts sharing
+   * itself so picking a listed tab opens it in one step (#138). The tab must be
+   * of the same site as `url` — its address may differ, as a conversation
+   * address does from the site home — and the panel then follows the tab to
+   * the address it is on. Another site, an unknown id, or a tab another panel
+   * already holds is refused, and a refused pick is never shared.
+   */
+  private async claim(id: string, url: string, exceptPanelId?: string): Promise<{ connection: NonNullable<BrowserPanel["connection"]>; url: string }> {
+    const provider = webAiProvider(url);
+    if (provider === null) throw new BrowserPanelRefused("extension_unavailable");
+    const heldByOther = (grantId: string) => this.list().some(panel => panel.id !== exceptPanelId && panel.connection?.id === grantId);
+    let grantId = id;
+    if (id.startsWith("tab:")) {
+      const picked = this.extensions.tabs().find(item => item.id === id);
+      if (!picked || webAiProvider(picked.url) !== provider) throw new BrowserPanelRefused("extension_unavailable");
+      if (picked.linkId !== undefined && heldByOther(picked.linkId)) throw new BrowserPanelRefused("extension_busy");
+      try { grantId = (await this.share(id)).id; }
+      catch { throw new BrowserPanelRefused("extension_unavailable"); }
+    }
+    const target = this.extensions.list().find(item => item.id === grantId);
+    if (!target || webAiProvider(target.url) !== provider) throw new BrowserPanelRefused("extension_unavailable");
+    if (heldByOther(grantId)) throw new BrowserPanelRefused("extension_busy");
+    const listed = this.extensions.tabs().find(item => item.linkId === grantId || item.id === grantId);
+    const address = listed?.address ?? target.address;
+    return {
+      connection: { id: grantId, browser: target.browser, state: "connected" },
+      url: address !== undefined && webAiProvider(address) === provider ? address : target.url,
+    };
   }
 
-  updateTab(id: string, changes: BrowserTabUpdate): BrowserPanel {
+  async updateTab(id: string, changes: BrowserTabUpdate): Promise<BrowserPanel> {
     const panel = this.held(id);
     if (panel.owners[0]?.placement !== "standalone") throw new BrowserPanelRefused("invalid_tab");
     if (changes.connection_id !== undefined) {
       if (!panel.connection || panel.connection.state !== "disconnected") throw new BrowserPanelRefused("extension_busy");
-      panel.connection = this.claim(changes.connection_id, panel.url);
+      const claimed = await this.claim(changes.connection_id, panel.url, panel.id);
+      panel.connection = claimed.connection;
+      panel.url = claimed.url;
     }
     if (changes.label !== undefined) {
       if (changes.label.trim()) panel.label = changes.label.trim();
@@ -374,7 +400,7 @@ export class BrowserPanels {
       const owner: KeptOwner = { tab_id: id, pane_id: id, placement };
       const panel: KeptPanel = { id, machine_id: machineId, url, ...drawn, owners: [owner], opened_at: this.now() };
       if (workspaceId) panel.workspace_id = workspaceId;
-      if (connectionId) panel.connection = this.claim(connectionId, url);
+      if (connectionId) panel.connection = (await this.claim(connectionId, url)).connection;
       this.panels.set(id, panel);
       this.listed.add(machineId);
       this.changed();
