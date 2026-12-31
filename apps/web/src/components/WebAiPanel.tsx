@@ -294,7 +294,7 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   </aside>;
   if (view === "web") return (
     <section className="web-ai-panel min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
-      <div className="web-ai-frame relative min-h-0 flex-auto overflow-auto">
+      <div className="web-ai-frame relative flex min-h-0 flex-auto flex-col overflow-hidden">
         {external
           ? <RrwebView id={id} active={active} onInput={driven.input} zoom={zoom} />
           : driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} zoom={zoom} {...(agent && { onHandBack: handBack })} touchInput />}
