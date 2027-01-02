@@ -7,6 +7,7 @@ import { networkInterfaces } from "node:os";
 import { formatExtensionPairingCode, parseExtensionPairingCode } from "../../packages/protocol/extension-pairing.ts";
 import { WebAiPage } from "../host/services/browser/web-ai.ts";
 import { AgentBrowser, findChrome } from "../host/services/browser/headless-page.ts";
+import { imagePlugin } from "../web/src/components/rrweb-replay.ts";
 
 async function main() {
   const live = Bun.argv[3] === "--public-muse";
@@ -32,7 +33,19 @@ async function main() {
       for (let i = 0; i < 400; i++) { if (fn()) return; await Bun.sleep(50); }
       throw Error("Timed out");
     };
-    const fixture = '<html><title>Fixture</title><body><div role="button"><textarea style="position:fixed;left:12px;top:12px" aria-label="Message"></textarea><button aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'textarea\').value">Send</button></div><output></output><div id="waapi" style="width:20px;height:20px"></div><script>document.getElementById("waapi").animate([{transform:"translateX(0px)"},{transform:"translateX(120px)"}],{duration:800,iterations:Infinity,direction:"alternate"})</script><div style="height:1900px"></div></body></html>';
+    // Image kinds that broke in the replay (issue #148): relative src, srcset, <picture>,
+    // a blob: image, an inline-style CSS background and a stylesheet background. The PNG
+    // route below serves a 40x20 red image; the blob is a 40x20 blue canvas.
+    const images = '<style>.sheetbg{background-image:url(/img/sheet.png);width:64px;height:32px}</style>'
+      + '<div style="position:fixed;left:12px;top:90px">'
+      + '<img id="img-rel" src="/img/rel.png" width="64" height="32" alt="">'
+      + '<img id="img-srcset" src="/img/small.png" srcset="/img/small.png 1x, /img/rel.png 2x" width="64" height="32" alt="">'
+      + '<picture><source srcset="/img/pic.png"><img id="img-pic" src="/img/pic.png" width="64" height="32" alt=""></picture>'
+      + '<img id="img-blob" width="64" height="32" alt="">'
+      + '<div id="img-bg" style="background-image:url(/img/bg.png);width:64px;height:32px"></div>'
+      + '<div id="img-sheet" class="sheetbg"></div></div>'
+      + '<script>const c=document.createElement("canvas");c.width=40;c.height=20;const x=c.getContext("2d");x.fillStyle="rgb(0,0,255)";x.fillRect(0,0,40,20);c.toBlob(b=>{document.getElementById("img-blob").src=URL.createObjectURL(b)})</script>';
+    const fixture = '<html><title>Fixture</title><body><div role="button"><textarea style="position:fixed;left:12px;top:12px" aria-label="Message"></textarea><button aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'textarea\').value">Send</button></div><output></output><div id="waapi" style="width:20px;height:20px"></div><script>document.getElementById("waapi").animate([{transform:"translateX(0px)"},{transform:"translateX(120px)"}],{duration:800,iterations:Infinity,direction:"alternate"})</script>' + images + '<div style="height:1900px"></div></body></html>';
     // The ChatGPT shape the fixed operations read: author-role turns, a ProseMirror editor in a
     // form, and its send button. Both fixtures are intercepted locally; no account is involved.
     const chatgptFixture = '<html><title>Fixture</title><body><main>'
@@ -41,10 +54,15 @@ async function main() {
       + '<form><div class="ProseMirror" role="textbox" contenteditable="true" id="prompt-textarea" style="position:fixed;left:12px;top:120px;width:300px;height:60px"></div>'
       + '<button type="button" data-testid="send-button" aria-label="Send" onclick="document.querySelector(\'output\').innerText=document.querySelector(\'.ProseMirror\').innerText">Send</button></form>'
       + '<output></output><div style="height:1900px"></div></body></html>';
-    if (!live) await context.route("https://**/*", route => route.fulfill({
-      contentType: "text/html",
-      body: new URL(route.request().url()).hostname === "chatgpt.com" ? chatgptFixture : fixture,
-    }));
+    const redPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nO3NMQ0AAAwEofdvupVxCwk7uy3RrGKxWCwWi8WJB336HQ594lo5AAAAAElFTkSuQmCC", "base64");
+    if (!live) await context.route("https://**/*", route => {
+      const url = new URL(route.request().url());
+      if (url.pathname.startsWith("/img/")) return route.fulfill({ contentType: "image/png", body: redPng });
+      return route.fulfill({
+        contentType: "text/html",
+        body: url.hostname === "chatgpt.com" ? chatgptFixture : fixture,
+      });
+    });
     // rrweb mirror node ids from a FullSnapshot, as the replay names elements by them.
     interface Serialized { id: number; tagName?: string; attributes?: Record<string, string>; childNodes?: Serialized[] }
     const nodeIdOf = (snapshot: unknown, tag: string, label: string): number => {
@@ -59,7 +77,10 @@ async function main() {
       return id;
     };
     const a = context.pages()[0]!;
-    if (!live) await a.goto("https://muse.ai/c/a?private=never-sent");
+    if (!live) {
+      await a.goto("https://muse.ai/c/a?private=never-sent");
+      await a.waitForFunction(() => [...document.querySelectorAll("img")].every(img => img.complete && img.naturalWidth > 0));
+    }
     // Pair this browser once through the real popup, then pick tabs in Ovis (the bridge)
     // with no further code (issue #135).
     const pairBrowser = async (code: string) => {
@@ -162,11 +183,13 @@ async function main() {
     let width = 0;
     let exited = 0;
     const recorded: number[] = [];
+    const recordedEvents: unknown[] = [];
     const waapiTransforms = new Set<string>();
     let snapshot: unknown = null;
     const page = await bridge.open(target.id, { onExit: () => { exited++; }, onFrame: () => {}, onRrweb: event => {
       const e = event as { type: number; data: { width?: number; tag?: string; payload?: { transform?: string | null } } };
       recorded.push(e.type);
+      recordedEvents.push(event);
       if (e.type === 4) width = e.data.width ?? 0;
       if (e.type === 2) snapshot = event;
       if (e.type === 5 && e.data.tag === "ovis-waapi" && e.data.payload?.transform) waapiTransforms.add(e.data.payload.transform);
@@ -176,6 +199,122 @@ async function main() {
     // rrweb custom events so the replay moves too (issue #130).
     await wait(() => waapiTransforms.size >= 3);
     console.log("WAAPI motion sampled into the recording, distinct transforms", waapiTransforms.size);
+    // Images (issue #148): a streaming image added after the snapshot, then every image
+    // kind must reach the replay as a data URL captured in the tab (or, for a stylesheet
+    // background, at least an absolute URL) -- never relative or blob:, which cannot load
+    // from the Ovis origin. Measured again in a real Replayer below, not only eyeballed.
+    await a.evaluate(() => {
+      const late = document.createElement("img");
+      late.id = "img-late"; late.src = "/img/late.png"; late.width = 64; late.height = 32;
+      late.style.cssText = "position:fixed;left:12px;top:330px";
+      document.body.append(late);
+      const rel = document.getElementById("img-rel") as HTMLImageElement;
+      rel.src = "/img/changed.png";
+    });
+    const imagePatchFor = (id: number) => recordedEvents.some(event => {
+      const e = event as { type: number; data?: { tag?: string; payload?: { id?: number; src?: string; backgroundImage?: string } } };
+      return e.type === 5 && e.data?.tag === "ovis-image" && e.data.payload?.id === id
+        && ((e.data.payload.src ?? "").startsWith("data:image/")
+          || (e.data.payload.backgroundImage ?? "").includes("data:image/"));
+    });
+    const nodeOf = (label: string): Serialized => {
+      const walk = (node: Serialized): Serialized | null => {
+        if (node.attributes?.id === label) return node;
+        for (const child of node.childNodes ?? []) { const found = walk(child); if (found) return found; }
+        return null;
+      };
+      const found = walk((snapshot as { data: { node: Serialized } }).data.node);
+      assert(found, `no node ${label} in rrweb snapshot`);
+      return found;
+    };
+    const lateInStream = () => JSON.stringify(recordedEvents).includes('"img-late"')
+      && recordedEvents.some(event => JSON.stringify(event).includes("data:image/"));
+    for (let i = 0; i < 100 && !(imagePatchFor(nodeOf("img-bg").id) && imagePatchFor(nodeOf("img-sheet").id) && lateInStream()); i++) {
+      await Bun.sleep(100);
+    }
+    for (const label of ["img-rel", "img-srcset", "img-pic", "img-blob"]) {
+      const node = nodeOf(label);
+      const src = node.attributes?.src ?? "";
+      console.log("snapshot image", label, src.slice(0, 32), "srcset", node.attributes?.srcset ?? "(none)");
+      assert(src.startsWith("data:image/") || imagePatchFor(node.id), `${label} did not reach the replay as a data URL: ${src.slice(0, 80)}`);
+      assert(!node.attributes?.srcset || node.attributes.srcset.startsWith("data:"),
+        `${label} kept a srcset that would outrank the captured image`);
+    }
+    const pictureSource = (() => {
+      const walk = (node: Serialized): Serialized | null => {
+        if (node.tagName === "source") return node;
+        for (const child of node.childNodes ?? []) { const found = walk(child); if (found) return found; }
+        return null;
+      };
+      return walk((snapshot as { data: { node: Serialized } }).data.node);
+    })();
+    assert(!pictureSource?.attributes?.srcset || pictureSource.attributes.srcset.startsWith("data:"),
+      "picture source kept a srcset that would outrank the captured image");
+    for (const label of ["img-bg", "img-sheet"]) {
+      const node = nodeOf(label);
+      console.log("snapshot background", label, (node.attributes?.style ?? "").slice(0, 80), "patch", imagePatchFor(node.id));
+      assert((node.attributes?.style ?? "").includes("data:image/") || imagePatchFor(node.id),
+        `${label} background did not reach the replay as a data URL`);
+    }
+    assert(lateInStream(), "late streaming image did not reach the replay as a data URL");
+    // Replay the recorded stream with the real Replayer + image plugin and measure the
+    // rendered images: natural size, rendered aspect and a sampled pixel.
+    const replay = await context.newPage();
+    try {
+      await replay.goto("about:blank");
+      await replay.addScriptTag({ path: join(import.meta.dir, "..", "..", "node_modules", "rrweb", "dist", "rrweb.umd.min.cjs") });
+      const measured = await replay.evaluate(({ events, handlerSource }) => {
+        const root = document.createElement("div");
+        document.body.append(root);
+        const handler = eval(`(${handlerSource})`);
+        const Replayer = (globalThis as unknown as { rrweb: { Replayer: new (events: unknown[], config: unknown) => {
+          startLive: (now: number) => void; addEvent: (event: unknown) => void; iframe?: HTMLIFrameElement;
+        } } }).rrweb.Replayer;
+        const replayer = new Replayer([], { root, liveMode: true, pauseAnimation: false, useVirtualDom: false, plugins: [{ handler }] });
+        replayer.startLive(Date.now());
+        for (const event of events as { timestamp: number }[]) replayer.addEvent({ ...event, timestamp: Date.now() });
+        return new Promise(resolve => setTimeout(() => {
+          const doc = replayer.iframe!.contentDocument!;
+          const measure = (label: string) => {
+            const img = doc.getElementById(label) as HTMLImageElement | null;
+            if (!img) return { label, missing: true };
+            const rect = img.getBoundingClientRect();
+            let pixel: number[] = [];
+            try {
+              const canvas = document.createElement("canvas");
+              canvas.width = 1; canvas.height = 1;
+              const ctx = canvas.getContext("2d")!;
+              ctx.drawImage(img, 0, 0, 1, 1);
+              pixel = [...ctx.getImageData(0, 0, 1, 1).data];
+            } catch { /* tainted or broken */ }
+            return { label, src: img.src.slice(0, 32), natural: [img.naturalWidth, img.naturalHeight],
+              rendered: [Math.round(rect.width), Math.round(rect.height)], pixel };
+          };
+          const bg = doc.getElementById("img-bg");
+          const sheet = doc.getElementById("img-sheet");
+          resolve({
+            images: ["img-rel", "img-srcset", "img-pic", "img-blob", "img-late"].map(measure),
+            bg: bg ? getComputedStyle(bg).backgroundImage.slice(0, 48) : "(missing)",
+            sheet: sheet ? getComputedStyle(sheet).backgroundImage.slice(0, 48) : "(missing)",
+          });
+        }, 1200));
+      }, { events: recordedEvents, handlerSource: imagePlugin.handler!.toString() });
+      console.log("replay images", JSON.stringify(measured));
+      const result = measured as { images: { label: string; natural?: number[]; rendered?: number[]; pixel?: number[] }[]; bg: string; sheet: string };
+      for (const image of result.images) {
+        assert(image.natural && image.natural[0]! > 0 && image.natural[1]! > 0, `${image.label} broken in replay`);
+        assert.equal(image.rendered![0], 64, `${image.label} rendered width`);
+        assert.equal(image.rendered![1], 32, `${image.label} rendered height (aspect)`);
+        assert(image.pixel && image.pixel[3] === 255 && (image.pixel[0]! > 200 || image.pixel[2]! > 200),
+          `${image.label} pixel not the fixture colour: ${image.pixel}`);
+      }
+      assert(result.bg.includes("data:image/"), `replay background not a data URL: ${result.bg}`);
+      assert(result.sheet.includes("data:image/"), `replay stylesheet background not a data URL: ${result.sheet}`);
+      await replay.screenshot({ path: join(out, "images-replay.png") });
+      console.log("Images display in the rrweb replay: relative, srcset, picture, blob, backgrounds, late mutation");
+    } finally {
+      await replay.close();
+    }
     console.log("Edge first rrweb full snapshot, meta width", width, "ms including popup", Math.round(performance.now() - started));
     assert.equal(page.url(), "https://muse.ai/c/a");
     assert.equal(width, 970);

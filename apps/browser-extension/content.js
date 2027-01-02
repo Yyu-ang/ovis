@@ -1,9 +1,13 @@
 import { record } from "rrweb";
 import { CONTROL_VIEWPORT, personInput } from "../../packages/protocol/browser-control.ts";
+import {
+  IMAGE_TAG, MAX_IMAGE_DATA_URL, absolutizeUrl, cssUrls, rewriteCssUrls, rewriteSrcset,
+} from "../../packages/protocol/browser-images.ts";
 import { runWebAiOperation } from "../host/services/browser/extension-scripts.ts";
 
 // Injected by the service worker into the one tab the person authorized (scripting API, isolated
-// world). It records the page with rrweb (DOM + inline styles, no pixels) and executes the fixed
+// world). It records the page with rrweb (DOM + inline styles; image pixels captured as
+// capped data URLs, issue #148) and executes the fixed
 // operations the Host asks for. It reads no cookies or storage and opens no network connection:
 // everything goes through the runtime port to the service worker.
 if (!window.__ovisRrweb) {
@@ -44,6 +48,7 @@ if (!window.__ovisRrweb) {
       flush();
       return;
     }
+    transformImages(event);
     queue.push(event);
     // A Meta/FullSnapshot pair goes at once so the replay can start. Incrementals coalesce
     // only within the current task (a microtask), never on a timer: a timer batch added its
@@ -53,6 +58,292 @@ if (!window.__ovisRrweb) {
     if (event.type === 2 || event.type === 4 || queue.length >= 200) flush();
     else if (!flushQueued) { flushQueued = true; queueMicrotask(flush); }
   };
+
+  // Images (issue #148): the replay runs on the Ovis origin, where a relative image URL
+  // resolves against the wrong host, a blob: URL names an object in this tab only, and a
+  // session-bound URL loads without this tab's sign-in -- so recorded images showed blank,
+  // broken or distorted while this tab showed them fine. rrweb's inlineImages is not the
+  // answer here: it inlines only <img> at snapshot/add time, at natural size as PNG with
+  // no cap, and misses src changes and CSS backgrounds entirely. Instead every recorded
+  // image reference is rewritten below: captured in this tab (where it loads, signed in)
+  // as a size-capped data URL when the pixels are readable, absolutized otherwise, and
+  // patched later by custom event when capture had to wait for the image to load.
+  const imageCache = new Map(); // source URL -> data URL, or null when not capturable
+  const imagePending = new Map(); // source URL -> Promise<data URL | null>
+  const sentImagePatch = new Map(); // node id + kind -> source URL already patched
+  const cacheImage = (url, data) => {
+    if (imageCache.size >= 96) imageCache.delete(imageCache.keys().next().value);
+    imageCache.set(url, data);
+    return data;
+  };
+  // Draw at the size the replay can show (twice the rendered size, at most 1024px on a
+  // side, aspect preserved), shrinking until the data URL fits the stream cap. A tainted
+  // canvas (cross-origin without CORS) throws and the caller falls back to the URL.
+  function capturePixels(source, naturalWidth, naturalHeight, displayWidth = 0, displayHeight = 0) {
+    if (!naturalWidth || !naturalHeight) return null;
+    let scale = Math.min(1, 1024 / Math.max(naturalWidth, naturalHeight));
+    if (displayWidth > 0 && displayHeight > 0) {
+      scale = Math.min(scale,
+        Math.max(64, displayWidth * 2) / naturalWidth,
+        Math.max(64, displayHeight * 2) / naturalHeight, 1);
+    }
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      canvas.width = Math.max(1, Math.round(naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(naturalHeight * scale));
+      try {
+        ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+        const data = canvas.toDataURL("image/webp", attempt === 0 ? 0.82 : 0.65);
+        if (data.length <= MAX_IMAGE_DATA_URL) return data;
+        scale *= Math.sqrt(MAX_IMAGE_DATA_URL / data.length) * 0.9;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  // Capture an <img> that has already loaded in this tab; undefined when it has not
+  // loaded yet (the caller schedules a patch), null when its pixels are not readable.
+  function captureLoadedImage(img) {
+    const url = img.currentSrc || img.src;
+    if (!url) return null;
+    if (url.startsWith("data:")) return url.length <= MAX_IMAGE_DATA_URL ? url : null;
+    // A src change leaves currentSrc naming the old image until the new one loads.
+    if (!img.complete || !img.naturalWidth) return undefined;
+    if (imageCache.has(url)) return imageCache.get(url);
+    const rect = img.getBoundingClientRect();
+    return cacheImage(url, capturePixels(img, img.naturalWidth, img.naturalHeight, rect.width, rect.height));
+  }
+  // Capture by URL: loading it here carries this tab's sign-in for same-origin and
+  // blob: URLs; cross-origin loads ask for CORS so the canvas stays readable, which
+  // signed CDN URLs allow. Anything else resolves null and the absolute URL stands.
+  function captureUrl(rawUrl) {
+    const url = absolutizeUrl(rawUrl, location.href);
+    if (url.startsWith("data:")) return Promise.resolve(url.length <= MAX_IMAGE_DATA_URL ? url : null);
+    if (imageCache.has(url)) return Promise.resolve(imageCache.get(url));
+    if (imagePending.has(url)) return imagePending.get(url);
+    const pending = new Promise(resolve => {
+      const img = new Image();
+      const done = data => { imagePending.delete(url); resolve(cacheImage(url, data)); };
+      const timer = setTimeout(() => done(null), 8000);
+      img.onload = () => {
+        clearTimeout(timer);
+        done(capturePixels(img, img.naturalWidth, img.naturalHeight));
+      };
+      img.onerror = () => { clearTimeout(timer); done(null); };
+      try {
+        if (/^https?:/i.test(url) && new URL(url).origin !== location.origin) img.crossOrigin = "anonymous";
+      } catch { /* absolutizeUrl already validated it */ }
+      img.src = url;
+    });
+    imagePending.set(url, pending);
+    return pending;
+  }
+  // A captured image for a node the recording already named. Deferred to a microtask so
+  // the snapshot/mutation naming the node is queued (and flushed) before its patch.
+  function sendImagePatch(node, kind, patch, sourceUrl) {
+    const id = record.mirror?.getId(node);
+    if (!id || id <= 0) return;
+    const key = id + ":" + kind;
+    if (sentImagePatch.get(key) === sourceUrl) return;
+    sentImagePatch.set(key, sourceUrl);
+    queueMicrotask(() => {
+      if (stopRecord) record.addCustomEvent(IMAGE_TAG, { id, ...patch });
+    });
+  }
+  function scheduleUrlPatch(node, kind, rawUrl) {
+    if (!node || !rawUrl || rawUrl.startsWith("data:")) return;
+    void captureUrl(rawUrl).then(data => {
+      if (!data || !stopRecord || !node.isConnected) return;
+      const patch = kind === "backgroundImage"
+        ? { backgroundImage: `url("${data}")` }
+        : { [kind]: data };
+      sendImagePatch(node, kind, patch, absolutizeUrl(rawUrl, location.href));
+    });
+  }
+  function scheduleImagePatch(img) {
+    if (!img || img.tagName !== "IMG") return;
+    const data = captureLoadedImage(img);
+    if (data) {
+      sendImagePatch(img, "src", { src: data }, img.currentSrc || img.src);
+      return;
+    }
+    if (data === undefined) scheduleUrlPatch(img, "src", img.currentSrc || img.src);
+  }
+  // The element's computed background, captured whole: a stylesheet background leaves no
+  // URL in the recorded attributes, so only the computed style names what to capture.
+  function scheduleBackgroundPatch(node) {
+    if (!node || node.nodeType !== 1) return;
+    let background = "";
+    try { background = getComputedStyle(node).backgroundImage; } catch { return; }
+    const urls = cssUrls(background).filter(url => !url.startsWith("data:"));
+    if (!urls.length) return;
+    void Promise.all(urls.map(url => captureUrl(url))).then(() => {
+      if (!stopRecord || !node.isConnected) return;
+      let captured = false;
+      const value = rewriteCssUrls(background, url => {
+        const data = imageCache.get(absolutizeUrl(url, location.href));
+        if (data) captured = true;
+        return data ?? absolutizeUrl(url, location.href);
+      });
+      if (captured) sendImagePatch(node, "backgroundImage", { backgroundImage: value }, urls.join("|"));
+    });
+  }
+  function scanBackgrounds(root) {
+    if (!stopRecord || !root?.querySelectorAll) return;
+    let checked = 0;
+    let scheduled = 0;
+    for (const node of root.querySelectorAll("*")) {
+      if (checked >= 6000 || scheduled >= 128) break;
+      checked += 1;
+      let background = "";
+      try { background = getComputedStyle(node).backgroundImage; } catch { continue; }
+      if (background.includes("url(") && !background.includes("data:image/")) {
+        scheduleBackgroundPatch(node);
+        scheduled += 1;
+      }
+    }
+  }
+  const mapCssUrl = url => imageCache.get(absolutizeUrl(url, location.href)) ?? absolutizeUrl(url, location.href);
+  // Rewrite one serialized node tree (a full snapshot or a mutation add) in place.
+  function transformSerialized(root) {
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== "object") continue;
+      const attrs = node.attributes;
+      const live = node.id ? record.mirror?.getNode(node.id) : null;
+      if (attrs && typeof attrs === "object") {
+        if (typeof attrs.style === "string" && attrs.style.includes("url(")) {
+          attrs.style = rewriteCssUrls(attrs.style, mapCssUrl);
+          if (live) scheduleBackgroundPatch(live);
+        }
+        if (typeof attrs._cssText === "string" && attrs._cssText.includes("url(")) {
+          attrs._cssText = rewriteCssUrls(attrs._cssText, mapCssUrl);
+        }
+        if (node.tagName === "img") {
+          const data = live?.tagName === "IMG" ? captureLoadedImage(live) : undefined;
+          if (data) {
+            attrs.src = data;
+            delete attrs.srcset;
+          } else {
+            if (typeof attrs.src === "string" && attrs.src.startsWith("data:")) delete attrs.srcset;
+            else if (typeof attrs.src === "string") attrs.src = absolutizeUrl(attrs.src, location.href);
+            if (typeof attrs.srcset === "string") attrs.srcset = rewriteSrcset(attrs.srcset, mapCssUrl);
+            if (live) scheduleImagePatch(live);
+          }
+        } else if (node.tagName === "source") {
+          // A <picture> source outranks the img in the replay: when the img beside it was
+          // captured, the source must not reload the original; otherwise absolutize it.
+          const captured = imageCache.get(absolutizeUrl(
+            (live?.closest?.("picture")?.querySelector("img")?.currentSrc) ?? "", location.href));
+          if (captured) {
+            delete attrs.srcset;
+            delete attrs.src;
+          } else if (typeof attrs.srcset === "string") {
+            attrs.srcset = rewriteSrcset(attrs.srcset, mapCssUrl);
+          }
+        } else if (node.tagName === "video" && typeof attrs.poster === "string") {
+          const data = imageCache.get(absolutizeUrl(attrs.poster, location.href));
+          if (data) attrs.poster = data;
+          else {
+            if (live) scheduleUrlPatch(live, "poster", attrs.poster);
+            attrs.poster = absolutizeUrl(attrs.poster, location.href);
+          }
+        } else if (node.tagName === "image") {
+          for (const name of ["href", "xlink:href"]) {
+            if (typeof attrs[name] !== "string") continue;
+            const data = imageCache.get(absolutizeUrl(attrs[name], location.href));
+            if (data) attrs[name] = data;
+            else {
+              if (live) scheduleUrlPatch(live, "href", attrs[name]);
+              attrs[name] = absolutizeUrl(attrs[name], location.href);
+            }
+          }
+        } else if (node.tagName === "link" && typeof attrs.href === "string") {
+          attrs.href = absolutizeUrl(attrs.href, location.href);
+        }
+      }
+      if (Array.isArray(node.childNodes)) stack.push(...node.childNodes);
+    }
+  }
+  function transformImages(event) {
+    if (event.type === 2) {
+      transformSerialized(event.data?.node);
+      // Stylesheet backgrounds are in no attribute; find them once the snapshot is out.
+      queueMicrotask(() => scanBackgrounds(document));
+      return;
+    }
+    if (event.type !== 3 || event.data?.source !== 0) return;
+    for (const add of event.data.adds ?? []) transformSerialized(add.node);
+    for (const change of event.data.attributes ?? []) {
+      const attrs = change.attributes;
+      if (!attrs || typeof attrs !== "object") continue;
+      const live = record.mirror?.getNode(change.id);
+      if (typeof attrs.style === "string" && attrs.style.includes("url(")) {
+        attrs.style = rewriteCssUrls(attrs.style, mapCssUrl);
+        if (live) scheduleBackgroundPatch(live);
+      }
+      if (live?.tagName === "IMG" && (typeof attrs.src === "string" || typeof attrs.srcset === "string")) {
+        const data = captureLoadedImage(live);
+        if (data && (live.currentSrc || live.src) === absolutizeUrl(attrs.src ?? live.src, location.href)) {
+          attrs.src = data;
+          attrs.srcset = null;
+        } else {
+          if (typeof attrs.src === "string") attrs.src = absolutizeUrl(attrs.src, location.href);
+          if (typeof attrs.srcset === "string") attrs.srcset = rewriteSrcset(attrs.srcset, mapCssUrl);
+          scheduleImagePatch(live);
+        }
+      } else if (typeof attrs.srcset === "string") {
+        attrs.srcset = rewriteSrcset(attrs.srcset, mapCssUrl);
+      }
+      if (typeof attrs.poster === "string") {
+        if (live) scheduleUrlPatch(live, "poster", attrs.poster);
+        attrs.poster = absolutizeUrl(attrs.poster, location.href);
+      }
+    }
+  }
+  // Streaming/lazy images finish loading after the mutation that named them, and a
+  // background can arrive with a class change no attribute names: watch both, cheaply --
+  // cache and patch dedupe make repeats no-ops.
+  let imageObserver = null;
+  const onImageLoad = event => {
+    if (stopRecord && event.target?.tagName === "IMG") scheduleImagePatch(event.target);
+  };
+  function startImageWatch() {
+    if (imageObserver) return;
+    document.addEventListener("load", onImageLoad, true);
+    imageObserver = new MutationObserver(mutations => {
+      if (!stopRecord) return;
+      for (const mutation of mutations) {
+        if (mutation.type === "attributes") {
+          const node = mutation.target;
+          if (node.tagName === "IMG") scheduleImagePatch(node);
+          else if (mutation.attributeName === "style") scheduleBackgroundPatch(node);
+          else if (mutation.attributeName === "poster") scheduleUrlPatch(node, "poster", node.poster);
+          continue;
+        }
+        for (const added of mutation.addedNodes) {
+          if (added.nodeType !== 1) continue;
+          if (added.tagName === "IMG") scheduleImagePatch(added);
+          for (const img of added.querySelectorAll?.("img") ?? []) scheduleImagePatch(img);
+          scanBackgrounds(added);
+        }
+      }
+    });
+    imageObserver.observe(document.documentElement, {
+      subtree: true, childList: true,
+      attributes: true, attributeFilter: ["src", "srcset", "style", "poster"],
+    });
+  }
+  function stopImageWatch() {
+    document.removeEventListener("load", onImageLoad, true);
+    imageObserver?.disconnect();
+    imageObserver = null;
+    sentImagePatch.clear();
+  }
 
   // A Web Animation (element.animate()) leaves no DOM mutation for rrweb to record and page
   // scripts do not run in the replay, so running WAAPI animations are sampled here and sent as
@@ -103,6 +394,7 @@ if (!window.__ovisRrweb) {
       sampling: { mousemove: false, mouseInteraction: true, scroll: 16, input: "all" },
     });
     if (stopRecord && !waapiTimer) waapiTimer = setInterval(sampleWaapi, 50);
+    if (stopRecord) startImageWatch();
     if (stopRecord) {
       // A shared tab that sat in the background has lists it never loaded:
       // its lazy loading waited on scroll delivery a hidden tab never gets.
@@ -113,6 +405,7 @@ if (!window.__ovisRrweb) {
     return !!stopRecord;
   }
   function stopRecording() {
+    stopImageWatch();
     stopRecord?.();
     stopRecord = null;
     queue = [];
