@@ -112,11 +112,14 @@ async function main() {
     const pickTab = async (tab: typeof a) => {
       const wanted = new URL(tab.url());
       const address = wanted.origin + wanted.pathname;
-      for (let i = 0; i < 60; i++) {
+      // A reconnecting browser can report its tabs, drop, and report again while the
+      // Host restarts; picking waits for a stable report instead of racing the first.
+      for (let i = 0; i < 200; i++) {
         const entry = bridge.tabs().find(candidate => candidate.address === address);
         if (entry) {
-          if (!entry.shared) await bridge.share(entry.id);
-          return true;
+          if (entry.shared) return true;
+          try { await bridge.share(entry.id); return true; }
+          catch { /* stale report; keep waiting for the next one */ }
         }
         await Bun.sleep(100);
       }
@@ -322,7 +325,8 @@ async function main() {
     const state = await chat.run(page, { op: "state" }, () => {});
     console.log("Initial state", state.status);
     assert.equal(state.status, "ready");
-    await page.click(60, 40);
+    // Right end of the editor: the WAAPI fixture box sweeps the left end and would take the click.
+    await page.click(198, 40);
     await page.type("real input");
     await page.press("!");
     assert.equal(await a.locator("textarea").inputValue(), "real input!");
