@@ -105,7 +105,7 @@ export const BROWSER_KO: Record<string, string> = {
   "Forward browser…": "브라우저 전달…",
   "Forward a browser": "브라우저 전달",
   "Where should this browser come from?": "이 브라우저는 어디에서 가져올까요?",
-  "Unified mirroring is still in progress; for now, each source opens in the current mode.": "통합 미러링은 아직 진행 중입니다. 지금은 각 소스가 현재 모드로 열립니다.",
+  "Every source opens in the same mirrored view.": "모든 소스가 같은 미러 뷰로 열립니다.",
   "Local browser tab": "로컬 브라우저 탭",
   "Pick a Muse or ChatGPT tab from a paired browser on this computer or the private network.": "이 컴퓨터나 사설 네트워크에서 페어링된 브라우저의 Muse 또는 ChatGPT 탭을 고르세요.",
   "Host environment": "호스트 환경",

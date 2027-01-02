@@ -125,7 +125,7 @@ export function ChromeImportDialog({ initialStep, hostSessions, onClose, onPickL
     <UiDialogBody>
       {step === "source" && <>
         <p className="my-3 text-sm">{t("Where should this browser come from?")}</p>
-        <p className="my-3 text-sm text-text-dim" role="status">{t("Unified mirroring is still in progress; for now, each source opens in the current mode.")}</p>
+        <p className="my-3 text-sm text-text-dim" role="status">{t("Every source opens in the same mirrored view.")}</p>
         <button type="button" className={sourceCard} onClick={onPickLocalTab}>
           <strong className="block">{t("Local browser tab")}</strong>
           <span className="block text-sm text-text-dim">{t("Pick a Muse or ChatGPT tab from a paired browser on this computer or the private network.")}</span>

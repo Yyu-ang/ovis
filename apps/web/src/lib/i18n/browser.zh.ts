@@ -105,7 +105,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "Forward browser…": "转发浏览器…",
   "Forward a browser": "转发浏览器",
   "Where should this browser come from?": "这个浏览器从哪里来？",
-  "Unified mirroring is still in progress; for now, each source opens in the current mode.": "统一镜像仍在进行中；目前每个来源都按现有模式打开。",
+  "Every source opens in the same mirrored view.": "每个来源都以同一种镜像视图打开。",
   "Local browser tab": "本地浏览器标签页",
   "Pick a Muse or ChatGPT tab from a paired browser on this computer or the private network.": "从本机或专网内已配对的浏览器中选择一个 Muse 或 ChatGPT 标签页。",
   "Host environment": "主机环境",

@@ -105,7 +105,7 @@ export const BROWSER_JA: Record<string, string> = {
   "Forward browser…": "ブラウザを転送…",
   "Forward a browser": "ブラウザを転送",
   "Where should this browser come from?": "このブラウザはどこから持ってきますか？",
-  "Unified mirroring is still in progress; for now, each source opens in the current mode.": "統一ミラーリングはまだ進行中です。当面、各ソースは現在のモードで開きます。",
+  "Every source opens in the same mirrored view.": "どのソースも同じミラービューで開きます。",
   "Local browser tab": "ローカルのブラウザタブ",
   "Pick a Muse or ChatGPT tab from a paired browser on this computer or the private network.": "このコンピューターまたはプライベートネットワーク上のペアリング済みブラウザから、Muse または ChatGPT のタブを選んでください。",
   "Host environment": "ホスト環境",

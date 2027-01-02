@@ -104,7 +104,7 @@ it("says plainly when the sign-in did not carry over (#153)", async () => {
 it("offers the three forwarding sources side by side, mirror state stated (#152)", async () => {
   const calls: string[] = [];
   await render({ listProfiles: async () => listing(), importProfile: async () => imported("signed-in") }, "source", calls);
-  expect(document.body.textContent).toContain("Unified mirroring is still in progress; for now, each source opens in the current mode.");
+  expect(document.body.textContent).toContain("Every source opens in the same mirrored view.");
   expect(button("Local browser tab")).toBeDefined();
   expect(document.body.textContent).toContain("Host environment");
   expect(button("Muse · abc12")).toBeDefined();
