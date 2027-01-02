@@ -4,7 +4,7 @@ import type { BrowserPanel } from "../../../../packages/protocol/browser-panel.t
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { newSessionItems, WebSessionRows, WebTabsContext } from "./WebTabs.tsx";
-import { useWebZoom, WebZoomControl } from "./WebZoom.tsx";
+import { useWebZoom, WebPageToolbar, WebZoomControl } from "./WebZoom.tsx";
 
 let page: Page;
 beforeEach(() => {
@@ -63,4 +63,12 @@ it("remembers the page zoom choice (issue #117)", async () => {
   expect(page.window.localStorage.getItem("ovis:test-zoom")).toBe("75");
   await page.render(<SettingsProvider><ZoomProbe /></SettingsProvider>);
   expect(page.one<HTMLSelectElement>('select[aria-label="Page zoom"]').value).toBe("75");
+});
+it("stands the zoom control in the page toolbar, not floating over the page (issue #151)", async () => {
+  await page.render(<SettingsProvider><WebPageToolbar zoom={null} onZoom={() => {}} /></SettingsProvider>);
+  const toolbar = page.one<HTMLDivElement>(".web-toolbar");
+  const select = page.one<HTMLSelectElement>('select[aria-label="Page zoom"]');
+  expect(toolbar.contains(select)).toBe(true);
+  expect(select.value).toBe("fit");
+  expect(document.querySelector(".web-zoom-overlay")).toBeNull();
 });

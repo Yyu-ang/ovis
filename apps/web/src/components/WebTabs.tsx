@@ -28,7 +28,7 @@ import { inAndroidApp } from "../lib/nativeApp.ts";
 import { panelUrl } from "../lib/webPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
-import { WebZoomControl, useWebZoom } from "./WebZoom.tsx";
+import { WebPageToolbar, useWebZoom } from "./WebZoom.tsx";
 import { WebAiPanel } from "./WebAiPanel.tsx";
 import { ChromeImportDialog } from "./ChromeImportDialog.tsx";
 import { AgentMark } from "./AgentMark.tsx";
@@ -393,7 +393,7 @@ function StandalonePage({ panel, status, view, onViewChange }: { panel: BrowserP
   if (error || (waiting && (waitingTooLong || driven.state !== null))) return <div className="m-auto p-[var(--space-3)]" role="alert">{error || t("Check the browser connection")}
     <button type="button" className="btn" onClick={() => { setStarted(false); setWaitingTooLong(false); setError(""); retry(n => n + 1); }}>{t("Retry")}</button></div>;
   if (viewer && frame) return <div className="relative flex min-h-0 flex-auto flex-col">
-    <div className="web-zoom-overlay"><WebZoomControl zoom={zoom} onZoom={setZoom} /></div>
+    <WebPageToolbar zoom={zoom} onZoom={setZoom} />
     <div className="relative min-h-0 flex-auto overflow-hidden">
       <iframe className="absolute top-0 left-0 origin-top-left border-0" title={panel.url} src={frame}
         style={{ width: `calc(100% / ${zoom ?? 1})`, height: `calc(100% / ${zoom ?? 1})`, transform: `scale(${zoom ?? 1})` }}
@@ -401,7 +401,7 @@ function StandalonePage({ panel, status, view, onViewChange }: { panel: BrowserP
     </div>
   </div>;
   if (driven.state?.control) return <div className="relative flex min-h-0 flex-auto flex-col">
-    <div className="web-zoom-overlay"><WebZoomControl zoom={zoom} onZoom={setZoom} /></div>
+    <WebPageToolbar zoom={zoom} onZoom={setZoom} />
     <div className="web-ai-frame relative flex min-h-0 flex-auto flex-col overflow-hidden">
       <BrowserControlView external={!!panel.connection} state={driven.state} onInput={driven.input} zoom={zoom} touchInput />
     </div>

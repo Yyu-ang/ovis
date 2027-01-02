@@ -47,3 +47,17 @@ export function WebZoomControl({ zoom, onZoom }: { zoom: WebZoom; onZoom: (zoom:
     </label>
   );
 }
+
+/**
+ * The page's toolbar row: the zoom control in the panel, aligned with the other
+ * browser controls, instead of floating over the page's corner (issue #151).
+ * Every page form -- extension co-browsing, the built-in browser, a plain web
+ * page -- draws this same row above its page.
+ */
+export function WebPageToolbar({ zoom, onZoom }: { zoom: WebZoom; onZoom: (zoom: WebZoom) => void }) {
+  return (
+    <div className="web-toolbar">
+      <WebZoomControl zoom={zoom} onZoom={onZoom} />
+    </div>
+  );
+}
