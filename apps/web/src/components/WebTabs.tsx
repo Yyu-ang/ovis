@@ -28,7 +28,7 @@ import { inAndroidApp } from "../lib/nativeApp.ts";
 import { panelUrl } from "../lib/webPanel.ts";
 import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
-import { WebPageToolbar, useWebZoom } from "./WebZoom.tsx";
+import { MirrorMetricsControl, WebPageToolbar, useWebZoom } from "./WebZoom.tsx";
 import { WebAiPanel } from "./WebAiPanel.tsx";
 import { ChromeImportDialog } from "./ChromeImportDialog.tsx";
 import { AgentMark } from "./AgentMark.tsx";
@@ -401,9 +401,9 @@ function StandalonePage({ panel, status, view, onViewChange }: { panel: BrowserP
     </div>
   </div>;
   if (driven.state?.control) return <div className="relative flex min-h-0 flex-auto flex-col">
-    <WebPageToolbar zoom={zoom} onZoom={setZoom} />
+    <WebPageToolbar zoom={zoom} onZoom={setZoom}><MirrorMetricsControl /></WebPageToolbar>
     <div className="web-ai-frame relative flex min-h-0 flex-auto flex-col overflow-hidden">
-      <BrowserControlView external={!!panel.connection} state={driven.state} onInput={driven.input} zoom={zoom} touchInput />
+      <BrowserControlView id={panel.id} external={!!panel.connection} state={driven.state} onInput={driven.input} zoom={zoom} />
     </div>
   </div>;
   return <p className="m-auto" role="status">{t("Opening…")}</p>;

@@ -148,7 +148,7 @@ async function main() {
       assert(await authorize(a, bridge.pair().code));
       const target = bridge.list()[0]!;
       let snapshot = false;
-      const page = await bridge.open(target.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) snapshot = true; } });
+      const page = await bridge.open(target.id, { onExit: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) snapshot = true; } });
       await wait(() => snapshot);
       console.log("Existing tab grant to first rrweb full snapshot ms", Math.round(performance.now()-start));
       const chat = new WebAiPage(target.url);
@@ -163,7 +163,7 @@ async function main() {
       try {
         const began = performance.now();
         let drawn = false;
-        const standalone = await own.openPage({ onExit: () => {}, onFrame: () => { drawn = true; } });
+        const standalone = await own.openPage({ onExit: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) drawn = true; } });
         console.log("Separate cold Edge page opened ms", Math.round(performance.now()-began));
         drawn = false;
         await standalone.navigate("https://muse.ai/");
@@ -186,7 +186,7 @@ async function main() {
     const recordedEvents: unknown[] = [];
     const waapiTransforms = new Set<string>();
     let snapshot: unknown = null;
-    const page = await bridge.open(target.id, { onExit: () => { exited++; }, onFrame: () => {}, onRrweb: event => {
+    const page = await bridge.open(target.id, { onExit: () => { exited++; }, onRrweb: event => {
       const e = event as { type: number; data: { width?: number; tag?: string; payload?: { transform?: string | null } } };
       recorded.push(e.type);
       recordedEvents.push(event);
@@ -377,7 +377,7 @@ async function main() {
     assert.notEqual(target.id, other.id);
     assert.notEqual(target.tabId, other.tabId);
     let frames = 0;
-    const otherPage = await bridge.open(other.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) frames++; } });
+    const otherPage = await bridge.open(other.id, { onExit: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) frames++; } });
     await wait(() => frames > 0);
     assert.equal(otherPage.url(), "https://muse.ai/c/b");
     assert.equal(await b.locator("textarea").inputValue(), "");
@@ -439,7 +439,7 @@ async function main() {
     assert(await authorize(b));
     const gptTarget = bridge.list().at(-1)!;
     let gptSnapshot: unknown = null;
-    const gptPage = await bridge.open(gptTarget.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => {
+    const gptPage = await bridge.open(gptTarget.id, { onExit: () => {}, onRrweb: event => {
       if ((event as { type: number }).type === 2) gptSnapshot = event;
     } });
     await wait(() => gptSnapshot !== null);
@@ -477,7 +477,7 @@ async function main() {
     // A protected field appearing while rrweb records revokes the grant; the tab stays usable.
     if (!bridge.list().length) assert(await authorize(b));
     let snapshots = 0;
-    await bridge.open(bridge.list()[0]!.id, { onExit: () => {}, onFrame: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) snapshots++; } });
+    await bridge.open(bridge.list()[0]!.id, { onExit: () => {}, onRrweb: event => { if ((event as { type: number }).type === 2) snapshots++; } });
     await wait(() => snapshots > 0);
     const host = b.url().includes("chatgpt") ? b : a;
     await host.evaluate(() => {

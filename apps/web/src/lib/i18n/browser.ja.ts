@@ -44,10 +44,8 @@ export const BROWSER_JA: Record<string, string> = {
   "You have this page. The agent waits.": "このページは今あなたが使っています。エージェントは待機中です。",
   "An agent is using this page": "エージェントがこのページを使っています",
   "Let the agent continue": "エージェントに戻す",
-  "The agent's page. Click, scroll or type here to take it over.": "エージェントのページです。ここでクリック、スクロール、入力すると引き継ぎます。",
   "The agent's browser on {pc}, with a profile of its own: not this browser's cookies or sign-ins": "{pc} のエージェント用ブラウザ。専用のプロファイルを使い、このブラウザの Cookie やログイン情報は使いません",
   "The agent's browser on {pc} shows this site while an agent drives it.": "このサイトは、エージェントが操作している間 {pc} のエージェント用ブラウザが表示します。",
-  "Starting the agent's browser…": "エージェントのブラウザを起動中…",
   "Opening {site}…": "{site} を開いています…",
   "Generating reply…": "回答を生成中…",
   "Reply complete": "回答完了",
@@ -142,4 +140,7 @@ export const BROWSER_JA: Record<string, string> = {
   "Open session to sign in again": "セッションを開いて再サインイン",
   "Import another profile": "別のプロファイルをインポート",
   "Local tab, host, or Chrome": "ローカルタブ、ホスト、または Chrome",
+  "Metrics": "指標",
+  "Mirror metrics": "ミラー指標",
+  "{count} degraded": "劣化 {count} 件",
 };

@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { connect } from "node:net";
 import { runInNewContext } from "node:vm";
-import { KEY_HEADER, PERSON_HOLD_MS, type AgentAction, type ControlFrame } from "../../../../packages/protocol/browser-control.ts";
+import { KEY_HEADER, PERSON_HOLD_MS, type AgentAction } from "../../../../packages/protocol/browser-control.ts";
 import { withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import type { Machine } from "../../../../packages/protocol/machines.ts";
 import type { HerdrPane, SessionSnapshot } from "../../../../packages/protocol/protocol.ts";
@@ -16,7 +16,7 @@ import { pane, roster } from "./ssh-pc.test-helpers.ts";
 /** A page that records, in one list for every page, each input it was sent; `hold` keeps its next call of a kind pending. */
 function pages() {
   const sent: string[] = [];
-  const opened: (ControlledPage & { closed: boolean; fresh: boolean; instance: string | undefined; waits: ("load" | "domcontentloaded" | "commit" | undefined)[]; frame(frame: ControlFrame): void; crash(): void })[] = [];
+  const opened: (ControlledPage & { closed: boolean; fresh: boolean; instance: string | undefined; waits: ("load" | "domcontentloaded" | "commit" | undefined)[]; mirror(event: unknown): void; crash(): void })[] = [];
   /** each page's DevTools Protocol, as an agent's own connection meets it */
   const wires: ReturnType<typeof fakeWire>[] = [];
   const held = new Map<string, { gate: PromiseWithResolvers<void>; began: PromiseWithResolvers<void> }>();
@@ -27,7 +27,7 @@ function pages() {
     hold?.began.resolve();
     await hold?.gate.promise;
   };
-  const open: OpenPage = async ({ onFrame, onExit }, options) => {
+  const open: OpenPage = async ({ onRrweb, onExit }, options) => {
     const n = opened.length + 1;
     let url = "";
     const wired = fakeWire(`target-${n}`);
@@ -55,7 +55,7 @@ function pages() {
       scroll: async (dx: number, dy: number) => step("scroll", `${n} scroll ${dx},${dy}`),
       screenshot: async () => { await step("screenshot", ""); return "iVBORw0KGgo="; },
       close() { page.closed = true; },
-      frame: onFrame,
+      mirror: onRrweb,
       crash: onExit,
     };
     opened.push(page);
@@ -484,19 +484,21 @@ describe("the control ends", () => {
 });
 
 describe("watching a control", () => {
-  it("a read after a state answers once the control changes, the page's frame included", () => withTempDir("ovis-control-", async (dir) => {
+  it("a read after a state answers once the control changes, and the mirror streams beside it", () => withTempDir("ovis-control-", async (dir) => {
     const fake = pages();
     const { controls, panelId } = await setup(dir, fake.open);
     const before = await controls.state(panelId);
-    expect(before).toMatchObject({ control: null, frame: null });
+    expect(before.control).toBeNull();
     const started = controls.state(panelId, before.seq);
     await controls.start(panelId, "w1:p1");
     expect((await started).control).toMatchObject({ holder: "agent" });
 
-    const now = await controls.state(panelId);
-    const framed = controls.state(panelId, now.seq);
-    fake.opened[0]!.frame({ data: "data:image/jpeg;base64,AAAA", width: 1280, height: 800 });
-    expect((await framed).frame).toEqual({ data: "data:image/jpeg;base64,AAAA", width: 1280, height: 800 });
+    fake.opened[0]!.mirror({ type: 4, timestamp: 1, data: { href: "https://example.com/", width: 1280, height: 800 } });
+    fake.opened[0]!.mirror({ type: 2, timestamp: 2, data: { node: { type: 0, childNodes: [] } } });
+    const batch = await controls.rrweb(panelId);
+    expect(batch.reset).toBe(true);
+    expect(batch.events).toHaveLength(2);
+    expect(batch.degraded).toEqual({ canvas: 0, video: 0 });
 
     const stop = new AbortController();
     const waiting = controls.state(panelId, (await controls.state(panelId)).seq, stop.signal);

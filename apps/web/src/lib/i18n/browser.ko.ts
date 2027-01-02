@@ -44,10 +44,8 @@ export const BROWSER_KO: Record<string, string> = {
   "You have this page. The agent waits.": "지금은 내가 이 페이지를 쓰는 중입니다. 에이전트는 기다립니다.",
   "An agent is using this page": "에이전트가 이 페이지를 쓰는 중입니다",
   "Let the agent continue": "에이전트에게 돌려주기",
-  "The agent's page. Click, scroll or type here to take it over.": "에이전트의 페이지입니다. 여기서 클릭, 스크롤, 입력하면 넘겨받습니다.",
   "The agent's browser on {pc}, with a profile of its own: not this browser's cookies or sign-ins": "{pc}의 에이전트 브라우저. 자체 프로필을 쓰며 이 브라우저의 쿠키와 로그인 정보는 쓰지 않습니다",
   "The agent's browser on {pc} shows this site while an agent drives it.": "이 사이트는 에이전트가 조작하는 동안 {pc}의 에이전트 브라우저가 보여 줍니다.",
-  "Starting the agent's browser…": "에이전트 브라우저 시작 중…",
   "Opening {site}…": "{site} 여는 중…",
   "Generating reply…": "답변 생성 중…",
   "Reply complete": "답변 완료",
@@ -142,4 +140,7 @@ export const BROWSER_KO: Record<string, string> = {
   "Open session to sign in again": "세션 열어 다시 로그인",
   "Import another profile": "다른 프로필 가져오기",
   "Local tab, host, or Chrome": "로컬 탭, 호스트 또는 Chrome",
+  "Metrics": "지표",
+  "Mirror metrics": "미러 지표",
+  "{count} degraded": "저하 {count}개",
 };

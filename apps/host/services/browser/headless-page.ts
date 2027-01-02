@@ -14,18 +14,17 @@
  * asked to close over that pipe (`Browser.close`, so it writes its profile out and takes its lock off it) once that
  * period ends. The agent drives its one page; a window that page opens stays inside this browser, the page is brought back in
  * front of it, and it is closed with the page. An agent's own DevTools Protocol connection (agent-cdp.ts) gets sessions
- * of its own on its page (PageWire), beside the one the server draws the panel's frames on.
+ * of its own on its page (PageWire), beside the one the server mirrors the panel's page on.
  *
  * Chrome's sandbox stays on. Where it cannot start (a container, a distribution that restricts user namespaces), the
  * control is refused unless the person running Ovis set OVIS_BROWSER_NO_SANDBOX=1.
  */
-import { FrameRecovery } from "./frame-recovery.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readlinkSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { CONTROL_VIEWPORT, MAX_VIEWPORT, MIN_VIEWPORT, type ControlFrame, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
+import { CONTROL_VIEWPORT, MAX_VIEWPORT, MIN_VIEWPORT, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
 import { MIRROR_BINDING, MIRROR_WORLD, mirrorScript } from "./dom-mirror.ts";
 
 /** A message of the DevTools Protocol that answers nothing: an event of the browser, or with `sessionId` of a session. */
@@ -35,7 +34,7 @@ export type CdpReply = { readonly result: Record<string, unknown> } | { readonly
 
 /**
  * The page's DevTools Protocol for an agent's own connection to it (agent-cdp.ts, which decides what goes through):
- * sessions of the agent's own on the page, apart from the one this server draws the panel's frames on.
+ * sessions of the agent's own on the page, apart from the one this server mirrors the panel's page on.
  */
 export interface PageWire {
   readonly targetId: string;
@@ -65,7 +64,7 @@ export interface ControlledPage {
   /**
    * Waits for the page's load — or, with `wait: "domcontentloaded"`, only for its document, or with
    * `wait: "commit"`, only until the navigation commits: a heavy page is painted and usable long before its
-   * document, let alone its load event, and its frames flow either way. Unless `signal` ends the wait first
+   * document, let alone its load event, and its mirror flows either way. Unless `signal` ends the wait first
    * (the person took the page)
    */
   navigate(url: string, signal?: AbortSignal, wait?: "load" | "domcontentloaded" | "commit"): Promise<void>;
@@ -77,9 +76,9 @@ export interface ControlledPage {
   scroll(dx: number, dy: number): Promise<void>;
   /** the viewport as a PNG, base64 */
   screenshot(): Promise<string>;
-  /** an authorized tab: restart its rrweb recording so a fresh Meta + FullSnapshot is emitted */
+  /** restart the rrweb recording so a fresh Meta + FullSnapshot is emitted */
   requestSnapshot?: (() => Promise<void>) | undefined;
-  /** a co-browsed tab: the person's input addressed by rrweb mirror node id, run on that node in the original tab */
+  /** the person's input addressed by rrweb mirror node id, run on that node in the page */
   personInput?: ((input: PersonInput) => Promise<void>) | undefined;
   /** lay the page out at the showing window's size instead of the starting size (issue #135) */
   setViewport?: ((width: number, height: number) => Promise<void>) | undefined;
@@ -87,10 +86,8 @@ export interface ControlledPage {
 }
 
 export interface PageEvents {
-  /** each frame the browser draws of the page */
-  readonly onFrame: (frame: ControlFrame) => void;
   /** one rrweb event recorded in the page, by the shared DOM-mirror recorder (dom-mirror.ts) */
-  readonly onRrweb?: ((event: unknown) => void) | undefined;
+  readonly onRrweb: (event: unknown) => void;
   /** the page or its browser ended without being closed */
   readonly onExit: () => void;
 }
@@ -109,23 +106,6 @@ export const AGENT_BROWSER_DIR = "agent-browser";
 /** Where each instance's own profile lives, in Ovis's state folder: one folder per instance, named by its ID. */
 export const AGENT_BROWSERS_DIR = "agent-browsers";
 const LOAD_WAIT_MS = 30_000;
-/**
- * How long the acknowledgement of a frame is held back. Chrome sends FRAMES_AHEAD frames that wait for theirs and drops
- * what it draws meanwhile, so this bounds how fast a page that scrolls or animates is shown. At 100 ms an animated page
- * measured about 26 frames a second with an 84 ms p95 frame gap through this path, which read as choppy motion; at 50 ms
- * it measured 45 frames a second with a 35 ms p95 gap (issue #130). At the page's own rate (up to 60) the frames'
- * decoding, here and in the window that shows them, took turns with the terminal and doubled its slowest key echoes, so
- * the acknowledgement is still held back rather than sent at once. At 25 ms the same fixture measured about 58 frames a
- * second with a 32 ms p95 gap and a 14 ms median scroll-to-frame latency, against 45 frames, 36 ms and 19 ms at 50 ms
- * (issue #143).
- */
-const FRAME_GAP_MS = 25;
-const FRAMES_AHEAD = 3;
-// The frame is shown at panel size, often wider than the logical viewport and on a scaled
-// display: at scale 1 and quality 60 it was upscaled into blur (issue #117). Rendering at
-// twice the logical size keeps the same layout and input coordinates, with a sharper frame.
-export const FRAME_SCALE = 2;
-const FRAME = { format: "jpeg", quality: 82 };
 const CALL_WAIT_MS = 30_000;
 /** How long an agent's own call waits (agent-cdp.ts): its tool sets its own waits, which may be longer than this server's. */
 const AGENT_CALL_WAIT_MS = 10 * 60_000;
@@ -453,7 +433,7 @@ async function startBrowser(profile: string): Promise<Running> {
 }
 
 /** A tab of the running browser for one control; `released` is told once it is closed. */
-async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvents, fresh: boolean, released: () => void): Promise<ControlledPage> {
+async function openTab(running: Running, { onRrweb, onExit }: PageEvents, fresh: boolean, released: () => void): Promise<ControlledPage> {
   const { pipe } = running;
   const offs: (() => void)[] = [];
   /** the windows the page opened, and theirs: closed with it */
@@ -492,7 +472,9 @@ async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvent
     // The page lays out at the showing window's size (issue #135); until a window reports
     // one, and for an agent's page nobody shows, it keeps the starting size.
     let viewport: { width: number; height: number } = { ...CONTROL_VIEWPORT };
-    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: FRAME_SCALE, mobile: false });
+    // The mirror replays layout, not pixels, so the page renders at scale 1; an
+    // explicit screenshot asks for twice that in its clip instead.
+    const setView = () => call("Emulation.setDeviceMetricsOverride", { ...viewport, deviceScaleFactor: 1, mobile: false });
     // sent together, in this order over the pipe: each is independent, and awaiting one before sending the next
     // only serialises their waits on a cold start's critical path
     await Promise.all([
@@ -500,7 +482,6 @@ async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvent
       call("Runtime.enable"),
       call("Emulation.setFocusEmulationEnabled", { enabled: true }),
       setView(),
-      call("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => undefined),
     ]);
     // The DOM mirror (issue #152): the shared recorder is injected into an isolated
     // world on every new document, so navigation and reload re-record a fresh
@@ -532,7 +513,7 @@ async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvent
         let events: unknown;
         try { events = JSON.parse(params["payload"]); } catch { return; }
         if (!Array.isArray(events)) return;
-        for (const event of events) onRrweb?.(event);
+        for (const event of events) onRrweb(event);
       }, sessionId),
     );
     await call("Page.addScriptToEvaluateOnNewDocument", { source: mirrorScript(), worldName: MIRROR_WORLD });
@@ -550,50 +531,6 @@ async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvent
       if (typeof info.url === "string") url = info.url;
       if (typeof info.title === "string") title = info.title;
     }));
-    let last = "";
-    const show = (data: string, width: number, height: number): void => {
-      if (data === last) return;
-      last = data;
-      onFrame({ data: `data:image/jpeg;base64,${data}`, width, height });
-    };
-    /** the frames that wait for their acknowledgement, and whether Chrome may have dropped what it drew after them */
-    let waiting = 0;
-    let crowded = false;
-    const recovery = new FrameRecovery(2 * FRAME_GAP_MS, async () => {
-      crowded = false;
-      return (await call("Page.captureScreenshot", FRAME))["data"] as string;
-    }, data => show(data, viewport.width * FRAME_SCALE, viewport.height * FRAME_SCALE));
-    let mainPainted = false;
-    offs.push(
-      () => recovery.close(),
-      pipe.on("Page.frameNavigated", ({ frame, type }) => {
-        if ((frame as { id: string }).id !== targetId) return;
-        mainPainted = false;
-        crowded = false;
-        recovery.navigate(type === "BackForwardCacheRestore");
-      }, sessionId),
-      pipe.on("Page.lifecycleEvent", ({ name, frameId }) => {
-        if (name !== "firstPaint" || (mainPainted && frameId !== targetId)) return;
-        mainPainted = true;
-        recovery.paint();
-      }, sessionId),
-      pipe.on("Page.loadEventFired", () => recovery.loaded(), sessionId),
-    );
-    offs.push(pipe.on("Page.screencastFrame", (params) => {
-      const data = params["data"] as string;
-      const metadata = params["metadata"] as { deviceWidth: number; deviceHeight: number };
-      waiting += 1;
-      // frames that show nothing new take their places too; a busy server may never see three wait at once
-      crowded ||= waiting === FRAMES_AHEAD || (waiting > 1 && data !== last);
-      recovery.frame(data !== last, crowded);
-      show(data, metadata.deviceWidth, metadata.deviceHeight);
-      setTimeout(() => {
-        waiting -= 1;
-        void call("Page.screencastFrameAck", { sessionId: params["sessionId"] }).catch(() => undefined);
-      }, FRAME_GAP_MS);
-    }, sessionId));
-    const startCast = () => call("Page.startScreencast", { ...FRAME, maxWidth: viewport.width * FRAME_SCALE, maxHeight: viewport.height * FRAME_SCALE });
-    await startCast();
     running.exits.add(exit);
     const mouse = (type: string, x: number, y: number, extra: Record<string, unknown> = {}) => call("Input.dispatchMouseEvent", { type, x, y, ...extra });
     const key = async (pressed: string): Promise<void> => {
@@ -669,7 +606,10 @@ async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvent
         await mouse("mouseWheel", viewport.width / 2, viewport.height / 2, { deltaX: dx, deltaY: dy });
       },
       async screenshot() {
-        return (await call("Page.captureScreenshot", { format: "png" }))["data"] as string;
+        return (await call("Page.captureScreenshot", {
+          format: "png",
+          clip: { x: 0, y: 0, width: viewport.width, height: viewport.height, scale: 2 },
+        }))["data"] as string;
       },
       async requestSnapshot() {
         await mirrorEvaluate("globalThis.__ovisMirror?.restart()");
@@ -705,10 +645,8 @@ async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvent
         if (next.width === viewport.width && next.height === viewport.height) return;
         viewport = next;
         await setView();
-        // The cast was capped at the old size; restart it at the new one so frames are
-        // drawn at the size the page now lays out at, not scaled from the old cap.
-        await call("Page.stopScreencast").catch(() => undefined);
-        await startCast();
+        // The page reflows at the new size and rrweb records the resize; the
+        // replay follows without a fresh snapshot.
       },
       close() {
         if (closed) return;

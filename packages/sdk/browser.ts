@@ -202,7 +202,7 @@ export function createBrowserApi(transport: OvisTransport, machineId = "local"):
         if (result.kind !== "screenshot") throw new OvisError({ kind: "protocol", code: "unexpected_response", message: "browser.screenshot got no image back." });
         return { mime: result.mime, data: result.data };
       },
-      state: (options) => requests.controlState(panelId, undefined, checked(options, SIGNAL_KEYS, "browser.state")?.signal, false),
+      state: (options) => requests.controlState(panelId, undefined, checked(options, SIGNAL_KEYS, "browser.state")?.signal),
       end: (options) => requests.endControl(panelId, key, checked(options, SIGNAL_KEYS, "browser.end")?.signal),
     };
   };
@@ -254,7 +254,7 @@ export function createBrowserApi(transport: OvisTransport, machineId = "local"):
     driver: (panelId, key) => driver(panelId, key),
     async controlState(panelId, options) {
       requireText(panelId, "panelId", "browser.controlState");
-      return requests.controlState(panelId, undefined, checked(options, SIGNAL_KEYS, "browser.controlState")?.signal, false);
+      return requests.controlState(panelId, undefined, checked(options, SIGNAL_KEYS, "browser.controlState")?.signal);
     },
   };
 }

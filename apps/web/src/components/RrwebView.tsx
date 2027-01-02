@@ -1,20 +1,24 @@
 /**
- * The Web view of an authorized existing browser tab: the page as rrweb recorded it in that tab
- * (DOM and inline styles, replayed live), not a screencast and not an embedded browser. This is
- * co-browsing, not a picture: a click, scroll, key or typed text names the replayed element by
- * its rrweb mirror node id, and the extension runs it on that same node in the original tab, so
- * both sides operate one page and window sizes never shift a click. The replay itself stays
- * inert (its iframe takes no input and follows no link); only the node addressing leaves here.
+ * The one Web view of a mirrored page (issue #152): the page as rrweb recorded it in the
+ * page itself (DOM and inline styles, replayed live), whether the page is an authorized
+ * existing tab or the built-in browser's isolated page. Not a screencast and not an
+ * embedded browser: a click, scroll, key or typed text names the replayed element by its
+ * rrweb mirror node id, and the recorder runs it on that same node in the page, so both
+ * sides operate one page and window sizes never shift a click. The replay itself stays
+ * inert (its iframe takes no input and follows no link); only the node addressing leaves
+ * here. Canvas and video, which the mirror cannot carry, stand as marked placeholders.
  */
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type WheelEvent } from "react";
 import { Replayer } from "rrweb";
 import "rrweb/dist/style.css";
 
-import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, NAMED_KEYS, type PersonInput, type PersonNode } from "../../../../packages/protocol/browser-control.ts";
+import { CONTROL_VIEWPORT, MAX_TYPED_TEXT, MIN_VIEWPORT, NAMED_KEYS, type PersonInput, type PersonNode } from "../../../../packages/protocol/browser-control.ts";
 import { host } from "../lib/host.ts";
 import { useT } from "../lib/i18n.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import { createWebTouchScroll, type WebTouchScroll } from "../lib/webTouchScroll.ts";
+import { absorbAssets, heldAssets, resolveAssets } from "../lib/mirrorAssets.ts";
+import { mirrorMetrics } from "../lib/mirrorMetrics.ts";
 import { replayConfig, stampEvent } from "./rrweb-replay.ts";
 import type { WebZoom } from "./WebZoom.tsx";
 
@@ -22,7 +26,11 @@ const KEYS: ReadonlySet<string> = new Set(NAMED_KEYS);
 
 interface RecordedEvent { type: number; timestamp: number; data: { width?: number; height?: number } }
 
-export function RrwebView({ id, active, onInput, zoom = null }: { id: string; active: boolean; onInput: (input: PersonInput) => void; zoom?: WebZoom }) {
+export function RrwebView({ id, active, onInput, zoom = null, reportViewport = false }: {
+  id: string; active: boolean; onInput: (input: PersonInput) => void; zoom?: WebZoom;
+  /** the built-in page lays out at this panel's size; an authorized tab keeps its own */
+  reportViewport?: boolean;
+}) {
   const t = useT();
   const visible = usePageVisible();
   const stage = useRef<HTMLDivElement>(null);
@@ -38,6 +46,38 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
   // left around it. The sizing is CSS (WebAiPanel.css), never a measured pixel size
   // that can go stale when the panel is resized, split or shown again.
   const factor = zoom ?? 1;
+  // Input-to-visible: when the last input left, until a batch showing it is applied.
+  const inputAt = useRef<number | null>(null);
+  const send = (input: PersonInput): void => {
+    if (input.kind !== "viewport") inputAt.current = performance.now();
+    onInput(input);
+  };
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  // The built-in page lays out at the showing panel's size (issue #135), divided by
+  // the zoom, so resizing reflows the page instead of scaling a picture.
+  const reported = useRef("");
+  useEffect(() => {
+    const element = stage.current?.parentElement;
+    if (!element || !reportViewport || typeof ResizeObserver === "undefined") return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const report = () => {
+      if (element.clientWidth < 1 || element.clientHeight < 1) return;
+      const width = Math.max(MIN_VIEWPORT.width, Math.round(element.clientWidth / factor));
+      const height = Math.max(MIN_VIEWPORT.height, Math.round(element.clientHeight / factor));
+      const key = width + "x" + height;
+      if (reported.current === key) return;
+      reported.current = key;
+      sendRef.current({ kind: "viewport", width, height });
+    };
+    const observer = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(report, 120);
+    });
+    observer.observe(element);
+    report();
+    return () => { observer.disconnect(); clearTimeout(timer); };
+  }, [reportViewport, factor]);
 
   useEffect(() => {
     if (!active || !visible || !stage.current) return;
@@ -65,16 +105,50 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
       if (replayer.iframe) {
         replayer.iframe.tabIndex = -1;
         replayer.iframe.inert = true;
+        // Canvas/video placeholders: the recorder marked what the mirror cannot
+        // carry; draw it as an explicit stand-in, never a silent blank.
+        const doc = replayer.iframe.contentDocument;
+        if (doc && !doc.getElementById("ovis-degraded-style")) {
+          const style = doc.createElement("style");
+          style.id = "ovis-degraded-style";
+          style.textContent = "[data-ovis-degraded]{background:repeating-linear-gradient(45deg,#8883 0 12px,#8881 12px 24px)!important;outline:1px dashed #8888;outline-offset:-1px}";
+          doc.head?.appendChild(style);
+        }
       }
     };
+    let lastBatchAt = performance.now();
     const poll = async (): Promise<void> => {
       while (!stop.signal.aborted) {
         try {
           const asked = Date.now();
-          const batch = await host.browser.rrweb(id, cursor, stop.signal);
+          const batch = await host.browser.rrweb(id, cursor, stop.signal, heldAssets());
           if (stop.signal.aborted) return;
+          absorbAssets(batch.assets);
+          const events = resolveAssets(batch.events);
+          if (events === null) {
+            // an asset the host thought this window held is gone from its cache:
+            // re-read from the snapshot naming nothing held, and it is sent again
+            cursor = undefined;
+            continue;
+          }
           cursor = batch.seq;
-          batch.events.forEach((event, index) => apply(event, batch.reset && index === 0));
+          events.forEach((event, index) => apply(event, batch.reset && index === 0));
+          if (events.length > 0) {
+            const now = performance.now();
+            const secs = Math.max((now - lastBatchAt) / 1000, 0.001);
+            lastBatchAt = now;
+            const before = mirrorMetrics.read();
+            const blend = (old: number, fresh: number) => old === 0 ? fresh : old * 0.7 + fresh * 0.3;
+            mirrorMetrics.publish({
+              updatesPerSec: Math.round(blend(before.updatesPerSec, events.length / secs)),
+              kbPerSec: Math.round(blend(before.kbPerSec, (batch.bytes ?? 0) / 1024 / secs) * 10) / 10,
+              ...(batch.degraded ? { degraded: batch.degraded.canvas + batch.degraded.video } : {}),
+              ...(inputAt.current !== null
+                ? { latencyMs: Math.round(now - inputAt.current) }
+                : {}),
+            });
+            inputAt.current = null;
+          }
           // An empty answer after the host's long wait means the page was quiet: ask again at
           // once, or the next update waits out a blind sleep here (issue #143). An empty
           // answer that came back immediately would spin, so that one still waits briefly.
@@ -132,7 +206,7 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     const text = field.value;
     field.value = "";
     const atNode = focusNode.current === null ? {} : { nodeId: focusNode.current.nodeId, nodeTag: focusNode.current.nodeTag };
-    for (let from = 0; from < text.length; from += MAX_TYPED_TEXT) onInput({ kind: "text", text: text.slice(from, from + MAX_TYPED_TEXT), ...atNode });
+    for (let from = 0; from < text.length; from += MAX_TYPED_TEXT) send({ kind: "text", text: text.slice(from, from + MAX_TYPED_TEXT), ...atNode });
   };
   // Touch: one finger scrolls, a tap clicks (issue #145). The shared gesture
   // (lib/webTouchScroll.ts) locks the axis, coalesces scroll reports to one a
@@ -142,8 +216,8 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
   // the stroke started on anyway.
   const touchNode = useRef<PersonNode | null>(null);
   const touchAt = useRef<{ clientX: number; clientY: number; currentTarget: Element } | null>(null);
-  const inputRef = useRef(onInput);
-  inputRef.current = onInput;
+  const inputRef = useRef(send);
+  inputRef.current = send;
   const gestureRef = useRef<WebTouchScroll | null>(null);
   // Created lazily and recreated after a dispose (a strict-mode remount runs
   // the cleanup below and then keeps this same component instance).
@@ -152,6 +226,7 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
       gestureRef.current = createWebTouchScroll(
         (dx, dy) => {
           const node = touchNode.current;
+          predictRef.current(node, dx, dy);
           inputRef.current({ kind: "scroll", dx, dy, ...(node === null ? {} : { nodeId: node.nodeId, nodeTag: node.nodeTag }) });
         },
         () => {
@@ -180,7 +255,7 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     typing.current?.focus({ preventScroll: true });
     const node = nodeAt(event);
     if (node) focusNode.current = node;
-    onInput({ kind: "click", ...at(event), ...(node ?? {}) });
+    send({ kind: "click", ...at(event), ...(node ?? {}) });
   };
   const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
     if (event.pointerType !== "touch") return;
@@ -198,6 +273,34 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
   // than the pointer moves, and the scroll container it names does not change mid-burst, so
   // the name is reused while the pointer stays put (issue #143).
   const wheelNode = useRef<{ at: number; x: number; y: number; node: PersonNode | null } | null>(null);
+  // Scroll prediction: the replay scrolls at once, locally, and the authoritative
+  // scroll event that follows lands where the replay already is, so it corrects
+  // without a jump; what the container could not take is clamped here as there.
+  const predictScroll = (node: PersonNode | null, dx: number, dy: number): void => {
+    const replayer = replayerRef.current;
+    const doc = replayer?.iframe?.contentDocument;
+    if (!replayer || !doc) return;
+    let el: Element | null = node ? replayer.getMirror().getNode(node.nodeId) as Element | null : null;
+    while (el && el !== doc.documentElement) {
+      const box = el as HTMLElement;
+      if ((dy !== 0 && box.scrollHeight > box.clientHeight + 1) || (dx !== 0 && box.scrollWidth > box.clientWidth + 1)) {
+        box.scrollTop = Math.min(Math.max(box.scrollTop + dy, 0), box.scrollHeight - box.clientHeight);
+        box.scrollLeft = Math.min(Math.max(box.scrollLeft + dx, 0), box.scrollWidth - box.clientWidth);
+        return;
+      }
+      el = el.parentElement;
+    }
+    const root = doc.scrollingElement;
+    if (root) {
+      root.scrollTop = Math.min(Math.max(root.scrollTop + dy, 0), root.scrollHeight - root.clientHeight);
+      root.scrollLeft = Math.min(Math.max(root.scrollLeft + dx, 0), root.scrollWidth - root.clientWidth);
+    }
+  };
+  const predictRef = useRef(predictScroll);
+  predictRef.current = predictScroll;
+  // Wheel steps coalesce to one input a frame: a burst sends its sum, and the
+  // prediction above has already shown every step of it.
+  const wheelPending = useRef<{ dx: number; dy: number; node: PersonNode | null; frame: number } | null>(null);
   const onWheel = (event: WheelEvent<HTMLDivElement>): void => {
     const cached = wheelNode.current;
     const node = cached !== null && Date.now() - cached.at < 150
@@ -208,18 +311,52 @@ export function RrwebView({ id, active, onInput, zoom = null }: { id: string; ac
     // deltaMode lines/pages are not pixels: unscaled, a line-mode wheel scrolled a few
     // pixels a notch and the page barely moved.
     const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? event.currentTarget.clientHeight : 1;
-    onInput({ kind: "scroll", dx: event.deltaX * scale, dy: event.deltaY * scale, ...(node === null ? {} : { nodeId: node.nodeId, nodeTag: node.nodeTag }) });
+    const dx = event.deltaX * scale;
+    const dy = event.deltaY * scale;
+    predictScroll(node, dx, dy);
+    const pending = wheelPending.current ?? { dx: 0, dy: 0, node, frame: 0 };
+    pending.dx += dx;
+    pending.dy += dy;
+    pending.node = node;
+    if (!pending.frame) {
+      pending.frame = requestAnimationFrame(() => {
+        wheelPending.current = null;
+        send({ kind: "scroll", dx: pending.dx, dy: pending.dy, ...(pending.node === null ? {} : { nodeId: pending.node.nodeId, nodeTag: pending.node.nodeTag }) });
+      });
+    }
+    wheelPending.current = pending;
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || !KEYS.has(event.key)) return;
     event.preventDefault();
     sendTyped();
     const atNode = focusNode.current === null ? {} : { nodeId: focusNode.current.nodeId, nodeTag: focusNode.current.nodeTag };
-    onInput({ kind: "press", key: event.key, ...atNode });
+    send({ kind: "press", key: event.key, ...atNode });
   };
 
+  const [metricsOn, setMetricsOn] = useState(mirrorMetrics.read().enabled);
+  useEffect(() => mirrorMetrics.subscribe(() => setMetricsOn(mirrorMetrics.read().enabled)), []);
+  useEffect(() => {
+    if (!metricsOn || !active) return;
+    let frames = 0;
+    let raf = 0;
+    let since = performance.now();
+    const tick = () => {
+      frames += 1;
+      const now = performance.now();
+      if (now - since >= 1000) {
+        mirrorMetrics.publish({ fps: Math.round(frames * 1000 / (now - since)) });
+        frames = 0;
+        since = now;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [metricsOn, active]);
+
   return (
-    <div className="rrweb-view relative min-h-0 w-full flex-auto overflow-hidden bg-[var(--pdf-page)]" data-remote-keys="">
+    <div className="rrweb-view browser-control-page relative min-h-0 w-full flex-auto overflow-hidden bg-[var(--pdf-page)]" data-remote-keys="">
      <div className="absolute inset-0 overflow-hidden" data-web-surface=""
       style={{ touchAction: "none" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onWheel={onWheel}

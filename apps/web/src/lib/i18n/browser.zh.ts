@@ -44,10 +44,8 @@ export const BROWSER_ZH: Record<string, string> = {
   "You have this page. The agent waits.": "现在由你使用此页面，智能体在等待。",
   "An agent is using this page": "智能体正在使用此页面",
   "Let the agent continue": "交还给智能体",
-  "The agent's page. Click, scroll or type here to take it over.": "智能体的页面。在此点击、滚动或输入即可接管。",
   "The agent's browser on {pc}, with a profile of its own: not this browser's cookies or sign-ins": "{pc} 上的智能体浏览器，使用自己的配置文件，不使用此浏览器的 Cookie 和登录信息",
   "The agent's browser on {pc} shows this site while an agent drives it.": "智能体操作此网站时，由 {pc} 上的智能体浏览器显示。",
-  "Starting the agent's browser…": "正在启动智能体的浏览器…",
   "Opening {site}…": "正在打开 {site}…",
   "Generating reply…": "正在生成回复…",
   "Reply complete": "回复完成",
@@ -142,4 +140,7 @@ export const BROWSER_ZH: Record<string, string> = {
   "Open session to sign in again": "打开会话重新登录",
   "Import another profile": "再导入一个配置",
   "Local tab, host, or Chrome": "本地标签页、主机或 Chrome",
+  "Metrics": "指标",
+  "Mirror metrics": "镜像指标",
+  "{count} degraded": "{count} 个降级占位",
 };

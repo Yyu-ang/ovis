@@ -36,7 +36,7 @@ export interface BrowserControlView {
 
 /**
  * `pauseHidden`: nothing is read while this window is hidden (minimized, another browser tab in front), as for a paired
- * PC's page, whose frames cross the relay. What was read is forgotten whenever reading stops, and once the panel is
+ * PC's page, whose mirror crosses the relay. What was read is forgotten whenever reading stops, and once the panel is
  * closed: the page shows, and takes input, only as a read made since answers it.
  */
 export function useBrowserControl(panelId: string | null, requests: Requests = host.browser, pauseHidden = false): BrowserControlView {
@@ -59,7 +59,7 @@ export function useBrowserControl(panelId: string | null, requests: Requests = h
         if (stop.signal.aborted) return;
         // a closed panel has no control to read; the panel itself leaves through the panel store
         if (error instanceof ApiError && error.code === "browser_panel_closed") { setRead(null); return; }
-        // A restarted host starts a new sequence. A cursor from the previous host can stall the first fresh frame.
+        // A restarted host starts a new sequence. A cursor from the previous host can stall the first fresh state.
         retry = setTimeout(() => next(), RETRY_MS);
       });
     };

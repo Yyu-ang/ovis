@@ -29,11 +29,8 @@ const LAST: Record<Held, ControlAction | null> = {
   started: null,
 };
 
-const FRAME = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800"><rect width="1280" height="800" fill="#fff"/><rect x="80" y="72" width="520" height="56" rx="6" fill="#1f2328"/><rect x="80" y="168" width="1120" height="18" rx="4" fill="#d0d7de"/><rect x="80" y="208" width="960" height="18" rx="4" fill="#d0d7de"/><rect x="80" y="248" width="1040" height="18" rx="4" fill="#d0d7de"/><rect x="80" y="320" width="200" height="48" rx="8" fill="#0969da"/></svg>')}`;
-
 const state = (held: Held): ControlState => ({
   seq: 1,
-  frame: { data: FRAME, width: 1280, height: 800 },
   control: {
     panel_id: "bp_000000000000000000000000", machine_id: "local", runs_in: "pc", profile: "agent", agent: { tab_id: "w1:t1", pane_id: "w1:p1" }, target_id: "target-1",
     holder: held === "person" ? "person" : "agent", ...(held === "person" ? { person_until: AT + 10_000 } : {}),
@@ -47,7 +44,7 @@ const TAB = { reloads: 0 };
 function Panel({ held, docked }: { held: Held; docked: boolean }) {
   return <WebPanel url={ADDRESS} frame={null} docked={docked} onClose={noop}
     details={(className, modal) => <BrowserPanelDetails facts={FACTS} className={className} modal={modal} />}
-    notice={<BrowserControlView state={state(held)} onInput={noop} onHandBack={noop} />} />;
+    notice={<BrowserControlView id="bp_000000000000000000000000" state={state(held)} onInput={noop} onHandBack={noop} />} />;
 }
 
 const HELD: readonly Held[] = ["agent", "person", "started"];

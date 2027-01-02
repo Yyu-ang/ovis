@@ -5,8 +5,9 @@
  * window's size and reflows as the window is resized (issue #135). A percentage zooms by
  * laying the page out at the window size divided by it. The choice is kept per PC and provider.
  */
-import { useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useT } from "../lib/i18n.ts";
+import { mirrorMetrics, type MirrorMetrics } from "../lib/mirrorMetrics.ts";
 
 /** null adapts the page to the window; a number zooms by that fraction. */
 export type WebZoom = number | null;
@@ -54,10 +55,38 @@ export function WebZoomControl({ zoom, onZoom }: { zoom: WebZoom; onZoom: (zoom:
  * Every page form -- extension co-browsing, the built-in browser, a plain web
  * page -- draws this same row above its page.
  */
-export function WebPageToolbar({ zoom, onZoom }: { zoom: WebZoom; onZoom: (zoom: WebZoom) => void }) {
+export function WebPageToolbar({ zoom, onZoom, children }: { zoom: WebZoom; onZoom: (zoom: WebZoom) => void; children?: ReactNode }) {
   return (
     <div className="web-toolbar">
       <WebZoomControl zoom={zoom} onZoom={onZoom} />
+      {children}
     </div>
+  );
+}
+
+/**
+ * The DOM mirror's readout in the same toolbar row (issue #152): a toggle, and
+ * while it is on the replay's frame rate, update rate, wire bandwidth, input
+ * latency and degraded-placeholder count. It stands in the panel, never over the
+ * page, and the row wraps rather than squeezing the fit control out.
+ */
+export function MirrorMetricsControl() {
+  const t = useT();
+  const [metrics, setMetrics] = useState<MirrorMetrics>(mirrorMetrics.read());
+  useEffect(() => mirrorMetrics.subscribe(() => setMetrics(mirrorMetrics.read())), []);
+  return (
+    <span className="inline-flex min-w-0 flex-wrap items-center gap-[var(--space-2)] text-text-dim">
+      <button type="button" className="btn [@media(pointer:coarse)]:min-h-[var(--touch-target)]"
+        aria-pressed={metrics.enabled} title={t("Mirror metrics")} onClick={() => mirrorMetrics.toggle()}>
+        {t("Metrics")}
+      </button>
+      {metrics.enabled && (
+        <span className="whitespace-nowrap tabular-nums" role="status" aria-label={t("Mirror metrics")}>
+          {metrics.fps} fps · {metrics.updatesPerSec}/s · {metrics.kbPerSec} KB/s
+          {metrics.latencyMs !== null && <> · {metrics.latencyMs} ms</>}
+          {metrics.degraded > 0 && <> · {t("{count} degraded", { count: metrics.degraded })}</>}
+        </span>
+      )}
+    </span>
   );
 }

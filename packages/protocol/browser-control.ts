@@ -14,6 +14,10 @@
  *   user's own browser profile are used, and the agent never reaches another tab: one control is one page
  *   (`target_id`).
  * - `agent`: the pane that started it. Only the key that start returned drives it (the server keeps its sha256).
+ * The panel shows the page as a DOM mirror (rrweb events, `RrwebBatch`), recorded in the page
+ * itself by the shared recorder: the built-in browser's page and an authorized existing tab
+ * mirror the same way, and no screencast is drawn. Canvas and video, which a DOM mirror cannot
+ * carry, are marked degraded in the recording and shown as placeholders, never as frames.
  * - `holder`: who has the page now. `person` from the moment the person uses the page in the panel until they hand it
  *   back or leave it alone for `PERSON_HOLD_MS`, or from the moment they take it until they hand it back, however long
  *   that is. Meanwhile the agent can neither act on the page nor learn what is on it: its actions, reads and
@@ -29,10 +33,10 @@
  * - The person's side (input, hand-back) is answered only for a request with an Origin header, as an Ovis window's
  *   are, or one through the relay, and never one that carries the agent's key or names an SDK caller
  *   (`browser_control_person_only`). A program that forges a window's request is not told apart from a window. A device
- *   that drives this PC, through the relay or over the network too, sees the page's frames and may take it over, as it
+ *   that drives this PC, through the relay or over the network too, sees the page's mirror and may take it over, as it
  *   may type into its terminals; a device that only watches sees who holds the page and what was done, never the page.
  * - While the person holds the page, a caller that may be an agent (one that names an SDK caller, or a program on this
- *   PC that is no window) reads of the control who holds it and since when, with no address, title or frame. No agent
+ *   PC that is no window) reads of the control who holds it and since when, with no address, title or mirror. No agent
  *   ends the control, starts a new one or closes the panel then (`browser_control_paused`).
  *
  * The agent may also speak the Chrome DevTools Protocol to its page, for a tool that drives a browser by it
@@ -49,7 +53,7 @@
 import { browserPanelUrl } from "./browser-panel.ts";
 
 /**
- * `<panel>/control`: GET reads (`?after=<seq>` waits for a change; `?frame=0` leaves the image out), POST starts,
+ * `<panel>/control`: GET reads (`?after=<seq>` waits for a change), POST starts,
  * DELETE ends.
  */
 export const CONTROL_SEGMENT = "control";
@@ -59,7 +63,7 @@ export const ACT_SEGMENT = "act";
 export const INPUT_SEGMENT = "input";
 /** `<panel>/control/hand-back`: the person gives the page back to the agent. */
 export const HAND_BACK_SEGMENT = "hand-back";
-/** `<panel>/control/rrweb`: the rrweb event stream of an authorized existing tab (`RrwebBatch`), long-polled with `?after=`. */
+/** `<panel>/control/rrweb`: the page's rrweb event stream (`RrwebBatch`), long-polled with `?after=`. */
 export const RRWEB_SEGMENT = "rrweb";
 export const KEY_HEADER = "x-ovis-browser-key";
 
@@ -123,32 +127,37 @@ export interface BrowserControl {
   started_at: number;
 }
 
-/** The newest frame of the page, a JPEG as a data URL, with the page's size it was drawn at. */
-export interface ControlFrame {
-  data: string;
-  width: number;
-  height: number;
-}
-
 /**
- * GET `<panel>/control/rrweb?after=<seq>`: rrweb events (https://github.com/rrweb-io/rrweb) recorded in an
- * authorized existing browser tab by the Ovis extension, for live replay in the Web view instead of a
- * screencast. `seq` counts every event the host accepted for this panel; a read answers the events after
- * `after`, waiting up to CONTROL_WAIT_MS for more. `reset` means the events start again from a Meta and
- * FullSnapshot pair (a new recording, a reload, or a cursor the host no longer holds): discard the old
- * replay before applying them. Events are opaque here; only the replay validates their shape.
+ * GET `<panel>/control/rrweb?after=<seq>`: rrweb events (https://github.com/rrweb-io/rrweb) recorded in the
+ * page by the shared DOM-mirror recorder -- in an authorized existing tab by the extension, in the
+ * built-in browser by injection -- for live replay in the Web view. `seq` counts every event the host
+ * accepted for this panel; a read answers the events after `after`, waiting up to CONTROL_WAIT_MS for
+ * more, with superseded scroll and animation samples already coalesced away. `reset` means the events
+ * start again from a Meta and FullSnapshot pair (a new recording, a reload, or a cursor the host no
+ * longer holds): discard the old replay before applying them. Events are opaque here; only the replay
+ * validates their shape.
+ *
+ * Image data URLs travel once per client: in the events they are replaced by `ovis-asset:<hash>`
+ * references, and `assets` carries the data URL of each referenced hash the client did not name in
+ * its `have` list (the hashes its bounded cache already holds). A reference the client cannot
+ * resolve is answered by re-reading from a reset with an empty `have`.
  */
 export interface RrwebBatch {
   seq: number;
   reset: boolean;
   events: unknown[];
+  /** data URLs by asset hash, for the references in `events` the client did not already hold */
+  assets?: Record<string, string>;
+  /** canvas/video nodes the latest snapshot marked degraded: shown as placeholders, counted */
+  degraded?: { canvas: number; video: number };
+  /** this batch's size on the wire, gzipped as the route answers it: the panel's bandwidth readout */
+  bytes?: number;
 }
 
-/** GET `<panel>/control`: `seq` grows with every change of the control, its frame included. */
+/** GET `<panel>/control`: `seq` grows with every change of the control. The page itself is the rrweb stream. */
 export interface ControlState {
   seq: number;
   control: BrowserControl | null;
-  frame: ControlFrame | null;
 }
 
 /**
@@ -207,9 +216,9 @@ export type ActionResult =
  * Where in the recorded page the person acted, for a co-browsed tab (the rrweb replay): the rrweb
  * mirror node id of the element under the pointer (or last clicked, for typing), its tag name as a
  * stale-id guard, and for a click the point inside that element as fractions of its box. The
- * extension resolves the id in the original tab (record.mirror) and acts on that node, so the
- * replay's size never shifts a click onto a neighbour. Absent for the agent browser's page, which
- * the person drives by coordinates in CONTROL_VIEWPORT.
+ * recorder resolves the id in the page (record.mirror) and acts on that node, so the
+ * replay's size never shifts a click onto a neighbour. Absent only for input that names no
+ * node, which the built-in page takes by coordinates in CONTROL_VIEWPORT.
  */
 export interface PersonNode { nodeId: number; nodeTag: string; fx?: number; fy?: number }
 
