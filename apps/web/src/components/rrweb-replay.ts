@@ -39,6 +39,54 @@ export const waapiPlugin: ReplayPlugin = {
   },
 };
 
+export const IMAGE_TAG = "ovis-image";
+
+export interface ImagePatch {
+  id: number;
+  src?: string;
+  poster?: string;
+  href?: string;
+  backgroundImage?: string;
+}
+
+/**
+ * Images the extension could only capture after the snapshot/mutation that named them (a lazy
+ * or streaming image finishing loading, a CSS background fetched in the tab) arrive as custom
+ * events carrying a data URL captured in the signed-in tab (issue #148): relative, `blob:` and
+ * session-bound image URLs cannot load from the Ovis origin, so the replay must not be left
+ * pointing at them. The handler stays self-contained (no closure over module state) so the
+ * extension acceptance can inject this exact code into its replay page.
+ */
+export const imagePlugin: ReplayPlugin = {
+  handler: (event, _isSync, { replayer }): void => {
+    const custom = event as { type: number; data?: { tag?: string; payload?: {
+      id?: unknown; src?: unknown; poster?: unknown; href?: unknown; backgroundImage?: unknown;
+    } } };
+    if (custom.type !== 5 || custom.data?.tag !== "ovis-image") return;
+    const patch = custom.data.payload;
+    if (!patch || typeof patch.id !== "number") return;
+    const node = replayer.getMirror().getNode(patch.id) as (HTMLElement & {
+      src?: string; poster?: string; removeAttribute?: (name: string) => void;
+      setAttribute?: (name: string, value: string) => void;
+    }) | null;
+    if (!node) return;
+    const usable = (value: unknown): value is string =>
+      typeof value === "string" && value.length <= 1_000_000
+      && (value.startsWith("data:image/") || value.startsWith("https://"));
+    if (usable(patch.src) && node.tagName === "IMG") {
+      // A surviving srcset would outrank the captured src and reload the broken original.
+      node.removeAttribute?.("srcset");
+      node.src = patch.src;
+    }
+    if (usable(patch.poster) && node.tagName === "VIDEO") node.poster = patch.poster;
+    if (usable(patch.href) && node.tagName === "image") node.setAttribute?.("href", patch.href);
+    if (typeof patch.backgroundImage === "string" && patch.backgroundImage.length <= 1_000_000
+      && /^url\("(?:data:image\/|https:\/\/)/.test(patch.backgroundImage) && node.style) {
+      node.style.backgroundImage = patch.backgroundImage;
+    }
+  },
+};
+
 export function replayConfig(root: HTMLElement) {
   return {
     root,
@@ -49,7 +97,7 @@ export function replayConfig(root: HTMLElement) {
     triggerFocus: false,
     pauseAnimation: false,
     useVirtualDom: false,
-    plugins: [waapiPlugin],
+    plugins: [waapiPlugin, imagePlugin],
   };
 }
 

@@ -72,6 +72,16 @@ and virtualized history can restrict what it can read. ChatGPT is experimental.
 Neither a successful extension install nor a public homepage load proves signed-in
 chat support.
 
+Images display in the replay as they do in the tab. Relative, `blob:` and
+session-bound image URLs cannot load from the Ovis origin, so the content script
+captures each recorded image in the tab itself — `<img>` (including `srcset` and
+`<picture>`), CSS backgrounds, video posters and SVG images, in the first snapshot
+and as streaming or lazy images arrive — as a data URL capped at about 512 KiB and
+1024 pixels on a side, aspect preserved. An image whose pixels the tab cannot read
+(cross-origin without CORS) is sent as its absolute URL instead, which public and
+signed URLs still load from. Captured images travel in the same sealed stream as the
+rest of the page; no new permission is involved.
+
 Motion replays with the page: CSS animations and transitions run in the replay,
 streaming text and other DOM changes land as they happen, and running Web Animations
 (`element.animate()`) are sampled in the tab (transform and opacity, 20 times a
