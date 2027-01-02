@@ -13,7 +13,7 @@ import { Turn } from "./ChatTurn.tsx";
 import { Composer } from "./Composer.tsx";
 import { ComposerNotices, COMPOSER_NOTICE_ACTION_CLASS, type ComposerNoticeRow } from "./ComposerNotices.tsx";
 import type { ConversationTurn } from "../../../../packages/protocol/protocol.ts";
-import { WebZoomControl, useWebZoom } from "./WebZoom.tsx";
+import { WebPageToolbar, useWebZoom } from "./WebZoom.tsx";
 import { serverIdOfPath } from "../lib/shellMode.ts";
 import { keepSelection, readKeptSelection } from "../lib/keptWebSelection.ts";
 import { inAndroidApp } from "../lib/nativeApp.ts";
@@ -305,11 +305,11 @@ function ConnectedChat({ id, pane, active, driven, provider, standalone = false,
   </aside>;
   if (view === "web") return (
     <section className="web-ai-panel min-h-0 w-full flex-auto text-sm" aria-label={site} data-session={id}>
+      <WebPageToolbar zoom={zoom} onZoom={setZoom} />
       <div className="web-ai-frame relative flex min-h-0 flex-auto flex-col overflow-hidden">
         {external
           ? <RrwebView id={id} active={active} onInput={driven.input} zoom={zoom} />
           : driven.state?.control && <BrowserControlView state={driven.state} onInput={driven.input} zoom={zoom} {...(agent && { onHandBack: handBack })} touchInput />}
-        <div className="web-zoom-overlay"><WebZoomControl zoom={zoom} onZoom={setZoom} /></div>
         {(status === "generating" || alertText || agent) && <div className="web-status-overlay" role="status">
           <span className="min-w-0 truncate" role="status">{alertText || statusText(status, site, t)}</span>
           {status === "generating" && <button type="button" className="btn" disabled={busy || !destinationKnown}
