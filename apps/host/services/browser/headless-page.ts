@@ -26,6 +26,7 @@ import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { CONTROL_VIEWPORT, MAX_VIEWPORT, MIN_VIEWPORT, type ControlFrame, type PersonInput } from "../../../../packages/protocol/browser-control.ts";
+import { MIRROR_BINDING, MIRROR_WORLD, mirrorScript } from "./dom-mirror.ts";
 
 /** A message of the DevTools Protocol that answers nothing: an event of the browser, or with `sessionId` of a session. */
 export interface CdpEvent { readonly method: string; readonly params: Record<string, unknown>; readonly sessionId?: string }
@@ -88,7 +89,7 @@ export interface ControlledPage {
 export interface PageEvents {
   /** each frame the browser draws of the page */
   readonly onFrame: (frame: ControlFrame) => void;
-  /** one rrweb event recorded in an authorized existing tab; absent for the agent browser, which sends frames */
+  /** one rrweb event recorded in the page, by the shared DOM-mirror recorder (dom-mirror.ts) */
   readonly onRrweb?: ((event: unknown) => void) | undefined;
   /** the page or its browser ended without being closed */
   readonly onExit: () => void;
@@ -452,7 +453,7 @@ async function startBrowser(profile: string): Promise<Running> {
 }
 
 /** A tab of the running browser for one control; `released` is told once it is closed. */
-async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh: boolean, released: () => void): Promise<ControlledPage> {
+async function openTab(running: Running, { onFrame, onRrweb, onExit }: PageEvents, fresh: boolean, released: () => void): Promise<ControlledPage> {
   const { pipe } = running;
   const offs: (() => void)[] = [];
   /** the windows the page opened, and theirs: closed with it */
@@ -496,10 +497,45 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
     // only serialises their waits on a cold start's critical path
     await Promise.all([
       call("Page.enable"),
+      call("Runtime.enable"),
       call("Emulation.setFocusEmulationEnabled", { enabled: true }),
       setView(),
       call("Page.setLifecycleEventsEnabled", { enabled: true }).catch(() => undefined),
     ]);
+    // The DOM mirror (issue #152): the shared recorder is injected into an isolated
+    // world on every new document, so navigation and reload re-record a fresh
+    // Meta + FullSnapshot by themselves. Its events return over a Runtime binding
+    // added to each new mirror world as the browser announces it; the recorder
+    // queues until the binding lands.
+    let mirrorContext: number | undefined;
+    const mirrorEvaluate = async (expression: string): Promise<unknown> => {
+      const answer = await call("Runtime.evaluate", {
+        expression, returnByValue: true, awaitPromise: true,
+        ...(mirrorContext === undefined ? {} : { contextId: mirrorContext }),
+      });
+      if (answer["exceptionDetails"] !== undefined) throw new Error("the mirror refused the input");
+      return (answer["result"] as { value?: unknown }).value;
+    };
+    offs.push(
+      pipe.on("Runtime.executionContextCreated", (params) => {
+        const context = params["context"] as { id: number; name?: string; auxData?: { frameId?: string; isDefault?: boolean } };
+        // the mirror world exists in every frame; only the main frame's records
+        if (context.name !== MIRROR_WORLD || context.auxData?.frameId !== targetId) return;
+        mirrorContext = context.id;
+        void call("Runtime.addBinding", { name: MIRROR_BINDING, executionContextId: context.id }).catch(() => undefined);
+      }, sessionId),
+      pipe.on("Runtime.executionContextDestroyed", (params) => {
+        if (params["executionContextId"] === mirrorContext) mirrorContext = undefined;
+      }, sessionId),
+      pipe.on("Runtime.bindingCalled", (params) => {
+        if (params["name"] !== MIRROR_BINDING || typeof params["payload"] !== "string") return;
+        let events: unknown;
+        try { events = JSON.parse(params["payload"]); } catch { return; }
+        if (!Array.isArray(events)) return;
+        for (const event of events) onRrweb?.(event);
+      }, sessionId),
+    );
+    await call("Page.addScriptToEvaluateOnNewDocument", { source: mirrorScript(), worldName: MIRROR_WORLD });
     let url = "about:blank";
     let title = "";
     const look = async (): Promise<void> => {
@@ -634,6 +670,32 @@ async function openTab(running: Running, { onFrame, onExit }: PageEvents, fresh:
       },
       async screenshot() {
         return (await call("Page.captureScreenshot", { format: "png" }))["data"] as string;
+      },
+      async requestSnapshot() {
+        await mirrorEvaluate("globalThis.__ovisMirror?.restart()");
+      },
+      // Node-addressed input from the replay: the recorder resolves the rrweb node
+      // id in the page, and the act itself is trusted CDP input at that node where
+      // the browser can give it (click, keys, text), so the page sees a real user.
+      async personInput(input) {
+        const action = JSON.stringify(input);
+        if (input.kind === "click") {
+          const at = await mirrorEvaluate(`globalThis.__ovisMirror?.nodeRect(${action})`) as { x: number; y: number } | null;
+          if (!at) throw new Error("Unavailable");
+          await mouse("mouseMoved", at.x, at.y);
+          await mouse("mousePressed", at.x, at.y, { button: "left", clickCount: 1 });
+          await mouse("mouseReleased", at.x, at.y, { button: "left", clickCount: 1 });
+          await look().catch(() => undefined);
+        } else if (input.kind === "scroll") {
+          await mirrorEvaluate(`globalThis.__ovisMirror?.scrollAction(${action})`);
+        } else if (input.kind === "text") {
+          await mirrorEvaluate(`globalThis.__ovisMirror?.focus(${action})`);
+          await call("Input.insertText", { text: input.text });
+        } else if (input.kind === "press") {
+          await mirrorEvaluate(`globalThis.__ovisMirror?.focus(${action})`);
+          await key(input.key);
+          await look().catch(() => undefined);
+        }
       },
       async setViewport(width, height) {
         const next = {
