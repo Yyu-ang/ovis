@@ -9,7 +9,7 @@ let page: Page | undefined;
 afterEach(async () => { await page?.close(); page = undefined; });
 
 const driven = (seq: number): ControlState => ({
-  seq, frame: { data: "data:image/jpeg;base64,AA", width: 1280, height: 800 },
+  seq,
   control: { panel_id: "p1", machine_id: "local", runs_in: "pc", profile: "agent", agent: { tab_id: "t1", pane_id: "t1:p1" }, target_id: "x", holder: "agent", url: "https://example.com/", title: "", last_action: null, started_at: 1 },
 });
 
@@ -90,7 +90,7 @@ it("keeps reading while the window is hidden where not asked to pause", async ()
   expect(reads[1]!.signal?.aborted).toBe(false);
 });
 
-it("drops the previous host's frame cursor on reconnect", async () => {
+it("drops the previous host's cursor on reconnect", async () => {
   const { reads, requests } = server();
   const mounted = await mount(requests);
   await act(async () => reads[0]!.answer.resolve(driven(500)));

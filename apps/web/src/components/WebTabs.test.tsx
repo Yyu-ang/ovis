@@ -107,17 +107,17 @@ it("rejects credentials before opening an ordinary page and retries a failed vie
   expect(open).toHaveBeenCalledTimes(1);
 });
 
-it("reopens the same standalone browser after losing a frame stream without creating a new tab", async () => {
+it("reopens the same standalone browser after losing a control stream without creating a new tab", async () => {
   const control = {
     panel_id: "page", machine_id: "local", runs_in: "pc", profile: "agent", agent: { tab_id: "page", pane_id: "page" },
     target_id: "x", holder: "person", url: "https://example.org/", title: "", last_action: null, started_at: 1,
   } as const;
   const view = spyOn(host.browser, "viewStandalone").mockResolvedValue(control);
   restore.push(() => view.mockRestore());
-  frames.mockResolvedValueOnce({ seq: 3, control, frame: null })
-    .mockResolvedValueOnce({ seq: 4, control: null, frame: null })
+  frames.mockResolvedValueOnce({ seq: 3, control, })
+    .mockResolvedValueOnce({ seq: 4, control: null, })
     .mockImplementationOnce(() => new Promise(() => {}))
-    .mockResolvedValueOnce({ seq: 1, control, frame: null });
+    .mockResolvedValueOnce({ seq: 1, control, });
   kept.push(panel("page", control.url));
   await browserPanels.refresh();
   await show();

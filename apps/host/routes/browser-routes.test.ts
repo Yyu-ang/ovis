@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { join } from "node:path";
 import { HcConnection } from "../../../packages/hc/connection.ts";
 import { FakeHcCore } from "../../../packages/hc/core.fake.ts";
-import { KEY_HEADER, type ControlFrame, type ControlState } from "../../../packages/protocol/browser-control.ts";
+import { KEY_HEADER, type ControlState } from "../../../packages/protocol/browser-control.ts";
 import { BROWSER_PANELS_PATH } from "../../../packages/protocol/browser-panel.ts";
 import { withEnv, withTempDir } from "../../../packages/protocol/fs-test-helpers.ts";
 import { createHttpTransport, createNativeClient, type NativeClient } from "../../../packages/sdk/core.ts";
@@ -282,7 +282,7 @@ it("has an agent's control routes on the server as it is made, refusing what nam
   served(async ({ sdk, ask }) => {
     const { panel } = await sdk.browser.open("t1", PAGE);
     const at = `${BROWSER_PANELS_PATH}/${panel.id}/control`;
-    expect(await sdk.browser.controlState(panel.id)).toMatchObject({ control: null, frame: null });
+    expect((await sdk.browser.controlState(panel.id)).control).toBeNull();
     expect(await Promise.all([
       ask(`${at}/act`, { ...post({ action: { kind: "read" } }), headers: { "content-type": "application/json", "x-herdr-machine": "1", [KEY_HEADER]: "k" } }),
       ask(at, { ...post({ pane_id: "t9" }), headers: { "content-type": "application/json", "x-herdr-machine": "1" } }),
@@ -314,7 +314,7 @@ const click = { method: "POST", body: { input: { kind: "click", x: 1, y: 1 } } }
 /** The panel of pane `t1`, whose page only records, and its control's routes as they answer whoever asks. */
 async function controlled({ origin, token, context, sdk }: Served) {
   const navigated: string[] = [];
-  let frame: ((shown: ControlFrame) => void) | null = null;
+  let mirror: ((event: unknown) => void) | null = null;
   const page = (): ControlledPage => ({
     targetId: "target-1", wire: fakeWire("target-1").wire, url: () => PAGE, title: () => "App",
     navigate: async (to) => { navigated.push(to); }, evaluate: async () => ({ url: PAGE, title: "App", text: "", cut: false, elements: [] }),
@@ -323,7 +323,7 @@ async function controlled({ origin, token, context, sdk }: Served) {
   });
   const { browserPanels, core } = context.services;
   const controls = new BrowserControls({ panels: browserPanels!, machines: () => core.machines!.list(), localSnapshot: core.passiveSnapshot,
-    openPage: async ({ onFrame }) => { frame = onFrame; return page(); } });
+    openPage: async ({ onRrweb }) => { mirror = onRrweb; return page(); } });
   const call = async (path: string, who: Who, init: { method?: string; body?: unknown; key?: string } = {}): Promise<Answer> => {
     const headers = new Headers({ host: new URL(origin).host, "x-herdr-machine": "1", ...who.headers });
     if (who.sameOrigin) headers.set("sec-fetch-site", "same-origin");
@@ -341,10 +341,10 @@ async function controlled({ origin, token, context, sdk }: Served) {
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
   const { panel } = await sdk.browser.open("t1", PAGE);
-  return { controls, panel, at: `${BROWSER_PANELS_PATH}/${panel.id}/control`, navigated, show: (shown: ControlFrame): void => frame!(shown), call };
+  return { controls, panel, at: `${BROWSER_PANELS_PATH}/${panel.id}/control`, navigated, show: (event: unknown): void => mirror!(event), call };
 }
 
-it("keeps an agent's control to this PC and its loopback, the page's frames to devices that drive, and the hold to the person", () =>
+it("keeps an agent's control to this PC and its loopback, the page's mirror to devices that drive, and the hold to the person", () =>
   served(async (server) => {
     const { context, sdk } = server;
     const { controls, panel, at, navigated, show, call } = await controlled(server);
@@ -387,7 +387,7 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     const pageRead = await call(aiPath + "/control", { sameOrigin: true });
     expect(pageRead.body).toMatchObject({ control: { title: "App" } });
     const hidden = await call(aiPath + "/control", {});
-    expect(hidden.body).toMatchObject({ frame: null, control: { url: "", title: "" } });
+    expect(hidden.body).toMatchObject({ control: { url: "", title: "" } });
     const rename = { method: "POST", body: { label: "Research" } };
     expect((await call(aiPath + "/tab", {}, rename)).status).toBe(403);
     expect((await call(aiPath + "/tab", relay, rename)).body).toMatchObject({ panel: { label: "Research" } });
@@ -448,13 +448,16 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     }
     expect(navigated).toEqual([PAGE, "https://example.com/", "http://localhost:5173/next"]);
 
-    // M1: frames to a device that drives, through the relay too; never to one that only watches
-    show({ data: `data:image/jpeg;base64,${"A".repeat(120_000)}`, width: 1280, height: 800 });
-    const framed = (answer: Answer): number | undefined => (answer.body["frame"] as ControlFrame | null)?.data.length;
-    expect(framed(await call(at, relay))).toBe(120_023);
-    expect(framed(await call(at, { auth: `Device ${watcher.token}` }))).toBeUndefined();
+    // M1: the mirror to a device that drives, through the relay too; never to one
+    // that only watches, and never to the agent whose page it is
+    show({ type: 4, timestamp: 1, data: { href: PAGE, width: 1280, height: 800 } });
+    show({ type: 2, timestamp: 2, data: { node: { type: 0, childNodes: [] } } });
+    const mirrored = await call(`${at}/rrweb`, relay);
+    expect(mirrored.status).toBe(200);
+    expect(mirrored.body["events"]).toHaveLength(2);
+    expect((await call(`${at}/rrweb`, { auth: `Device ${watcher.token}` })).status).toBe(403);
     expect((await call(at, { auth: `Device ${watcher.token}` })).body["control"]).toMatchObject({ holder: "agent" });
-    expect(framed(await call(`${at}?frame=0`, {}))).toBeUndefined();
+    expect((await call(`${at}/rrweb`, {}, { key })).status).toBe(403);
 
     // M3: only the person's side takes the page and hands it back
     expect(code(await call(`${at}/input`, {}, click))).toBe("403 browser_control_person_only");
@@ -467,10 +470,10 @@ it("keeps an agent's control to this PC and its loopback, the page's frames to d
     expect(code(await call(`${at}/hand-back`, { window: true }, { method: "POST" }))).toBe("200 ok");
     expect(code(await call(`${at}/act`, {}, { method: "POST", body: { action: { kind: "press", key: "a" } }, key }))).toBe("200 ok");
 
-    // M2: the state the CLI and MCP hand an agent carries no image
+    // M2: the state the CLI and MCP hand an agent carries no page content
     (context.services as unknown as { browserControls: BrowserControls }).browserControls = controls;
-    const surfaced = await invokeSurface(sdk as never, "browser.state", { panelId: panel.id }) as { frame: ControlFrame | null };
-    expect(surfaced.frame).toBeNull();
+    const surfaced = await invokeSurface(sdk as never, "browser.state", { panelId: panel.id }) as Record<string, unknown>;
+    expect(surfaced["frame"]).toBeUndefined();
     expect(JSON.stringify(surfaced).length).toBeLessThan(2_000);
     controls.stop();
   }));
@@ -495,13 +498,13 @@ it("tells an agent of a page the person holds nothing but that they hold it, and
   served(async (server) => {
     const { at, show, call } = await controlled(server);
     await call(at, {}, { method: "POST", body: { pane_id: "t1" } });
-    show({ data: "data:image/jpeg;base64,AAAA", width: 1280, height: 800 });
+    show({ type: 2, timestamp: 1, data: { node: { type: 0, childNodes: [] } } });
     const told = async (who: Who) => {
-      const { control, frame } = (await call(at, who)).body as unknown as ControlState;
-      return { holder: control?.holder, url: control?.url, title: control?.title, framed: frame !== null };
+      const { control } = (await call(at, who)).body as unknown as ControlState;
+      return { holder: control?.holder, url: control?.url, title: control?.title };
     };
-    const page = { url: PAGE, title: "App", framed: true };
-    const nothing = { url: "", title: "", framed: false };
+    const page = { url: PAGE, title: "App" };
+    const nothing = { url: "", title: "" };
 
     for (const [name, who] of [...agents, ...windows]) expect([name, await told(who)]).toEqual([name, { holder: "agent", ...page }]);
     expect(code(await call(`${at}/input`, { window: true }, click))).toBe("200 ok");

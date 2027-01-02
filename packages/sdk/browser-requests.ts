@@ -73,18 +73,21 @@ export function browserRequests(ask: Ask, base: string = BROWSER_PANELS_PATH) {
       const query = tabId === undefined ? "" : `?tab_id=${encodeURIComponent(tabId)}`;
       return (await ask<BrowserPanelClosed>(one(id, query), { method: "DELETE", headers: FROM_APP, ...(signal && { signal }) })).panel;
     },
-    /**
-     * The panel's control and, with `frame`, its newest frame; with `after`, once they differ from the state numbered
-     * `after` (or ~25 s). Without `frame` the image (about 100 KB) is left out.
-     */
-    controlState(id: string, after?: number, signal?: AbortSignal, frame = true): Promise<ControlState> {
-      const query = [...(after === undefined ? [] : [`after=${after}`]), ...(frame ? [] : ["frame=0"])].join("&");
-      return ask<ControlState>(one(id, `/${CONTROL_SEGMENT}${query === "" ? "" : `?${query}`}`), read(signal));
-    },
-    /** The authorized tab's rrweb events after `after` (or from its last full snapshot), waiting ~25 s for more. */
-    rrweb(id: string, after?: number, signal?: AbortSignal): Promise<RrwebBatch> {
+    /** The panel's control; with `after`, once it differs from the state numbered `after` (or ~25 s). */
+    controlState(id: string, after?: number, signal?: AbortSignal): Promise<ControlState> {
       const query = after === undefined ? "" : `?after=${after}`;
-      return ask<RrwebBatch>(one(id, `/${CONTROL_SEGMENT}/${RRWEB_SEGMENT}${query}`), read(signal));
+      return ask<ControlState>(one(id, `/${CONTROL_SEGMENT}${query}`), read(signal));
+    },
+    /**
+     * The page's rrweb events after `after` (or from its last full snapshot), waiting ~25 s for more.
+     * `have` names the asset hashes the caller's cache holds, so their data URLs are not sent again.
+     */
+    rrweb(id: string, after?: number, signal?: AbortSignal, have?: readonly string[]): Promise<RrwebBatch> {
+      const query = [
+        ...(after === undefined ? [] : [`after=${after}`]),
+        ...(have === undefined || have.length === 0 ? [] : [`have=${have.join(".")}`]),
+      ].join("&");
+      return ask<RrwebBatch>(one(id, `/${CONTROL_SEGMENT}/${RRWEB_SEGMENT}${query === "" ? "" : `?${query}`}`), read(signal));
     },
     async viewStandalone(id: string, signal?: AbortSignal): Promise<BrowserControl> {
       return (await ask<{ control: BrowserControl }>(one(id, `/${CONTROL_SEGMENT}`), post({ op: "view" }, {}, signal))).control;

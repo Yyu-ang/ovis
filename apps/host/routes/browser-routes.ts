@@ -90,10 +90,9 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
       const windowRead = personCaller(route) || (!request.headers.has(KEY_HEADER) && request.headers.get("sec-fetch-site") === "same-origin");
       if (state.control && panels.get(id).owners[0]?.placement === "standalone" &&
           (permissions.readOnly || !windowRead || fromSdkCaller(request.headers))) {
-        return jsonResponse({ ...state, control: { ...state.control, url: "", title: "" }, frame: null }, 200, NO_STORE);
+        return jsonResponse({ ...state, control: { ...state.control, url: "", title: "" } }, 200, NO_STORE);
       }
-      const framed = url.searchParams.get("frame") !== "0" && !permissions.readOnly;
-      return jsonResponse((framed ? state : { ...state, frame: null }) satisfies ControlState, 200, NO_STORE);
+      return jsonResponse(state satisfies ControlState, 200, NO_STORE);
     }
     if (method === "POST") {
       const given = await body();
@@ -121,7 +120,7 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
   if (rest.length === 1 && rest[0] === RRWEB_SEGMENT) {
     setRequestRoute(`${BROWSER_PANELS_PATH}/:id/${CONTROL_SEGMENT}/${RRWEB_SEGMENT}`);
     if (method !== "GET") return fail("method_not_allowed", "Use GET", 405);
-    // The recorded page is the person's to see, as its frame is: never an agent, an SDK caller or a watcher.
+    // The recorded page is the person's to see: never an agent, an SDK caller or a watcher.
     const windowRead = personCaller(route) || (!request.headers.has(KEY_HEADER) && request.headers.get("sec-fetch-site") === "same-origin");
     if (!windowRead || permissions.readOnly || fromSdkCaller(request.headers)) {
       throw new BrowserPanelRefused("browser_control_person_only");
@@ -129,7 +128,9 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
     const after = url.searchParams.get("after");
     const seq = after === null ? undefined : Number(after);
     if (seq !== undefined && !Number.isSafeInteger(seq)) return fail("invalid_query", "after is a whole number", 400);
-    return jsonResponse(await controls.rrweb(id, seq, request.signal) satisfies RrwebBatch, 200, NO_STORE);
+    // the asset hashes the window's cache already holds, so their data URLs are not sent again
+    const have = new Set((url.searchParams.get("have") ?? "").split(".").filter((hash) => /^[0-9a-f]{16}$/.test(hash)).slice(0, 256));
+    return jsonResponse(await controls.rrweb(id, seq, request.signal, have) satisfies RrwebBatch, 200, NO_STORE);
   }
   if (rest.length === 1 && rest[0] === "web-ai") {
     setRequestRoute(`${BROWSER_PANELS_PATH}/:id/${CONTROL_SEGMENT}/web-ai`);

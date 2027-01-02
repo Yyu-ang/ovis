@@ -21,7 +21,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   CONTROL_WAIT_MS, KEY_HEADER, MAX_READ_ELEMENTS, MAX_READ_TEXT, PERSON_HOLD_MS, controlUrl,
-  type ActionResult, type AgentAction, type BrowserControl, type ControlAction, type ControlAgent, type ControlFrame,
+  type ActionResult, type AgentAction, type BrowserControl, type ControlAction, type ControlAgent,
   type ControlStarted, type ControlState, type PageRead, type PersonInput, type RrwebBatch,
 } from "../../../../packages/protocol/browser-control.ts";
 import { isWebAiUrl, webAiProvider, type WebAiCommand, type WebAiSelected, type WebAiState } from "../../../../packages/protocol/web-ai.ts";
@@ -33,6 +33,7 @@ import { AgentCdpServer, type CdpConnection } from "./agent-cdp-server.ts";
 import { BrowserPanelRefused, type BrowserPanels } from "./browser-panels.ts";
 import type { ControlledPage, OpenPage } from "./headless-page.ts";
 import { findElementScript, readPageScript } from "./page-scripts.ts";
+import { coalesceEvents, extractAssets } from "./mirror-stream.ts";
 
 /** Characters typed at once, and pixels scrolled at once: the person's input is honoured between two of them. */
 const TYPE_CHUNK = 32;
@@ -82,9 +83,11 @@ interface Control {
 }
 
 interface Watched {
-  seq: number; frame: ControlFrame | null; waiters: Set<() => void>;
-  /** rrweb events of an authorized tab since its last Meta + FullSnapshot; `rrBase` is the seq of the first */
+  seq: number; waiters: Set<() => void>;
+  /** rrweb events of the page since its last Meta + FullSnapshot; `rrBase` is the seq of the first */
   rrEvents: unknown[]; rrSeq: number; rrBase: number; rrBytes: number; rrMeta: unknown; rrWaiters: Set<() => void>;
+  /** canvas/video nodes the latest snapshot marked degraded */
+  rrDegraded: { canvas: number; video: number };
 }
 
 const hash = (key: string): Buffer => createHash("sha256").update(key).digest();
@@ -125,7 +128,7 @@ export class BrowserControls {
   private watch(panelId: string): Watched {
     let watched = this.watched.get(panelId);
     if (watched === undefined) {
-      watched = { seq: this.changes, frame: null, waiters: new Set(), rrEvents: [], rrSeq: 0, rrBase: 1, rrBytes: 0, rrMeta: null, rrWaiters: new Set() };
+      watched = { seq: this.changes, waiters: new Set(), rrEvents: [], rrSeq: 0, rrBase: 1, rrBytes: 0, rrMeta: null, rrWaiters: new Set(), rrDegraded: { canvas: 0, video: 0 } };
       this.watched.set(panelId, watched);
     }
     return watched;
@@ -213,11 +216,6 @@ export class BrowserControls {
         ? events => this.options.panels.extensions.open(panel.connection!.id, events)
         : this.options.openPage;
       page = await open({
-        onFrame: (frame) => {
-          if (this.controls.get(panelId) !== control) return;
-          this.watch(panelId).frame = frame;
-          this.changed(panelId);
-        },
         onRrweb: (event) => {
           if (this.controls.get(panelId) !== control) return;
           this.recordRrweb(panelId, control, event);
@@ -242,7 +240,7 @@ export class BrowserControls {
       control.inflight = stop;
       // only the navigation's commit is waited for, not its document or load: a heavy page is painted and usable
       // long before either, and holding the start (and with it the window's first read) for the load event was
-      // most of a cold open's wait. The frames are already flowing; what the page still loads, it loads in view,
+      // most of a cold open's wait. The mirror is already flowing; what the page still loads, it loads in view,
       // and a read of it says "loading" until it is ready.
       try { await page.navigate(panel.url, stop.signal, "commit"); } catch { /* the page says why itself (a dev server not up yet): the control stands */ }
       this.did(control, "navigate", { target: panel.url });
@@ -708,14 +706,14 @@ export class BrowserControls {
     if (this.controls.size === 0) this.cdp?.idle();
     control.page?.close();
     const watched = this.watch(control.panelId);
-    watched.frame = null;
     watched.rrEvents = []; watched.rrBytes = 0; watched.rrMeta = null; watched.rrBase = watched.rrSeq + 1;
+    watched.rrDegraded = { canvas: 0, video: 0 };
     for (const wake of [...watched.rrWaiters]) wake();
     this.changed(control.panelId);
   }
 
   /**
-   * One rrweb event from the authorized tab. A Meta (type 4) + FullSnapshot (type 2) pair restarts the
+   * One rrweb event from the page's recorder. A Meta (type 4) + FullSnapshot (type 2) pair restarts the
    * buffer, so a window that joins late replays from the newest full page, not from the tab's history.
    * A buffer that outgrows its cap asks the tab for a fresh recording instead of dropping incrementals
    * a replay would need.
@@ -724,6 +722,13 @@ export class BrowserControls {
     const watched = this.watch(panelId);
     const type = (event as { type?: unknown }).type;
     if (type === 4) watched.rrMeta = event;
+    const custom = event as { data?: { tag?: unknown; payload?: { canvas?: unknown; video?: unknown } } };
+    if (type === 5 && custom.data?.tag === "ovis-degraded") {
+      watched.rrDegraded = {
+        canvas: typeof custom.data.payload?.canvas === "number" ? custom.data.payload.canvas : 0,
+        video: typeof custom.data.payload?.video === "number" ? custom.data.payload.video : 0,
+      };
+    }
     if (type === 2) {
       watched.rrEvents = watched.rrMeta === null ? [] : [watched.rrMeta];
       watched.rrBytes = 0;
@@ -740,11 +745,13 @@ export class BrowserControls {
   }
 
   /**
-   * The rrweb events of the panel's authorized tab after `after`, waiting up to CONTROL_WAIT_MS for more.
+   * The rrweb events of the panel's page after `after`, waiting up to CONTROL_WAIT_MS for more.
    * A cursor the buffer no longer holds (or none) answers from the last Meta + FullSnapshot with `reset`.
+   * Superseded samples are coalesced away and image data URLs travel once per client
+   * (mirror-stream.ts); `have` names the asset hashes the client's cache already holds.
    * Only a window may ask (the route checks); an agent is never told the page this way.
    */
-  async rrweb(panelId: string, after?: number, signal?: AbortSignal): Promise<RrwebBatch> {
+  async rrweb(panelId: string, after?: number, signal?: AbortSignal, have: ReadonlySet<string> = new Set()): Promise<RrwebBatch> {
     this.options.panels.get(panelId);
     const watched = this.watch(panelId);
     const ready = (): boolean => after === undefined || watched.rrSeq > after || after >= watched.rrSeq && watched.rrEvents.length === 0 && this.controls.get(panelId) === undefined;
@@ -756,10 +763,19 @@ export class BrowserControls {
         signal?.addEventListener("abort", wake, { once: true });
       });
     }
-    if (after === undefined || after < watched.rrBase - 1 || after > watched.rrSeq) {
-      return { seq: watched.rrSeq, reset: true, events: [...watched.rrEvents] };
-    }
-    return { seq: watched.rrSeq, reset: false, events: watched.rrEvents.slice(after - watched.rrBase + 1) };
+    const reset = after === undefined || after < watched.rrBase - 1 || after > watched.rrSeq;
+    const slice = reset ? [...watched.rrEvents] : watched.rrEvents.slice(after - watched.rrBase + 1);
+    const { events, assets } = extractAssets(coalesceEvents(slice), have);
+    const batch: RrwebBatch = {
+      seq: watched.rrSeq, reset, events,
+      ...(Object.keys(assets).length === 0 ? {} : { assets }),
+      degraded: watched.rrDegraded,
+    };
+    // The route gzips answers past a kilobyte; the readout wants wire bytes, so
+    // measure the same gzip here rather than reporting the JSON's length.
+    const json = JSON.stringify(batch);
+    batch.bytes = json.length > 1024 ? Bun.gzipSync(json).length : json.length;
+    return batch;
   }
 
   /**
@@ -779,10 +795,10 @@ export class BrowserControls {
       });
     }
     const control = this.controls.get(panelId);
-    if (control === undefined && watched.waiters.size === 0 && watched.frame === null) this.watched.delete(panelId);
+    if (control === undefined && watched.waiters.size === 0) this.watched.delete(panelId);
     // shown first: a hold it finds lapsed is a change of its own, counted in the seq answered
     const shown = control === undefined ? null : this.shown(control, agent);
-    return { seq: watched.seq, control: shown, frame: shown === null || (agent && shown.holder === "person") ? null : watched.frame };
+    return { seq: watched.seq, control: shown };
   }
 
   /** Ends each control whose panel or agent pane is gone. */

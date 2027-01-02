@@ -2,9 +2,9 @@
  * The web panel's place in the app: the page lib/useWebPanel.ts shows, drawn by WebPanel, as the browser panel
  * lib/useBrowserPanel.ts makes of it. It names the PC beside a page that is not this one's, says in the page's
  * place why another PC's page is not shown yet, and holds the page's details in the header. While an agent drives the
- * page, the agent browser's frames take the page's place; a site is drawn by nothing else, and says so meanwhile. A
+ * page, its DOM mirror takes the page's place; a site is drawn by nothing else, and says so meanwhile. A
  * paired PC's own panel (lib/browserPanels.ts) is drawn by the agent's browser on that PC alone, a page of its
- * localhost too: its frames, the control row and the person's input all go through that PC's own Ovis.
+ * localhost too: its mirror, the control row and the person's input all go through that PC's own Ovis.
  */
 import { useState, type ReactNode } from "react";
 
@@ -29,7 +29,7 @@ export interface BrowserPanelSlotProps extends Omit<BrowserPanelOptions, "machin
   panelStart?: ReactNode;
   /**
    * The page is in view, not behind another tab of its pane's panel (components/DocPanel.tsx keeps it mounted there):
-   * a paired PC's frames cross the relay only while it is. True where left out.
+   * a paired PC's mirror crosses the relay only while it is. True where left out.
    */
   inView?: boolean;
 }
@@ -77,7 +77,7 @@ export function BrowserPanelSlot({ covered, panelStart, inView = true, ...option
   if (remote === null && driven.state?.control) {
     const agentDetails = (className: string, modal: boolean): ReactNode => <BrowserPanelDetails facts={{ ...facts, agent: true }} className={className} modal={modal} />;
     return <WebPanel key={page} url={site || pcPage ? panel.address : page} {...named} details={agentDetails} docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} frame={null}
-      fullPage notice={<BrowserControlView state={driven.state} onInput={driven.input} onHandBack={driven.handBack} touchInput />} />;
+      fullPage notice={<BrowserControlView id={panel.held?.panelId ?? ""} state={driven.state} onInput={driven.input} onHandBack={driven.handBack} />} />;
   }
   if (site) {
     return <WebPanel key={page} url={panel.address} {...named} details={details} docked={docked} covered={covered} onClose={() => close()} panelStart={panelStart} frame={null}

@@ -100,7 +100,7 @@ it("rejects non-extension origins, proxy headers, wrong tokens and reuse of a pa
     await expect(focus).rejects.toThrow();
     expect(changes).toBe(2);
     expect(bridge.list()).toHaveLength(0);
-    await expect(bridge.open(tab!.id, { onFrame() {}, onExit() {} })).rejects.toThrow();
+    await expect(bridge.open(tab!.id, { onRrweb() {}, onExit() {} })).rejects.toThrow();
   } finally { bridge.stop(); }
   expect(() => bridge.pair()).toThrow();
 });
@@ -160,7 +160,7 @@ it("streams rrweb events from the authorized tab and rejects malformed batches",
     expect(client).not.toBeNull();
     const [tab] = bridge.list();
     const seen: unknown[] = [];
-    const opening = bridge.open(tab!.id, { onFrame() {}, onExit() {}, onRrweb: event => seen.push(event) });
+    const opening = bridge.open(tab!.id, { onExit() {}, onRrweb: event => seen.push(event) });
     const resume = await client!.next();
     expect((resume["command"] as { kind: string }).kind).toBe("resume");
     await client!.send({ kind: "result", seq: resume["seq"], ok: true, address: "https://chatgpt.com/c/x" });

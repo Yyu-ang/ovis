@@ -2,7 +2,6 @@ import { expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import type { ControlFrame } from "../../../../packages/protocol/browser-control.ts";
 import { withEnv, withTempDir } from "../../../../packages/protocol/fs-test-helpers.ts";
 import { AgentCdp } from "./agent-cdp.ts";
 import { AGENT_BROWSER_DIR, AGENT_BROWSERS_DIR, AgentBrowser, PanelBrowsers } from "./headless-page.ts";
@@ -18,7 +17,7 @@ it("refuses at once a browser that cannot be started, rather than waiting on it,
     chmodSync(profile, 0o755);
     const browser = new AgentBrowser(profile);
     const exits: string[] = [];
-    const open = () => browser.openPage({ onFrame: () => undefined, onExit: () => exits.push("exit") }).then(() => null, (error: unknown) => error as Error & { cause?: { code?: string } });
+    const open = () => browser.openPage({ onRrweb: () => undefined, onExit: () => exits.push("exit") }).then(() => null, (error: unknown) => error as Error & { cause?: { code?: string } });
     for (const failure of [await open(), await open()]) {
       // Windows cannot resolve the extensionless shell fixture to an executable.
       const code = process.platform === "win32" ? "ENOENT" : "EACCES";
@@ -131,7 +130,7 @@ input.on("data", (chunk) => {
 input.on("end", closed);
 `;
 
-const EVENTS = { onFrame: () => undefined, onExit: () => undefined };
+const EVENTS = { onRrweb: () => undefined, onExit: () => undefined };
 const LINKS = ["SingletonCookie", "SingletonLock", "SingletonSocket"];
 
 interface Leftovers { profile: string[]; temp: string[] }
@@ -188,9 +187,9 @@ it.skipIf(process.platform === "win32")("closes the browser over its pipe, with 
   expect(left()).toEqual({ profile: [], temp: [] });
 }));
 
-it.skipIf(process.platform === "win32")("gives an agent's own connection a session of its own on the page: it hears none of the panel's frames, and the panel none of its events", () => withFakeBrowser("", async ({ browser, heard, gone }) => {
-  const frames: ControlFrame[] = [];
-  const page = await browser.openPage({ onFrame: (frame) => frames.push(frame), onExit: () => undefined });
+it.skipIf(process.platform === "win32")("gives an agent's own connection a session of its own on the page: it hears none of the panel's mirror, and the panel none of its events", () => withFakeBrowser("", async ({ browser, heard, gone }) => {
+  const mirrored: unknown[] = [];
+  const page = await browser.openPage({ onRrweb: (event) => mirrored.push(event), onExit: () => undefined });
   const sent: { id?: number; method?: string; sessionId?: string; result?: unknown; error?: { code: number } }[] = [];
   const agent = new AgentCdp(page.wire, { did: () => undefined }, { send: (text) => sent.push(JSON.parse(text)), close: () => undefined });
   /** waits, for at most 2 s, until `done` says the agent was sent what it waits for */
@@ -214,45 +213,19 @@ it.skipIf(process.platform === "win32")("gives an agent's own connection a sessi
     "Target.attachedToTarget ", 1, 4, "Runtime.executionContextCreated session-2", 2, 3, "Page.screencastFrame session-2",
   ]);
   expect(sent.find((message) => message.id === 4)?.error?.code).toBe(-32001);
-  // the panel's frames are the server's session's alone
-  expect(frames.map((frame) => frame.data)).toEqual([`data:image/jpeg;base64,${Buffer.from("session-1").toString("base64")}`]);
+  // the panel's mirror is the server's session's alone: the agent's screencast
+  // frames never reach it, and the server draws no screencast of its own
+  expect(mirrored).toEqual([]);
   agent.close();
   page.close();
   await gone();
   const calls = heard().filter((line) => !line.startsWith("args ") && !line.startsWith("found "));
   expect(calls).toContain("Page.startScreencast @session-2");
+  expect(calls).not.toContain("Page.startScreencast @session-1");
+  expect(calls).toContain("Page.addScriptToEvaluateOnNewDocument @session-1");
   // a session that ends undoes the size of the view it may have set: the server sets its own again
   expect(calls.slice(calls.indexOf("Target.detachFromTarget session-2")).slice(0, 2)).toEqual(["Target.detachFromTarget session-2", "Emulation.setDeviceMetricsOverride @session-1"]);
   expect(calls).not.toContain("Page.stopScreencast @session-1");
-}));
-
-it.skipIf(process.platform === "win32")("shows a page that rests as it is, though Chrome dropped its last changes, and asks for it only after frames that came close together", () => withFakeBrowser("", async ({ browser, heard, gone }) => {
-  const frames: string[] = [];
-  const page = await browser.openPage({ onFrame: ({ data }) => frames.push(Buffer.from(data.slice("data:image/jpeg;base64,".length), "base64").toString()), onExit: () => undefined });
-  const calls = (method: string): number => heard().filter((line) => line === `${method} @session-1`).length;
-  /** waits until the browser heard `count` acknowledgements, and what the server sent with the last of them */
-  const acknowledged = async (count: number): Promise<void> => {
-    for (let tries = 0; tries < 200 && calls("Page.screencastFrameAck") < count; tries++) await Bun.sleep(10);
-    await page.evaluate("0");
-  };
-  await acknowledged(1);
-  await page.evaluate("1");
-  await acknowledged(2);
-  expect(frames).toEqual(["session-1", "session-1 change 1"]);
-  expect(calls("Page.captureScreenshot")).toBe(0);
-  await page.evaluate("5");
-  // the three that waited, and the one drawn for the screenshot, which is shown once
-  await acknowledged(6);
-  expect(frames.slice(2)).toEqual(["session-1 change 2", "session-1 change 3", "session-1 change 4", "session-1 change 6"]);
-  expect(calls("Page.captureScreenshot")).toBe(1);
-  // the change after three frames that showed nothing new is dropped too
-  await page.evaluate("3 same");
-  await page.evaluate("1");
-  await acknowledged(10);
-  expect(frames.slice(6)).toEqual(["session-1 change 7"]);
-  expect(calls("Page.captureScreenshot")).toBe(2);
-  page.close();
-  await gone();
 }));
 
 it.skipIf(process.platform === "win32")("follows the page's address and title as Chrome tells of them, after a navigation of an agent's own connection too", () => withFakeBrowser("", async ({ browser, gone }) => {
@@ -281,7 +254,7 @@ it.skipIf(process.platform === "win32")("drops an agent's call it was told to ca
 
 it.skipIf(process.platform === "win32")("takes away the lock and the socket folder a browser that ended on its own left behind, before it says that the page is gone", () => withFakeBrowser("Page.captureScreenshot", async ({ browser, left }) => {
   const exited = Promise.withResolvers<Leftovers>();
-  const page = await browser.openPage({ onFrame: () => undefined, onExit: () => exited.resolve(left()) });
+  const page = await browser.openPage({ onRrweb: () => undefined, onExit: () => exited.resolve(left()) });
   expect(left().profile).toEqual(LINKS);
   await page.screenshot().catch(() => undefined);
   expect(await exited.promise).toEqual({ profile: [], temp: [] });
@@ -293,7 +266,7 @@ for (const [whose, other] of [
   ["another process on this PC", (pid: number) => `${hostname()}-${pid + 1}`],
 ] as const) it.skipIf(process.platform === "win32")(`takes nothing away when its browser ends on a profile that ${whose} has taken`, () => withFakeBrowser("Page.captureScreenshot", async ({ browser, left, lock, hold }) => {
   const exited = Promise.withResolvers<Leftovers & { lock: string | null }>();
-  const page = await browser.openPage({ onFrame: () => undefined, onExit: () => exited.resolve({ lock: lock(), ...left() }) });
+  const page = await browser.openPage({ onRrweb: () => undefined, onExit: () => exited.resolve({ lock: lock(), ...left() }) });
   // by the time this browser ends, the lock on the profile is the other's, with the socket and the cookie beside it
   const theirs = other(Number(lock()?.split("-").at(-1)));
   hold(theirs);

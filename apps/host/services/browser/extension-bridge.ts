@@ -679,7 +679,7 @@ export class ExtensionBridge {
           || typeof timestamp !== "number" || !Number.isFinite(timestamp)
           || typeof data !== "object" || data === null) throw refused();
       }
-      if (link.events) for (const event of events) link.events.onRrweb?.(event);
+      if (link.events) for (const event of events) link.events.onRrweb(event);
       return;
     }
     if (kind === "address") return;
