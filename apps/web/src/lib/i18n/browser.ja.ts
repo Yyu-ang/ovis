@@ -1,6 +1,7 @@
 /**
  * Japanese for the keys only the browser panel files use:
- * components/BrowserPanelFacts.tsx and components/BrowserControlView.tsx.
+ * components/BrowserPanelFacts.tsx, components/BrowserControlView.tsx,
+ * components/WebTabs.tsx and components/ChromeImportDialog.tsx.
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const BROWSER_JA: Record<string, string> = {
@@ -102,4 +103,43 @@ export const BROWSER_JA: Record<string, string> = {
   "Pair a new browser: get a one-time code, then paste it into the Ovis extension in that browser. You only do this once per browser.": "新しいブラウザをペアリング: ワンタイムコードを取得し、そのブラウザの Ovis 拡張機能に貼り付けてください。ブラウザごとに一度だけです。",
   "Paired browser": "ペアリング済みブラウザ",
   "Remove paired browser": "ペアリング済みブラウザを削除",
+  "Import Chrome profile…": "Chrome プロファイルをインポート…",
+  "Forward browser…": "ブラウザを転送…",
+  "Forward a browser": "ブラウザを転送",
+  "Where should this browser come from?": "このブラウザはどこから持ってきますか？",
+  "Unified mirroring is still in progress; for now, each source opens in the current mode.": "統一ミラーリングはまだ進行中です。当面、各ソースは現在のモードで開きます。",
+  "Local browser tab": "ローカルのブラウザタブ",
+  "Pick a Muse or ChatGPT tab from a paired browser on this computer or the private network.": "このコンピューターまたはプライベートネットワーク上のペアリング済みブラウザから、Muse または ChatGPT のタブを選んでください。",
+  "Host environment": "ホスト環境",
+  "Open an existing Web Muse session on this PC, or start a new one.": "この PC の既存の Web Muse セッションを開くか、新しく始めてください。",
+  "New Web Muse session": "新しい Web Muse セッション",
+  "No Web Muse session on this PC yet": "この PC にはまだ Web Muse セッションがありません",
+  "Import a Chrome profile from this PC, with its sign-ins.": "この PC の Chrome プロファイルを、サインイン状態ごとインポートします。",
+  "Choose a Chrome profile to import": "インポートする Chrome プロファイルを選択",
+  "Chrome is running. Close Chrome first, then refresh — importing while it runs can copy a half-written profile.": "Chrome が実行中です。先に Chrome を閉じてから更新してください。実行中にインポートすると、書き込み途中のプロファイルをコピーするおそれがあります。",
+  "Chrome was not found on this PC.": "この PC に Chrome が見つかりませんでした。",
+  "No Chrome profiles were detected on this PC.": "この PC で Chrome プロファイルが検出されませんでした。",
+  "Looking for Chrome profiles…": "Chrome プロファイルを探しています…",
+  "Could not read the Chrome profiles on this PC.": "この PC の Chrome プロファイルを読み取れませんでした。",
+  "Import this Chrome profile?": "この Chrome プロファイルをインポートしますか？",
+  "This copies every site sign-in in {name} into a new Ovis browser environment on this PC.": "{name} のすべてのサイトのサインイン状態を、この PC の新しい Ovis ブラウザ環境にコピーします。",
+  "The copy stays on this PC. Nothing is uploaded.": "コピーはこの PC にとどまります。何もアップロードされません。",
+  "After importing, the copy and Chrome drift apart. Using both can invalidate sessions, so a site may ask you to sign in again in one of them.": "インポート後、コピーと Chrome は少しずつ離れていきます。両方を使うとセッションが無効になることがあり、サイトがどちらかで再サインインを求める場合があります。",
+  "The target environment's original profile is backed up first, so the import can be rolled back.": "対象環境の元のプロファイルは先にバックアップされるため、インポートは元に戻せます。",
+  "Deleting the panel later deletes this imported environment and its sign-ins.": "後でパネルを削除すると、このインポートした環境とそのサインイン状態も削除されます。",
+  "I understand this copies all sign-ins in this profile into Ovis on this PC.": "このプロファイルのすべてのサインイン状態がこの PC の Ovis にコピーされることを理解しました。",
+  "Import profile": "プロファイルをインポート",
+  "Importing…": "インポート中…",
+  "The import did not finish.": "インポートが完了しませんでした。",
+  "Imported and signed in": "インポート済み・サインイン済み",
+  "{name} is imported and its sign-in checked out. Open the session to use it.": "{name} をインポートし、サインイン状態を確認しました。セッションを開いて使ってください。",
+  "Imported — sign-in needed": "インポート済み — サインインが必要です",
+  "{name} is imported, but its sign-in did not carry over. Open the session and sign in again.": "{name} をインポートしましたが、サインイン状態は引き継がれませんでした。セッションを開いて再度サインインしてください。",
+  "Imported — sign-in not verified": "インポート済み — サインイン未確認",
+  "{name} is imported, but Ovis could not verify its sign-in. Open the session and sign in again if asked.": "{name} をインポートしましたが、Ovis はサインイン状態を確認できませんでした。セッションを開き、求められたら再度サインインしてください。",
+  "Backup of the original profile: {backup}": "元のプロファイルのバックアップ: {backup}",
+  "Open session": "セッションを開く",
+  "Open session to sign in again": "セッションを開いて再サインイン",
+  "Import another profile": "別のプロファイルをインポート",
+  "Local tab, host, or Chrome": "ローカルタブ、ホスト、または Chrome",
 };

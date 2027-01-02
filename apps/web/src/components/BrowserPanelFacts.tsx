@@ -83,6 +83,14 @@ function refusal(t: Translate, failure: PanelFailure, pc: string): string {
     case "read_only": return t("This device can only watch.");
     case "unoffered": return t("Update Ovis to open pages of other PCs.");
     case "pc_page": return t("A page on {pc}'s own localhost shows here while an agent there drives it. Open Ovis at {pc}'s own address to see it at other times.", { pc });
+    case "chrome_running": return t("Chrome is running. Close Chrome first, then refresh — importing while it runs can copy a half-written profile.");
+    case "chrome_not_found":
+    case "chrome_profile_not_found": return t("Chrome was not found on this PC.");
+    case "chrome_profile_invalid":
+    case "chrome_import_not_confirmed":
+    case "chrome_import_busy":
+    case "chrome_import_unavailable":
+    case "chrome_import_failed": return t("The import did not finish.");
     case "browser_not_web":
     case "browser_wrong_pc":
     case "browser_profile_not_shared":

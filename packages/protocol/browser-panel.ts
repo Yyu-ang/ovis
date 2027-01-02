@@ -141,6 +141,53 @@ export interface BrowserPanelDisplay { url: string }
 /** DELETE /api/browser-panels/<id>[?tab_id=]: `panel` is null once no tab holds it; with `tab_id`, only that tab lets go. */
 export interface BrowserPanelClosed { panel: BrowserPanel | null }
 
+/**
+ * Importing the person's own Chrome profile into a panel's built-in browser profile (issue #153), so a panel that
+ * opens a site the person is already signed in to in Chrome (muse.ai first) starts signed in there too. This is
+ * the one deliberate exception to "never the person's browser profile" above, and it is the person's own act: only
+ * an Ovis window may ask (`requireWindow` in browser-routes.ts), the import needs `confirm: true`, Chrome must be
+ * closed first (Ovis never closes it), and the panel's previous profile is kept as a backup folder beside it.
+ * `GET /api/browser-panels/chrome-profiles` lists the profiles of the Chrome installed on this PC;
+ * `POST /api/browser-panels/chrome-profiles/import` copies one into a panel (a new standalone muse.ai panel
+ * when `panel_id` is left out), then opens muse.ai in that panel's browser once to see whether the sign-in came
+ * across. The copy is of files only: cookie and password contents are never read, logged or answered.
+ */
+export interface ChromeProfileInfo {
+  /** the profile folder in Chrome's User Data folder: `Default` or `Profile <n>` */
+  dir: string;
+  /** the name Chrome shows for it (`Local State`'s profile.info_cache), or `dir` where Chrome kept none */
+  name: string;
+  /** the Google account Chrome kept for it, or null where it kept none */
+  user_name: string | null;
+}
+
+/** GET /api/browser-panels/chrome-profiles: this PC's Chrome, and the profiles actually on its disk. */
+export interface ChromeProfilesList {
+  /** Chrome is running on this PC's User Data folder: an import is refused until the person closes it */
+  chrome_running: boolean;
+  /** a Chrome User Data folder was found on this PC at all */
+  chrome_found: boolean;
+  profiles: ChromeProfileInfo[];
+}
+
+/** POST /api/browser-panels/chrome-profiles/import. `confirm` must be `true`: the copy replaces a panel profile. */
+export interface ChromeProfileImportRequest {
+  profile_dir: string;
+  panel_id?: string;
+  confirm: true;
+}
+
+export type ChromeImportVerificationState = "signed-in" | "needs-login" | "unknown";
+
+/** POST /api/browser-panels/chrome-profiles/import, once the copy is in place (verification never undoes it). */
+export interface ChromeProfileImportResult {
+  panel_id: string;
+  profile: { dir: string; name: string };
+  /** where the panel's previous profile was moved, or null where it had none */
+  backup: string | null;
+  verification: { state: ChromeImportVerificationState; detail: string };
+}
+
 /** Why the server will not open, show or close a panel, each with the status it answers. */
 export const BROWSER_REFUSALS = {
   browser_not_web: { status: 400, message: "A browser panel opens an http or https address, without a user name or password in it." },
@@ -161,6 +208,14 @@ export const BROWSER_REFUSALS = {
   web_ai_timeout: { status: 408, message: "The task is still pending. Wait again with the same task ID." },
   browser_control_ended: { status: 404, message: "This control has ended: its pane, its tab's hold on the panel or the panel is gone. Start a new one." },
   browser_action_failed: { status: 422, message: "The page did not do it." },
+  chrome_not_found: { status: 404, message: "Step: find Chrome on this PC. Cause: no Chrome User Data folder was found. Next: install Chrome and sign in there once, then try again." },
+  chrome_profile_not_found: { status: 404, message: "Step: find the Chrome profile to import. Cause: that profile folder is not on this PC. Next: read the profile list again and pick one it shows." },
+  chrome_profile_invalid: { status: 400, message: "Step: check the Chrome profile to import. Cause: only a Default or Profile <n> folder of this PC's Chrome can be imported. Next: pick a profile from the list." },
+  chrome_import_not_confirmed: { status: 400, message: "Step: confirm the import. Cause: confirm was not true, and the import replaces the panel's browser profile. Next: confirm the import and send it again." },
+  chrome_running: { status: 409, message: "Step: copy the Chrome profile. Cause: Chrome is still running and holds its profile files. Next: close Chrome yourself, then try again; Ovis does not close it for you." },
+  chrome_import_busy: { status: 409, message: "Step: copy the Chrome profile. Cause: an import into this panel is already running. Next: wait for it to finish, then read the panel again." },
+  chrome_import_unavailable: { status: 501, message: "Step: import the Chrome profile. Cause: this panel has no built-in browser profile of its own on this PC to import into. Next: import into a site panel of this PC, or leave panel_id out for a new muse.ai panel." },
+  chrome_import_failed: { status: 500, message: "Step: copy the Chrome profile. Cause: the copy did not finish. Next: close Chrome, check the disk has room, and try again." },
 } as const satisfies Record<string, { status: number; message: string }>;
 export type BrowserRefusal = keyof typeof BROWSER_REFUSALS;
 

@@ -531,3 +531,19 @@ it("lets no agent hand back or close a page the person holds; their window does 
     await call(`${BROWSER_PANELS_PATH}/${next.panel.id}/control`, {}, { method: "POST", body: { pane_id: "t1" } });
     expect(code(await close(next.panel.id, {}))).toBe("200 ok");
   }));
+
+it("keeps the Chrome profile list and import to the person's window, before any panel ID is read", () =>
+  served(async ({ ask, origin }) => {
+    const window = { headers: { origin } };
+    // no window: an agent or a program on this PC is told nothing of the person's Chrome profiles
+    expect(await ask(`${BROWSER_PANELS_PATH}/chrome-profiles`)).toEqual({ status: 403, code: "browser_control_person_only" });
+    expect(await ask(`${BROWSER_PANELS_PATH}/chrome-profiles/import`, post({ profile_dir: "Default", confirm: true })))
+      .toEqual({ status: 403, code: "browser_control_person_only" });
+    // the window reads the list of this PC's Chrome, whatever profiles it happens to keep
+    expect(await ask(`${BROWSER_PANELS_PATH}/chrome-profiles`, window)).toEqual({ status: 200, code: undefined });
+    expect(await ask(`${BROWSER_PANELS_PATH}/chrome-profiles/import`, window)).toEqual({ status: 405, code: "method_not_allowed" });
+    // an unconfirmed import is refused before anything is copied
+    const unconfirmed = post({ profile_dir: "Default" });
+    expect(await ask(`${BROWSER_PANELS_PATH}/chrome-profiles/import`, { ...unconfirmed, headers: { "content-type": "application/json", origin } }))
+      .toEqual({ status: 400, code: "chrome_import_not_confirmed" });
+  }));

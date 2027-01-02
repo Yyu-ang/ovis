@@ -1,6 +1,7 @@
 /**
  * Simplified Chinese for the keys only the browser panel files use:
- * components/BrowserPanelFacts.tsx and components/BrowserControlView.tsx.
+ * components/BrowserPanelFacts.tsx, components/BrowserControlView.tsx,
+ * components/WebTabs.tsx and components/ChromeImportDialog.tsx.
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const BROWSER_ZH: Record<string, string> = {
@@ -102,4 +103,43 @@ export const BROWSER_ZH: Record<string, string> = {
   "Pair a new browser: get a one-time code, then paste it into the Ovis extension in that browser. You only do this once per browser.": "配对新浏览器：获取一次性配对码，粘贴到该浏览器的 Ovis 扩展中。每个浏览器只需做一次。",
   "Paired browser": "已配对浏览器",
   "Remove paired browser": "移除已配对浏览器",
+  "Import Chrome profile…": "导入 Chrome 配置…",
+  "Forward browser…": "转发浏览器…",
+  "Forward a browser": "转发浏览器",
+  "Where should this browser come from?": "这个浏览器从哪里来？",
+  "Unified mirroring is still in progress; for now, each source opens in the current mode.": "统一镜像仍在进行中；目前每个来源都按现有模式打开。",
+  "Local browser tab": "本地浏览器标签页",
+  "Pick a Muse or ChatGPT tab from a paired browser on this computer or the private network.": "从本机或专网内已配对的浏览器中选择一个 Muse 或 ChatGPT 标签页。",
+  "Host environment": "主机环境",
+  "Open an existing Web Muse session on this PC, or start a new one.": "打开本机已有的 Web Muse 会话，或新建一个。",
+  "New Web Muse session": "新建 Web Muse 会话",
+  "No Web Muse session on this PC yet": "本机还没有 Web Muse 会话",
+  "Import a Chrome profile from this PC, with its sign-ins.": "导入本机的 Chrome 配置，连同其中的登录状态。",
+  "Choose a Chrome profile to import": "选择要导入的 Chrome 配置",
+  "Chrome is running. Close Chrome first, then refresh — importing while it runs can copy a half-written profile.": "Chrome 正在运行。请先关闭 Chrome，再刷新——运行中导入可能复制到写了一半的配置。",
+  "Chrome was not found on this PC.": "本机未找到 Chrome。",
+  "No Chrome profiles were detected on this PC.": "本机未检测到 Chrome 配置。",
+  "Looking for Chrome profiles…": "正在查找 Chrome 配置…",
+  "Could not read the Chrome profiles on this PC.": "无法读取本机的 Chrome 配置。",
+  "Import this Chrome profile?": "导入这个 Chrome 配置？",
+  "This copies every site sign-in in {name} into a new Ovis browser environment on this PC.": "这会把 {name} 中全部站点的登录状态复制到本机一个新的 Ovis 浏览器环境。",
+  "The copy stays on this PC. Nothing is uploaded.": "副本只留在本机，不会上传任何内容。",
+  "After importing, the copy and Chrome drift apart. Using both can invalidate sessions, so a site may ask you to sign in again in one of them.": "导入后副本与 Chrome 会逐渐分叉。双边同时使用可能使会话失效，站点可能要求在其中一边重新登录。",
+  "The target environment's original profile is backed up first, so the import can be rolled back.": "目标环境原有的配置会先备份，导入可回滚。",
+  "Deleting the panel later deletes this imported environment and its sign-ins.": "之后删除该 panel 会一并删除这个导入的环境及其登录状态。",
+  "I understand this copies all sign-ins in this profile into Ovis on this PC.": "我了解这会把该配置的全部登录状态复制到本机的 Ovis。",
+  "Import profile": "导入配置",
+  "Importing…": "正在导入…",
+  "The import did not finish.": "导入未完成。",
+  "Imported and signed in": "已导入且已登录",
+  "{name} is imported and its sign-in checked out. Open the session to use it.": "{name} 已导入，登录状态验证通过。打开会话即可使用。",
+  "Imported — sign-in needed": "已导入——需要重新登录",
+  "{name} is imported, but its sign-in did not carry over. Open the session and sign in again.": "{name} 已导入，但登录状态未能带过来。打开会话重新登录。",
+  "Imported — sign-in not verified": "已导入——登录状态未验证",
+  "{name} is imported, but Ovis could not verify its sign-in. Open the session and sign in again if asked.": "{name} 已导入，但 Ovis 无法验证其登录状态。打开会话，如有提示请重新登录。",
+  "Backup of the original profile: {backup}": "原配置备份：{backup}",
+  "Open session": "打开会话",
+  "Open session to sign in again": "打开会话重新登录",
+  "Import another profile": "再导入一个配置",
+  "Local tab, host, or Chrome": "本地标签页、主机或 Chrome",
 };

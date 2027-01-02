@@ -103,6 +103,8 @@ export interface AppActionInputs {
   reopenClosedPanel: ReturnType<typeof useFilePanels>["reopenClosedPanel"];
   openWebAi: ReturnType<typeof useWebTabs>["openWebAi"];
   connectExistingBrowser: ReturnType<typeof useWebTabs>["connectExisting"];
+  importChromeProfile: ReturnType<typeof useWebTabs>["importChromeProfile"];
+  forwardBrowser: ReturnType<typeof useWebTabs>["forwardBrowser"];
   setLayoutNotice: (notice: string) => void;
   openWebPage: ReturnType<typeof useFilePanels>["openWebPage"];
   selectedSearchable: boolean;
@@ -119,7 +121,7 @@ export function useAppActions({
   terminalPeek, endPeek, setDrawerOpen, setSidebarCollapsed, openSidebarFilter, paneControls, paneActionsRef, setNewSessionMachineId, setNewTab, setNewSessionOpen,
   setSessionHistory, setWorktreeFor, tabStripMounted, appLayout, requestRename, requestCloseTab, selectionRef, movingPanes, selectTarget, selectTargetRef, picks,
   machinesRef, shownMachinesRef, followPaneMove, moveRefused, layoutRefused, openPalette, lenses, setFindRequest, setSettingsSection, setSettingsOpen, setUpdateRemote, addPcFocusReturn,
-  setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, openWebAi, connectExistingBrowser, setLayoutNotice, selectedSearchable,
+  setAddPcPreset, setMachineDialog, auth, canSignOut, lock, bell, enableNotifications, revealFiles, canReopenPanel, reopenClosedPanel, openWebPage, openWebAi, connectExistingBrowser, importChromeProfile, forwardBrowser, setLayoutNotice, selectedSearchable,
   requestSearch, split, soloSlot, guideShown, paneLocked
 }: AppActionInputs): AppActions {
   const latestSettings = useSettingsRef();
@@ -362,6 +364,14 @@ export function useAppActions({
         setDrawerOpen(false);
         connectExistingBrowser();
       } : null,
+      importChromeProfile: !guideShown && auth?.role !== "watch" && (shellMode() !== "relay" || auth?.role === "drive") ? () => {
+        setDrawerOpen(false);
+        importChromeProfile();
+      } : null,
+      forwardBrowser: !guideShown && auth?.role !== "watch" && (shellMode() !== "relay" || auth?.role === "drive") ? () => {
+        setDrawerOpen(false);
+        forwardBrowser();
+      } : null,
       openLocalPage: settings.webLinks === "panel" && shellMode() !== "relay" ? (url) => { setDrawerOpen(false); openWebPage(url, false, LOCAL_MACHINE); } : null,
       searchConversation: selectedSearchable && selectedPaneId !== null ? () => requestSearch(split ? split.active : soloSlot, selectedMachineId, selectedPaneId) : null,
       ...layoutActions({ selectedPaneId, offer: appLayout, paneSplits: !selectedPane?.own_tab, selection: selectionRef, roster: snapshotRef, load, selectPane, layoutRefused }),
@@ -376,7 +386,7 @@ export function useAppActions({
       renameTabOf: auth?.role === "watch" || guideShown ? null : askTabOf(requestRename),
       closeTabOf: auth?.role === "watch" || guideShown ? null : askTabOf(requestCloseTab),
     }),
-    [closeOffered, tabCloseOffered, requestCloseTab, requestRename, auth?.role, guideShown, revealFiles, canReopenPanel, reopenClosedPanel, selectPane, selectTarget, selectedPaneId, selectedPane?.own_tab, selectedMachineId, appLayout, reorderCoordinator, tabStripMounted, setView, view, terminalPeek, endPeek, updateSettings, resolvedTheme, canSignOut, lock, bell.run, enableNotifications, load, afterTabCreate, layoutRefused, moveRefused, lenses, openSidebarFilter, selectedSearchable, requestSearch, split, soloSlot, settings.webLinks, settings.sidebarBackgroundWorkspaces, openWebPage, openWebAi, connectExistingBrowser, setLayoutNotice],
+    [closeOffered, tabCloseOffered, requestCloseTab, requestRename, auth?.role, guideShown, revealFiles, canReopenPanel, reopenClosedPanel, selectPane, selectTarget, selectedPaneId, selectedPane?.own_tab, selectedMachineId, appLayout, reorderCoordinator, tabStripMounted, setView, view, terminalPeek, endPeek, updateSettings, resolvedTheme, canSignOut, lock, bell.run, enableNotifications, load, afterTabCreate, layoutRefused, moveRefused, lenses, openSidebarFilter, selectedSearchable, requestSearch, split, soloSlot, settings.webLinks, settings.sidebarBackgroundWorkspaces, openWebPage, openWebAi, connectExistingBrowser, importChromeProfile, forwardBrowser, setLayoutNotice],
   );
   return actions;
 }

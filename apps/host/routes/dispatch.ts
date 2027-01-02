@@ -29,6 +29,7 @@ import type { AgentDetector } from "../panes/agent-catalog-detect.ts";
 import type { MoveService } from "../services/machines/runtime-move-service.ts";
 import type { BrowserControls } from "../services/browser/browser-control.ts";
 import type { BrowserPanels } from "../services/browser/browser-panels.ts";
+import type { ChromeProfileImport } from "../services/browser/chrome-profile-import.ts";
 import type { OpenCodePromptState } from "../agents/opencode/opencode-prompt.ts";
 import type { ApprovalHub } from "../approvals/hub.ts";
 import type { AccountMailbox } from "../account/mailbox.ts";
@@ -69,6 +70,8 @@ type PortalStartup = { ok: true } | { ok: false; error: unknown };
 export interface RequestServices {
   readonly browserPanels: BrowserPanels | null;
   readonly browserControls: BrowserControls | null;
+  /** importing this PC's Chrome profile into a panel (issue #153); null where there are no panels */
+  readonly chromeProfileImport?: ChromeProfileImport | null;
   readonly runtimeMove: MoveService | null;
   /** the agents a restart of this PC's runtime stopped; null where the server keeps no record of them */
   readonly stoppedSessions: StoppedSessions | null;

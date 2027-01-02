@@ -222,6 +222,32 @@ describe("NewSessionDialog", () => {
     await act(async () => { rows[2]!.click(); });
     expect(connected).toBe(1);
   });
+  it("offers Import Chrome profile and Forward browser next to Connect existing browser (#153/#152)", async () => {
+    const picked: string[] = [];
+    await page.render(
+      <SettingsProvider>
+        <MachineContext.Provider value="local">
+          <NewSessionDialog open defaultCwd="/work" onClose={() => {}} onCreated={() => {}}
+            onOpenWebAi={() => {}} onConnectExistingBrowser={() => {}}
+            onImportChromeProfile={() => { picked.push("import"); }}
+            onForwardBrowser={() => { picked.push("forward"); }} />
+        </MachineContext.Provider>
+      </SettingsProvider>,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const trigger = document.querySelector<HTMLButtonElement>(".agent-picker-trigger")!;
+    Object.defineProperty(trigger.parentElement!, "getBoundingClientRect", {
+      value: () => new page.window.DOMRect(0, 100, 300, 40),
+    });
+    await act(async () => { trigger.click(); });
+    const rows = [...document.querySelectorAll<HTMLElement>(".agent-picker-web")];
+    expect(rows.map((row) => row.textContent)).toEqual(["Web Musemuse.ai", "Web ChatGPTchatgpt.com", "Connect existing browserExtension", "Import Chrome profile…Chrome", "Forward browser…Local tab, host, or Chrome"]);
+    await act(async () => { rows[3]!.click(); });
+    await act(async () => { trigger.click(); });
+    const reopened = [...document.querySelectorAll<HTMLElement>(".agent-picker-web")];
+    await act(async () => { reopened[4]!.click(); });
+    expect(picked).toEqual(["import", "forward"]);
+  });
   it.each(["folder", "git", "pr", "ask"])("keeps the first message from a %s launch after queue refusal and opens without resending", async via => {
     rejectPrompt = true;
     pullRequest = via === "pr" || via === "ask";

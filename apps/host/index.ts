@@ -3,6 +3,7 @@ import { ExtensionBridge } from "./services/browser/extension-bridge.ts";
 import { BrowserPanels } from "./services/browser/browser-panels.ts";
 import { BrowserControls } from "./services/browser/browser-control.ts";
 import { PanelBrowsers } from "./services/browser/headless-page.ts";
+import { ChromeProfileImport } from "./services/browser/chrome-profile-import.ts";
 import { AuditLog } from "./services/access/audit-log.ts";
 import { LAUNCHED_BY_RUST } from "./platform/launcher-channel.ts";
 import { launcherUpdates } from "./services/updates/launcher-updates.ts";
@@ -1164,6 +1165,15 @@ export function createServer(
   const panelBrowsers = new PanelBrowsers(stateDir, 300_000, oldestPanel);
   const browserControls = browserPanels && machines
     ? new BrowserControls({ panels: browserPanels, onWebAi: push.onWebAi, machines: () => machines.list(), localSnapshot: core.passiveSnapshot, openPage: panelBrowsers.openPage, cdp: true }) : null;
+  // the person's own Chrome profile imported into a panel's, at their confirmed asking (issue #153): the copy
+  // replaces agent-browsers/<panel id> while that panel's browser is stopped and held, then muse.ai is opened
+  // in it once to see whether the sign-in came across
+  const chromeProfileImport = browserPanels ? new ChromeProfileImport({
+    stateDir, panels: browserPanels, openPage: panelBrowsers.openPage,
+    shutdownInstance: (instance) => panelBrowsers.shutdownInstance(instance),
+    holdInstance: (instance) => panelBrowsers.holdInstance(instance),
+    releaseInstance: (instance) => panelBrowsers.releaseInstance(instance),
+  }) : null;
   if (browserPanels) {
     // one at a time, in the background: eight browsers at once would be their own cold start
     void (async () => { for (const panel of keptPanels) { panelBrowsers.prewarm(panel.id); await Bun.sleep(250); } })();
@@ -1210,6 +1220,7 @@ export function createServer(
     accountMove,
     browserPanels,
     browserControls,
+    chromeProfileImport,
     bridgeChannel: channelKey !== undefined,
     tailscaleBinary: options.tailscaleBinary,
     get portalStartupResult() { return portalStartupResult; },
