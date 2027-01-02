@@ -39,21 +39,27 @@
   display: flex;
 }
 
-/* Page controls float over the page, as a terminal's do, instead of a toolbar row
-   no ordinary window has. */
-.web-zoom-overlay {
-  position: absolute;
-  right: var(--space-2);
-  bottom: var(--space-2);
-  z-index: 3;
+/* The page's own toolbar row, in the form of a document tab's toolbar
+   (components/WebPanel.tsx TAB_TOOLBAR_CLASS): the zoom control stands in the
+   panel like the other browser controls instead of floating over the page's
+   corner, outside the panel's form (issue #151). */
+.web-toolbar {
+  flex: none;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-1);
-  padding: var(--space-half);
-  border: var(--hairline) solid var(--border-hairline);
-  border-radius: var(--radius-md);
-  background: var(--surface-overlay);
-  box-shadow: var(--shadow-menu);
+  min-height: calc(var(--control-h) - var(--space-1));
+  padding: 0 var(--space-2) 0 var(--space-3);
+  border-bottom: var(--hairline) solid var(--border-hairline);
+  background: var(--bg-panel);
+}
+
+/* The zoom select takes the toolbar controls' height, not a form button's. */
+.web-toolbar select.btn {
+  height: var(--bar-control-h);
+  padding: 0 var(--space-2);
+  font-size: var(--fs-sm);
 }
 
 .web-status-overlay {
@@ -210,12 +216,8 @@
   .web-status-overlay {
     left: var(--space-1);
     right: var(--space-1);
-    bottom: calc(var(--space-1) + var(--touch-target));
-    max-width: none;
-  }
-  .web-zoom-overlay {
-    right: var(--space-1);
     bottom: var(--space-1);
+    max-width: none;
   }
 }
 
