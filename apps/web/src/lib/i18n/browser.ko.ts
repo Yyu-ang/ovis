@@ -1,6 +1,7 @@
 /**
  * Korean for the keys only the browser panel files use:
- * components/BrowserPanelFacts.tsx and components/BrowserControlView.tsx.
+ * components/BrowserPanelFacts.tsx, components/BrowserControlView.tsx,
+ * components/WebTabs.tsx and components/ChromeImportDialog.tsx.
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const BROWSER_KO: Record<string, string> = {
@@ -102,4 +103,43 @@ export const BROWSER_KO: Record<string, string> = {
   "Pair a new browser: get a one-time code, then paste it into the Ovis extension in that browser. You only do this once per browser.": "새 브라우저 페어링: 일회용 코드를 받아 그 브라우저의 Ovis 확장 프로그램에 붙여넣으세요. 브라우저마다 한 번만 하면 됩니다.",
   "Paired browser": "페어링된 브라우저",
   "Remove paired browser": "페어링된 브라우저 제거",
+  "Import Chrome profile…": "Chrome 프로필 가져오기…",
+  "Forward browser…": "브라우저 전달…",
+  "Forward a browser": "브라우저 전달",
+  "Where should this browser come from?": "이 브라우저는 어디에서 가져올까요?",
+  "Unified mirroring is still in progress; for now, each source opens in the current mode.": "통합 미러링은 아직 진행 중입니다. 지금은 각 소스가 현재 모드로 열립니다.",
+  "Local browser tab": "로컬 브라우저 탭",
+  "Pick a Muse or ChatGPT tab from a paired browser on this computer or the private network.": "이 컴퓨터나 사설 네트워크에서 페어링된 브라우저의 Muse 또는 ChatGPT 탭을 고르세요.",
+  "Host environment": "호스트 환경",
+  "Open an existing Web Muse session on this PC, or start a new one.": "이 PC의 기존 Web Muse 세션을 열거나 새로 시작하세요.",
+  "New Web Muse session": "새 Web Muse 세션",
+  "No Web Muse session on this PC yet": "이 PC에는 아직 Web Muse 세션이 없습니다",
+  "Import a Chrome profile from this PC, with its sign-ins.": "이 PC의 Chrome 프로필을 로그인 상태와 함께 가져옵니다.",
+  "Choose a Chrome profile to import": "가져올 Chrome 프로필 선택",
+  "Chrome is running. Close Chrome first, then refresh — importing while it runs can copy a half-written profile.": "Chrome이 실행 중입니다. 먼저 Chrome을 닫은 뒤 새로 고치세요. 실행 중에 가져오면 쓰다 만 프로필이 복사될 수 있습니다.",
+  "Chrome was not found on this PC.": "이 PC에서 Chrome을 찾지 못했습니다.",
+  "No Chrome profiles were detected on this PC.": "이 PC에서 Chrome 프로필이 감지되지 않았습니다.",
+  "Looking for Chrome profiles…": "Chrome 프로필을 찾는 중…",
+  "Could not read the Chrome profiles on this PC.": "이 PC의 Chrome 프로필을 읽지 못했습니다.",
+  "Import this Chrome profile?": "이 Chrome 프로필을 가져올까요?",
+  "This copies every site sign-in in {name} into a new Ovis browser environment on this PC.": "{name}의 모든 사이트 로그인 상태를 이 PC의 새 Ovis 브라우저 환경으로 복사합니다.",
+  "The copy stays on this PC. Nothing is uploaded.": "복사본은 이 PC에만 남습니다. 아무것도 업로드되지 않습니다.",
+  "After importing, the copy and Chrome drift apart. Using both can invalidate sessions, so a site may ask you to sign in again in one of them.": "가져온 뒤 복사본과 Chrome은 점점 달라집니다. 양쪽을 함께 쓰면 세션이 무효화될 수 있어, 사이트가 한쪽에서 다시 로그인하라고 할 수 있습니다.",
+  "The target environment's original profile is backed up first, so the import can be rolled back.": "대상 환경의 원래 프로필을 먼저 백업하므로 가져오기를 되돌릴 수 있습니다.",
+  "Deleting the panel later deletes this imported environment and its sign-ins.": "나중에 패널을 삭제하면 가져온 환경과 로그인 상태도 함께 삭제됩니다.",
+  "I understand this copies all sign-ins in this profile into Ovis on this PC.": "이 프로필의 모든 로그인 상태가 이 PC의 Ovis로 복사되는 것을 이해합니다.",
+  "Import profile": "프로필 가져오기",
+  "Importing…": "가져오는 중…",
+  "The import did not finish.": "가져오기가 끝나지 않았습니다.",
+  "Imported and signed in": "가져오기 완료 · 로그인됨",
+  "{name} is imported and its sign-in checked out. Open the session to use it.": "{name}을(를) 가져왔고 로그인 상태를 확인했습니다. 세션을 열어 사용하세요.",
+  "Imported — sign-in needed": "가져오기 완료 — 로그인 필요",
+  "{name} is imported, but its sign-in did not carry over. Open the session and sign in again.": "{name}을(를) 가져왔지만 로그인 상태는 넘어오지 않았습니다. 세션을 열어 다시 로그인하세요.",
+  "Imported — sign-in not verified": "가져오기 완료 — 로그인 미확인",
+  "{name} is imported, but Ovis could not verify its sign-in. Open the session and sign in again if asked.": "{name}을(를) 가져왔지만 Ovis가 로그인 상태를 확인하지 못했습니다. 세션을 열고, 요청이 나오면 다시 로그인하세요.",
+  "Backup of the original profile: {backup}": "원래 프로필 백업: {backup}",
+  "Open session": "세션 열기",
+  "Open session to sign in again": "세션 열어 다시 로그인",
+  "Import another profile": "다른 프로필 가져오기",
+  "Local tab, host, or Chrome": "로컬 탭, 호스트 또는 Chrome",
 };

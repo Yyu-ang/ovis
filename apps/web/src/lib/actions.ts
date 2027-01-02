@@ -58,6 +58,8 @@ export interface AppActions {
   reopenPanel?: (() => void) | null;
   openWebAi?: ((provider: WebAiProvider) => void) | null;
   connectExistingBrowser?: (() => void) | null;
+  importChromeProfile?: (() => void) | null;
+  forwardBrowser?: (() => void) | null;
   openLocalPage: ((url: string) => void) | null;
   searchConversation: (() => void) | null;
   /**

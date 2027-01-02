@@ -73,6 +73,10 @@ export interface NewSessionDialogProps {
   onOpenWebAi?: ((provider: "muse" | "chatgpt") => void) | undefined;
   /** Connect an existing browser tab through the extension (#87): same Agent list, next to Web Muse. */
   onConnectExistingBrowser?: (() => void) | undefined;
+  /** Import a Chrome profile from this PC (#153): same Agent list, next to Connect existing browser. */
+  onImportChromeProfile?: (() => void) | undefined;
+  /** Forward a browser from a chosen source (#152): same Agent list, next to Import Chrome profile. */
+  onForwardBrowser?: (() => void) | undefined;
 }
 
 export interface DialogFields {
@@ -150,7 +154,7 @@ export function insertToken(text: string, at: number, token: string): { text: st
   return { text: `${head}${after}`.slice(0, MAX_COMPOSER_CHARS), caret: Math.min(head.length, MAX_COMPOSER_CHARS) };
 }
 
-export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPending, onCreated, machineName, prefill = null, onDraft, worktrees = [], onOpenPane, watching = false, groupKept, onOpenWebAi, onConnectExistingBrowser }: NewSessionDialogProps) {
+export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPending, onCreated, machineName, prefill = null, onDraft, worktrees = [], onOpenPane, watching = false, groupKept, onOpenWebAi, onConnectExistingBrowser, onImportChromeProfile, onForwardBrowser }: NewSessionDialogProps) {
   const t = useT();
   const { settings, update: updateSettings } = useSettings();
   const machineId = useMachineId();
@@ -665,7 +669,7 @@ export function NewSessionDialog({ open, defaultCwd, tab = null, onClose, onPend
       </UiDialogBody> : <><UiDialogBody className="pb-2">
         <div className="field">
           <span className="field-label" id="new-session-agent">{t("Agent")}</span>
-          <AgentPicker ref={firstFieldRef} agents={agents} value={agentKind} disabled={fieldsDisabled} labelledBy="new-session-agent" hints={pickerHints} addAgent={watching ? undefined : { label: t("Add another agent…"), onSelect: () => setAdding(true) }} webAgents={!onOpenWebAi && !onConnectExistingBrowser ? undefined : [...(onOpenWebAi ? [{ label: "Web Muse", hint: "muse.ai", onSelect: () => onOpenWebAi("muse") }, { label: "Web ChatGPT", hint: "chatgpt.com", onSelect: () => onOpenWebAi("chatgpt") }] : []), ...(onConnectExistingBrowser ? [{ label: t("Connect existing browser"), hint: t("Extension"), onSelect: onConnectExistingBrowser }] : [])]} onChange={pickAgent} />
+          <AgentPicker ref={firstFieldRef} agents={agents} value={agentKind} disabled={fieldsDisabled} labelledBy="new-session-agent" hints={pickerHints} addAgent={watching ? undefined : { label: t("Add another agent…"), onSelect: () => setAdding(true) }} webAgents={!onOpenWebAi && !onConnectExistingBrowser && !onImportChromeProfile && !onForwardBrowser ? undefined : [...(onOpenWebAi ? [{ label: "Web Muse", hint: "muse.ai", onSelect: () => onOpenWebAi("muse") }, { label: "Web ChatGPT", hint: "chatgpt.com", onSelect: () => onOpenWebAi("chatgpt") }] : []), ...(onConnectExistingBrowser ? [{ label: t("Connect existing browser"), hint: t("Extension"), onSelect: onConnectExistingBrowser }] : []), ...(onImportChromeProfile ? [{ label: t("Import Chrome profile…"), hint: "Chrome", onSelect: onImportChromeProfile }] : []), ...(onForwardBrowser ? [{ label: t("Forward browser…"), hint: t("Local tab, host, or Chrome"), onSelect: onForwardBrowser }] : [])]} onChange={pickAgent} />
         </div>
         {tab ? (
           <div className="field">

@@ -758,6 +758,8 @@ const INSTANCE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export class PanelBrowsers {
   private readonly browsers = new Map<string, AgentBrowser>();
   private readonly forgetting = new Set<Promise<void>>();
+  /** instances whose profile folder is being handed over (holdInstance): no page or prewarm starts a browser on it */
+  private readonly held = new Set<string>();
   private stopped = false;
   private readonly legacy: AgentBrowser;
   /** the instance that inherited the legacy profile, once one has, and the folder it runs on; no other may */
@@ -798,13 +800,49 @@ export class PanelBrowsers {
     return browser;
   }
 
-  readonly openPage: OpenPage = (events, options) =>
-    options?.instance === undefined ? this.legacy.openPage(events, options) : this.browserFor(options.instance).openPage(events, options);
+  readonly openPage: OpenPage = (events, options) => {
+    if (options?.instance !== undefined && this.held.has(options.instance)) {
+      return Promise.reject(new Error("This panel's browser profile is being replaced by an imported Chrome profile. Wait for the import to finish, then open the page again."));
+    }
+    return options?.instance === undefined ? this.legacy.openPage(events, options) : this.browserFor(options.instance).openPage(events, options);
+  };
+
+  /**
+   * Holds `instance`'s profile folder against a new browser while it is handed over (chrome-profile-import.ts):
+   * pages asked of it are refused and prewarming skips it, so nothing starts Chrome on a folder being replaced
+   * under it. False where the instance is held already — one hand-over at a time. `releaseInstance` ends the hold.
+   */
+  holdInstance(instance: string): boolean {
+    if (!INSTANCE_ID.test(instance) || this.held.has(instance)) return false;
+    this.held.add(instance);
+    return true;
+  }
+
+  releaseInstance(instance: string): void {
+    this.held.delete(instance);
+  }
 
   /** Starts `instance`'s browser ahead of its first page (AgentBrowser.warm), so opening it is not a cold start. */
   prewarm(instance: string): void {
-    if (this.stopped || !INSTANCE_ID.test(instance)) return;
+    if (this.stopped || this.held.has(instance) || !INSTANCE_ID.test(instance)) return;
     this.browserFor(instance).warm();
+  }
+
+  /**
+   * Closes `instance`'s browser and waits until it is gone, keeping its profile folder exactly as it is, so the
+   * folder can be handed over — replaced by an imported Chrome profile (chrome-profile-import.ts, issue #153) —
+   * and the next page asked of the instance starts a browser on whatever the folder then holds. Unlike `forget`
+   * nothing is removed. An instance with no browser running is already shut down. A legacy claim the instance
+   * held is let go with its browser: the folder it runs on next is its own `agent-browsers/<id>` (which an import
+   * has just filled, or which inherits the legacy profile as `profileFor` would have it), never a legacy folder
+   * an import did not touch.
+   */
+  async shutdownInstance(instance: string): Promise<void> {
+    if (!INSTANCE_ID.test(instance)) return;
+    const browser = this.browsers.get(instance);
+    this.browsers.delete(instance);
+    if (this.claimed?.instance === instance) this.claimed = null;
+    if (browser !== undefined) await browser.shutdown();
   }
 
   /**

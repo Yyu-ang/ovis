@@ -178,6 +178,8 @@ export function AppDialogs({
         watching={viewOnly(newSessionMachineId)}
         onOpenWebAi={actions.openWebAi ? (provider) => { closeNewSession(); actions.openWebAi!(provider); } : undefined}
         onConnectExistingBrowser={actions.connectExistingBrowser ? () => { closeNewSession(); actions.connectExistingBrowser!(); } : undefined}
+        onImportChromeProfile={actions.importChromeProfile ? () => { closeNewSession(); actions.importChromeProfile!(); } : undefined}
+        onForwardBrowser={actions.forwardBrowser ? () => { closeNewSession(); actions.forwardBrowser!(); } : undefined}
         groupKept={(groupOf) => liveGroupKeys(groupOf, machines, hiddenMachines)}
         onCreated={(paneId, agentStarted, messageWaits = false) => {
           closeNewSession();

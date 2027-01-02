@@ -6,6 +6,7 @@
 import {
   BROWSER_PANEL_ID, BROWSER_PANELS_PATH,
   type BrowserPanel, type BrowserPanelClosed, type BrowserPanelDisplay, type BrowserPanelList, type BrowserPanelOpened, type BrowserTabUpdate,
+  type ChromeProfileImportResult, type ChromeProfilesList,
 } from "../../../packages/protocol/browser-panel.ts";
 import {
   ACT_SEGMENT, CONTROL_SEGMENT, HAND_BACK_SEGMENT, INPUT_SEGMENT, KEY_HEADER, MAX_TYPED_TEXT, RRWEB_SEGMENT, agentAction, personInput,
@@ -19,6 +20,7 @@ import { deviceAuthorizationValue } from "../services/access/auth.ts";
 import { isJsonObject, jsonResponse, setRequestRoute } from "../platform/http.ts";
 import { ActionFailed, type BrowserControls } from "../services/browser/browser-control.ts";
 import { BrowserPanelRefused, tabText, type BrowserPanels } from "../services/browser/browser-panels.ts";
+import type { ChromeProfileImport } from "../services/browser/chrome-profile-import.ts";
 import { MachineForwardError } from "../services/machines/port-forward.ts";
 import { updateRequestAllowed } from "../services/updates/update-api.ts";
 import { NO_ROUTE, type RouteAnswer, type RouteRequest } from "./route-request.ts";
@@ -187,7 +189,7 @@ async function control(route: RouteRequest, panels: BrowserPanels, controls: Bro
   return jsonResponse({ result: await controls.act(id, key, action) } satisfies { result: ActionResult }, 200, NO_STORE);
 }
 
-async function answer(route: RouteRequest, panels: BrowserPanels, controls: BrowserControls | null, rest: readonly string[]): Promise<Response> {
+async function answer(route: RouteRequest, panels: BrowserPanels, controls: BrowserControls | null, chromeImport: ChromeProfileImport | null, rest: readonly string[]): Promise<Response> {
   const { request, url, ctx, permissions, loopback, forwarded } = route;
   const { method } = request;
   // A Web AI panel remembers the active conversation path when a window reads it.
@@ -241,6 +243,25 @@ async function answer(route: RouteRequest, panels: BrowserPanels, controls: Brow
     }
     try { return jsonResponse(panels.extensions.pair(), 200, NO_STORE); }
     catch { throw new BrowserPanelRefused("extension_unavailable"); }
+  }
+  // The person's own Chrome profiles (issue #153), named before a panel ID is read from the path, as extension/*
+  // is: chrome-profiles is no panel. The person's act alone: a window, never an agent, an SDK caller or a watcher.
+  if (rest[0] === "chrome-profiles" && (rest.length === 1 || (rest.length === 2 && rest[1] === "import"))) {
+    setRequestRoute(rest.length === 1 ? `${BROWSER_PANELS_PATH}/chrome-profiles` : `${BROWSER_PANELS_PATH}/chrome-profiles/import`);
+    requireWindow(route);
+    if (chromeImport === null) throw new BrowserPanelRefused("chrome_import_unavailable");
+    if (rest.length === 1) {
+      if (method !== "GET") return fail("method_not_allowed", "Use GET", 405);
+      return jsonResponse(chromeImport.list() satisfies ChromeProfilesList, 200, NO_STORE);
+    }
+    if (method !== "POST") return fail("method_not_allowed", "Use POST", 405);
+    const body: unknown = await request.json().catch(() => null);
+    if (!isJsonObject(body) || Object.keys(body).some((field) => field !== "profile_dir" && field !== "panel_id" && field !== "confirm")
+      || typeof body["profile_dir"] !== "string" || (body["panel_id"] !== undefined && typeof body["panel_id"] !== "string")) {
+      return fail("invalid_body", "Step: read the import request. Cause: expected { profile_dir, confirm: true } and, optionally, panel_id. Next: send that shape, with a profile_dir from the chrome-profiles list.", 400);
+    }
+    const imported = await chromeImport.importProfile({ profile_dir: body["profile_dir"], panel_id: body["panel_id"], confirm: body["confirm"] });
+    return jsonResponse(imported satisfies ChromeProfileImportResult, 200, NO_STORE);
   }
   const id = rest[0]!;
   if (!BROWSER_PANEL_ID.test(id)) return fail("not_found", "not found", 404);
@@ -301,7 +322,7 @@ export function browserRoutes(route: RouteRequest): RouteAnswer | Promise<RouteA
   if (pathname !== BROWSER_PANELS_PATH && !pathname.startsWith(`${BROWSER_PANELS_PATH}/`)) return NO_ROUTE;
   const panels = route.ctx.services.browserPanels;
   if (panels === null) return NO_ROUTE;
-  return answer(route, panels, route.ctx.services.browserControls, pathname === BROWSER_PANELS_PATH ? [] : pathname.slice(BROWSER_PANELS_PATH.length + 1).split("/")).catch((error: unknown) => {
+  return answer(route, panels, route.ctx.services.browserControls, route.ctx.services.chromeProfileImport ?? null, pathname === BROWSER_PANELS_PATH ? [] : pathname.slice(BROWSER_PANELS_PATH.length + 1).split("/")).catch((error: unknown) => {
     if (error instanceof BrowserPanelRefused) return fail(error.code, error.message, error.status);
     if (error instanceof ActionFailed) return fail("browser_action_failed", error.message, 422);
     if (error instanceof MachineForwardError) return fail(error.code, error.message, 499);

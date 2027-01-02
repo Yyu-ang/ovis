@@ -399,3 +399,21 @@ it("removes the legacy profile with the instance that was to inherit it, before 
   await browsers.forget("bp_oldest");
   expect(existsSync(legacy)).toBe(false);
 }));
+
+it("shuts an instance's browser down keeping its profile, and holds the folder against a new browser meanwhile", () => withTempDir("ovis-panels-", async (dir) => {
+  const browsers = new PanelBrowsers(dir, 0, null);
+  const profile = browsers.profileFor("bp_imported");
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, "Cookies"), "kept");
+  // no browser was running: shutting down is already done, and the profile is exactly as it was
+  await browsers.shutdownInstance("bp_imported");
+  expect(readFileSync(join(profile, "Cookies"), "utf8")).toBe("kept");
+  // held, no page starts a browser on a folder being replaced, and a second hold is refused
+  expect(browsers.holdInstance("bp_imported")).toBe(true);
+  expect(browsers.holdInstance("bp_imported")).toBe(false);
+  await expect(browsers.openPage(EVENTS, { instance: "bp_imported" })).rejects.toThrow("being replaced");
+  browsers.releaseInstance("bp_imported");
+  expect(browsers.holdInstance("bp_imported")).toBe(true);
+  browsers.releaseInstance("bp_imported");
+  expect(readFileSync(join(profile, "Cookies"), "utf8")).toBe("kept");
+}));

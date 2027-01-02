@@ -1,5 +1,5 @@
 import { Activity, Fragment, createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
-import { ChevronDown, Globe, Plus, Terminal, X, Columns2, Monitor, Ellipsis, Pencil, ExternalLink, Unlink, Link, Maximize2 } from "lucide-react";
+import { ChevronDown, Globe, Plus, Terminal, X, Columns2, Monitor, Ellipsis, Pencil, ExternalLink, Unlink, Link, Maximize2, Import, Forward } from "lucide-react";
 import { ApiError } from "@ovis/sdk/host";
 import { BROWSER_PANEL_ID, browserPanelUrl, isLocalhostPage, type BrowserDevice, type BrowserPanel, type BrowserTarget } from "../../../../packages/protocol/browser-panel.ts";
 import { usePageVisible } from "../lib/visibility.ts";
@@ -30,6 +30,7 @@ import { BrowserControlView } from "./BrowserControlView.tsx";
 import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
 import { WebZoomControl, useWebZoom } from "./WebZoom.tsx";
 import { WebAiPanel } from "./WebAiPanel.tsx";
+import { ChromeImportDialog } from "./ChromeImportDialog.tsx";
 import { AgentMark } from "./AgentMark.tsx";
 import { onRowContextMenu, StatusBadge } from "./SidebarParts.tsx";
 import { cn } from "./ui/cn.ts";
@@ -95,6 +96,7 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
   const [ratio, setRatio] = useState(() => limitRatio(Number(storage(key + ":ratio")) || 0.5));
   const [editing, setEditing] = useState(false);
   const [picker, setPicker] = useState<{ reconnect?: BrowserPanel; split?: boolean } | null>(null);
+  const [chromeImport, setChromeImport] = useState<{ step: "source" | "import" } | null>(null);
   const [editingTab, setEditingTab] = useState<BrowserPanel | null>(null);
   const [statuses, setStatuses] = useState<Record<string, Progress>>({});
   // Which side of a Web session shows -- its chat or its page -- held here, where the
@@ -121,6 +123,7 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
     chosen.current = true;
     setEditing(false);
     setPicker(null);
+    setChromeImport(null);
     setSelected(id);
     setBeside(other);
     save(key, id);
@@ -236,7 +239,9 @@ export function useWebTabs(enabled: boolean, notice: (message: string) => void, 
       navigator.serviceWorker?.removeEventListener("message", fromWorker);
     };
   });
-  return { tabs, current, select, terminal, open, openWebAi, connectExisting: () => setPicker({}), close, editing, setEditing, notice, picker, setPicker,
+  return { tabs, current, select, terminal, open, openWebAi, connectExisting: () => setPicker({}),
+    importChromeProfile: () => setChromeImport({ step: "import" }), forwardBrowser: () => setChromeImport({ step: "source" }),
+    chromeImport, setChromeImport, close, editing, setEditing, notice, picker, setPicker,
     editingTab, setEditingTab, workspace, update, status, statuses, partner, ratio, resize, choose, webView, setWebView };
 }
 
@@ -264,6 +269,8 @@ export function newSessionItems(tabs: Tabs, t: Translate, open: {
     { id: "muse", label: "Web Muse", hint: "muse.ai", icon: Globe, run: () => ai("muse"), ...splitAside(() => ai("muse", true)) },
     { id: "chatgpt", label: "Web ChatGPT", hint: t("Experimental"), icon: Globe, run: () => ai("chatgpt"), ...splitAside(() => ai("chatgpt", true)) },
     { id: "existing", label: t("Connect existing browser"), icon: Monitor, run: () => tabs.setPicker({}), ...splitAside(() => tabs.setPicker({ split: true })) },
+    { id: "chrome-import", label: t("Import Chrome profile…"), icon: Import, run: () => tabs.setChromeImport({ step: "import" }) },
+    { id: "forward-browser", label: t("Forward browser…"), icon: Forward, run: () => tabs.setChromeImport({ step: "source" }) },
     { id: "web", label: t("Web page"), icon: Globe, run: () => tabs.setEditing(true) },
   ];
 }
@@ -700,6 +707,13 @@ export function WebTabs({ children }: { children?: ReactNode }) {
   const first = other ? { flex: "0 0 " + ratio * 100 + "%", order: -1 } : undefined;
   return <>
     {tabs?.picker && <BrowserPicker tabs={tabs} request={tabs.picker} />}
+  {tabs?.chromeImport && <ChromeImportDialog initialStep={tabs.chromeImport.step}
+    hostSessions={tabs.tabs.filter(tab => webAiProvider(tab.url) === "muse").map(tab => ({ id: tab.id, label: sessionName(tab) }))}
+    onClose={() => tabs.setChromeImport(null)}
+    onPickLocalTab={() => { tabs.setChromeImport(null); tabs.setPicker({}); }}
+    onOpenHostSession={id => tabs.select(id)}
+    onNewHostSession={() => { tabs.setChromeImport(null); void tabs.openWebAi("muse").catch(error => tabs.notice(reason(error))); }}
+    onOpenPanel={id => { void browserPanels.refresh().catch(() => {}).finally(() => tabs.choose(id, null)); }} />}
     {tabs?.editingTab && <SessionDialog tabs={tabs} tab={tabs.editingTab} />}
     {tabs?.editing && <PageAddress tabs={tabs} />}
     <div ref={area} className={"relative min-h-0 min-w-0 flex-auto " + (other ? "flex " + (narrow ? "flex-col" : "flex-row") : "contents")}>

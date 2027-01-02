@@ -60,9 +60,10 @@ const FORWARD_REFUSALS: Partial<Record<MachineForwardError["code"], PanelRefusal
 
 export class BrowserPanelRefused extends Error {
   readonly status: number;
-  constructor(readonly code: PanelRefusal) {
+  /** `detail` says more than the code's own message where the caller knows the step, cause and next action (issue #153) */
+  constructor(readonly code: PanelRefusal, detail?: string) {
     const { status, message } = { ...BROWSER_REFUSALS, ...OTHER_REFUSALS }[code];
-    super(message);
+    super(detail ?? message);
     this.status = status;
   }
 }

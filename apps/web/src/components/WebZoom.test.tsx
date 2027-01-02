@@ -20,7 +20,7 @@ const panel = (id: string): BrowserPanel => ({
 });
 const fakeTabs = (tabs: BrowserPanel[]) => ({
   tabs, current: undefined, partner: null, statuses: {}, workspace: { list: [] },
-  select() {}, close() {}, setEditingTab() {}, setPicker() {}, setEditing() {}, setGrant() {},
+  select() {}, close() {}, setEditingTab() {}, setPicker() {}, setChromeImport() {}, setEditing() {}, setGrant() {},
   openWebAi: async () => {}, notice() {}, choose() {}, terminal() {},
 }) as never;
 
@@ -28,8 +28,8 @@ it("offers the same new-session options from either entry (issue #117)", () => {
   const t = (key: string) => key;
   const fromTabStrip = newSessionItems(fakeTabs([]), t, { terminalAgent() {}, terminalShell() {} }).map(item => item.label);
   const fromSidebar = newSessionItems(fakeTabs([]), t, { terminalAgent() {} }).map(item => item.label);
-  expect(fromSidebar).toEqual(["Terminal agent…", "Web Muse", "Web ChatGPT", "Connect existing browser", "Web page"]);
-  expect(fromTabStrip).toEqual(["Terminal agent…", "New terminal", "Web Muse", "Web ChatGPT", "Connect existing browser", "Web page"]);
+  expect(fromSidebar).toEqual(["Terminal agent…", "Web Muse", "Web ChatGPT", "Connect existing browser", "Import Chrome profile…", "Forward browser…", "Web page"]);
+  expect(fromTabStrip).toEqual(["Terminal agent…", "New terminal", "Web Muse", "Web ChatGPT", "Connect existing browser", "Import Chrome profile…", "Forward browser…", "Web page"]);
 });
 it("lists Web sessions only under their own host, named (issue #117)", async () => {
   await page.render(<SettingsProvider>
