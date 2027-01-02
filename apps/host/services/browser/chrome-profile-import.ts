@@ -276,7 +276,7 @@ export class ChromeProfileImport {
   private async verify(panelId: string): Promise<ChromeProfileImportResult["verification"]> {
     let page: ControlledPage | null = null;
     try {
-      page = await this.options.openPage({ onFrame: () => undefined, onExit: () => undefined }, { instance: panelId });
+      page = await this.options.openPage({ onRrweb: () => undefined, onExit: () => undefined }, { instance: panelId });
       await page.navigate(CHROME_IMPORT_VERIFY_URL);
       const waitMs = this.options.verifyWaitMs ?? 8_000;
       const deadline = Date.now() + waitMs;
